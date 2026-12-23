@@ -284,6 +284,7 @@ class VoxgigSolardemoPagingFeature < VoxgigSolardemoBaseFeature
     spec.prefix = ""
     spec.path = path || ""
     spec.suffix = ""
+    spec.followed = true
     spec.query = query
   end
 

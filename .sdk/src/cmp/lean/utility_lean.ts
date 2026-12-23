@@ -39,7 +39,6 @@ function leanString(s: string): string {
 }
 
 
-// Lean reserved words that cannot be bare identifiers.
 const LEAN_RESERVED = new Set<string>([
   'do', 'let', 'fun', 'match', 'with', 'if', 'then', 'else', 'by', 'end',
   'namespace', 'section', 'open', 'import', 'def', 'partial', 'mutual',
@@ -146,11 +145,27 @@ function leanSecrets(model: any, target: any): {
 }
 
 
+// How a reader builds this SDK and runs its executables: through make where a
+// secrets plugin group links C stubs that only `make ffi` compiles.
+function leanCommands(model: any, target: any): {
+  ffi: boolean, build: string, exe: (name: string, args?: string) => string,
+} {
+  const ffi = leanSecrets(model, target).ffi
+  return {
+    ffi,
+    build: ffi ? 'make build' : 'lake build',
+    exe: (name: string, args: string = '') => ffi
+      ? 'make exe EXE=' + name + ('' === args ? '' : ' ARGS=' + args)
+      : 'lake exe ' + name + ('' === args ? '' : ' ' + args),
+  }
+}
+
+
 // The options a README lists: none a Lean value cannot carry (a function), and
 // no TLS or buffer setting, which the transport does not read.
-function leanOptionDocs(model: any): any[] {
+function leanOptionDocs(model: any, target: any): any[] {
   return optionDocs(model, ['extend', 'limit.buffer', 'system', 'tls', 'utility',
-    ...(0 === fact(model.main[KIT], 'server').length ? ['server'] : [])])
+    ...(0 === fact(model.main[KIT], 'server').length ? ['server'] : [])], target)
 }
 
 const LEAN_OPTION_DESC: Record<string, string> = {
@@ -159,15 +174,15 @@ const LEAN_OPTION_DESC: Record<string, string> = {
     'A parameter no operation declares is never sent.',
 }
 
-function leanOptionRows(model: any): string {
-  return leanOptionDocs(model)
+function leanOptionRows(model: any, target: any): string {
+  return leanOptionDocs(model, target)
     .map((o: any) => '| `' + o.name + '` | `' + ('string' === o.type ? 'String' : 'Value') + '` | ' +
       (LEAN_OPTION_DESC[o.id] ?? o.desc) + ' |\n').join('')
 }
 
 // What a reader learns of a dotted name in the rows; '' where no row has one.
-function leanDottedNote(model: any): string {
-  const dotted = leanOptionDocs(model).find((o: any) => o.name.includes('.'))?.name
+function leanDottedNote(model: any, target: any): string {
+  const dotted = leanOptionDocs(model, target).find((o: any) => o.name.includes('.'))?.name
   return null == dotted ? '' : '\nA dotted name is a key inside a map, so `' + dotted + '` is the `' +
     dotted.slice(dotted.lastIndexOf('.') + 1) + '` key of `' + dotted.slice(0, dotted.lastIndexOf('.')) +
     '`.\n'
@@ -241,6 +256,7 @@ export {
   leanCredentialOptions,
   leanDottedNote,
   leanOptionRows,
+  leanCommands,
   leanSecrets,
   leanString,
   leanVarName,

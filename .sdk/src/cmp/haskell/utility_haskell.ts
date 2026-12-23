@@ -46,6 +46,61 @@ const HS_RESERVED = new Set<string>([
 ])
 
 
+// What the Prelude exports by name. An accessor of the same name is ambiguous
+// wherever both are in scope, and a local binding of it hides the Prelude's.
+const HS_PRELUDE = new Set<string>([
+  'abs', 'acos', 'acosh', 'all', 'and', 'any', 'appendFile', 'asTypeOf',
+  'asin', 'asinh', 'atan', 'atan2', 'atanh', 'break', 'ceiling', 'compare',
+  'concat', 'concatMap', 'const', 'cos', 'cosh', 'curry', 'cycle',
+  'decodeFloat', 'div', 'divMod', 'drop', 'dropWhile', 'either', 'elem',
+  'encodeFloat', 'enumFrom', 'enumFromThen', 'enumFromThenTo', 'enumFromTo',
+  'error', 'errorWithoutStackTrace', 'even', 'exp', 'exponent', 'fail',
+  'filter', 'flip', 'floatDigits', 'floatRadix', 'floatRange', 'floor',
+  'fmap', 'foldMap', 'foldl', 'foldl1', 'foldr', 'foldr1', 'fromEnum',
+  'fromInteger', 'fromIntegral', 'fromRational', 'fst', 'gcd', 'getChar',
+  'getContents', 'getLine', 'head', 'id', 'init', 'interact', 'ioError',
+  'isDenormalized', 'isIEEE', 'isInfinite', 'isNaN', 'isNegativeZero',
+  'iterate', 'last', 'lcm', 'length', 'lex', 'liftA2', 'lines', 'log',
+  'logBase', 'lookup', 'map', 'mapM', 'mapM_', 'mappend', 'max', 'maxBound',
+  'maximum', 'maybe', 'mconcat', 'mempty', 'min', 'minBound', 'minimum',
+  'mod', 'negate', 'not', 'notElem', 'null', 'odd', 'or', 'otherwise', 'pi',
+  'pred', 'print', 'product', 'properFraction', 'pure', 'putChar', 'putStr',
+  'putStrLn', 'quot', 'quotRem', 'read', 'readFile', 'readIO', 'readList',
+  'readLn', 'readParen', 'reads', 'readsPrec', 'realToFrac', 'recip', 'rem',
+  'repeat', 'replicate', 'return', 'reverse', 'round', 'scaleFloat', 'scanl',
+  'scanl1', 'scanr', 'scanr1', 'seq', 'sequence', 'sequenceA', 'sequence_',
+  'show', 'showChar', 'showList', 'showParen', 'showString', 'shows',
+  'showsPrec', 'significand', 'signum', 'sin', 'sinh', 'snd', 'span',
+  'splitAt', 'sqrt', 'subtract', 'succ', 'sum', 'tail', 'take', 'takeWhile',
+  'tan', 'tanh', 'toEnum', 'toInteger', 'toRational', 'traverse', 'truncate',
+  'uncurry', 'undefined', 'unlines', 'until', 'unwords', 'unzip', 'unzip3',
+  'userError', 'words', 'writeFile', 'zip', 'zip3', 'zipWith', 'zipWith3'
+])
+
+
+// SdkClient's own names, and those it takes unqualified from other modules.
+const HS_SDK_NAMES = new Set<string>([
+  'cCleancfg', 'cClient', 'cConfig', 'cCtrl', 'cData', 'cEntity', 'cEntopts',
+  'cId', 'cMatch', 'cMeta', 'cOp', 'cOpmap', 'cOptable', 'cOptions', 'cOut',
+  'cPoint', 'cReqdata', 'cReqmatch', 'cResponse', 'cResult', 'cScratch',
+  'cShared', 'cSpec', 'cUtility', 'clConfig', 'clFeatures', 'clHeld',
+  'clMakeFeature', 'clMode', 'clOptions', 'clRootctx', 'clTrack', 'clUtility',
+  'clientMode', 'csClient', 'csConfig', 'csCtrl', 'csData', 'csEntity',
+  'csEntopts', 'csMatch', 'csMeta', 'csOpmap', 'csOpname', 'csOptions',
+  'csPoint', 'csReqdata', 'csReqmatch', 'csResponse', 'csResult', 'csShared',
+  'csSpec', 'csUtility', 'defaultCtxSpec', 'eClient', 'eCreate', 'eData',
+  'eDataGet', 'eDataSet', 'eDeleted', 'eEntctx', 'eEntopts', 'eList', 'eLoad',
+  'eMake', 'eMarkDeleted', 'eMatch', 'eName', 'ePatch', 'eRemove', 'eStream',
+  'eUpdate', 'eUtility', 'fActive', 'fHook', 'fInit', 'fName', 'fOptions',
+  'fVersion', 'makeConfig', 'makeFeature', 'newSdk', 'newSdk0', 'opAlias',
+  'opEntity', 'opInput', 'opName', 'opPoints', 'options', 'readIORef', 'sClone',
+  'sEscre', 'sEscurl', 'sGetelem', 'sGetpath', 'sGetprop', 'sIsempty',
+  'sItems', 'sJsonify', 'sKeysof', 'sMerge', 'sSelect', 'sSetprop', 'sSize',
+  'sStringify', 'sTransform', 'sValidate', 'sWalk', 'testSdk', 'testSdk0',
+  'uCustom', 'uFetcher', 'uParam', 'uStruct'
+])
+
+
 // A collision-free lower-camel Haskell identifier for a model name.
 function hsVarName(name: string): string {
   let s = String(name).replace(/[^a-zA-Z0-9_]/g, '_')
@@ -57,7 +112,7 @@ function hsVarName(name: string): string {
   if (!/^[a-z_]/.test(s)) {
     s = 'e_' + s
   }
-  return HS_RESERVED.has(s) ? s + '_' : s
+  return HS_RESERVED.has(s) || HS_PRELUDE.has(s) || HS_SDK_NAMES.has(s) ? s + '_' : s
 }
 
 
@@ -213,15 +268,15 @@ function hsTestCall(ent: any, op: string, indent: string): { argExpr: string, se
 // The client options a README lists: every one but those the SDK does not
 // read. It has no live transport, no signing feature, no feature instances
 // of a caller's and no utility a caller replaces.
-function hsOptionDocs(model: any): any[] {
+function hsOptionDocs(model: any, target: any): any[] {
   return optionDocs(model, ['extend', 'limit.buffer', 'system.nonce', 'system.now', 'tls', 'utility',
-    ...(0 === fact(model.main[KIT], 'server').length ? ['server'] : [])])
+    ...(0 === fact(model.main[KIT], 'server').length ? ['server'] : [])], target)
 }
 
 // One table row per option, `| <name> | <type> | <description> |`, named by
 // the path a caller sets it at.
-function hsOptionRows(model: any, key: (name: string) => string): string {
-  return hsOptionDocs(model)
+function hsOptionRows(model: any, key: (name: string) => string, target: any): string {
+  return hsOptionDocs(model, target)
     .map((o: any) => '| ' + key(o.name) + ' | `' + ('string' === o.type ? 'String' : 'Value') +
       '` | ' + o.desc + ' |\n').join('')
 }
@@ -229,8 +284,8 @@ function hsOptionRows(model: any, key: (name: string) => string): string {
 
 // What a reader learns of a dotted name in the rows, as the shared options
 // table says it; '' where no row has one.
-function hsDottedNote(model: any): string {
-  const dotted = hsOptionDocs(model).find((o: any) => o.name.includes('.'))?.name
+function hsDottedNote(model: any, target: any): string {
+  const dotted = hsOptionDocs(model, target).find((o: any) => o.name.includes('.'))?.name
   return null == dotted ? '' : '\nA dotted name is a key inside a map, so `' + dotted + '` is the `' +
     dotted.slice(dotted.lastIndexOf('.') + 1) + '` key of `' + dotted.slice(0, dotted.lastIndexOf('.')) +
     '`.\n'
@@ -363,6 +418,17 @@ function hsSecrets(model: any, target: any): {
 }
 
 
+// The most entities one generated test module holds, so that no module's
+// compile grows with the model.
+const TEST_GROUP = 20
+
+function testGroups<T>(items: T[]): T[][] {
+  const groups: T[][] = []
+  for (let i = 0; i < items.length; i += TEST_GROUP) groups.push(items.slice(i, i + TEST_GROUP))
+  return groups
+}
+
+
 export {
   clean,
   formatHsValue,
@@ -378,4 +444,5 @@ export {
   hsVarName,
   pkgName,
   projectPath,
+  testGroups,
 }
