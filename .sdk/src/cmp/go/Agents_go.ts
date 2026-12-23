@@ -85,8 +85,7 @@ import (
 
 func main() {
     client := sdk.New${s.sdkClass}(map[string]any{
-        "base":   os.Getenv("${s.NAME}_BASE_URL"), // API server base URL
-        "apikey": os.Getenv("${s.NAME}_APIKEY"),
+        "base": os.Getenv("${s.NAME}_BASE_URL"), // API server base URL
     })
 \`\`\`
 
