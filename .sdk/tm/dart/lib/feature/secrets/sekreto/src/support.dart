@@ -1,5 +1,5 @@
 // VENDORED: @voxgig/sekreto 0.1.0 (dart/src/support.dart)
-// Source: https://github.com/voxgig/sekreto @ ee837130bf444ca46a5a46181bdd6743e118898c  [tag: sdk-20261125-1959-0]
+// Source: https://github.com/voxgig/sekreto @ 42ade41e66683dafdc0527339b9e89ae98f60c16  [tag: sdk-20261216-1154-0]
 // License: MIT (c) voxgig - see repository LICENSE. Do not edit: resync from upstream.
 // How a provider kind becomes a voxgig/plugin definition.
 //
@@ -145,6 +145,7 @@ Map<String, dynamic> optionsof(ProviderSpec spec) {
   _put(out, 'config', spec.config);
   _put(out, 'environment', spec.environment);
   _put(out, 'path', spec.path);
+  _put(out, 'refuse', spec.refuse);
 
   return out;
 }
@@ -213,5 +214,6 @@ ProviderSpec specof(Map<String, dynamic> options) {
     config: _str(options, 'config'),
     environment: _str(options, 'environment'),
     path: _str(options, 'path'),
+    refuse: options['refuse'] is Refuse ? options['refuse'] as Refuse : null,
   );
 }

@@ -1,7 +1,8 @@
 -- VoxgigSolardemo SDK metrics feature
 --
 -- Statistics capture. Records per-operation counters and latency for
--- every call: totals plus a breakdown keyed by `<entity>.<op>`. Timing
+-- every call: totals plus a breakdown keyed by `<entity>.<op>`, or
+-- `<entity>.<op>:<action>` for a custom action. Timing
 -- starts at endpoint resolution (PrePoint) and stops when the call
 -- completes (PreDone) or fails unexpectedly (PreUnexpected). Each
 -- operation is recorded exactly once: the start marker is consumed on the
@@ -10,6 +11,7 @@
 -- tests.
 
 local BaseFeature = require("feature.base_feature")
+local op_key = require("utility.op_key")
 
 local MetricsFeature = {}
 MetricsFeature.__index = MetricsFeature
@@ -95,8 +97,7 @@ function MetricsFeature:_record(ctx, ok)
 
   local client = self.client
   local m = client._metrics
-  local key = ((ctx.op ~= nil and ctx.op.entity) or "_") .. "." ..
-    ((ctx.op ~= nil and ctx.op.name) or "_")
+  local key = op_key.op_file_key(ctx)
 
   local op = m.ops[key]
   if op == nil then
@@ -106,6 +107,33 @@ function MetricsFeature:_record(ctx, ok)
 
   self:_bump(m.total, ok, dur)
   self:_bump(op, ok, dur)
+
+  -- Bytes a file transfer moved, beside the counts; never the bytes.
+  local moved = require("utility.transfer").moved(ctx)
+  if moved ~= nil and moved.bytes ~= nil then
+    local way = moved.direction == "read" and "read" or "written"
+    for _, bucket in ipairs({ m.total, op }) do
+      bucket.bytes = bucket.bytes or { read = 0, written = 0 }
+      bucket.bytes[way] = bucket.bytes[way] + moved.bytes
+    end
+  end
+
+  local sink = self.options["sink"]
+  if type(sink) == "function" then
+    pcall(sink, self:_counters(ctx, m))
+  end
+end
+
+
+-- Each bucket is cleaned on its own, so a sensitive word in an operation name
+-- cannot mask the counters filed under it.
+function MetricsFeature:_counters(ctx, m)
+  local clean = ctx.utility.clean
+  local ops = {}
+  for name, bucket in pairs(m.ops) do
+    ops[name] = clean(ctx, bucket)
+  end
+  return { total = clean(ctx, m.total), ops = ops }
 end
 
 

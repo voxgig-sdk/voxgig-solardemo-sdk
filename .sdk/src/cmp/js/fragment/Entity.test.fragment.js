@@ -4,6 +4,7 @@ require('../../utility').loadEnvLocal(envlocal)
 
 const Path = require('node:path')
 const Fs = require('node:fs')
+const { createHash } = require('node:crypto')
 
 const { test, describe, afterEach } = require('node:test')
 const assert = require('node:assert')
@@ -15,6 +16,7 @@ const { ProjectNameSDK, BaseFeature, stdutil, config } = require('../../..')
 
 const {
   envOverride,
+  fileContent,
   liveClientOptions,
   liveDelay,
   makeCtrl,
@@ -23,6 +25,7 @@ const {
   makeStepData,
   makeValid,
 } = require('../../utility')
+const { atPath, credential, extendedClient } = require('../../utility/index')
 
 
 describe('EntityNameEntity', async () => {
@@ -43,6 +46,8 @@ describe('EntityNameEntity', async () => {
   test('basic', async (t) => {
     // <[SLOT:basic]>
   })
+
+  // <[SLOT:file]>
 })
 
 

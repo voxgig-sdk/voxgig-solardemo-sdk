@@ -10,15 +10,27 @@ local Response = require("core.response")
 local VoxgigSolardemoError = require("core.error")
 local helpers = require("core.helpers")
 
+---@class VoxgigSolardemoContext
 local Context = {}
-Context.__index = Context
+
+-- An operation's maps, each made when first read: an entity's context, made
+-- for every listed record, reads none of them.
+local OPMAPS = { out = true, data = true, reqdata = true, match = true, reqmatch = true }
+
+Context.__index = function(self, key)
+  if OPMAPS[key] then
+    local map = {}
+    rawset(self, key, map)
+    return map
+  end
+  return Context[key]
+end
 
 
 function Context.new(ctxmap, basectx)
   local self = setmetatable({}, Context)
 
   self.id = "C" .. tostring(math.random(10000000, 99999999))
-  self.out = {}
   -- Set by make_error as it fires PreUnexpected, which fires once per
   -- operation.
   self.unexpected_fired = false
@@ -56,8 +68,25 @@ function Context.new(ctxmap, basectx)
     if ctrl_raw.actor ~= nil then
       self.ctrl.actor = ctrl_raw.actor
     end
+    if type(ctrl_raw.accept) == "string" then
+      self.ctrl.accept = ctrl_raw.accept
+    end
+    if type(ctrl_raw.headers) == "table" then
+      self.ctrl.headers = ctrl_raw.headers
+    end
     if type(ctrl_raw.paging) == "table" then
       self.ctrl.paging = ctrl_raw.paging
+    end
+    if type(ctrl_raw.transfer) == "table" then
+      self.ctrl.transfer = ctrl_raw.transfer
+    end
+    if type(ctrl_raw.progress) == "function" then
+      self.ctrl.progress = ctrl_raw.progress
+    end
+    -- Lua's cancellation primitive: a function answering true once the call
+    -- is to stop, asked between chunks.
+    if type(ctrl_raw.signal) == "function" then
+      self.ctrl.signal = ctrl_raw.signal
     end
   elseif basectx ~= nil and basectx.ctrl ~= nil
       and helpers.get_ctx_prop(ctxmap, "opname") == nil then
@@ -97,6 +126,20 @@ function Context.new(ctxmap, basectx)
     self.options = basectx.options
   end
 
+  -- The clean registry, beside the options rather than in them.
+  self.cleancfg = helpers.get_ctx_prop(ctxmap, "cleancfg")
+  if self.cleancfg == nil and basectx ~= nil then
+    self.cleancfg = basectx.cleancfg
+  end
+
+  -- The table make_options builds: every option, each read once at its path.
+  local ot = helpers.get_ctx_prop(ctxmap, "optable")
+  if type(ot) == "table" then
+    self.optable = ot
+  elseif basectx ~= nil then
+    self.optable = basectx.optable
+  end
+
   -- Entity
   local e = helpers.get_ctx_prop(ctxmap, "entity")
   if e ~= nil then
@@ -125,10 +168,16 @@ function Context.new(ctxmap, basectx)
   end
 
   -- Data
-  self.data = helpers.to_map(helpers.get_ctx_prop(ctxmap, "data")) or {}
-  self.reqdata = helpers.to_map(helpers.get_ctx_prop(ctxmap, "reqdata")) or {}
-  self.match = helpers.to_map(helpers.get_ctx_prop(ctxmap, "match")) or {}
-  self.reqmatch = helpers.to_map(helpers.get_ctx_prop(ctxmap, "reqmatch")) or {}
+  self.data = helpers.to_map(helpers.get_ctx_prop(ctxmap, "data"))
+  self.reqdata = helpers.to_map(helpers.get_ctx_prop(ctxmap, "reqdata"))
+  self.match = helpers.to_map(helpers.get_ctx_prop(ctxmap, "match"))
+  self.reqmatch = helpers.to_map(helpers.get_ctx_prop(ctxmap, "reqmatch"))
+
+  -- The values of the point's binary fields, lifted out of reqdata.
+  self.sources = helpers.to_map(helpers.get_ctx_prop(ctxmap, "sources"))
+
+  -- A binary handle's transfer: the control's own record, counted in place.
+  self.transfer = self.ctrl.transfer
 
   -- Point
   local pt = helpers.get_ctx_prop(ctxmap, "point")
@@ -260,6 +309,35 @@ end
 
 function Context.__tojson(self)
   return self:to_json()
+end
+
+
+-- A built client's root context holds its options aside, so an assignment
+-- meets __newindex, which refuses it.
+local FIXED = setmetatable({}, { __mode = "k" })
+
+local Fixed = {
+  __index = function(self, key)
+    if key == "options" then
+      return FIXED[self]
+    end
+    return Context.__index(self, key)
+  end,
+  __newindex = function(self, key, val)
+    if key == "options" then
+      error("the client's options are fixed at construction: build another client for other options", 2)
+    end
+    rawset(self, key, val)
+  end,
+  __tostring = Context.__tostring,
+  __tojson = Context.__tojson,
+}
+
+
+function Context:fix_options()
+  FIXED[self] = rawget(self, "options")
+  rawset(self, "options", nil)
+  setmetatable(self, Fixed)
 end
 
 

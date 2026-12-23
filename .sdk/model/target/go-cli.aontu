@@ -8,10 +8,14 @@ main: kit: target: 'go-cli': {
   ext: go
   comment: line: "//"
   module: name: 'voxgig-solardemo'
+  module: path: *'' | string
+  module: goversion: *'' | string
   base: 'node_modules/@voxgig/sdkgen/project/.sdk'
   package: '@voxgig/sdkgen'
   surface: 'cli'
   consumes: 'go'
+  # Each option it sets for the client goes at the path its record gives.
+  provides: { option: 5 }
 
   phase: {
     entity:     { active: false }

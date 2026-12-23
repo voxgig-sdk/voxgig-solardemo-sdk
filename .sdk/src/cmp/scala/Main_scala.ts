@@ -7,9 +7,12 @@ import {
   targetFeatures,
   inactiveFeatureExcludes,
   pluginExcludes,
+  codecExcludes,
   TEST_CONTROL_EXCLUDE,
   TargetLicense,
   TargetVersion,
+  LICENSE_EXCLUDE,
+  VERSION_EXCLUDE,
 } from '@voxgig/sdkgen'
 
 
@@ -32,6 +35,7 @@ import { MainEntity } from './MainEntity_scala'
 import { EntityBase } from './EntityBase_scala'
 import { EntityTypes } from './EntityTypes_scala'
 import { PrepareAuth } from './PrepareAuth_scala'
+import { CodecIndex } from './CodecIndex_scala'
 import { scalaPackage } from './utility_scala'
 
 
@@ -57,6 +61,10 @@ const Main = cmp(async function Main(props: any) {
       SHARED_SEKRETO_PLUGINS.map((f) => esc(f)).join('|') + ')[^/]+$'))
   }
 
+  // feature.trim is false here, so the binary feature's files go by name when it is off.
+  const binaryExcludes: RegExp[] = null == (feature as any).binary ?
+    [/(^|\/)feature\/BinaryFeature\.scala$/, /(^|\/)feature\/binary\//] : []
+
   Package({ target })
 
   Gitignore({})
@@ -69,11 +77,14 @@ const Main = cmp(async function Main(props: any) {
   Copy({
     from: 'tm/' + target.name,
     exclude: [
+      LICENSE_EXCLUDE, VERSION_EXCLUDE,
       /src\//,
       TEST_CONTROL_EXCLUDE,
       ...inactiveFeatureExcludes(props.ctx$, target),
       ...pluginExcludes(model),
       ...pluginDirExcludes,
+      ...binaryExcludes,
+      ...codecExcludes(model),
     ],
     replace: {
       ...props.ctx$.stdrep,
@@ -86,6 +97,8 @@ const Main = cmp(async function Main(props: any) {
   EntityBase({ target })
 
   PrepareAuth({ target })
+
+  CodecIndex({ target })
 
   Folder({ name: 'core' }, () => {
 

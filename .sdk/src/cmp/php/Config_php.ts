@@ -9,12 +9,14 @@ import {
   Line,
   cmp,
   configDefinition,
+  configPlaced,
   configReprSetting,
   each,
   isConfigData,
   rawStringLiteral,
   targetFeatures,
   templateSafe,
+  JSON_LANG,
 } from '@voxgig/sdkgen'
 
 
@@ -29,6 +31,16 @@ import {
 import {
   formatPhpArray,
 } from './utility_php'
+
+import { LANG } from './Language_php'
+
+
+// A sekreto provider is a function of its plugins namespace; a plugin of the
+// SDK's own is a `Class::method`, named for the project as its templates are.
+function phpPluginCall(sym: string, Name: string): string {
+  return sym.includes('::') ? '\\' + sym.replace(/^ProjectName/, Name) + '()' :
+    '\\Voxgig\\Sekreto\\Plugins\\' + sym + '()'
+}
 
 
 function phpPlugins(model: any, feature: any) {
@@ -76,24 +88,25 @@ const Config = cmp(async function Config(props: any) {
   const headers = getModelPath(model, `main.${KIT}.config.headers`) || {}
 
   const { def: configDef, json } = configDefinition(model, target.name)
-  const configJson = templateSafe('json', json)
-  const asData = isConfigData(configJson, configReprSetting(model))
+  const configJson = templateSafe(JSON_LANG, json)
+  const asData = isConfigData(configJson, configReprSetting(model)) ||
+    configPlaced(model, target.name)
 
   const auth = configDef.options.auth
   const server = configDef.options.server
   const baseUrl = configDef.options.base
 
   const phps = (s: string) => JSON.stringify(s).replace(/\$/g, '\\$')
+  const phpArray = (obj: any, pad: string): string => '[\n' +
+    Object.entries(obj).map(([key, val]: [string, any]) => `${pad}    ${phps(key)} => ${
+      null != val && 'object' === typeof val ? phpArray(val, pad + '    ') : phps(val)},\n`).join('') +
+    pad + ']'
   const serverBlock = null == server ? '' :
-    '                "server" => [\n' +
-    Object.entries(server).map(([name, dflt]: [string, any]) => `                    ${phps(name)} => ${phps(dflt)},\n`).join('') +
-    '                ],\n'
+    `                "server" => ${phpArray(server, '                ')},\n`
 
   const authBlock = null != auth
     ? `                "auth" => [
-                    "prefix" => "${auth.prefix}",${auth.basic ? `
-                    "basic" => true,` : ''}${null == auth.in ? '' : `
-                    "in" => ${phps(auth.in)},`}${null == auth.name ? '' : `
+                    "prefix" => "${auth.prefix}",${null == auth.name ? '' : `
                     "name" => ${phps(auth.name)},`}
                 ],\n`
     : ''
@@ -120,7 +133,7 @@ const Config = cmp(async function Config(props: any) {
     (one: string) => `                require_once __DIR__ . '/${one}';\n`).join('') +
 `                return [
 ` + pluginDefs[fname].syms.map(
-    (sym: string) => `                    \\Voxgig\\Sekreto\\Plugins\\${sym}(),\n`).join('') +
+    (sym: string) => `                    ${phpPluginCall(sym, model.const.Name)},\n`).join('') +
 `                ];
 `).join('') + `        }
 
@@ -196,12 +209,9 @@ class ${model.const.Name}Config
         /** @var array<string,mixed> $out */
         $out = self::config_decode(json_decode(self::CONFIG_DATA));
 
-        // The two map-shape exceptions the literal branch makes by hand.
+        // The map-shape exception the literal branch makes by hand.
         if (count($out["entity"]) === 0) {
             $out["entity"] = (object)[];
-        }
-        if (count($out["options"]["entity"]) === 0) {
-            $out["options"]["entity"] = (object)[];
         }
         return $out;
     }
@@ -244,29 +254,19 @@ class ${model.const.Name}Config
             "options" => [
                 "base" => "${baseUrl}",
 ${serverBlock}${authBlock}                "headers" => ${formatPhpArray(headers, 4)},
-                "entity" => (object)[],
             ],
             "entity" => (object)[],
-        ];
+${constructEntries(configDef)}        ];
 `)
     } else {
     Content(`            ],
             "options" => [
                 "base" => "${baseUrl}",
 ${serverBlock}${authBlock}                "headers" => ${formatPhpArray(headers, 4)},
-                "entity" => [
-`)
-
-    each(entity, (entity: any) => {
-      Content(`                    "${entity.name}" => (object)[],
-`)
-    })
-
-    Content(`                ],
             ],
             "entity" => ${formatPhpArray(
-configDef.entity, 3).replace(/\${2,}/g, (run: string) => `' . "${templateSafe('php', run)}" . '`)},
-        ];
+configDef.entity, 3).replace(/\${2,}/g, (run: string) => `' . "${templateSafe(LANG, run)}" . '`)},
+${constructEntries(configDef)}        ];
 `)
     }
 
@@ -285,6 +285,22 @@ ${featurePluginsBlock}
 `)
   })
 })
+
+
+
+// The servers a caller names, the options a client is refused without, the
+// options that set its credential, and the security schemes it can choose
+// between.
+function constructEntries(configDef: any): string {
+  return (null == configDef.servers ? '' :
+    `            "servers" => ${templateSafe(LANG, formatPhpArray(configDef.servers, 3))},\n`) +
+    (null == configDef.credential ? '' :
+      `            "credential" => ${formatPhpArray(configDef.credential, 3)},\n`) +
+    (null == configDef.needs ? '' :
+      `            "needs" => ${formatPhpArray(configDef.needs, 3)},\n`) +
+    (null == configDef.schemes ? '' :
+      `            "schemes" => ${templateSafe(LANG, formatPhpArray(configDef.schemes, 3))},\n`)
+}
 
 
 export {

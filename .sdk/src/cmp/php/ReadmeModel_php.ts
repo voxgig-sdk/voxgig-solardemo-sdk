@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, isAuthActive, entityClassName, entityCollection, fact, clientOptions, entityOps, entityPath, introOps, requiredItems } from '@voxgig/sdkgen'
+import { cmp, each, Content, isAuthActive, entityClassName, entityCollection, fact, optionDocs, entityOps, entityPath, introOps, requiredItems } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -36,9 +36,8 @@ const ReadmeModel = cmp(function ReadmeModel(props: any) {
     .filter((o) => opUnion.has(o)).map((o) => opRowDefs[o] + '\n').join('')
   const listResult = opUnion.has('list') ? ', and `list` an `array` of entities, one\nper record' : ''
 
-  const OPTION_KIND: Record<string, string> = { string: 'string', map: 'array', list: 'array' }
-  const optionRows = clientOptions(model)
-    .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+  const optionRows = optionDocs(model)
+    .map((o: any) => '| `' + o.name + '` | ' + o.typeCell + ' | ' + o.desc + ' |\n').join('')
 
   Content(`### ${model.const.Name}SDK
 
@@ -64,7 +63,7 @@ Creates a test-mode client with mock transport. Both arguments may be \`null\`.
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| \`options_map\` | \`(): array\` | Deep copy of current SDK options. |
+| \`options\` | readonly property, \`array\` | Copy of the SDK options as construction validated them. |
 | \`get_utility\` | \`(): Utility\` | Copy of the SDK utility object. |
 | \`prepare\` | \`(array $fetchargs): array\` | Build an HTTP request definition without sending. |
 | \`direct\` | \`(array $fetchargs): array\` | Build and send an HTTP request. |
@@ -103,7 +102,10 @@ you branch on via \`$result["ok"]\`:
 | \`status\` | \`int\` | HTTP status code. |
 | \`headers\` | \`array\` | Response headers. |
 | \`data\` | \`mixed\` | Parsed JSON response body. |
+| \`text\` | \`string\` | Response body as received, before parsing. |
 
+\`text\` is empty when the response has no body, and absent when the body is
+bytes rather than text or the client is in test mode.
 On error, \`ok\` is \`false\` and \`$err\` contains the error value.
 
 `)

@@ -72,6 +72,7 @@
 
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE PatternSynonyms #-}
 
 module OmniResolver
   ( Runner
@@ -79,6 +80,7 @@ module OmniResolver
   , getset
   , runnerSpec
   , runsetArgs
+  , runsetArgsWith
   , tostruct
   , toomni
   , runnerPass
@@ -92,7 +94,7 @@ import Data.IORef
 
 import qualified Omni as O
 import VoxgigStruct
-  ( Value (..)
+  ( Value (..), pattern Str, readMap
   , emptyList
   , emptyMap
   , keysof
@@ -130,13 +132,13 @@ tostruct = \case
   O.Null -> pure VNull
   O.Bool b -> pure (VBool b)
   O.Num n -> pure (VNum n)
-  O.Str s -> pure (VStr s)
+  O.Str s -> pure (Str s)
   O.JList xs -> mapM tostruct xs >>= mkList
   O.JMap es -> do
     m <- emptyMap
     forM_ es $ \(k, v) -> do
       sv <- tostruct v
-      _ <- setprop m (VStr k) sv
+      _ <- setprop m (Str k) sv
       pure ()
     pure m
 
@@ -150,14 +152,14 @@ toomni = \case
   VNull -> pure O.Null
   VBool b -> pure (O.Bool b)
   VNum n -> pure (O.Num n)
-  VStr s -> pure (O.Str s)
+  Str s -> pure (O.Str s)
   VSentinel t -> pure (O.Str t)
   VFunc _ -> pure O.Absent
   VList r -> do
     xs <- readIORef r
     O.JList <$> mapM toomni xs
   VMap r -> do
-    es <- readIORef r
+    es <- readMap r
     O.JMap <$> forM es (\(k, v) -> (,) k <$> toomni v)
 
 
@@ -219,9 +221,14 @@ runnerSpec = O.packSpec . rnPack
 -- translated to `ErrorCall` (decision 5) and left to omni. A failure of the
 -- SET is this run's to record (decision 6), never to raise.
 runsetArgs :: Runner -> String -> ([Value] -> IO Value) -> IO ()
-runsetArgs r name subject = do
+runsetArgs r name = runsetArgsWith r name id
+
+
+-- `runsetArgs` over the section's set as `adapt` rewrites it.
+runsetArgsWith :: Runner -> String -> (O.Json -> O.Json) -> ([Value] -> IO Value) -> IO ()
+runsetArgsWith r name adapt subject = do
   let pack = rnPack r
-  outcome <- try (O.runsetFlagsArgs pack (getset r name) O.defaultFlags wrapped)
+  outcome <- try (O.runsetFlagsArgs pack (adapt (getset r name)) O.defaultFlags wrapped)
   case outcome of
     Right () -> modifyIORef' (rnPass r) (+ 1)
     Left (e :: SomeException) -> do

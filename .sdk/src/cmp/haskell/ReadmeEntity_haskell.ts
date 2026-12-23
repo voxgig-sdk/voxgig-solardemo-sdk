@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, canonKey, entityIdField, opRequestShape, fact, entityOps } from '@voxgig/sdkgen'
+import { cmp, each, Content, canonKey, entityIdField, opRequestShape, fact, entityOps, entityListVar } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,6 +8,8 @@ import {
 
 import { hsVarName } from './utility_haskell'
 
+import { LANG } from './Language_haskell'
+
 
 // A type-correct Haskell `Value` literal for a field's canonical type.
 function hsLit(type: any, placeholder: string = 'example'): string {
@@ -15,7 +17,7 @@ function hsLit(type: any, placeholder: string = 'example'): string {
   if ('INTEGER' === k || 'NUMBER' === k) return 'VNum 1'
   if ('BOOLEAN' === k) return 'VBool True'
   if ('ARRAY' === k || 'OBJECT' === k) return 'VNoval'
-  return `VStr "${placeholder}"`
+  return `Str "${placeholder}"`
 }
 
 
@@ -149,8 +151,8 @@ const ReadmeEntity = cmp(function ReadmeEntity(props: any) {
   match <- emptyMap
   ctrl <- emptyMap
   -- One ENTITY per record.
-  ${eFn}s <- Sdk.eList ent match ctrl
-  ${eFn}Datas <- mapM Sdk.eDataGet ${eFn}s
+  ${entityListVar(eFn, LANG)} <- Sdk.eList ent match ctrl
+  ${eFn}Datas <- mapM Sdk.eDataGet ${entityListVar(eFn, LANG)}
 \`\`\`
 
 `)

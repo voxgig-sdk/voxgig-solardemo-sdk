@@ -10,7 +10,7 @@ use crate::core::context::{Context, CtxSpec};
 use crate::core::error::ProjectNameError;
 use crate::core::helpers::{get_bool, getp, setp, to_map};
 use crate::core::sdk::ProjectNameSDK;
-use crate::core::types::{Entity, ProjectNameEntityBase};
+use crate::core::types::{Entity, OpWith, ProjectNameEntityBase};
 use crate::core::utility_type::Utility;
 use crate::utility::voxgigstruct as vs;
 use crate::utility::voxgigstruct::Value;
@@ -26,14 +26,21 @@ pub struct EntyClass {
     entctx: RefCell<Option<Rc<Context>>>,
     // Set when a remove marks this instance deleted.
     deleted: RefCell<bool>,
+    binary_info: crate::utility::binary::SlotInfos,
+    // #SessionField
 }
 
 impl EntyClass {
-    pub fn new(client: &Rc<ProjectNameSDK>, entopts: Value) -> Rc<EntyClass> {
-        let entopts = match entopts {
-            Value::Map(m) => Value::Map(m),
-            _ => Value::empty_map(),
-        };
+    // `active` is the one entity option; any other member of the accessor's
+    // argument starts the match, so `client.Moon(planet_id_map)` names the parent.
+    pub fn new(client: &Rc<ProjectNameSDK>, entarg: Value) -> Rc<EntyClass> {
+        let entopts = Value::empty_map();
+        let start = Value::empty_map();
+        if let Value::Map(m) = &entarg {
+            for (k, v) in m.borrow().iter() {
+                setp(if k.as_str() == "active" { &entopts } else { &start }, k, v.clone());
+            }
+        }
         if get_bool(&entopts, "active").is_none() {
             setp(&entopts, "active", Value::Bool(true));
         } else if get_bool(&entopts, "active") != Some(false) {
@@ -46,9 +53,11 @@ impl EntyClass {
             utility: client.get_utility(),
             entopts: entopts.clone(),
             data: RefCell::new(Value::empty_map()),
-            mtch: RefCell::new(Value::empty_map()),
+            mtch: RefCell::new(vs::clone(&start)),
             entctx: RefCell::new(None),
             deleted: RefCell::new(false),
+            binary_info: Default::default(),
+            // #SessionInit
         });
 
         let entctx = e.utility.make_context(
@@ -82,6 +91,21 @@ impl EntyClass {
         &self,
         ctx: &Rc<Context>,
         post_done: &dyn Fn(&Rc<Context>),
+    ) -> Result<Value, ProjectNameError> {
+        let predone = std::cell::Cell::new(false);
+        let out = self.run_steps(ctx, post_done, &predone);
+        // A refusal or a failed step left before PreDone.
+        if !predone.get() {
+            self.utility.feature_hook(ctx, "PreDone");
+        }
+        out
+    }
+
+    fn run_steps(
+        &self,
+        ctx: &Rc<Context>,
+        post_done: &dyn Fn(&Rc<Context>),
+        predone: &std::cell::Cell<bool>,
     ) -> Result<Value, ProjectNameError> {
         let utility = &self.utility;
 
@@ -125,6 +149,7 @@ impl EntyClass {
         };
         ctx.out_set("result", crate::core::types::OutVal::Result(result));
 
+        predone.set(true);
         // #PreDone-Hook
 
         post_done(ctx);
@@ -172,8 +197,12 @@ impl EntyClass {
         );
 
         // Run the same pipeline as run_op. A failed step leaves through
-        // make_error, as an operation's does.
-        let fail = |e: ProjectNameError| self.utility.make_error(&ctx, Some(e)).map(stream_items);
+        // make_error, then PreDone, as an operation's does.
+        let fail = |e: ProjectNameError| {
+            let out = self.utility.make_error(&ctx, Some(e)).map(stream_items);
+            self.utility.feature_hook(&ctx, "PreDone");
+            out
+        };
         self.utility.feature_hook(&ctx, "PrePoint");
         let point = match self.utility.make_point(&ctx) {
             Ok(p) => p,
@@ -239,6 +268,16 @@ fn stream_items(data: Value) -> std::vec::IntoIter<Value> {
 }
 
 impl Entity for EntyClass {
+    fn binary_ext(&self) -> Option<Rc<dyn crate::utility::binary::BinaryExt>> {
+        self.client.binary_ext()
+    }
+
+    fn binary_info(&self) -> Option<crate::utility::binary::SlotInfos> {
+        Some(self.binary_info.clone())
+    }
+
+    // #SessionEntity
+
     fn get_name(&self) -> String {
         self.name.clone()
     }

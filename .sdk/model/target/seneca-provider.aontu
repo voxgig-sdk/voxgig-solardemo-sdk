@@ -8,6 +8,8 @@ main: kit: target: 'seneca-provider': {
   base: 'node_modules/@voxgig/sdkgen-infrapack/.sdk'
   package: '@voxgig/sdkgen-infrapack'
   srcfeature: false
+  # Each option it sets for the client goes at the path its record gives.
+  provides: { option: 5 }
 
   phase: {
     entity:     { active: false }

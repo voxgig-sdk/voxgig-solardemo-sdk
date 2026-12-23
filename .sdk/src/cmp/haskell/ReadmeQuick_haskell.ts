@@ -1,5 +1,5 @@
 
-import { cmp, Content, canonKey, opRequestShape, entityIdField, entityOps, seriesList } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, opRequestShape, entityIdField, entityOps, seriesList, entityListVar } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,9 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { hsClient, hsVarName } from './utility_haskell'
+import { hasParamAncestors, hsClient, hsVarName } from './utility_haskell'
+
+import { LANG } from './Language_haskell'
 
 
 // A type-correct Haskell `Value` literal for a param. List/object params fall
@@ -18,7 +20,7 @@ function hsLit(type: any, placeholder: string = 'example'): string {
   if ('INTEGER' === k || 'NUMBER' === k) return 'VNum 1'
   if ('BOOLEAN' === k) return 'VBool True'
   if ('ARRAY' === k || 'OBJECT' === k) return 'VNoval'
-  return `VStr "${placeholder}"`
+  return `Str "${placeholder}"`
 }
 
 
@@ -35,7 +37,7 @@ const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
   // param to demonstrate (the parent key, e.g. page_id).
   const nestedEntity = Object.values(entity).find((e: any) =>
     e.active !== false &&
-    e.relations && e.relations.ancestors && 0 < e.relations.ancestors.length &&
+    hasParamAncestors(e) &&
     entityOps(e).includes('load') &&
     opRequestShape(e, 'load').items.some((it: any) =>
       !it.optional && it.name !== entityIdField(e))
@@ -50,8 +52,9 @@ const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
   Content(`### ${++step}. Create a client
 
 \`\`\`haskell
+{-# LANGUAGE PatternSynonyms #-}
 ${client.imports}${ioref}import qualified SdkClient as Sdk
-import VoxgigStruct (Value (..), emptyMap, stringify)
+import VoxgigStruct (Value (..), pattern Str, emptyMap, stringify)
 import SdkHelpers (jo)
 
 main :: IO ()
@@ -84,8 +87,8 @@ error. Read a record with \`eDataGet\`.
   ent <- Sdk.${eFn} sdk VNoval
   match <- emptyMap
   ctrl <- emptyMap
-  ${eFn}s <- Sdk.eList ent match ctrl
-  mapM_ (\\en -> putStrLn =<< stringify =<< Sdk.eDataGet en) ${eFn}s
+  ${entityListVar(eFn, LANG)} <- Sdk.eList ent match ctrl
+  mapM_ (\\en -> putStrLn =<< stringify =<< Sdk.eDataGet en) ${entityListVar(eFn, LANG)}
 \`\`\`
 
 `)

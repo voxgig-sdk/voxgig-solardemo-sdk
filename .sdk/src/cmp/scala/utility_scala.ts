@@ -4,12 +4,17 @@ import * as Path from 'node:path'
 
 import {
   camelify,
-  canonScalarKey,
-  requiredItems,
-  javaMapOf,
-  javaMapItems,
+  credentialIds,
+  envName,
+  exampleValue,
   fact,
+  optionPairs,
+  requiredItems,
+  serverVariableOption,
+  stringLiteral,
 } from '@voxgig/sdkgen'
+
+import type { OptionPairs } from '@voxgig/sdkgen'
 
 import { KIT } from '@voxgig/apidef'
 
@@ -18,6 +23,8 @@ import {
   walk,
 } from '@voxgig/struct'
 
+import { LANG, javaMapItems, javaMapOf, jvmStringChunks } from './Language_scala'
+
 
 function projectPath(suffix?: string): string {
   return Path.normalize(Path.join(__dirname, '../../..', suffix ?? ''))
@@ -25,7 +32,8 @@ function projectPath(suffix?: string): string {
 
 
 function scalaPackage(model: any): string {
-  return fact(model.main[KIT], 'package').jvm
+  const word = (s: any) => String(s ?? '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase()
+  return word(String(model.origin || 'voxgig-sdk').replace(/-sdk$/, '')) + '.' + word(model.name) + 'sdk'
 }
 
 
@@ -85,29 +93,17 @@ function cleanModel(o: any, dropDefaults?: boolean): any {
 }
 
 
-// Render a JSON-able value as Scala source that rebuilds it via a
-// StringBuilder of JSON chunks (parsed at runtime by utility/Json.java).
-// Each line becomes its own append so no single string constant can approach
-// the JVM 64KB class-file limit however large the API model gets.
+// Scala source that rebuilds the JSON of a value in the StringBuilder
+// `bufname`, one append per chunk, for utility/Json.java to parse.
 function jsonAppendLines(value: any, bufname: string): string {
-  const json = JSON.stringify(value, null, 1)
-  return json
-    .split('\n')
-    .map((line) =>
-      `    ${bufname}.append(${JSON.stringify(line)})\n`)
+  return jvmStringChunks(JSON.stringify(value))
+    .map((chunk) => `    ${bufname}.append(${stringLiteral(LANG, chunk)})\n`)
     .join('')
 }
 
 // javaMapItems leaves a null-only member out of Map.of, which rejects a null.
 function scalaLit(type: any, placeholder: string = 'example'): string {
-  const k = canonScalarKey(type)
-  if ('NULL' === k) return 'null'
-  if ('INTEGER' === k) return '1L'
-  if ('NUMBER' === k) return '1.0'
-  if ('BOOLEAN' === k) return 'true'
-  if ('ARRAY' === k) return 'java.util.List.of()'
-  if ('OBJECT' === k) return 'java.util.Map.of()'
-  return JSON.stringify(placeholder)
+  return exampleValue(LANG.call!.grammar, type, placeholder)
 }
 
 
@@ -120,7 +116,64 @@ function scalaListMatch(entity: any): string {
 }
 
 
+// A put per option on the map `on`, each at its record's path. A block is one
+// java.util.Map.of where `inline` says so, else a map declared before its own puts.
+function scalaOptionPuts(pairs: OptionPairs, on: string, taken: string[],
+  inline: (block: OptionPairs) => boolean = () => false): string {
+  return pairs.map(([key, value]) => {
+    if (!Array.isArray(value) || inline(value)) {
+      return on + '.put(' + JSON.stringify(key) + ', ' +
+        (Array.isArray(value) ? scalaOptionMap(value) : value) + ')\n'
+    }
+    let name = scalaVarName(key)
+    for (let n = 2; taken.includes(name); n++) {
+      name = scalaVarName(key) + n
+    }
+    taken.push(name)
+    return 'val ' + name + ' = new java.util.LinkedHashMap[String, Object]()\n' +
+      scalaOptionPuts(value, name, taken, inline) +
+      on + '.put(' + JSON.stringify(key) + ', ' + name + ')\n'
+  }).join('')
+}
+
+
+function scalaOptionMap(pairs: OptionPairs): string {
+  return javaMapOf(pairs.map(([key, value]) =>
+    JSON.stringify(key) + ', ' + (Array.isArray(value) ? scalaOptionMap(value) : value)), 'java.util.')
+}
+
+
+// The options a quick start's client is given: its credential read from the
+// environment where the start shows one, and each server variable the URL has
+// no default for.
+function quickOptions(model: any, showKey: boolean, showSecret: boolean): OptionPairs {
+  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
+  const [first, second] = credentialIds(model)
+  return optionPairs(model, [
+    ...(showKey && null != first ?
+      [[first, `System.getenv("${envName(model)}_APIKEY")`] as [string, any]] : []),
+    ...(showSecret && null != second ?
+      [[second, `System.getenv("${envName(model)}_SECRET")`] as [string, any]] : []),
+    ...(0 === svars.length ? [] : [[serverVariableOption(model),
+      svars.map((v: any) => [v.name, `"<${v.name}>"`])] as [string, any]]),
+  ])
+}
+
+
+function quickClient(model: any, options: OptionPairs): string {
+  const SDK = model.const.Name + 'SDK'
+  return 0 === options.length ? `val client = new ${SDK}()` :
+    'val options = new java.util.LinkedHashMap[String, Object]()\n' +
+    scalaOptionPuts(options, 'options', ['options', 'client']) +
+    `val client = new ${SDK}(options)`
+}
+
+
 export {
+  quickClient,
+  quickOptions,
+  scalaOptionMap,
+  scalaOptionPuts,
   scalaLit,
   scalaListMatch,
   cleanModel,

@@ -5,6 +5,7 @@
 #include "sdk.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -49,13 +50,60 @@ static bool retryable(voxgig_value* options, voxgig_value* out, PNError* e) {
   return false;
 }
 
+static int64_t digits(const char* s, size_t from, size_t to) {
+  int64_t n = 0;
+  for (size_t i = from; i < to; i++) {
+    if (s[i] < '0' || s[i] > '9') return -1;
+    if (n < 1000000000000LL) n = n * 10 + (s[i] - '0');
+  }
+  return n;
+}
+
+// RFC 9110 Retry-After: delay-seconds or an IMF-fixdate, else false.
+static bool retry_after_ms(const char* value, int64_t now, int64_t* out) {
+  while (*value == ' ' || *value == '\t') value++;
+  size_t len = strlen(value);
+  while (len > 0 && (value[len - 1] == ' ' || value[len - 1] == '\t')) len--;
+  if (len > 0 && len <= 9 && digits(value, 0, len) >= 0) {
+    *out = digits(value, 0, len) * 1000;
+    return true;
+  }
+  if (len > 9 && digits(value, 0, len) >= 0) {
+    *out = INT64_MAX / 2;
+    return true;
+  }
+  static const char* MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  static const char* DAYS = " Mon Tue Wed Thu Fri Sat Sun ";
+  char wd[6] = {' ', value[0], len > 1 ? value[1] : 0, len > 2 ? value[2] : 0, ' ', 0};
+  if (len != 29 || strncmp(value + 3, ", ", 2) != 0 || value[7] != ' ' || value[11] != ' ' ||
+      value[16] != ' ' || value[19] != ':' || value[22] != ':' ||
+      strncmp(value + 25, " GMT", 4) != 0 || strstr(DAYS, wd) == NULL) {
+    return false;
+  }
+  char mon[4] = {value[8], value[9], value[10], 0};
+  const char* at_mon = strstr(MONTHS, mon);
+  int64_t day = digits(value, 5, 7), year = digits(value, 12, 16), hour = digits(value, 17, 19),
+          min = digits(value, 20, 22), sec = digits(value, 23, 25);
+  if (at_mon == NULL || (at_mon - MONTHS) % 3 != 0 || day < 1 || day > 31 || year < 0 ||
+      hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 60) {
+    return false;
+  }
+  int64_t m = (at_mon - MONTHS) / 3 + 1;
+  int64_t y = m <= 2 ? year - 1 : year;
+  int64_t era = (y >= 0 ? y : y - 399) / 400;
+  int64_t yoe = y - era * 400;
+  int64_t doy = (153 * ((m + 9) % 12) + 2) / 5 + day - 1;
+  int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  int64_t days = era * 146097 + doe - 719468;
+  int64_t at = (((days * 24 + hour) * 60 + min) * 60 + sec) * 1000;
+  *out = at > now ? at - now : 0;
+  return true;
+}
+
 static bool retry_after(voxgig_value* res, int64_t* out) {
   const char* v = fres_header(res, "retry-after");
   if (!v) return false;
-  int64_t seconds = fparse_int(v, -1);
-  if (seconds < 0) return false;
-  *out = seconds * 1000;
-  return true;
+  return retry_after_ms(v, now_ms(), out);
 }
 
 static int64_t backoff(voxgig_value* options, voxgig_value* out, PNError* e, int64_t attempt,
@@ -87,6 +135,25 @@ static void track_attempt(RetryTrack* track, int64_t attempt, voxgig_value* out,
   voxgig_list_push(voxgig_as_list(track->retries), entry);
 }
 
+static PNError* spent(Context* ctx, voxgig_value* out, PNError* e) {
+  char failed[256];
+  int64_t status = -1;
+  if (NULL != e) snprintf(failed, sizeof(failed), "%s", e->msg);
+  else if (fres_status(out, &status)) snprintf(failed, sizeof(failed), "status %lld", (long long)status);
+  else snprintf(failed, sizeof(failed), "no response");
+  char msg[400];
+  snprintf(msg, sizeof(msg), "The request failed (%s) and is not retried: its body is a stream, "
+    "which cannot be sent again.", failed);
+  PNError* err = context_make_error(ctx, "binary_source_spent", msg);
+  if (NULL != e) {
+    err->cause = e;
+  } else {
+    err->cause = pn_error_new("http_status", failed);
+    err->cause->status = (int)status;
+  }
+  return err;
+}
+
 static voxgig_value* retry_fetch(Fetcher* self, Context* ctx, const char* url,
                                  voxgig_value* fetchdef, PNError** err) {
   RetryState* st = (RetryState*)self->state;
@@ -97,20 +164,43 @@ static voxgig_value* retry_fetch(Fetcher* self, Context* ctx, const char* url,
   int64_t max_delay = fopt_int(options, "maxDelay", 2000);
   double factor = fopt_num(options, "factor", 2.0);
 
+  // A stream body is sent again only from its reopen, and only where the
+  // method may be repeated; nothing buffers it to make it so.
+  bool streamed = voxgig_is_func(getp(fetchdef, "body"));
+  voxgig_value* reopen = getp(fetchdef, "reopen");
+
   int64_t attempt = 0;
+  voxgig_value* def = fetchdef;
   while (1) {
     PNError* e = NULL;
-    voxgig_value* out = st->inner->fn(st->inner, ctx, url, fetchdef, &e);
+    voxgig_value* out = st->inner->fn(st->inner, ctx, url, def, &e);
 
-    if (!retryable(options, out, e) || attempt >= max) {
+    if (signal_cancelled(getp(fetchdef, "signal")) || !retryable(options, out, e) ||
+        attempt >= max || (streamed && !transfer_idempotent(ctx, fetchdef))) {
       *err = e;
       return out;
+    }
+    if (streamed && !voxgig_is_func(reopen)) {
+      *err = spent(ctx, out, e);
+      return NULL;
     }
 
     int64_t wait = backoff(options, out, e, attempt, min_delay, max_delay, factor);
     track_attempt(st->track, attempt + 1, out, e, wait);
-    if (wait > 0) fopt_sleep_call(options, wait);
+    if (fwait(options, fetchdef, wait)) {
+      *err = context_make_error(ctx, "request_aborted", "request aborted");
+      return NULL;
+    }
     attempt++;
+
+    if (streamed) {
+      def = voxgig_new_map();
+      voxgig_map* fm = voxgig_as_map(fetchdef);
+      for (size_t i = 0; i < fm->len; i++) {
+        setp(def, fm->entries[i].key, voxgig_retain(fm->entries[i].value));
+      }
+      setp(def, "body", call_vfn(reopen, voxgig_new_undef()));
+    }
   }
 }
 

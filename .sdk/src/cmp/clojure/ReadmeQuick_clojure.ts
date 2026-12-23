@@ -1,12 +1,12 @@
 
-import { cmp, each, Content, isAuthActive, envName, canonKey, canonScalarKey, opRequestShape, entityIdField, entityDataIdField, entityOps, matchExampleItems, requiredItems, requestExampleItems, sendsId, fact, seriesList } from '@voxgig/sdkgen'
+import { cmp, each, Content, canonKey, canonScalarKey, opRequestShape, entityIdField, entityDataIdField, entityOps, matchExampleItems, requiredItems, requestExampleItems, sendsId, fact, seriesList, hasParamAncestors } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
-import { cljListMatch, cljString } from './utility_clojure'
+import { cljListMatch, cljString, quickClient } from './utility_clojure'
 
 
 const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
@@ -21,25 +21,17 @@ const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
   // op, and a required non-id load param to demonstrate (the parent key).
   const nestedEntity = Object.values(entity).find((e: any) =>
     e.active !== false &&
-    e.relations && e.relations.ancestors && 0 < e.relations.ancestors.length &&
+    hasParamAncestors(e) &&
     entityOps(e).includes('load') &&
     opRequestShape(e, 'load').items.some((it: any) =>
       !it.optional && it.name !== entityIdField(e))
   ) as any
 
-  const authActive = isAuthActive(model)
+  const showKey = fact(model.main[KIT], 'quick').readme.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
   // The constructor refuses a templated URL it has no value for, so the quick
   // start passes each variable the URL uses with no default.
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`"apikey" (System/getenv "${envName(model)}_APIKEY")`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`"secret" (System/getenv "${envName(model)}_SECRET")`] : []),
-    ...(0 === svars.length ? [] : [`"server" (vs/jm ` +
-      svars.map((v: any) => `"${v.name}" "<${v.name}>"`).join(' ') + `)`]),
-  ]
-  const ctor = 0 === ctorFields.length
-    ? `(api/make-sdk nil)`
-    : `(api/make-sdk (vs/jm ${ctorFields.join(' ')}))`
+  const ctor = quickClient(model, showKey, showSecret)
 
   // A type-correct Clojure literal for a param.
   const cljLit = (type: any, placeholder: string = 'example'): string => {

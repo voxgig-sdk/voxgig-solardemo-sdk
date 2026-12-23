@@ -1,7 +1,8 @@
 package SCALAPACKAGE.feature
 
 import java.util.{LinkedHashMap, Map => JMap}
-import SCALAPACKAGE.core.{Context, SdkClient}
+import SCALAPACKAGE.core.{Context, Helpers, SdkClient}
+import SCALAPACKAGE.utility.Transfer
 
 // Public per-bucket aggregate (mirrors the java static nested MetricsBucket).
 // Tests read `f.total.count`, `bucket.totalMs`, etc.
@@ -11,10 +12,24 @@ class MetricsBucket {
   var err: Int = 0
   var totalMs: Long = 0
   var maxMs: Long = 0
+  // `{ read, written }`, from the first file transfer recorded here; null before.
+  var bytes: JMap[String, Object] = null
+
+  def record(): JMap[String, Object] = {
+    val out = new LinkedHashMap[String, Object]()
+    out.put("count", java.lang.Integer.valueOf(count))
+    out.put("ok", java.lang.Integer.valueOf(ok))
+    out.put("err", java.lang.Integer.valueOf(err))
+    out.put("totalMs", java.lang.Long.valueOf(totalMs))
+    out.put("maxMs", java.lang.Long.valueOf(maxMs))
+    if (bytes != null) out.put("bytes", new LinkedHashMap[String, Object](bytes))
+    out
+  }
 }
 
 // Statistics capture. Records per-operation counters and latency for every
-// call: totals plus a breakdown keyed by `<entity>.<op>`. Timing starts at
+// call: totals plus a breakdown keyed by `<entity>.<op>`, or
+// `<entity>.<op>:<action>` for a custom action. Timing starts at
 // endpoint resolution (PrePoint) and stops when the call returns (PreDone)
 // or fails (PreUnexpected); each operation is recorded exactly once (the
 // per-context start marker in ctx.out is consumed on record). The clock is
@@ -24,7 +39,8 @@ class MetricsFeature extends BaseFeature("metrics", "0.0.1", true) {
   private var client: SdkClient = null
   private var options: JMap[String, Object] = null
 
-  // Aggregates (mirrors the ts client._metrics record).
+  // Aggregates (mirrors the ts client._metrics record), changed under the lock.
+  private val lock = new Object()
   var total: MetricsBucket = new MetricsBucket()
   var ops: JMap[String, MetricsBucket] = new LinkedHashMap[String, MetricsBucket]()
 
@@ -72,22 +88,74 @@ class MetricsFeature extends BaseFeature("metrics", "0.0.1", true) {
       dur = 0
     }
 
-    var entity = "_"
-    var opname = "_"
-    if (ctx.op != null) {
-      entity = ctx.op.entity
-      opname = ctx.op.name
-    }
-    val key = entity + "." + opname
+    val key = Helpers.opFileKey(ctx)
+    // Bytes a file transfer moved, beside the counts; never the bytes.
+    val moved = Transfer.moved(ctx)
+    val sink = this.options.get("sink")
 
-    var op = this.ops.get(key)
-    if (op == null) {
-      op = new MetricsBucket()
-      this.ops.put(key, op)
+    val counted = lock.synchronized {
+      var op = this.ops.get(key)
+      if (op == null) {
+        op = new MetricsBucket()
+        this.ops.put(key, op)
+      }
+
+      bump(this.total, ok, dur)
+      bump(op, ok, dur)
+
+      if (moved != null && 0 <= moved._3) {
+        val way = if ("read" == moved._2) "read" else "written"
+        for (bucket <- Seq(this.total, op)) {
+          if (bucket.bytes == null) {
+            bucket.bytes = new LinkedHashMap[String, Object]()
+            bucket.bytes.put("read", java.lang.Long.valueOf(0L))
+            bucket.bytes.put("written", java.lang.Long.valueOf(0L))
+          }
+          bucket.bytes.put(way, java.lang.Long.valueOf(
+            bucket.bytes.get(way).asInstanceOf[java.lang.Long].longValue + moved._3))
+        }
+      }
+
+      if (sink.isInstanceOf[java.util.function.Consumer[?]]) (this.total.record(), records())
+      else null
     }
 
-    bump(this.total, ok, dur)
-    bump(op, ok, dur)
+    sink match {
+      case c: java.util.function.Consumer[_] =>
+        val sent = counters(ctx, counted._1, counted._2)
+        // A failing sink never changes the operation's outcome.
+        try {
+          c.asInstanceOf[java.util.function.Consumer[JMap[String, Object]]].accept(sent)
+        } catch {
+          case _: Exception =>
+        }
+      case _ =>
+    }
+  }
+
+  // records copies the counters, under the lock, for a sink to read.
+  private def records(): JMap[String, JMap[String, Object]] = {
+    val out = new LinkedHashMap[String, JMap[String, Object]]()
+    this.ops.forEach((k, b) => out.put(k, b.record()))
+    out
+  }
+
+  // Each bucket is cleaned on its own, so a sensitive word in an operation
+  // name cannot mask the counters filed under it.
+  private def counters(ctx: Context, total: JMap[String, Object],
+      records: JMap[String, JMap[String, Object]]): JMap[String, Object] = {
+    def cleaned(bucket: JMap[String, Object]): JMap[String, Object] = {
+      val out =
+        if (ctx.utility == null || ctx.utility.clean == null) null
+        else Helpers.toMapAny(ctx.utility.clean(ctx, bucket))
+      if (out == null) bucket else out
+    }
+    val ops = new LinkedHashMap[String, Object]()
+    records.forEach((k, b) => ops.put(k, cleaned(b)))
+    val out = new LinkedHashMap[String, Object]()
+    out.put("total", cleaned(total))
+    out.put("ops", ops)
+    out
   }
 
   private def bump(bucket: MetricsBucket, ok: Boolean, dur: Long): Unit = {

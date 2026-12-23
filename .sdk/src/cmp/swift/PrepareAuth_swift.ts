@@ -28,7 +28,10 @@ const PrepareAuth = cmp(async function PrepareAuth(props: any) {
 
   const prefix = authFact.prefix
 
-  const basic = authFact.basic
+  // A scheme the caller may choose instead of the primary needs its branch too.
+  const schemes = fact(model.main[KIT], 'schemes')
+  const basic = authFact.basic || schemes.some((s: any) => 'basic' === s.kind)
+  const signed = schemes.some((s: any) => 'hmac' === s.kind)
 
   Folder({ name: 'Sources' }, () => {
     Folder({ name: swiftTargetDir(model) }, () => {
@@ -36,7 +39,7 @@ const PrepareAuth = cmp(async function PrepareAuth(props: any) {
         File({ name: 'PrepareAuth.' + target.ext }, () => {
           Content(render({
             Name: model.const.Name,
-            suppressed, where, name, prefix, basic,
+            suppressed, where, name, prefix, basic, signed,
           }))
         })
       })
@@ -52,6 +55,7 @@ type AuthSpec = {
   name: string
   prefix: string
   basic: boolean
+  signed: boolean
 }
 
 
@@ -93,55 +97,77 @@ func prepareAuthUtil(_ ctx: Context) throws -> Spec {
 
 
 function renderHeader(spec: AuthSpec): string {
-  const basicConst = spec.basic ? `
-private let optionSecret = "secret"` : ''
-
   return `
 private let headerAuth = ${swiftString(spec.name)}
-private let optionApikey = "apikey"${basicConst}
-private let notFound = "__NOTFOUND__"
-${authName('headerAuth', true)}
+${authName('headerAuth', true)}${markHelper(true)}
 func prepareAuthUtil(_ ctx: Context) throws -> Spec {
   guard let spec = ctx.spec else {
     throw ctx.makeError("auth_no_spec", "Expected context spec property to be defined.")
   }
 
   let headers = spec.headers
-  let options = ctx.client!.optionsMap()
 
-  // Public APIs that need no auth omit the options.auth block entirely.
-  let auth = getprop(.map(options), .string("auth"))
-  if isNil(auth) {
-    headers.entries.removeValue(forKey: headerAuth)
+  // A call passing the credential header as an argument its operation
+  // declares sends that value, under the declared or the run-time name.
+  let declared = prepareAuthName(ctx)
+  let named = [headerAuth.lowercased(), declared]
+  var own = callArgs(ctx, "header")
+    .filter { !isNil($0.val) && named.contains($0.wire.lowercased()) }
+    .map { $0.val }
+  // A call's own header of that name is the caller's credential too.
+  for (key, val) in ctx.ctrl.headers?.entries ?? [:] where !isNil(val) {
+    if named.contains(key.lowercased()) { own.append(val) }
+  }
+  if !own.isEmpty {
+    // A redirect to another origin drops what the registry knows.
+    for val in own { ctx.utility!.cleanAdd(ctx, .string(stringify(val))) }
+    credentialMark(ctx, true)
     return spec
   }
 
-  let name = prepareAuthName(options)
+  // A client with auth switched off sends no credential.
+  if option(ctx, OPTION["auth.active"]) == .bool(false) {
+    headers.entries.removeValue(forKey: headerAuth)
+    credentialMark(ctx, false)
+    return spec
+  }
+
+  let scheme = authScheme(ctx)
+${signedBlock(spec, 'headers.entries.removeValue(forKey: headerAuth)')}
+  let name = declared
 
   // A credential left under the declared name would travel beside the renamed one.
   if name != headerAuth {
     headers.entries.removeValue(forKey: headerAuth)
   }
 
-  let apikey = getprop(.map(options), .string(optionApikey), .string(notFound))
-
-  var skip = isNil(apikey)
-  if let apikeyStr = apikey.asString, apikeyStr == notFound || apikeyStr == "" {
-    skip = true
-  }
+  let cred = slotOption(ctx, scheme)
+  let skip = isNil(cred) || cred == .string("")
 ${basicBlock(spec)}
   if skip {
     headers.entries.removeValue(forKey: name)
   } else {
-    var authPrefix = ""
-    if let ap = gpath(options, "auth", "prefix").asString { authPrefix = ap }
-    let apikeyVal = apikey.asString ?? ""
+    let authPrefix = option(ctx, OPTION["auth.prefix"]).asString ?? ""
+    let credVal = cred.asString ?? ""
     // Empty prefix (raw apiKey credential) must not add a leading space.
-    headers.entries[name] = .string(authPrefix == "" ? apikeyVal : authPrefix + " " + apikeyVal)
+    headers.entries[name] = .string(authPrefix == "" ? credVal : authPrefix + " " + credVal)
   }
 
+  credentialMark(ctx, !skip)
   return spec
 }
+`
+}
+
+
+// A signing scheme's credential is the signature the hmac feature writes on
+// each attempt, so nothing is placed here.
+function signedBlock(spec: AuthSpec, clear: string): string {
+  return !spec.signed ? '' : `
+  if "hmac" == gp(scheme, "kind").asString {
+    ${clear}
+    return spec
+  }
 `
 }
 
@@ -155,25 +181,17 @@ function basicBlock(spec: AuthSpec): string {
   if (!spec.basic) return ''
 
   return `
-  // True HTTP Basic Auth joins the two credentials, base64-encoded - a single
-  // token in the header (the branch below) can never authenticate against
-  // an API that actually checks \`Authorization: Basic base64(user:pass)\`.
-  // The password may be empty (RFC 7617): Lob, for one, documents the key as
-  // the user with a blank password (\`curl -u key:\`).
-  if true == gpath(options, "auth", "basic").asBool {
-    let secret = getprop(.map(options), .string(optionSecret), .string(notFound))
-
-    var noSecret = isNil(secret)
-    if let secretStr = secret.asString, secretStr == notFound || secretStr == "" {
-      noSecret = true
-    }
+  // HTTP Basic joins the user and the password, base64-encoded. The password
+  // may be empty (RFC 7617): Lob, for one, documents the key as the user with
+  // a blank password (\`curl -u key:\`).
+  if "basic" == gp(scheme, "kind").asString {
+    let pass = slotOption(ctx, scheme, "pass")
 
     if skip {
       headers.entries.removeValue(forKey: name)
     } else {
-      var authPrefix = ""
-      if let ap = gpath(options, "auth", "prefix").asString { authPrefix = ap }
-      let joined = (apikey.asString ?? "") + ":" + (noSecret ? "" : (secret.asString ?? ""))
+      let authPrefix = option(ctx, OPTION["auth.prefix"]).asString ?? ""
+      let joined = (cred.asString ?? "") + ":" + (pass.asString ?? "")
       let b64 = Data(joined.utf8).base64EncodedString()
       // The joined, encoded pair is a wire form neither credential's own
       // registration covers.
@@ -182,6 +200,7 @@ function basicBlock(spec: AuthSpec): string {
       headers.entries[name] = .string(authPrefix == "" ? b64 : authPrefix + " " + b64)
     }
 
+    credentialMark(ctx, !skip)
     return spec
   }
 `
@@ -191,48 +210,44 @@ function basicBlock(spec: AuthSpec): string {
 function renderQuery(spec: AuthSpec): string {
   return `
 private let queryAuth = ${swiftString(spec.name)}
-private let optionApikey = "apikey"
-private let notFound = "__NOTFOUND__"
-${authName('queryAuth', false)}
+${authName('queryAuth', false)}${markHelper(false)}
 func prepareAuthUtil(_ ctx: Context) throws -> Spec {
   guard let spec = ctx.spec else {
     throw ctx.makeError("auth_no_spec", "Expected context spec property to be defined.")
   }
 
   let query = spec.query
-  let options = ctx.client!.optionsMap()
 
-  // Public APIs that need no auth omit the options.auth block entirely.
-  let auth = getprop(.map(options), .string("auth"))
-  if isNil(auth) {
+  // A client with auth switched off sends no credential.
+  if option(ctx, OPTION["auth.active"]) == .bool(false) {
     query.entries.removeValue(forKey: queryAuth)
+    credentialMark(ctx, false)
     return spec
   }
 
-  let name = prepareAuthName(options)
+  let scheme = authScheme(ctx)
+${signedBlock(spec, 'query.entries.removeValue(forKey: queryAuth)')}
+  let name = prepareAuthName(ctx)
 
   // A credential left under the declared name would travel beside the renamed one.
   if name != queryAuth {
     query.entries.removeValue(forKey: queryAuth)
   }
 
-  let apikey = getprop(.map(options), .string(optionApikey), .string(notFound))
-
-  var skip = isNil(apikey)
-  if let apikeyStr = apikey.asString, apikeyStr == notFound || apikeyStr == "" {
-    skip = true
-  }
+  let cred = slotOption(ctx, scheme)
+  let skip = isNil(cred) || cred == .string("")
 
   if skip {
     query.entries.removeValue(forKey: name)
   } else {
-    let apikeyVal = apikey.asString ?? ""
+    let credVal = cred.asString ?? ""
     // NO PREFIX IN A QUERY STRING. \`?${spec.name}=Bearer%20abc\` is not a
     // thing any API reads: the prefix is a header convention, so it is
     // dropped here deliberately rather than silently concatenated.
-    query.entries[name] = .string(apikeyVal)
+    query.entries[name] = .string(credVal)
   }
 
+  credentialMark(ctx, !skip)
   return spec
 }
 `
@@ -243,9 +258,7 @@ function renderCookie(spec: AuthSpec): string {
   return `
 private let cookieHeader = "cookie"
 private let cookieAuth = ${swiftString(spec.name)}
-private let optionApikey = "apikey"
-private let notFound = "__NOTFOUND__"
-${authName('cookieAuth', false)}
+${authName('cookieAuth', false)}${markHelper(false)}
 // The cookie header minus the named pair, every other cookie untouched.
 private func cookiesWithoutCred(_ headers: VMap, _ name: String) -> String {
   guard let existing = headers.entries[cookieHeader]?.asString, existing != "" else {
@@ -280,38 +293,78 @@ func prepareAuthUtil(_ ctx: Context) throws -> Spec {
   }
 
   let headers = spec.headers
-  let options = ctx.client!.optionsMap()
 
-  // Public APIs that need no auth omit the options.auth block entirely.
-  let auth = getprop(.map(options), .string("auth"))
-  if isNil(auth) {
+  // A client with auth switched off sends no credential.
+  if option(ctx, OPTION["auth.active"]) == .bool(false) {
     applyCookie(headers, cookieAuth, nil)
+    credentialMark(ctx, false)
     return spec
   }
 
-  let name = prepareAuthName(options)
+  let scheme = authScheme(ctx)
+${signedBlock(spec, 'applyCookie(headers, cookieAuth, nil)')}
+  let name = prepareAuthName(ctx)
 
   // A credential left under the declared name would travel beside the renamed one.
   if name != cookieAuth {
     applyCookie(headers, cookieAuth, nil)
   }
 
-  let apikey = getprop(.map(options), .string(optionApikey), .string(notFound))
-
-  var skip = isNil(apikey)
-  if let apikeyStr = apikey.asString, apikeyStr == notFound || apikeyStr == "" {
-    skip = true
-  }
+  let cred = slotOption(ctx, scheme)
+  let skip = isNil(cred) || cred == .string("")
 
   if skip {
     applyCookie(headers, name, nil)
   } else {
     // NO PREFIX IN A COOKIE either - a cookie carries a bare \`name=value\`
     // pair, not a header's scheme-prefixed credential.
-    applyCookie(headers, name, apikey.asString ?? "")
+    applyCookie(headers, name, cred.asString ?? "")
   }
 
+  credentialMark(ctx, !skip)
   return spec
+}
+`
+}
+
+
+function markHelper(header: boolean): string {
+  return (!header ? '' : `
+// A header the caller set under the scheme's name in another case is not
+// cleared, and goes out.
+private func ownSpelled(_ ctx: Context, _ headers: VMap?) -> Bool {
+  let named = [headerAuth.lowercased(), prepareAuthName(ctx)]
+  return headers?.entries.keys.contains { named.contains($0.lowercased()) } ?? false
+}
+`) + `
+// Whether a credential went onto this request under the scheme's name, kept on
+// the call's context for the error a 401 or 403 becomes. None where the secrets
+// feature places the credential, later and perhaps on another thread.
+private func credentialMark(_ ctx: Context, _ sent: Bool) {
+  if secretsActive(ctx) {
+    return
+  }
+` + (!header ? '' : `  if !sent && ownSpelled(ctx, ctx.spec?.headers) {
+    return
+  }
+`) + `  if sent {
+    ctx.out["credential"] = VMap([("sent", .bool(true))])
+    return
+  }
+  var needs = gp(authScheme(ctx), "needs")
+  if case .list = needs {} else { needs = gp(ctx.config, "needs") }
+  var copied: [Value] = []
+  if case .list(let listed) = needs { copied = listed.items }
+  let unset = copied.filter { need in
+    guard let value = optionAt(ctx, need.asString ?? "").asString else { return true }
+    return value.isEmpty
+  }
+  ctx.out["credential"] = VMap([
+    ("sent", .bool(false)),
+    ("off", .bool(option(ctx, OPTION["auth.active"]) == .bool(false))),
+    ("needs", .list(VList(copied))),
+    ("unset", .list(VList(unset))),
+  ])
 }
 `
 }
@@ -322,8 +375,8 @@ func prepareAuthUtil(_ ctx: Context) throws -> Spec {
 function authName(declared: string, header: boolean): string {
   return `
 // The client's auth.name option, when set, replaces the name the API declares.
-private func prepareAuthName(_ options: VMap) -> String {
-  if let name = gpath(options, "auth", "name").asString, name != "" {
+private func prepareAuthName(_ ctx: Context) -> String {
+  if let name = option(ctx, OPTION["auth.name"]).asString, name != "" {
     return ${header ? 'name.lowercased()' : 'name'}
   }
   return ${declared}

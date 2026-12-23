@@ -4,7 +4,11 @@ import {
   walk,
 } from '@voxgig/struct'
 
-import { canonScalarKey, requiredItems } from '@voxgig/sdkgen'
+import { canonScalarKey, credentialIds, envName, fact, optionPairs, requiredItems, serverVariableOption } from '@voxgig/sdkgen'
+
+import type { OptionPairs } from '@voxgig/sdkgen'
+
+import { KIT } from '@voxgig/apidef'
 
 
 // Zig keywords that are illegal as a plain identifier.
@@ -150,8 +154,58 @@ function zigListMatch(entity: any): string {
 }
 
 
+// jostraca's indent pads blank lines too, and zig fmt refuses them.
+function zigIndent(text: string, indent: any): string {
+  const pad = 'number' === typeof indent ? ' '.repeat(indent) : (indent ?? '')
+  return text.replace(/^(?=.)/gm, pad)
+}
+
+// zig fmt writes a lone array element tight against its braces.
+function zigElems(items: string[]): string {
+  if (0 === items.length) {
+    return '{}'
+  }
+  if (1 === items.length) {
+    return '{' + items[0] + '}'
+  }
+  return '{ ' + items.join(', ') + ' }'
+}
+
+
+// Option pairs as a map of `h.jo` calls; with an indent, one pair to a line.
+// A nested map is spaced inside its braces, or written as zig fmt writes it.
+function zigOptions(pairs: OptionPairs, indent?: string, fmt?: boolean): string {
+  const pair = ([k, v]: [string, any, string?]): string =>
+    '.{ ' + JSON.stringify(k) + ', ' + (Array.isArray(v) ? zigOptions(v, undefined, fmt) : v) + ' }'
+  if (null == indent) {
+    const items = pairs.map(pair)
+    return 'h.jo(&.' + (fmt ? zigElems(items) : '{ ' + items.join(', ') + ' }') + ')'
+  }
+  return 'h.jo(&.{' + pairs.map((p) => '\n' + indent + '    ' + pair(p) + ',').join('') + '\n' + indent + '})'
+}
+
+
+// The constructor refuses a templated URL it has no value for.
+function quickClient(model: any, showKey: boolean, showSecret: boolean): string {
+  const env = (name: string) => `h.vstr(init.environ_map.get("${envName(model)}_${name}") orelse "")`
+  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
+  const [credId, secretId] = credentialIds(model)
+  const pairs = optionPairs(model, [
+    ...(showKey && null != credId ? [[credId, env('APIKEY')] as [string, any]] : []),
+    ...(showSecret && null != secretId ? [[secretId, env('SECRET')] as [string, any]] : []),
+    ...(0 === svars.length ? [] : [[serverVariableOption(model),
+      svars.map((v: any) => [v.name, `h.vstr(${JSON.stringify('<' + v.name + '>')})`])] as [string, any]]),
+  ])
+  return `sdk.${model.const.Name}SDK.new(` + (0 === pairs.length ? 'h.vnull()' : zigOptions(pairs, '')) + ')'
+}
+
+
 export {
+  quickClient,
+  zigElems,
+  zigIndent,
   zigListMatch,
+  zigOptions,
   clean,
   formatZigValue,
   zigPackageFingerprint,

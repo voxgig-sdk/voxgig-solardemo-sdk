@@ -6,7 +6,7 @@ import {
   File, Content, Folder,
 } from '@voxgig/sdkgen'
 
-import { canonToType, opTypeName, opRequestShape, warnEntityTypeCollisions , deriveEntityNames } from '@voxgig/sdkgen'
+import { canonToType, opTypeName, opTypeShape, warnEntityTypeCollisions , deriveEntityNames } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -15,16 +15,16 @@ import {
 
 import { cVarName } from './utility_c'
 
-
-const LANG = 'c'
+import { LANG } from './Language_c'
 
 
 // One C struct member line. `optional` -> a trailing marker (C has no
 // Option<T>). Member names are snake_case + keyword-safe via cVarName.
-function memberLine(name: string, sentinel: any, optional: boolean): string {
+function memberLine(name: string, sentinel: any, optional: boolean, requiredBy?: string[]): string {
   const ct = canonToType(sentinel, LANG)
   const sep = ct.endsWith('*') ? '' : ' '
-  return `  ${ct}${sep}${cVarName(name)};${optional ? '  // optional' : ''}\n`
+  const by = null == requiredBy ? '' : '; required by ' + requiredBy.join(', ')
+  return `  ${ct}${sep}${cVarName(name)};${optional ? '  // optional' + by : ''}\n`
 }
 
 
@@ -39,7 +39,7 @@ typedef struct {
     const ident = cVarName(it.name)
     if (seen.has(ident)) return
     seen.add(ident)
-    Content(memberLine(it.name, it.type, !!it.optional))
+    Content(memberLine(it.name, it.type, !!it.optional, it.requiredBy))
     count++
   })
   if (0 === count) {
@@ -109,7 +109,7 @@ const EntityTypes = cmp(function EntityTypes(props: any) {
           }
 
           const typeName = opTypeName(Name, opname)
-          const { items } = opRequestShape(ent, opname)
+          const { items } = opTypeShape(ent, opname)
           const payloadOf = owned ? Name + '.' + opname : 'the ' + opname + ' operation'
 
           emitStruct(

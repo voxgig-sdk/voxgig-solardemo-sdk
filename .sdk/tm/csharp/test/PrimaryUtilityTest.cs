@@ -66,8 +66,53 @@ public class PrimaryUtilityTest
                 RUN = OmniResolver.MakeRunner(StructRunner.TestJsonPath(), CLIENT)("primary");
                 Assert.True(0 < RUN.Spec.Count,
                     "primary section not found in test.json");
+                TranslatedCorpus(RUN.Spec);
             }
             return RUN;
+        }
+    }
+
+    // The options a case gives, by id or by an earlier path, where this SDK sets
+    // them, with what makeOptions returns; an error naming an option by an
+    // earlier name names it by today's.
+    private static void TranslatedCorpus(Dictionary<string, object?> spec)
+    {
+        foreach (var (name, section) in spec.Select(kv => (kv.Key, kv.Value as Dictionary<string, object?>)))
+        {
+            if (null == section) continue;
+            if ((section.GetValueOrDefault("DEF") as Dictionary<string, object?>)?.GetValueOrDefault("setup")
+                is Dictionary<string, object?> setup)
+            {
+                foreach (var key in setup.Keys.ToList())
+                {
+                    setup[key] = TestRunner.Translated(setup[key] as Dictionary<string, object?>);
+                }
+            }
+            foreach (var group in section.Values.OfType<Dictionary<string, object?>>())
+            {
+                if (group.GetValueOrDefault("set") is not List<object?> set) continue;
+                foreach (var kase in set.OfType<Dictionary<string, object?>>())
+                {
+                    foreach (var keys in new[] { new[] { "ctx" }, new[] { "in" }, new[] { "in", "config" } })
+                    {
+                        var holder = keys.Aggregate((object?)kase, (node, key) =>
+                            (node as Dictionary<string, object?>)?.GetValueOrDefault(key)) as Dictionary<string, object?>;
+                        if (holder?.GetValueOrDefault("options") is Dictionary<string, object?> options)
+                        {
+                            holder["options"] = TestRunner.Translated(options);
+                        }
+                    }
+                    if ("makeOptions" == name && kase.GetValueOrDefault("match") is Dictionary<string, object?> match
+                        && match.GetValueOrDefault("out") is Dictionary<string, object?> outm)
+                    {
+                        match["out"] = TestRunner.Translated(outm);
+                    }
+                    if (kase.GetValueOrDefault("err") is string err)
+                    {
+                        kase["err"] = TestRunner.RenamedText(err);
+                    }
+                }
+            }
         }
     }
 
@@ -89,7 +134,7 @@ public class PrimaryUtilityTest
     // of a shared oracle lost without a single red test. (The guard lives
     // here rather than in the runner, which is vendored verbatim; the
     // shared corpus is a v0 spec, and v0 tolerates an empty set.)
-    private static void runsection(string name, OmniResolver.Subject subject)
+    private static void runsection(string name, OmniResolver.Subject subject, object? scheme = null)
     {
         var run = Run();
         var section = run.Spec.TryGetValue(name, out var s)
@@ -110,7 +155,7 @@ public class PrimaryUtilityTest
         }
         if (name == "prepareAuth")
         {
-            var cred = AuthCredential.Discover();
+            var cred = AuthCredential.Discover(scheme);
             Assert.True(null != cred, "prepareAuth placed no credential in headers or query");
             basic = (Dictionary<string, object?>)AuthCredential.Retarget(basic, cred!)!;
         }
@@ -308,10 +353,15 @@ public class PrimaryUtilityTest
         var initClient = VoxgigSolardemoSDK.TestSDK(null, null);
         var initUtility = initClient.GetUtility();
         var ctx = MakeTestCtx(initClient, initUtility, null);
-        ctx.Options!["feature"] = new Dictionary<string, object?>
+        // Options of its own, read as given: a context with no table.
+        ctx.Optable = null;
+        ctx.Options = TestRunner.AtPath(new Dictionary<string, object?>
         {
-            ["initfeat"] = new Dictionary<string, object?> { ["active"] = true },
-        };
+            ["feature"] = new Dictionary<string, object?>
+            {
+                ["initfeat"] = new Dictionary<string, object?> { ["active"] = true },
+            },
+        });
 
         var initCalled = false;
         var feature = new TestInitFeature
@@ -331,10 +381,15 @@ public class PrimaryUtilityTest
         var initClient = VoxgigSolardemoSDK.TestSDK(null, null);
         var initUtility = initClient.GetUtility();
         var ctx = MakeTestCtx(initClient, initUtility, null);
-        ctx.Options!["feature"] = new Dictionary<string, object?>
+        // Options of its own, read as given: a context with no table.
+        ctx.Optable = null;
+        ctx.Options = TestRunner.AtPath(new Dictionary<string, object?>
         {
-            ["nofeat"] = new Dictionary<string, object?> { ["active"] = false },
-        };
+            ["feature"] = new Dictionary<string, object?>
+            {
+                ["nofeat"] = new Dictionary<string, object?> { ["active"] = false },
+            },
+        });
 
         var initCalled = false;
         var feature = new TestInitFeature
@@ -355,8 +410,9 @@ public class PrimaryUtilityTest
         // Concrete base: a live construction must satisfy any server
         // variables a templated base URL declares; a literal base
         // sidesteps the requirement.
-        var liveClient = new VoxgigSolardemoSDK(new Dictionary<string, object?>
+        var liveClient = new VoxgigSolardemoSDK(TestRunner.AtPath(new Dictionary<string, object?>
         {
+            ["auth"] = new Dictionary<string, object?> { ["active"] = false },
             ["base"] = "http://localhost:8080",
             ["system"] = new Dictionary<string, object?>
             {
@@ -375,7 +431,7 @@ public class PrimaryUtilityTest
                         };
                     }),
             },
-        });
+        }));
         var liveUtility = liveClient.GetUtility();
         var ctx = liveUtility.MakeContext(new Dictionary<string, object?>
         {
@@ -399,15 +455,16 @@ public class PrimaryUtilityTest
     {
         // Create a live SDK then set mode to test (not using TestSDK, which
         // installs the test feature). Concrete base: see FetcherLive.
-        var blockedClient = new VoxgigSolardemoSDK(new Dictionary<string, object?>
+        var blockedClient = new VoxgigSolardemoSDK(TestRunner.AtPath(new Dictionary<string, object?>
         {
+            ["auth"] = new Dictionary<string, object?> { ["active"] = false },
             ["base"] = "http://localhost:8080",
             ["system"] = new Dictionary<string, object?>
             {
                 ["fetch"] = (Func<string, Dictionary<string, object?>, Dictionary<string, object?>>)
                     ((url, fetchdef) => new Dictionary<string, object?>()),
             },
-        });
+        }));
         blockedClient.Mode = "test";
 
         var blockedUtility = blockedClient.GetUtility();
@@ -464,7 +521,7 @@ public class PrimaryUtilityTest
         var bse = "http://127.0.0.1:" + ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
         try
         {
-            var liveClient = new VoxgigSolardemoSDK(new Dictionary<string, object?> { ["base"] = bse });
+            var liveClient = new VoxgigSolardemoSDK(TestRunner.AtPath(new Dictionary<string, object?> { ["base"] = bse, ["auth"] = new Dictionary<string, object?> { ["active"] = false } }));
             var liveUtility = liveClient.GetUtility();
             var ctx = liveUtility.MakeContext(new Dictionary<string, object?>
             {
@@ -594,7 +651,8 @@ public class PrimaryUtilityTest
     }
 
     // The API's origin redirects; the other origin, another port, keeps what
-    // reaches it. The secret is registered as a caller's is: as the apikey.
+    // reaches it. The secret is registered as a caller's is: as the credential,
+    // and as a value to clean where this SDK binds none.
     private static (Dictionary<string, object?> Res, List<Arrival> Arrived) RedirectFetch(
         string method, string path, string? body = null, string? type = null,
         Dictionary<string, object?>? options = null)
@@ -612,12 +670,17 @@ public class PrimaryUtilityTest
             _ => null,
         });
 
-        var liveClient = new VoxgigSolardemoSDK(
-            new Dictionary<string, object?>(options ?? new Dictionary<string, object?>())
-            {
-                ["base"] = api.Base,
-                ["apikey"] = RedirectSecret,
-            });
+        var liveopts = TestRunner.Credential(RedirectSecret, RedirectSecret);
+        foreach (var kv in options ?? new Dictionary<string, object?>())
+        {
+            liveopts[kv.Key] = kv.Value;
+        }
+        var clean = liveopts.GetValueOrDefault("clean") as Dictionary<string, object?> ?? new();
+        clean["values"] = new List<object?> { RedirectSecret };
+        liveopts["clean"] = clean;
+        liveopts["base"] = api.Base;
+        liveopts["auth"] = new Dictionary<string, object?> { ["active"] = false };
+        var liveClient = new VoxgigSolardemoSDK(TestRunner.AtPath(liveopts));
         var liveUtility = liveClient.GetUtility();
         var ctx = liveUtility.MakeContext(
             new Dictionary<string, object?> { ["opname"] = "load" }, liveClient.GetRootCtx());
@@ -732,10 +795,11 @@ public class PrimaryUtilityTest
     [Fact]
     public void FetcherGetOnlyGuard()
     {
-        var liveClient = new VoxgigSolardemoSDK(new Dictionary<string, object?>
+        var liveClient = new VoxgigSolardemoSDK(TestRunner.AtPath(new Dictionary<string, object?>
         {
             ["base"] = "http://127.0.0.1:9",
-        });
+            ["auth"] = new Dictionary<string, object?> { ["active"] = false },
+        }));
         var liveUtility = liveClient.GetUtility();
         var ctx = liveUtility.MakeContext(new Dictionary<string, object?>
         {
@@ -851,6 +915,56 @@ public class PrimaryUtilityTest
     }
 
     [Fact]
+    public void MakeFetchDefCompactBody()
+    {
+        var ctx = MakeTestFullCtx(GetClient(), GetUtil());
+        ctx.Spec = new Spec(new Dictionary<string, object?>
+        {
+            ["base"] = "http://localhost:8080", ["prefix"] = "", ["path"] = "items", ["suffix"] = "",
+            ["params"] = new Dictionary<string, object?>(), ["query"] = new Dictionary<string, object?>(),
+            ["headers"] = new Dictionary<string, object?>(), ["method"] = "POST", ["step"] = "start",
+            ["body"] = new Dictionary<string, object?>
+            {
+                ["thing"] = new Dictionary<string, object?>
+                {
+                    ["items"] = new List<object?> { 1, true, new Dictionary<string, object?> { ["box"] = "a  b" } },
+                },
+            },
+        });
+        ctx.Result = new Result(new Dictionary<string, object?>());
+
+        var fetchdef = GetUtil().MakeFetchDef(ctx);
+        Assert.Equal("{\"thing\":{\"items\":[1,true,{\"box\":\"a  b\"}]}}", fetchdef["body"]);
+
+        // A string or bytes on a point that declares no JSON body go as given.
+        foreach (object given in new object[] { "{\n  \"box\": 1\n}", new byte[] { 123, 10, 32, 32, 125 } })
+        {
+            ctx.Spec!.Body = given;
+            Assert.Same(given, GetUtil().MakeFetchDef(ctx)["body"]);
+        }
+    }
+
+    [Fact]
+    public void MakeFetchDefNumberDigits()
+    {
+        var ctx = MakeTestFullCtx(GetClient(), GetUtil());
+        ctx.Spec = new Spec(new Dictionary<string, object?>
+        {
+            ["base"] = "http://localhost:8080", ["prefix"] = "", ["path"] = "items", ["suffix"] = "",
+            ["params"] = new Dictionary<string, object?>(), ["query"] = new Dictionary<string, object?>(),
+            ["headers"] = new Dictionary<string, object?>(), ["method"] = "POST", ["step"] = "start",
+            ["body"] = new Dictionary<string, object?>
+            {
+                ["n"] = new List<object?> { 1234567.89, 0.1234567890123456, 9007199254740993L },
+            },
+        });
+        ctx.Result = new Result(new Dictionary<string, object?>());
+
+        var fetchdef = GetUtil().MakeFetchDef(ctx);
+        Assert.Equal("{\"n\":[1234567.89,0.1234567890123456,9007199254740993]}", fetchdef["body"]);
+    }
+
+    [Fact]
     public void MakeOptionsBasic()
     {
         runsection("makeOptions", args =>
@@ -859,8 +973,8 @@ public class PrimaryUtilityTest
             var ctxmap = new Dictionary<string, object?>();
             if (inMap != null)
             {
-                ctxmap["options"] = inMap.TryGetValue("options", out var o) ? o : null;
-                ctxmap["config"] = inMap.TryGetValue("config", out var c) ? c : null;
+                ctxmap["options"] = inMap.GetValueOrDefault("options");
+                ctxmap["config"] = inMap.GetValueOrDefault("config");
             }
             var ctx = GetUtil().MakeContext(ctxmap, null);
             ctx.Client = GetClient();
@@ -875,7 +989,7 @@ public class PrimaryUtilityTest
         runsection("makeRequest", args =>
         {
             var ctx = OmniResolver.OmniCtx(args[0], GetClient(), GetUtil());
-            ctx.Options = GetClient().OptionsMap();
+            ctx.Options = GetClient().Options();
 
             GetUtil().MakeRequest(ctx);
 
@@ -964,13 +1078,13 @@ public class PrimaryUtilityTest
     public void MakeSpecBasic()
     {
         var setupOpts = TestRunner.GetSpec(Run().Spec, "makeSpec", "DEF", "setup", "a");
-        var specClient = VoxgigSolardemoSDK.TestSDK(null, setupOpts);
+        var specClient = VoxgigSolardemoSDK.TestSDK(null, TestRunner.AtPath(setupOpts));
         var specUtility = specClient.GetUtility();
 
         runsection("makeSpec", args =>
         {
             var ctx = OmniResolver.OmniCtx(args[0], specClient, specUtility);
-            ctx.Options = specClient.OptionsMap();
+            ctx.Options = specClient.Options();
 
             specUtility.MakeSpec(ctx);
 
@@ -1031,6 +1145,7 @@ public class PrimaryUtilityTest
             }
 
             var ctx = OmniResolver.OmniCtx(ctxmap, GetClient(), GetUtil());
+            ctx.Options = TestRunner.AtPath(ctx.Options);
             try
             {
                 return GetUtil().MakePoint(ctx);
@@ -1081,7 +1196,8 @@ public class PrimaryUtilityTest
             }
 
             var ctx = OmniResolver.OmniCtx(args[0], GetClient(), GetUtil());
-            var paramdef = args[1];
+            // The corpus names the parameter; param takes its record.
+            var paramdef = args[1] is string name ? new ParamDef(name) : ParamDef.Of(args[1]) ?? new ParamDef(null);
 
             var result = GetUtil().Param(ctx, paramdef);
 
@@ -1099,26 +1215,38 @@ public class PrimaryUtilityTest
     public void PrepareAuthBasic()
     {
         if (SdkConfig.SharedConfig()["options"] is not Dictionary<string, object?> options ||
-            !options.ContainsKey("auth"))
+            !TestRunner.AtHome(options).ContainsKey("auth"))
         {
             Console.WriteLine("SKIP PrepareAuthBasic: this SDK's config declares no auth, so it places no credential");
             return;
         }
 
-        var setupOpts = TestRunner.GetSpec(Run().Spec, "prepareAuth", "DEF", "setup", "a");
-        var authClient = VoxgigSolardemoSDK.TestSDK(null, setupOpts);
+        // The case sends its key as given: a scheme that encodes or signs it cannot.
+        var setup = TestRunner.GetSpec(Run().Spec, "prepareAuth", "DEF", "setup", "a");
+        var setupOpts = TestRunner.Keyed(setup, TestRunner.Raw);
+        if (setupOpts == null)
+        {
+            Console.WriteLine("SKIP PrepareAuthBasic: " +
+                (null == TestRunner.Keyed(setup) ? TestRunner.Unkeyed : TestRunner.Unraw));
+            return;
+        }
+        var authClient = VoxgigSolardemoSDK.TestSDK(null, TestRunner.AtPath(setupOpts));
         var authUtility = authClient.GetUtility();
 
+        // The probe asks prepareAuth under the scheme this client was pinned to.
+        var scheme = (setupOpts.GetValueOrDefault("auth") as Dictionary<string, object?>)?.GetValueOrDefault("scheme");
         runsection("prepareAuth", args =>
         {
             var ctx = OmniResolver.OmniCtx(args[0], authClient, authUtility);
+            // The client's own option table, scheme and all.
+            ctx.Optable = authClient.GetRootCtx().Optable;
 
             authUtility.PrepareAuth(ctx);
 
             OmniResolver.OmniSyncCtx(args[0], ctx);
 
             return null;
-        });
+        }, scheme);
     }
 
     [Fact]

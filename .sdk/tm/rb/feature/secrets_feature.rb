@@ -23,7 +23,7 @@
 # the chain is broken. The transport is the ONE seam every wire path
 # crosses (utility/make_request.rb and Main's raw_request both call
 # `utility.fetcher`), so the wrapper installed in `init` resolves there,
-# rewrites the credential header prepare_auth built, and refuses the
+# rewrites the credential prepare_auth placed, and refuses the
 # request outright when a provider errors.
 #
 # MISS vs ERROR (sekreto's invariant): a provider MISS falls through - the
@@ -47,15 +47,46 @@
 # mutex is always the innermost lock so the three can never deadlock.
 
 require 'json'
-require 'net/http'
 require 'uri'
 
 require_relative 'base_feature'
 require_relative '../utility/struct/voxgig_struct'
+require_relative '../utility/fetcher'
+require_relative '../utility/option'
+require_relative '../utility/prepare_headers'
 require_relative 'secrets/voxgig_sekreto'
 
 class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
   REDIRECT_MAX = 5
+
+  GRANT_CLIENT = "client_credentials"
+
+  # An env store holds these as CLIENT_ID and CLIENT_SECRET.
+  CLIENT_ID = "client.id"
+  CLIENT_SECRET = "client.secret"
+
+  # Renewed a minute early, as sekreto renews its own tokens, and never
+  # within a second of the purchase. No expires_in sets no expiry.
+  def self.expiry(expires)
+    seconds = expires.is_a?(Numeric) ? expires.to_f : Float(expires.to_s, exception: false)
+    return nil if seconds.nil? || seconds <= 0
+    Time.now.to_f + [seconds - 60, 1].max
+  end
+
+  # The form codec's serialisation, repeated: that codec ships only with a
+  # model whose points send a form body, and the grant is chosen at run time.
+  def self.form_part(value)
+    value.to_s.b.each_byte.map do |byte|
+      if (48..57).cover?(byte) || (65..90).cover?(byte) || (97..122).cover?(byte) ||
+         [42, 45, 46, 95].include?(byte)
+        byte.chr
+      elsif 32 == byte
+        "+"
+      else
+        format("%%%02X", byte)
+      end
+    end.join
+  end
 
   # Where a method-keeping redirect points, when that is on the exchange's
   # own origin. Any other redirect would drop the body or leave the origin.
@@ -72,6 +103,21 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
     nil
   end
 
+  # The URL with the credential's pair in its query, as make_url writes one,
+  # holding the token in place of the one the API refused; with no token the
+  # pair is taken out.
+  def self.requery(url, name, token)
+    key = VoxgigSolardemoStruct.escurl(name)
+    base, sep, query = url.to_s.partition("?")
+    pairs = sep.empty? ? [] : query.split("&")
+    kept = pairs.reject { |pair| key == pair.split("=", 2)[0] }
+    unless token.nil?
+      first = pairs.index { |pair| key == pair.split("=", 2)[0] } || kept.length
+      kept.insert(first, key + "=" + VoxgigSolardemoStruct.escurl(token))
+    end
+    kept.empty? ? base : base + "?" + kept.join("&")
+  end
+
   def initialize
     super
     @version = "0.1.0"
@@ -81,28 +127,32 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
 
     @client = nil
     @options = {}
-    @liveopts = {}
     @declared = false
     @basic = false
+    @where = "header"
+    @credname = "Authorization"
 
-    @secretname = "apikey"
+    @secretname = ""
     @cache = true
     @sekreto = nil
     @initerr = nil
 
     # Exchange state: nil config when off, so every later decision is a nil
-    # check; `@refresh` is the credential the chain resolved.
+    # check; `@refresh` is the credential the chain resolved, and the client
+    # grant holds the client's pair instead. `@renewat` is when a token that
+    # stated its life is bought again, in epoch seconds.
     @exchange = nil
     @refresh = nil
+    @clientid = nil
+    @clientsecret = nil
+    @renewat = nil
 
     # The RESOLVED credential, held in FEATURE STATE and injected into each
-    # request at the transport seam. It is also PUBLISHED to the live
-    # options map (`@lastset` remembers what this feature wrote, so a
-    # retraction only ever withdraws its own write) because prepare_auth is
-    # synchronous and reads the options - so `sdk.prepare(...)` and any
-    # options-reading consumer agree with what goes on the wire.
+    # request at the transport seam. prepare_auth reads it through
+    # `credential`, so `sdk.prepare(...)` agrees with what goes on the wire,
+    # and it is never written into the options: `options` returns what
+    # the caller set.
     @cred = ""
-    @lastset = nil
     @resolved = false
 
     # The root context, for registering what this feature resolves.
@@ -118,24 +168,23 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
     @client = ctx.client
     @ctx = ctx
     @options = options.is_a?(Hash) ? options : {}
-    @liveopts = ctx.options.is_a?(Hash) ? ctx.options : {}
     @active = @options["active"] == true
 
-    # What prepare_auth was generated from: the config declares auth only
-    # where it places a credential, and Basic only where it composes one.
-    declared = VoxgigStruct.getpath(ctx.config, "options.auth")
-    @declared = declared.is_a?(Hash)
-    @basic = @declared && declared["basic"] == true
+    # What prepare_auth places: the config declares auth only where it places
+    # a credential, and the client's scheme gives its kind and placement.
+    scheme = VoxgigSolardemoUtilities.auth_scheme_of(ctx)
+    @declared = VoxgigSolardemoUtilities.config_option(ctx, VoxgigSolardemoUtilities::OPTION["auth"]).is_a?(Hash)
+    @basic = "basic" == VoxgigSolardemoStruct.getprop(scheme, "kind")
+    where = VoxgigSolardemoStruct.getpath(scheme, "auth.in")
+    @where = ["query", "cookie"].include?(where) ? where : "header"
+    @credname = _str(VoxgigSolardemoUtilities.config_option(ctx, VoxgigSolardemoUtilities::OPTION["auth.name"]),
+      "Authorization")
 
     return unless @active
 
-    @secretname = _str(@options["name"], "apikey")
+    # The provider chain is asked for the credential by its option's id.
+    @secretname = _str(@options["name"], VoxgigSolardemoUtilities.slot_id(scheme) || "")
     @cache = @options["cache"] != false
-
-    # The publication slot. Seeded here, single-threaded, so that later
-    # writes only ever REPLACE a key that already exists - a hash whose
-    # keys never change is safe to write while another thread clones it.
-    @liveopts["apikey"] = "" unless @liveopts.key?("apikey")
 
     xopts = @options["exchange"]
     xopts = {} unless xopts.is_a?(Hash)
@@ -146,10 +195,13 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
         xopts["statuses"].select { |s| s.is_a?(Numeric) }.map(&:to_i) : []
       statuses = [401] if statuses.empty?
       @exchange = {
+        "grant" => GRANT_CLIENT == xopts["grant"] ? GRANT_CLIENT : "refresh_token",
         "path" => _str(xopts["path"], "auth/token"),
+        "url" => _str(xopts["url"], ""),
         "method" => _str(xopts["method"], "POST"),
         "request" => _str(xopts["request"], "refresh_token"),
         "response" => _str(xopts["response"], "access_token"),
+        "scope" => xopts["scope"].is_a?(String) ? xopts["scope"] : "",
         "statuses" => statuses,
         "retries" => xopts["retries"].is_a?(Numeric) ? xopts["retries"].to_i : 1,
         "redirect" => "same-origin" == xopts["redirect"] ? "same-origin" : "refuse",
@@ -159,22 +211,37 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
     # The explicit credential, when set, is the first store in the chain.
     #
     # WHICH option that is depends on the exchange. Without one, the secret
-    # being resolved IS the credential the transport sends, so `apikey` is
-    # it. With one, the secret is a REFRESH token and `apikey` means the
-    # opposite thing - an access token the caller already holds - so the
-    # explicit seat belongs to `exchange.refresh`, and apikey is left alone
-    # to serve as the starting access token (see _resolve_once).
-    explicit = @exchange.nil? ? @liveopts["apikey"] : xopts["refresh"]
+    # being resolved IS the credential the transport sends, so the scheme's
+    # credential option is it. With one, the secret is a REFRESH token and
+    # that option means the opposite thing - an access token the caller
+    # already holds - so the explicit seat belongs to `refresh`, and the
+    # credential option is left alone to serve as the starting access token
+    # (see _resolve_once). The client grant seats its client id and secret
+    # there instead.
+    given =
+      if @exchange.nil?
+        { @secretname => VoxgigSolardemoUtilities.slot_option(ctx, scheme) }
+      elsif GRANT_CLIENT == @exchange["grant"]
+        { CLIENT_ID => xopts["clientid"], CLIENT_SECRET => xopts["clientsecret"] }
+      else
+        { @secretname => xopts["refresh"] }
+      end
 
     begin
       specs = []
 
-      if explicit.is_a?(String) && !explicit.empty?
+      values = {}
+      given.each do |name, explicit|
+        next unless explicit.is_a?(String) && !explicit.empty?
         _register(explicit)
+        values[VoxgigSekreto.envkey(name)] = explicit
+      end
+
+      unless values.empty?
         specs << {
           "kind" => "memory",
           "name" => "options",
-          "values" => { VoxgigSekreto.envkey(@secretname) => explicit },
+          "values" => values,
         }
       end
 
@@ -185,6 +252,8 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
         "providers" => specs,
         "plugins" => _plugins,
         "cache" => @cache,
+        # A vault provider's own requests meet the GET-only guard too.
+        "refuse" => ->(method, url) { VoxgigSolardemoUtilities.getonly_refusal(@ctx, url, method) },
       )
     rescue StandardError => e
       # A misconfigured chain must not degrade into unauthenticated
@@ -236,17 +305,20 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
     # provider ERROR refuses the request with the provider's own message;
     # never an unauthenticated send.
     err = resolve
+    return nil, err if err.is_a?(VoxgigSolardemoError)
     unless err.nil?
       return nil, ctx.make_error("secrets_provider", err.to_s)
     end
 
-    # Inject the resolved credential into THIS request's header, the way
-    # prepare_auth built it, from the same options.auth.prefix so the two
-    # cannot drift. An EMPTY credential removes the header: with the
-    # feature active the chain is the authority, and an uncached miss after
-    # an earlier hit (a revoked secret) must stop transmitting the value
-    # prepare_auth put there from this feature's own earlier publication.
-    _inject(fetchdef, credential)
+    _renew
+
+    # Inject the resolved credential into THIS request, where prepare_auth
+    # placed it, from the same options.auth.prefix so the two cannot drift.
+    # An EMPTY credential removes it: with the feature active the chain is
+    # the authority, and an uncached miss after an earlier hit (a revoked
+    # secret) must stop transmitting the value prepare_auth placed from this
+    # feature's own earlier credential.
+    url = _inject(url, fetchdef, credential)
 
     return inner.call(ctx, url, fetchdef) if @exchange.nil?
 
@@ -287,10 +359,14 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
 
   private
 
-  # prepare_auth's decision: auth the config declares, not suppressed by
-  # `auth: nil`.
+  # prepare_auth's decision: auth the config declares, not switched off by the caller.
   def _authon
-    @declared && !@liveopts["auth"].nil?
+    @declared && _option("auth.active") != false
+  end
+
+  # A client option, read from the table on the client's root context.
+  def _option(id)
+    VoxgigSolardemoUtilities.option(@ctx, VoxgigSolardemoUtilities::OPTION[id])
   end
 
   # Every value this feature resolves or buys is a secret the SDK handles,
@@ -307,6 +383,14 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
   # a miss it must not keep.
   def _resolve_once
     return false if @sekreto.nil? || !_authon
+
+    # The client-credentials grant asks the chain for the client's pair, not
+    # for `name`.
+    if !@exchange.nil? && GRANT_CLIENT == @exchange["grant"]
+      @clientid = _secret(CLIENT_ID)
+      @clientsecret = _secret(CLIENT_SECRET)
+      return _hold
+    end
 
     # Miss-vs-error: `try` answers nil for "no store has it" and RAISES for
     # "a store could not answer" - only the miss falls through.
@@ -326,34 +410,59 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
     end
 
     # Exchanging: what the chain resolved is the REFRESH token, kept for
-    # every later purchase. A miss is not fatal here - an explicit `apikey`
-    # may already hold a usable access token, and the API is what gets to
-    # say whether it does.
+    # every later purchase. A miss is not fatal here - the credential the
+    # caller set may already be a usable access token, and the API is what
+    # gets to say whether it does.
     @refresh = found
 
-    apikey = credential
-    if apikey.nil? || apikey.empty?
-      starting = @liveopts["apikey"]
-      apikey = starting.is_a?(String) ? starting : ""
-      _setcred(apikey) unless apikey.empty?
+    _hold
+  end
+
+  def _secret(name)
+    found = @sekreto.try(name)
+    found = nil unless found.is_a?(String)
+    _register(found)
+    found
+  end
+
+  def _hold
+    cred = credential
+    if cred.nil? || cred.empty?
+      starting = VoxgigSolardemoUtilities.slot_option(@ctx, VoxgigSolardemoUtilities.auth_scheme_of(@ctx))
+      cred = starting.is_a?(String) ? starting : ""
+      _setcred(cred) unless cred.empty?
     end
 
     # A starting access token was supplied. Spend it: if it is stale the
     # API answers with an expiry status and the wrapper buys another, which
     # is the same path expiry takes anyway.
-    return true unless apikey.nil? || apikey.empty?
+    return true unless cred.nil? || cred.empty?
 
     _buy
 
     true
   end
 
+  # A token past the life its purchase stated is replaced before it is
+  # sent. A failed purchase leaves it held for the API to judge, as a failed
+  # purchase on a refusal does.
+  def _renew
+    renewat = @statelock.synchronize { @renewat }
+    return if renewat.nil? || Time.now.to_f < renewat
+
+    begin
+      _buy
+    rescue StandardError
+      nil
+    end
+  end
+
   # Buy a token and try the request again when the API says the current one
   # is spent.
   #
-  # The retry rewrites the credential header IN PLACE on the fetchdef,
-  # because the header was built by the synchronous prepare_auth before
-  # this request left, and it carries the token that just failed.
+  # The retry places the credential again, because the synchronous
+  # prepare_auth placed it before this request left, and it carries the
+  # token that just failed.
   def _with_refresh(ctx, url, fetchdef, inner)
     # A refusal of an unauthenticated request is not an expired token, and
     # retrying would transmit the credential that auth off withholds.
@@ -392,7 +501,7 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
         end
       end
 
-      _inject(fetchdef, token)
+      url = _inject(url, fetchdef, token)
 
       attempt += 1
     end
@@ -405,7 +514,7 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
     @exchange["statuses"].include?(status.to_i)
   end
 
-  # Buy an access token with the refresh token. Concurrent callers
+  # Buy an access token by the exchange's grant. Concurrent callers
   # serialise on @buylock, and a caller that finds the credential already
   # replaced while it waited takes that one rather than buying a second.
   def _buy
@@ -440,41 +549,47 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
 
   def _buy_once
     x = @exchange
+    client = GRANT_CLIENT == x["grant"]
 
-    if @refresh.nil? || @refresh.empty?
+    if client
+      [[@clientid, CLIENT_ID, "exchange.clientid"], [@clientsecret, CLIENT_SECRET, "exchange.clientsecret"]]
+        .each do |value, name, key|
+          next unless value.nil? || value.empty?
+          raise VoxgigSekreto::SekretoError,
+            "secrets: no client credentials: the provider chain has no '#{name}'," \
+            " and #{VoxgigSolardemoUtilities.feature_path("secrets", key)} is unset"
+        end
+    elsif @refresh.nil? || @refresh.empty?
       raise VoxgigSekreto::SekretoError,
         "secrets: no refresh token: the provider chain has no '#{@secretname}'," \
-        " and feature.secrets.exchange.refresh is unset"
+        " and #{VoxgigSolardemoUtilities.feature_path("secrets", "exchange.refresh")} is unset"
     end
 
-    options = @client.options_map
+    # Without exchange.url the token endpoint is RELATIVE to the base, which
+    # already carries whatever account or tenant segment the server URL declares.
+    base = _option("base")
+    base = "" unless base.is_a?(String)
+    url = x["url"].empty? ? base.sub(%r{/+\z}, "") + "/" + x["path"].sub(%r{\A/+}, "") : x["url"]
 
-    # The token endpoint is RELATIVE to the base, which already carries
-    # whatever account or tenant segment the server URL declares.
-    base = options["base"].is_a?(String) ? options["base"] : ""
-    url = base.sub(%r{/+\z}, "") + "/" + x["path"].sub(%r{\A/+}, "")
-
-    fetch = VoxgigStruct.getpath(options, "system.fetch")
-
-    # No custom transport supplied - the ordinary case. make_options leaves
-    # system.fetch unset, so the exchange gets its own raw HTTP path. Local
-    # and minimal on purpose: see the NOT-the-SDK-transport note below.
-    fetch = VoxgigSolardemoSecretsFeature.method(:raw_exchange_fetch) unless fetch.is_a?(Proc)
+    # The SDK's own transport, beneath every feature's wrapper: it holds the
+    # test feature's block and the GET-only guard, and the wrapped one would
+    # recurse on the first expiry.
+    fetch = ->(at, fd) { VoxgigSolardemoUtilities::Fetcher.call(@ctx, at, fd) }
 
     # The body is MARSHALLED, never concatenated: a refresh token (or a
     # configured request-field name) carrying a quote, backslash or newline
     # must arrive as that literal value, not as malformed JSON.
-    #
-    # Deliberately NOT the SDK transport. The transport is what this
-    # feature wraps, and sending the token request back through it would
-    # recurse on the first expiry - and would route the exchange through
-    # the test mock, which knows nothing about it.
     fetchdef = {
       "method" => x["method"],
-      "headers" => { "content-type" => "application/json" },
-      "body" => JSON.generate({ x["request"] => @refresh }),
+      "headers" => client ? {
+        "content-type" => "application/x-www-form-urlencoded",
+        "authorization" => "Basic " + _clientpair,
+      } : { "content-type" => "application/json" },
+      "body" => client ? _grantbody : JSON.generate({ x["request"] => @refresh }),
       # Never followed by the client: a redirect would carry the refresh token on.
       "redirect" => "manual",
+      # Its own bound, in milliseconds: the timeout feature's wrapper is above.
+      "timeout" => 30_000,
     }
 
     res, err = fetch.call(url, fetchdef)
@@ -490,6 +605,7 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
       res, err = fetch.call(at, fetchdef)
     end
 
+    raise err if err.is_a?(VoxgigSolardemoError)
     unless err.nil?
       raise VoxgigSekreto::SekretoError,
         "secrets: token exchange failed: #{err} from #{url}"
@@ -521,60 +637,82 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
 
     _register(token)
 
+    renewat = VoxgigSolardemoSecretsFeature.expiry(body["expires_in"])
+    @statelock.synchronize { @renewat = renewat }
+
     token
   end
 
-  # Write the resolved credential to feature state AND publish it to the
-  # live options map, where the synchronous prepare_auth already looks.
-  # An empty value RETRACTS - but only this feature's own write, so a
-  # caller's explicit apikey is never withdrawn.
-  def _setcred(value)
-    value = "" unless value.is_a?(String)
-
-    @statelock.synchronize do
-      @cred = value
-
-      next unless @liveopts.is_a?(Hash)
-
-      if value.empty?
-        @liveopts["apikey"] = "" if @liveopts["apikey"] == @lastset
-        @lastset = nil
-      else
-        @liveopts["apikey"] = value
-        @lastset = value
-      end
-    end
+  # RFC 6749 section 2.3.1: each half form-encoded before the pair is joined.
+  def _clientpair
+    pair = [VoxgigSolardemoSecretsFeature.form_part(@clientid) + ":" +
+      VoxgigSolardemoSecretsFeature.form_part(@clientsecret)].pack("m0")
+    _register(pair)
+    pair
   end
 
-  # Rebuild the credential header from the credential, exactly as
-  # prepare_auth builds it.
-  def _inject(fetchdef, token)
-    return unless fetchdef.is_a?(Hash)
-    headers = fetchdef["headers"]
-    return unless headers.is_a?(Hash)
+  def _grantbody
+    scope = @exchange["scope"]
+    "grant_type=" + GRANT_CLIENT +
+      (scope.empty? ? "" : "&scope=" + VoxgigSolardemoSecretsFeature.form_part(scope))
+  end
+
+  # An empty value RETRACTS: the transport then removes the header, and
+  # prepare_auth places only what the caller set.
+  def _setcred(value)
+    value = "" unless value.is_a?(String)
+    @statelock.synchronize { @cred = value }
+  end
+
+  # Rebuild the credential from the token where prepare_auth places it, and
+  # exactly as it builds it: a header, the query of the URL it returns, or
+  # the cookie.
+  def _inject(url, fetchdef, token)
+    headers = fetchdef.is_a?(Hash) ? fetchdef["headers"] : nil
+
+    unless "header" == @where
+      name = _str(_option("auth.name"), @credname)
+      token = nil if !_authon || token.nil? || token.empty?
+      return VoxgigSolardemoSecretsFeature.requery(url, name, token) if "query" == @where
+      return url unless headers.is_a?(Hash)
+
+      # As prepare_auth's set_cookie: another cookie the caller set survives.
+      cookie = headers["cookie"]
+      kept = cookie.is_a?(String) ? VoxgigSolardemoUtilities.cookie_keep(cookie, [name]) : []
+      kept << "#{name}=#{token}" unless token.nil?
+      if kept.empty?
+        headers.delete("cookie")
+      else
+        headers["cookie"] = kept.join("; ")
+      end
+      return url
+    end
+
+    return url unless headers.is_a?(Hash)
 
     # The header prepare_auth writes: auth.name, lower-cased.
-    name = VoxgigStruct.getpath(@liveopts, "auth.name")
+    name = _option("auth.name")
     name = name.is_a?(String) && !name.empty? ? name.downcase : "authorization"
 
     # Suppressed auth means NO header, the same answer prepare_auth gives.
     if !_authon || token.nil? || token.empty?
       headers.delete(name)
-      return
+      return url
     end
 
-    value = @basic && VoxgigStruct.getpath(@liveopts, "auth.basic") == true ? _pair(token) : token
+    value = @basic ? _pair(token) : token
 
-    prefix = VoxgigStruct.getpath(@liveopts, "auth.prefix")
+    prefix = _option("auth.prefix")
     prefix = "" unless prefix.is_a?(String)
 
     # Empty prefix (raw apiKey credential) must not add a leading space.
     headers[name] = prefix.empty? ? value : "#{prefix} #{value}"
+    url
   end
 
-  # Under Basic the token is the key half, as apikey is: prepare_auth's pair.
+  # Under Basic the token is the user half: prepare_auth's pair.
   def _pair(token)
-    secret = @liveopts["secret"]
+    secret = VoxgigSolardemoUtilities.slot_option(@ctx, VoxgigSolardemoUtilities.auth_scheme_of(@ctx), "pass")
     pair = ["#{token}:#{secret.is_a?(String) ? secret : ""}"].pack("m0")
     _register(pair)
     pair
@@ -598,57 +736,5 @@ class VoxgigSolardemoSecretsFeature < VoxgigSolardemoBaseFeature
 
   def _str(value, dflt)
     value.is_a?(String) && !value.empty? ? value : dflt
-  end
-
-  # Token-exchange transport of last resort: plain net/http, answering the
-  # same [res, err] shape the system.fetch seam promises ("status" +
-  # "json"). It exists so an exchange works with ordinary SDK options -
-  # requiring a custom transport for the COMMON case would reject every
-  # live token purchase before a request was made.
-  def self.raw_exchange_fetch(fullurl, fetchdef)
-    uri = URI.parse(fullurl)
-    http = Net::HTTP.new(uri.host, uri.port)
-    http.use_ssl = (uri.scheme == "https")
-    http.open_timeout = 30
-    http.read_timeout = 30
-
-    method_str = (fetchdef["method"] || "POST").to_s.upcase
-    klass = case method_str
-            when "PUT" then Net::HTTP::Put
-            when "PATCH" then Net::HTTP::Patch
-            when "GET" then Net::HTTP::Get
-            else Net::HTTP::Post
-            end
-
-    request = klass.new(uri)
-    (fetchdef["headers"] || {}).each do |k, v|
-      request[k] = v.to_s if v.is_a?(String)
-    end
-    body = fetchdef["body"]
-    request.body = body if body.is_a?(String)
-
-    # Net::HTTP#request follows no redirect: a 3xx is returned as its status.
-    resp = http.request(request)
-    raw = resp.body
-
-    # A non-2xx answer IS a response: hand back its status so the caller
-    # reports "token exchange failed: <status>" rather than a transport
-    # error.
-    resp_headers = {}
-    resp.each_header { |k, v| resp_headers[k.downcase] = v }
-
-    return {
-      "status" => resp.code.to_i,
-      "headers" => resp_headers,
-      "json" => -> {
-        begin
-          raw.nil? || raw.empty? ? nil : JSON.parse(raw)
-        rescue StandardError
-          nil
-        end
-      },
-    }, nil
-  rescue StandardError => e
-    return nil, e
   end
 end

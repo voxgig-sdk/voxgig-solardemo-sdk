@@ -20,20 +20,23 @@
 
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE PatternSynonyms #-}
 
 module TPrimaryCorpus (tests) where
 
-import Control.Exception (try)
+import Control.Exception (SomeException, try)
 import Control.Monad (forM_, when)
 import Data.Char (toLower)
 import Data.IORef
+import Data.Maybe (catMaybes, listToMaybe)
 
 import qualified Omni as O
 import OmniResolver
 
-import VoxgigStruct (Value (..), emptyMap, ismap, isNoval, keysof, mkList)
+import VoxgigStruct (Value (..), pattern Str, emptyMap, ismap, isNoval, isNullish, keysof, listItems)
 import SdkTypes
 import SdkHelpers
+import SdkOption (walkKeys)
 import SdkRuntime
 import qualified SdkClient as C
 import Testutil
@@ -54,6 +57,36 @@ clientFor r name = do
     else C.testSdk0
 
 
+-- The options a case gives, by id or by a former path, where this SDK sets
+-- them, with what makeOptions returns; an error naming an option by a former
+-- name names it by today's.
+translateCorpus :: Value -> IO ()
+translateCorpus spec = do
+  names <- if ismap spec then keysof spec else pure []
+  forM_ names $ \name -> do
+    section <- getp spec name
+    when (ismap section) $ do
+      setup <- getpathS section "DEF.setup"
+      when (ismap setup) $ keysof setup >>= mapM_ (\k -> getp setup k >>= translated >>= setp setup k)
+      groups <- keysof section
+      forM_ groups $ \g -> do
+        group <- getp section g
+        set <- if ismap group then getp group "set" else pure VNoval
+        kases <- case set of VList _ -> listItems set; _ -> pure []
+        forM_ kases $ \kase -> when (ismap kase) $ do
+          forM_ [["ctx"], ["in"], ["in", "config"]] $ \keys -> do
+            holder <- walkKeys kase keys
+            given <- if ismap holder then getp holder "options" else pure VNoval
+            when (ismap given) (setp holder "options" =<< translated given)
+          match <- getp kase "match"
+          out <- if ismap match then getp match "out" else pure VNoval
+          when ("makeOptions" == name && not (isNullish out)) (setp match "out" =<< translated out)
+          err <- getp kase "err"
+          case err of
+            Str text -> setp kase "err" (Str (renamedText text))
+            _ -> pure ()
+
+
 -- A LIVE Context from a corpus map. This port stores spec, result and
 -- response as plain `IORef Value`, so the corpus's maps go straight in —
 -- no typed-record construction, unlike the ocaml and rust peers.
@@ -65,7 +98,7 @@ ctxFrom cl ctxmap = do
   -- corpus expects "unknown operation".
   opname <- getp ctxmap "opname"
   let cs = case opname of
-        VStr s -> defaultCtxSpec { csOpname = Just s, csClient = Just cl
+        Str s -> defaultCtxSpec { csOpname = Just s, csClient = Just cl
                                  , csUtility = Just (clUtility cl) }
         _ -> defaultCtxSpec { csClient = Just cl, csUtility = Just (clUtility cl) }
   root <- readIORef (clRootctx cl)
@@ -89,7 +122,7 @@ ctxFrom cl ctxmap = do
     when (ismap err) $ do
       m <- getp err "message"
       case m of
-        VStr msg | not (null msg) -> do e <- mkErr "" msg; setp resv "err" e
+        Str msg | not (null msg) -> do e <- mkErr "" msg; setp resv "err" e
         _ -> pure ()
   put (cPoint ctx) "point"
   put (cReqdata ctx) "reqdata"
@@ -97,7 +130,19 @@ ctxFrom cl ctxmap = do
   put (cData ctx) "data"
   put (cMatch ctx) "match"
   put (cConfig ctx) "config"
-  put (cOptions ctx) "options"
+  -- A case's own options steer the context, as a hand-built one in ts.
+  given <- getp ctxmap "options"
+  when (not (isNoval given)) $ do
+    writeIORef (cOptions ctx) given
+    writeIORef (cOptable ctx) Nothing
+
+  -- A context starts with no step output; a case may set some, such as the
+  -- auth step's mark.
+  outv <- getp ctxmap "out"
+  when (ismap outv) $ do
+    out <- readIORef (cOut ctx)
+    ks <- keysof outv
+    forM_ ks $ \k -> do v <- getp outv k; setp out k v
 
   response <- getp ctxmap "response"
   when (ismap response) $ do
@@ -132,7 +177,7 @@ publish ctxmap ctx = do
   rs <- readIORef (cResult ctx)
   when (not (isNoval rs)) (setp ctxmap "result" rs)
   rp <- readIORef (cResponse ctx)
-  when (not (isNoval rp)) (setp ctxmap "response" (VStr O.existsmark))
+  when (not (isNoval rp)) (setp ctxmap "response" (Str O.existsmark))
 
 
 -- A `UResult` utility reports its error in the second component. Raise it, so
@@ -145,7 +190,7 @@ ures act = do
     Just e | not (isNoval e) -> do
       msg <- getp e "message"
       case msg of
-        VStr m -> errorWithoutStackTrace m
+        Str m -> errorWithoutStackTrace m
         _ -> pure v
     _ -> pure v
 
@@ -169,8 +214,44 @@ arg :: [Value] -> Int -> Value
 arg vs i = if i < length vs then vs !! i else VNoval
 
 
+-- Where a client's credential goes, as prepareAuth places it on a blank spec:
+-- the first header it writes, else the first query parameter.
+credential :: Client -> IO (Maybe (String, String))
+credential cl = do
+  root <- readIORef (clRootctx cl)
+  ctx <- makeContextImpl (defaultCtxSpec { csClient = Just cl, csUtility = Just (clUtility cl) }) root
+  hm <- emptyMap
+  qm <- emptyMap
+  writeIORef (cSpec ctx) =<< jo [("headers", hm), ("query", qm)]
+  placed <- try (prepareAuthUtil ctx)
+  case placed of
+    Right (sp, Nothing) -> do
+      found <- mapM (\place -> do
+          bag <- getp sp place
+          ks <- if ismap bag then keysof bag else pure []
+          pure (fmap (\k -> (place, k)) (listToMaybe ks))) ["headers", "query"]
+      pure (listToMaybe (catMaybes found))
+    Right (_, Just _) -> pure Nothing
+    Left (_ :: SomeException) -> pure Nothing
+
+
+-- Rename the corpus's `headers` bag to the place the credential goes, and its
+-- `authorization` key to the credential's name. Applied to the prepareAuth
+-- section alone, so header assertions elsewhere are untouched.
+retarget :: (String, String) -> O.Json -> O.Json
+retarget cred@(place, name) node = case node of
+  O.JMap kvs -> O.JMap (map entry kvs)
+  O.JList xs -> O.JList (map (retarget cred) xs)
+  other -> other
+  where
+    entry ("headers", O.JMap bag) =
+      (place, O.JMap [ (if "authorization" == k then name else k, retarget cred v) | (k, v) <- bag ])
+    entry (k, v) = (k, retarget cred v)
+
+
 tests :: Counters -> Value -> IO ()
 tests c alltests = do
+  translateCorpus =<< getp alltests "primary"
   jalltests <- toomni alltests
   r <- newRunner jalltests "primary"
 
@@ -197,9 +278,9 @@ tests c alltests = do
   runsetCtx "prepareHeaders" prepareHeadersUtil
   runsetCtx "prepareMethod" (\ctx -> do
     m <- prepareMethodUtil ctx
-    pure (if null m then VNoval else VStr m))
+    pure (if null m then VNoval else Str m))
   runsetCtx "prepareParams" prepareParamsUtil
-  runsetCtx "preparePath" (\ctx -> VStr <$> preparePathUtil ctx)
+  runsetCtx "preparePath" (\ctx -> Str <$> preparePathUtil ctx)
   runsetCtx "prepareQuery" prepareQueryUtil
   runsetCtx "resultBasic" (\ctx -> resultBasicUtil ctx >> readIORef (cResult ctx))
   runsetCtx "resultBody" (\ctx -> resultBodyUtil ctx >> readIORef (cResult ctx))
@@ -210,24 +291,45 @@ tests c alltests = do
   -- Sections configured by their own DEF.setup block get their own client.
   clSpec <- clientFor r "makeSpec"
   runsetCtxWith clSpec "makeSpec" (\ctx -> ures (makeSpecUtil ctx))
-  clAuth <- clientFor r "prepareAuth"
-  runsetCtxWith clAuth "prepareAuth"
-    (\ctx -> ures (prepareAuthUtil ctx) >> readIORef (cSpec ctx))
+  -- Read from the config, never from a probe: a probe that finds no
+  -- credential is the regression this section exists to catch. The case
+  -- sends its key as given: a scheme that encodes or signs it cannot.
+  declared <- maybe (pure False) authDeclared =<< readIORef (clRootctx cl)
+  setup <- tostruct (O.getpath (runnerSpec r) ["prepareAuth", "DEF", "setup", "a"])
+  given <- if ismap setup then pure setup else emptyMap
+  raw <- keyed given rawKinds
+  placing <- keyed given placingKinds
+  case (declared, raw) of
+    (False, _) -> putStrLn "skip: prepareAuth (this SDK's config declares no auth, so it places no credential)"
+    (True, Nothing) -> putStrLn ("skip: prepareAuth (" ++ maybe unkeyedReason (const unrawReason) placing ++ ")")
+    (True, Just sdkopts) -> do
+      clAuth <- C.testSdk VNoval sdkopts
+      cred <- credential clAuth
+      case cred of
+        Nothing -> recordFail c "primary.prepareAuth: prepareAuth placed no credential in headers or query"
+        Just placed -> do
+          let adapt = if ("headers", "authorization") == placed then id else retarget placed
+          runsetArgsWith r "prepareAuth" adapt $ \args -> do
+            let ctxmap = arg args 0
+            ctx <- ctxFrom clAuth ctxmap
+            out <- guarded (ures (prepareAuthUtil ctx) >> readIORef (cSpec ctx))
+            publish ctxmap ctx
+            pure out
 
   -- Sections that take a bare map or explicit args rather than a ctx.
   runsetVals "makeContext" $ \args -> do
     ctx <- ctxFrom cl (arg args 0)
     op <- readIORef (cOp ctx)
-    inner <- jo [ ("entity", VStr (opEntity op)), ("name", VStr (opName op))
-                , ("input", VStr (opInput op)), ("points", opPoints op) ]
+    inner <- jo [ ("entity", Str (opEntity op)), ("name", Str (opName op))
+                , ("input", Str (opInput op)), ("points", opPoints op) ]
     jo [("op", inner)]
 
   runsetVals "makeOptions" $ \args -> do
     let inv = arg args 0
     em <- emptyMap
     ctx <- ctxFrom cl em
-    cfg <- getp inv "config"; writeIORef (cConfig ctx) cfg
-    opt <- getp inv "options"; writeIORef (cOptions ctx) opt
+    writeIORef (cConfig ctx) =<< getp inv "config"
+    opt <- getp inv "options"; writeIORef (cOptions ctx) =<< withRequired opt
     makeOptionsUtil ctx
 
   runsetVals "makeError" $ \args -> do
@@ -235,8 +337,8 @@ tests c alltests = do
     ctx <- ctxFrom cl a0
     msg <- getp (arg args 1) "message"
     out <- case msg of
-      VStr m | not (null m) -> do
-        e <- jo [("message", VStr m)]
+      Str m | not (null m) -> do
+        e <- jo [("message", Str m)]
         makeErrorUtil ctx (Just e)
       _ -> makeErrorUtil ctx Nothing
     publish a0 ctx
@@ -244,8 +346,27 @@ tests c alltests = do
 
   runsetVals "operator" $ \args -> do
     op <- newOperation (arg args 0)
-    jo [ ("entity", VStr (opEntity op)), ("input", VStr (opInput op))
-       , ("name", VStr (opName op)), ("points", opPoints op) ]
+    jo [ ("entity", Str (opEntity op)), ("input", Str (opInput op))
+       , ("name", Str (opName op)), ("points", opPoints op) ]
+
+  -- ctxFrom resolves the op from this SDK's own config, so it is resolved
+  -- here from the case's, as the context resolves it; a refusal is read as
+  -- its code.
+  runsetVals "makePoint" $ \args -> do
+    let ctxmap = arg args 0
+    ctx <- ctxFrom cl ctxmap
+    config <- getp ctxmap "config"
+    entname <- (\e -> getStrD e "name" "") =<< getp ctxmap "entity"
+    opname <- getStrD ctxmap "opname" ""
+    let input = if opname `elem` ["update", "create", "patch"] then "data" else "match"
+    points <- getpathS config ("entity." ++ entname ++ ".op." ++ opname ++ ".points")
+    op <- newOperation =<< jo [ ("entity", Str entname), ("name", Str opname)
+                               , ("input", Str input), ("points", points) ]
+    writeIORef (cOp ctx) op
+    (point, merr) <- makePointUtil ctx
+    case merr of
+      Just e -> do code <- errCode e; jo [("code", Str code)]
+      Nothing -> pure point
 
   runsetVals "param" $ \args -> do
     let a0 = arg args 0

@@ -9,6 +9,8 @@ main: kit: target: haskell: {
   package: '@voxgig/sdkgen-langpack'
   srcfeature: false
 
+  provides: { sekreto: true, option: 5 }
+
   # Entities are generic (config-driven F.makeEntity): the entity phase runs,
   # as it does for every SDK, and its component writes no module; no
   # per-feature module is generated.

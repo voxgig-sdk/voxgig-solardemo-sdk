@@ -7,12 +7,20 @@ import {
 
 import {
   canonKey,
-  clientOptions,
+  credentialIds,
+  each,
   entityIdField,
   fact,
   opRequestShape,
+  optionDocs,
+  optionPairs,
+  optionPath,
   requiredItems,
+  serverVariableOption,
+  targetFeatures,
 } from '@voxgig/sdkgen'
+
+import type { OptionPairs } from '@voxgig/sdkgen'
 
 import { KIT } from '@voxgig/apidef'
 
@@ -137,13 +145,22 @@ function clean(o: any, dropDefaults?: boolean): any {
 }
 
 
+// A string is a link by path parameter, and so is a record of kind `param`.
+function hasParamAncestors(ent: any): boolean {
+  const chains = ent?.relations?.ancestors
+  return Array.isArray(chains) && chains.some((chain: any) =>
+    (Array.isArray(chain) ? chain : [chain]).some((link: any) =>
+      'string' === typeof link || ('param' === link?.kind && 'string' === typeof link.entity)))
+}
+
+
 // A type-correct Haskell `Value` literal for a field's canonical type.
 function hsLit(type: any): string {
   const k = canonKey(type)
   if ('INTEGER' === k || 'NUMBER' === k) return 'VNum 1'
   if ('BOOLEAN' === k) return 'VBool True'
   if ('ARRAY' === k || 'OBJECT' === k) return 'VNoval'
-  return 'VStr "example"'
+  return 'Str "example"'
 }
 
 
@@ -156,7 +173,7 @@ const TEST_ID = 'test01'
 function hsTestCall(ent: any, op: string, indent: string): { argExpr: string, seedLines: string } {
   const idF = entityIdField(ent)
   const isId = (it: any) => it.name === idF || 'id' === it.name
-  const idLit = 'VStr ' + hsString(TEST_ID)
+  const idLit = 'Str ' + hsString(TEST_ID)
   const lit = (it: any) => isId(it) ? idLit : hsLit(it.type)
 
   const data = 'create' === op || 'update' === op || 'patch' === op
@@ -193,15 +210,51 @@ function hsTestCall(ent: any, op: string, indent: string): { argExpr: string, se
 }
 
 
-// The client options SdkRuntime reads, which has no `extend`.
-const HS_OPTIONS = ['server', 'apikey', 'secret', 'base', 'prefix', 'suffix', 'headers', 'feature', 'system']
+// The client options a README lists: every one but those the SDK does not
+// read. It has no live transport, no signing feature, no feature instances
+// of a caller's and no utility a caller replaces.
+function hsOptionDocs(model: any): any[] {
+  return optionDocs(model, ['extend', 'limit.buffer', 'system.nonce', 'system.now', 'tls', 'utility',
+    ...(0 === fact(model.main[KIT], 'server').length ? ['server'] : [])])
+}
 
-const HS_OPTION_KIND: Record<string, string> = { string: 'String', map: 'Value', list: 'Value' }
-
-// One table row per option, `| <key> | <type> | <description> |`.
+// One table row per option, `| <name> | <type> | <description> |`, named by
+// the path a caller sets it at.
 function hsOptionRows(model: any, key: (name: string) => string): string {
-  return clientOptions(model).filter((o: any) => HS_OPTIONS.includes(o.name))
-    .map((o: any) => '| ' + key(o.name) + ' | `' + HS_OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+  return hsOptionDocs(model)
+    .map((o: any) => '| ' + key(o.name) + ' | `' + ('string' === o.type ? 'String' : 'Value') +
+      '` | ' + o.desc + ' |\n').join('')
+}
+
+
+// What a reader learns of a dotted name in the rows, as the shared options
+// table says it; '' where no row has one.
+function hsDottedNote(model: any): string {
+  const dotted = hsOptionDocs(model).find((o: any) => o.name.includes('.'))?.name
+  return null == dotted ? '' : '\nA dotted name is a key inside a map, so `' + dotted + '` is the `' +
+    dotted.slice(dotted.lastIndexOf('.') + 1) + '` key of `' + dotted.slice(0, dotted.lastIndexOf('.')) +
+    '`.\n'
+}
+
+
+// Do-block lines binding `name` to a map of the pairs, nested as the pairs
+// are: each inner map is bound first, to a variable named by its keys.
+function hsBind(pairs: OptionPairs, name: string): string[] {
+  const lines: string[] = []
+  const bind = (items: OptionPairs, keys: string[], as: string) => {
+    const entries = items.map(([key, value]) => {
+      if (!Array.isArray(value)) {
+        return '(' + hsString(key) + ', ' + value + ')'
+      }
+      const inner = hsVarName([...keys, key].map((k, i) =>
+        0 === i ? k : k.charAt(0).toUpperCase() + k.slice(1)).join(''))
+      bind(value, [...keys, key], inner)
+      return '(' + hsString(key) + ', ' + inner + ')'
+    })
+    lines.push(as + ' <- jo [' + entries.join(', ') + ']')
+  }
+  bind(pairs, [], name)
+  return lines
 }
 
 
@@ -210,27 +263,102 @@ function hsOptionRows(model: any, key: (name: string) => string): string {
 function hsClient(model: any): { imports: string, lines: string } {
   const kit = model.main[KIT]
   const auth = fact(kit, 'auth')
+  const env = fact(kit, 'env')
+  const [credId, secretId] = credentialIds(model)
   const lines: string[] = []
-  const opts: string[] = []
-  if (auth.apikey) {
-    lines.push('mkey <- lookupEnv ' + hsString(fact(kit, 'env').apikey))
-    opts.push('("apikey", maybe VNoval VStr mkey)')
+  const values: [string, any][] = []
+  if (auth.apikey && null != credId) {
+    lines.push('mkey <- lookupEnv ' + hsString(env.apikey))
+    values.push([credId, 'maybe VNoval Str mkey'])
   }
-  if (auth.secret) {
-    lines.push('msecret <- lookupEnv ' + hsString(fact(kit, 'env').secret))
-    opts.push('("secret", maybe VNoval VStr msecret)')
+  if (auth.secret && null != secretId) {
+    lines.push('msecret <- lookupEnv ' + hsString(env.secret))
+    values.push([secretId, 'maybe VNoval Str msecret'])
   }
   const svars = fact(kit, 'server').filter((v: any) => v.required)
   if (0 < svars.length) {
-    lines.push('server <- jo [' + svars.map((v: any) =>
-      '(' + hsString(v.name) + ', VStr ' + hsString('<' + v.name + '>') + ')').join(', ') + ']')
-    opts.push('("server", server)')
+    values.push([serverVariableOption(model),
+      svars.map((v: any) => [v.name, 'Str ' + hsString('<' + v.name + '>')])])
   }
-  lines.push(...(0 === opts.length ? ['sdk <- Sdk.newSdk0'] :
-    ['opts <- jo [' + opts.join(', ') + ']', 'sdk <- Sdk.newSdk opts']))
+  const pairs = optionPairs(model, values)
   return {
-    imports: auth.apikey ? 'import System.Environment (lookupEnv)\n' : '',
-    lines: lines.map((line) => '  ' + line + '\n').join(''),
+    imports: 0 < lines.length ? 'import System.Environment (lookupEnv)\n' : '',
+    lines: [...lines, ...(0 === pairs.length ? ['sdk <- Sdk.newSdk0'] :
+      [...hsBind(pairs, 'opts'), 'sdk <- Sdk.newSdk opts'])].map((line) => '  ' + line + '\n').join(''),
+  }
+}
+
+
+// The do-block lines that bind `opts` to `values` and, where the project
+// refuses a client outside test mode without its credential, each option the
+// credential needs, read from the environment as the quick start reads it.
+function hsCredential(model: any, values: [string, any][]): { imports: string, lines: string } {
+  const kit = model.main[KIT]
+  const env = fact(kit, 'env')
+  const required: string[] = fact(kit, 'auth').credential
+  const [credId, secretId] = credentialIds(model)
+  const credential = [[credId, env.apikey, 'mkey'], [secretId, env.secret, 'msecret']]
+    .filter(([id]) => null != id && required.includes(optionPath(model, id) as string))
+  return {
+    imports: 0 === credential.length ? '' : 'import System.Environment (lookupEnv)\n',
+    lines: [
+      ...credential.map(([, name, local]) => local + ' <- lookupEnv ' + hsString(name)),
+      ...hsBind(optionPairs(model, [
+        ...credential.map(([id, , local]) => [id, 'maybe VNoval Str ' + local] as [string, any]),
+        ...values,
+      ]), 'opts'),
+    ].map((line) => '  ' + line + '\n').join(''),
+  }
+}
+
+
+// The secrets feature's selected plugin groups: the module each definition
+// lives in, the definitions, and the C each needs. Every fetching group
+// reaches sekreto's HTTP client, which binds OpenSSL through tls.c.
+function hsSecrets(model: any, target: any): {
+  active: boolean, imports: string[], defs: string[], csrc: string[], libs: string[],
+} {
+  const secrets = targetFeatures(model, target).secrets
+
+  if (null == secrets) {
+    return { active: false, imports: [], defs: [], csrc: [], libs: [] }
+  }
+
+  const imports = new Set<string>()
+  const defs: string[] = []
+  const csrc = new Set<string>()
+  let ssl = false
+  let crypto = false
+
+  each(secrets.plugin, (plugin: any) => {
+    if (true !== plugin.active) return
+
+    for (const [sym, one] of Object.entries(plugin.def?.haskell || {})) {
+      imports.add(String(one)
+        .replace(/^src\/feature\/secrets\/sekreto\/plugins\//, '')
+        .replace(/\.hs$/, '')
+        .replace(/\//g, '.'))
+      defs.push(sym)
+    }
+
+    if (true === plugin.needs?.fetch) {
+      csrc.add('src/feature/secrets/sekreto/plugins/tls.c')
+      ssl = true
+      crypto = true
+    }
+
+    for (const one of plugin.stub?.haskell || []) {
+      csrc.add(String(one))
+      crypto = true
+    }
+  })
+
+  return {
+    active: true,
+    imports: Array.from(imports).sort(),
+    defs: defs.sort(),
+    csrc: Array.from(csrc).sort(),
+    libs: [...(ssl ? ['-optl-lssl'] : []), ...(crypto ? ['-optl-lcrypto'] : [])],
   }
 }
 
@@ -238,8 +366,12 @@ function hsClient(model: any): { imports: string, lines: string } {
 export {
   clean,
   formatHsValue,
+  hasParamAncestors,
   hsClient,
+  hsCredential,
+  hsDottedNote,
   hsOptionRows,
+  hsSecrets,
   hsLit,
   hsString,
   hsTestCall,

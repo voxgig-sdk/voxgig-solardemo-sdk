@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact, entityListVar, entityItemsPhrase } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,9 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { zigVarName, zigListMatch } from './utility_zig'
+import { quickClient, zigVarName, zigListMatch } from './utility_zig'
+
+import { LANG } from './Language_zig'
 
 
 // A type-correct zig expression constructing a voxgig struct Value for a
@@ -31,24 +33,16 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
 
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
-  const authActive = isAuthActive(model)
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`.{ "apikey", h.vstr(init.environ_map.get("${envName(model)}_APIKEY") orelse "") },`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`.{ "secret", h.vstr(init.environ_map.get("${envName(model)}_SECRET") orelse "") },`] : []),
-    ...(0 === svars.length ? [] : [`.{ "server", h.jo(&.{ ` +
-      svars.map((v: any) => `.{ "${v.name}", h.vstr("<${v.name}>") }`).join(', ') + ` }) },`]),
-  ]
-  const ctor = 0 === ctorFields.length
-    ? `sdk.${model.const.Name}SDK.new(h.vnull())`
-    : `sdk.${model.const.Name}SDK.new(h.jo(&.{${ctorFields.map((f: string) => '\n    ' + f).join('')}\n}))`
+  const showKey = fact(model.main[KIT], 'quick').top.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
+  const ctor = quickClient(model, showKey, showSecret)
 
   Content(`\`\`\`zig
 const std = @import("std");
 const sdk = @import("sdk");
 const h = sdk.h;
 
-${authActive ? '// init is the std.process.Init that main receives.\n' : ''}const client = switch (${ctor}) {
+${showKey ? '// init is the std.process.Init that main receives.\n' : ''}const client = switch (${ctor}) {
     .ok => |c| c,
     .err => |e| std.debug.panic("{s}", .{e.msg}),
 };
@@ -65,10 +59,10 @@ ${authActive ? '// init is the std.process.Init that main receives.\n' : ''}cons
     const idF = entityIdField(exampleEntity)
 
     if (opnames.includes('list')) {
-      Content(`// List all ${eName.toLowerCase()}s (one entity per record, .err on failure)
+      Content(`// List all ${entityItemsPhrase(eName)} (one entity per record, .err on failure)
 switch (client.${method}(h.vnull()).list(${zigListMatch(exampleEntity)}, h.vnull())) {
-    .ok => |${eVar}s| {
-        for (${eVar}s) |${eVar}| {
+    .ok => |${entityListVar(eVar, LANG)}| {
+        for (${entityListVar(eVar, LANG)}) |${eVar}| {
             std.debug.print("{s}\\n", .{h.stringify(${eVar}.asEntity().data(null))});
         }
     },

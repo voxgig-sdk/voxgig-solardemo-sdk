@@ -21,25 +21,38 @@ import {
   pointIsGraphql,
   graphqlDirectSkip,
   liveExampleIds,
+  directPoint,
   liveQueryExamples,
   liveEntity,
   liveDirectGetOnly, liveExcludedLines, liveExcludedSummary, LIVE_GETONLY_ENV,
   liveDirectDiscovery,
   fact,
+  stringLiteral,
 } from '@voxgig/sdkgen'
 
 
 import { rustVarName } from './utility_rust'
+
+import { LANG } from './Language_rust'
+
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
+function rawLit(text: string): string {
+  let fence = '##'
+  while (text.includes('"' + fence)) fence += '#'
+  return `r${fence}"${text}"${fence}`
+}
 
 
 // Blocked without the ids its request needs, rather than sent without them.
 // A GET-only live run excludes a test needing an id that only a write gives.
 function getOnlyKeysBlock(model: any, entity: any, test: string, keys: string[]): string {
   return liveDirectGetOnly(model, entity, test, keys).map((miss) =>
-    `    if setup.live && std::env::var(${JSON.stringify(LIVE_GETONLY_ENV)}).map(|v| v == "TRUE").unwrap_or(false)
-        && getp(&setup.idmap, ${JSON.stringify(miss.key)}).is_noval() {
-        println!("{}", ${JSON.stringify(liveExcludedLines({ excluded: [miss] })[0])});
-        eprintln!("skip: {}", ${JSON.stringify(liveExcludedSummary({ excluded: [miss] }))});
+    `    if setup.live && std::env::var(${lit(LIVE_GETONLY_ENV)}).map(|v| v == "TRUE").unwrap_or(false)
+        && getp(&setup.idmap, ${lit(miss.key)}).is_noval() {
+        println!("{}", ${lit(liveExcludedLines({ excluded: [miss] })[0])});
+        eprintln!("skip: {}", ${lit(liveExcludedSummary({ excluded: [miss] }))});
         return;
     }
 `).join('')
@@ -48,7 +61,7 @@ function getOnlyKeysBlock(model: any, entity: any, test: string, keys: string[])
 
 function liveKeysBlock(keys: string[], entidEnvVar: string): string {
   return 0 === keys.length ? '' : `    if setup.live {
-        for live_key in [${keys.map((k) => JSON.stringify(k)).join(', ')}] {
+        for live_key in [${keys.map((k) => lit(k)).join(', ')}] {
             if getp(&setup.idmap, live_key).is_noval() {
                 live_miss(LIVE_STRICT, &format!("Live test blocked: needs {} via ${entidEnvVar}", live_key));
                 return;
@@ -109,20 +122,19 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const authActive = isAuthActive(model)
   const authSecret = authActive && fact(model.main[KIT], 'auth').secret
   const apikeyEnvEntry = authActive
-    ? `\n        ("${ENVVAR.apikey}", Value::str("")),${authSecret ? `\n        ("${ENVVAR.secret}", Value::str("")),` : ''}`
+    ? `\n        (${lit(ENVVAR.apikey)}, Value::str("")),${authSecret ? `\n        (${lit(ENVVAR.secret)}, Value::str("")),` : ''}`
     : ''
   const apikeyLiveField = authActive
-    ? `("apikey", getp(&env, "${ENVVAR.apikey}"))${authSecret ? `, ("secret", getp(&env, "${ENVVAR.secret}"))` : ''}`
+    ? `credential(getp(&env, ${lit(ENVVAR.apikey)}), ${authSecret ? `getp(&env, ${lit(ENVVAR.secret)})` : 'Value::Noval'}, None)`
     : ''
 
   const svars = fact(model.main[KIT], 'server')
   const serverEnvEntry = svars
-    .map((v: any) => `\n        ("${ENVVAR.server[v.name]}", Value::str(${JSON.stringify(v.dflt)})),`).join('')
+    .map((v: any) => `\n        (${lit(ENVVAR.server[v.name])}, Value::str(${lit(v.dflt)})),`).join('')
   const serverLiveEntry = 0 === svars.length ? '' :
-    `("server", jo(vec![${svars
-      .map((v: any) => `("${v.name}", getp(&env, "${ENVVAR.server[v.name]}"))`).join(', ')}]))`
-  const serverLiveField = '' === serverLiveEntry ? '' :
-    ('' === apikeyLiveField ? serverLiveEntry : ', ' + serverLiveEntry)
+    `jo(vec![("server", jo(vec![("variable", jo(vec![${svars
+      .map((v: any) => `(${lit(v.name)}, getp(&env, ${lit(ENVVAR.server[v.name])}))`).join(', ')}]))]))])`
+  const serverLiveField = '' === serverLiveEntry ? '' : ',\n                ' + serverLiveEntry
 
   const opnames = Object.keys(entity.op || {})
   const hasLoad = opnames.includes('load')
@@ -136,7 +148,7 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const listOp = (entity.op as any)?.list
 
   // Load point info.
-  const loadPoint = loadOp?.points?.[0]
+  const loadPoint = directPoint(entity, 'load')
   const loadPath = loadPoint ? normalizePathParams(pointParts(loadPoint), loadPoint?.g?.params || [], loadPoint?.r?.param) + pointSlash(loadPoint) : ''
   const allLoadParams = loadPoint?.g?.params || []
   // Only path params that actually appear in the URL template drive the
@@ -154,17 +166,17 @@ const TestDirect = cmp(function TestDirect(props: any) {
     _renamedPlaceholders.has(p.n) || _renamedPlaceholders.has(p.or))
 
   // List point info.
-  const listPoint = listOp?.points?.[0]
+  const listPoint = directPoint(entity, 'list')
   const listPath = listPoint ? normalizePathParams(pointParts(listPoint), listPoint?.g?.params || [], listPoint?.r?.param) + pointSlash(listPoint) : ''
   const listParams = listPoint?.g?.params || []
 
   const entidEnvVar = ENVVAR.entid[entity.name]
 
   const exampleIds = liveExampleIds(entity)
-  const rustJson = (ex: any) => `json_parse(r##"${JSON.stringify(ex)}"##).unwrap_or(Value::Noval)`
+  const rustJson = (ex: any) => `json_parse(${rawLit(JSON.stringify(ex))}).unwrap_or(Value::Noval)`
   const liveQueryBlock = (point: any) => {
     const lines = liveQueryExamples(point)
-      .map(([name, ex]) => `        setp(&query, "${name}", ${rustJson(ex)});\n`).join('')
+      .map(([name, ex]) => `        setp(&query, ${lit(name)}, ${rustJson(ex)});\n`).join('')
     return '    let query = Value::empty_map();\n' +
       (lines ? '    if setup.live {\n' + lines + '    }\n' : '')
   }
@@ -175,19 +187,19 @@ const TestDirect = cmp(function TestDirect(props: any) {
 
   const evar = rustVarName(entity.name)
 
-  File({ name: entity.name + '_direct_test.' + target.ext }, () => {
+  const stem = entity.name + '_direct_test'
+
+  File({ name: stem + '.' + target.ext }, () => {
 
     Content(`// Generated direct-call tests for the ${entity.name} entity (mirrors the
 // go TestDirect generator; the live-mode path uses idmap-provided IDs).
 
 #![allow(unused_variables, unused_imports, dead_code)]
 
-mod common;
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use common::*;
+use crate::common::*;
 
 use ${rustcrate}::core::helpers::{getp, ja, jo, json_thunk, setp, to_int, to_map};
 use ${rustcrate}::utility::voxgigstruct as vs;
@@ -201,6 +213,7 @@ struct ${entity.Name}DirectSetup {
     calls: Rc<RefCell<Vec<Value>>>,
     live: bool,
     idmap: Value,
+    body: String,
 }
 
 fn ${evar}_direct_setup(mockres: Value) -> ${entity.Name}DirectSetup {
@@ -209,62 +222,68 @@ fn ${evar}_direct_setup(mockres: Value) -> ${entity.Name}DirectSetup {
     let calls: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
 
     let env = env_override(jo(vec![
-        ("${entidEnvVar}", Value::empty_map()),
-        ("${ENVVAR.live}", Value::str("FALSE")),${apikeyEnvEntry}${serverEnvEntry}
+        (${lit(entidEnvVar)}, Value::empty_map()),
+        (${lit(ENVVAR.live)}, Value::str("FALSE")),${apikeyEnvEntry}${serverEnvEntry}
     ]));
 
-    let live = getp(&env, "${ENVVAR.live}") == Value::str("TRUE");
+    let live = getp(&env, ${lit(ENVVAR.live)}) == Value::str("TRUE");
 
     if live {
         // live_client_options() FIRST, so the generated entries below win:
         // sdk-test-control.json's test.client.options adds to the live
         // client, it does not redirect it.
-        let client = ${model.const.Name}SDK::new(to_map(&vs::merge(
+        let client = ${model.const.Name}SDK::new(at_path(&to_map(&vs::merge(
             &ja(vec![
                 live_client_options(),
-                jo(vec![${apikeyLiveField}${serverLiveField}]),
+                ${'' === apikeyLiveField ? 'Value::empty_map()' : apikeyLiveField}${serverLiveField},
             ]),
             None,
-        )))
+        ))))
         .unwrap();
-        let idmap = match to_map(&getp(&env, "${entidEnvVar}")) {
+        let idmap = match to_map(&getp(&env, ${lit(entidEnvVar)})) {
             Value::Map(m) => Value::Map(m),
             _ => Value::empty_map(),
         };
 ${0 === exampleIds.length ? '' : `        // A path parameter's example stands in for an id *_ENTID does not give.
-${exampleIds.map(([key, ex]) => `        if getp(&idmap, "${key}").is_noval() {
-            setp(&idmap, "${key}", ${rustJson(ex)});
+${exampleIds.map(([key, ex]) => `        if getp(&idmap, ${lit(key)}).is_noval() {
+            setp(&idmap, ${lit(key)}, ${rustJson(ex)});
         }
 `).join('')}`}        return ${entity.Name}DirectSetup {
             client,
             calls,
             live: true,
             idmap,
+            body: String::new(),
         };
     }
+
+    let data = if mockres.is_noval() || mockres.is_null() {
+        jo(vec![("id", Value::str("direct01"))])
+    } else {
+        mockres
+    };
+    let body = vs::jsonify(&data, None);
+    let sent = body.clone();
 
     let c = calls.clone();
     let mock_fetch = Value::func(move |_inj, args, _r, _s| {
         let url = vs::get_elem(args, &Value::Num(0.0), Value::Noval);
         let init = vs::get_elem(args, &Value::Num(1.0), Value::Noval);
         c.borrow_mut().push(jo(vec![("url", url), ("init", init)]));
-        let data = if mockres.is_noval() || mockres.is_null() {
-            jo(vec![("id", Value::str("direct01"))])
-        } else {
-            mockres.clone()
-        };
         jo(vec![
             ("status", Value::Num(200.0)),
             ("statusText", Value::str("OK")),
             ("headers", Value::empty_map()),
-            ("json", json_thunk(data)),
+            ("json", json_thunk(data.clone())),
+            ("body", Value::str(sent.clone())),
         ])
     });
 
-    let client = ${model.const.Name}SDK::new(jo(vec![
+    let client = ${model.const.Name}SDK::new(at_path(&jo(vec![
+        ("auth", jo(vec![("active", Value::Bool(false))])),
         ("base", Value::str("http://localhost:8080")),
         ("system", jo(vec![("fetch", mock_fetch)])),
-    ]))
+    ])))
     .unwrap();
 
     ${entity.Name}DirectSetup {
@@ -272,6 +291,7 @@ ${exampleIds.map(([key, ex]) => `        if getp(&idmap, "${key}").is_noval() {
         calls,
         live: false,
         idmap: Value::empty_map(),
+        body,
     }
 }
 `)
@@ -280,7 +300,7 @@ ${exampleIds.map(([key, ex]) => `        if getp(&idmap, "${key}").is_noval() {
     if (hasList && pointIsGraphql(listPoint)) {
       Content(`
 #[test]
-#[ignore = "${graphqlDirectSkip('list', entity.name)}"]
+#[ignore = ${lit(graphqlDirectSkip('list', entity.name))}]
 fn ${evar}_direct_list() {}
 `)
     }
@@ -316,16 +336,16 @@ ${getOnlyKeysBlock(model, entity, 'direct-list-' + entity.name, listLiveParams.m
 ${liveQueryBlock(listPoint)}`)
       listLiveParams.forEach((lp: any, i: number) => {
         Content(`    if setup.live {
-        setp(&params, "${lp.name}", getp(&setup.idmap, "${lp.key}"));
+        setp(&params, ${lit(lp.name)}, getp(&setup.idmap, ${lit(lp.key)}));
     } else {
-        setp(&params, "${lp.name}", Value::str("direct0${i + 1}"));
+        setp(&params, ${lit(lp.name)}, Value::str("direct0${i + 1}"));
     }
 `)
       })
 
       Content(`
     let result = match client.direct(jo(vec![
-        ("path", Value::str("${listPath}")),
+        ("path", Value::str(${lit(listPath)})),
         ("method", Value::str("GET")),
         ("params", params.clone()),
         ("query", query.clone()),
@@ -357,6 +377,7 @@ ${liveQueryBlock(listPoint)}`)
             "expected data to be an array"
         );
         assert_eq!(vs::size(&data), 2, "expected 2 items");
+        assert_eq!(getp(&result, "text"), Value::str(setup.body.clone()), "expected text to be the body sent");
 
         assert_eq!(setup.calls.borrow().len(), 1, "expected 1 call");
 `)
@@ -393,7 +414,7 @@ ${liveQueryBlock(listPoint)}`)
     if (hasLoad && pointIsGraphql(loadPoint)) {
       Content(`
 #[test]
-#[ignore = "${graphqlDirectSkip('load', entity.name)}"]
+#[ignore = ${lit(graphqlDirectSkip('load', entity.name))}]
 fn ${evar}_direct_load() {}
 `)
     }
@@ -435,18 +456,18 @@ ${liveQueryBlock(loadPoint)}    if setup.live {
 `)
       if (examples) {
         for (const p of loadParams) {
-          Content(`        setp(&params, "${p.n}", json_parse(r##"${JSON.stringify(p.ex)}"##).unwrap_or(Value::Noval));
+          Content(`        setp(&params, ${lit(p.n)}, json_parse(${rawLit(JSON.stringify(p.ex))}).unwrap_or(Value::Noval));
 `)
         }
       }
       else if (discover) {
         // The list sends the query its route requires, as direct-list does.
         const listQuery = liveQueryExamples(listPoint)
-          .map(([name, ex]) => `(${JSON.stringify(name)}, ${rustJson(ex)})`).join(', ')
+          .map(([name, ex]) => `(${lit(name)}, ${rustJson(ex)})`).join(', ')
         Content(`        let list_result = match client.direct(jo(vec![
-            ("path", Value::str("${listPath}")),
+            ("path", Value::str(${lit(listPath)})),
             ("method", Value::str("GET")),
-            ("params", jo(vec![${listParams.map((p: any) => `("${p.n}", getp(&setup.idmap, "${liveKey(p)}"))`).join(', ')}])),${'' === listQuery ? '' : `
+            ("params", jo(vec![${listParams.map((p: any) => `(${lit(p.n)}, getp(&setup.idmap, ${lit(liveKey(p))}))`).join(', ')}])),${'' === listQuery ? '' : `
             ("query", jo(vec![${listQuery}])),`}
         ])) {
             Ok(list_result) => list_result,
@@ -471,34 +492,34 @@ ${liveQueryBlock(loadPoint)}    if setup.live {
             live_empty("The account has no ${entity.name} record to load");
             return;
         }
-        let found = getp(&first, "${idField}");
+        let found = getp(&first, ${lit(idField)});
         if found.is_noval() {
             live_miss(LIVE_STRICT, "Live load blocked: discovery returned no usable identity");
             return;
         }
-        setp(&params, "${idParam}", found);
+        setp(&params, ${lit(idParam)}, found);
 `)
         for (const p of loadParams.filter((p: any) => idParam !== p.n)) {
-          Content(`        setp(&params, "${p.n}", getp(&setup.idmap, "${liveKey(p)}"));
+          Content(`        setp(&params, ${lit(p.n)}, getp(&setup.idmap, ${lit(liveKey(p))}));
 `)
         }
       }
       else {
         for (const p of loadParams) {
-          Content(`        setp(&params, "${p.n}", getp(&setup.idmap, "${liveKey(p)}"));
+          Content(`        setp(&params, ${lit(p.n)}, getp(&setup.idmap, ${lit(liveKey(p))}));
 `)
         }
       }
       Content(`    } else {
 `)
       loadParams.forEach((p: any, i: number) => {
-        Content(`        setp(&params, "${p.n}", Value::str("direct0${i + 1}"));
+        Content(`        setp(&params, ${lit(p.n)}, Value::str("direct0${i + 1}"));
 `)
       })
       Content(`    }
 
     let result = match client.direct(jo(vec![
-        ("path", Value::str("${loadPath}")),
+        ("path", Value::str(${lit(loadPath)})),
         ("method", Value::str("GET")),
         ("params", params.clone()),
         ("query", query.clone()),
@@ -536,6 +557,7 @@ ${liveQueryBlock(loadPoint)}    if setup.live {
                 "expected data.id to be direct01"
             );
         }
+        assert_eq!(getp(&result, "text"), Value::str(setup.body.clone()), "expected text to be the body sent");
 
         assert_eq!(setup.calls.borrow().len(), 1, "expected 1 call");
         let call = setup.calls.borrow()[0].clone();
@@ -564,6 +586,8 @@ ${liveQueryBlock(loadPoint)}    if setup.live {
 `)
     }
   })
+
+  props.stems?.push(stem)
 })
 
 

@@ -1,6 +1,6 @@
 // Statistics capture (mirrors feature/metrics.rs). Records per-operation
-// counters and latency for every call: totals plus a breakdown keyed by
-// `<entity>.<op>`. Timing starts at endpoint resolution (PrePoint) and stops
+// counters and latency for every call: totals plus a breakdown keyed by the
+// call's first op key (`<entity>.<op>`, or `<entity>.<op>:<action>`). Timing starts at endpoint resolution (PrePoint) and stops
 // when the call returns (PreDone) or fails (PreUnexpected); each operation is
 // recorded exactly once (the per-context start marker in ctx.out is consumed
 // on record). The clock is injectable (`now`) for deterministic tests.
@@ -18,6 +18,10 @@ typedef struct {
   int64_t err;
   int64_t total_ms;
   int64_t max_ms;
+  // Bytes file transfers moved, once a transfer is recorded here.
+  bool has_bytes;
+  int64_t read;
+  int64_t written;
 } MetricsBucket;
 
 typedef struct {
@@ -35,6 +39,12 @@ typedef struct {
   size_t ops_len;
   size_t ops_cap;
 } MetricsFeature;
+
+static void add_bytes(MetricsBucket* bucket, const char* direction, int64_t bytes) {
+  bucket->has_bytes = true;
+  if (0 == strcmp(direction, "read")) bucket->read += bytes;
+  else bucket->written += bytes;
+}
 
 static void bump(MetricsBucket* bucket, bool ok, int64_t dur) {
   bucket->count += 1;
@@ -65,16 +75,7 @@ static MetricsBucket* ops_entry(MetricsFeature* mf, const char* key) {
   return &mf->op_buckets[mf->ops_len++];
 }
 
-static char* dot_join(const char* a, const char* b) {
-  size_t na = a ? strlen(a) : 0;
-  size_t nb = b ? strlen(b) : 0;
-  char* s = (char*)malloc(na + nb + 2);
-  memcpy(s, a ? a : "", na);
-  s[na] = '.';
-  memcpy(s + na + 1, b ? b : "", nb);
-  s[na + 1 + nb] = '\0';
-  return s;
-}
+static voxgig_value* metrics_counters(MetricsFeature* mf, Context* ctx);
 
 static void metrics_record(MetricsFeature* mf, Context* ctx, bool ok) {
   // Record once per operation: the missing start marker makes a second call
@@ -91,12 +92,24 @@ static void metrics_record(MetricsFeature* mf, Context* ctx, bool ok) {
   int64_t dur = fopt_now_call(mf->options) - start;
   if (dur < 0) dur = 0;
 
-  const char* entity = ctx->op->entity;
-  const char* opname = ctx->op->name;
-  char* key = dot_join(entity, opname);
-
+  // ops_entry keeps its own copy of the key.
+  char* key = op_file_key(ctx);
+  MetricsBucket* op = ops_entry(mf, key);
   bump(&mf->total, ok, dur);
-  bump(ops_entry(mf, key), ok, dur);
+  bump(op, ok, dur);
+  const char* slot = NULL;
+  const char* direction = NULL;
+  int64_t bytes = 0;
+  if (transfer_moved(ctx, &slot, &direction, &bytes) && 0 <= bytes) {
+    add_bytes(&mf->total, direction, bytes);
+    add_bytes(op, direction, bytes);
+  }
+  free(key);
+
+  voxgig_value* sink = getp(mf->options, "sink");
+  if (voxgig_is_func(sink)) {
+    call_vfn(sink, metrics_counters(mf, ctx));
+  }
 }
 
 static void metrics_pre_point(MetricsFeature* mf, Context* ctx) {
@@ -142,9 +155,14 @@ static void metrics_hook(Feature* f, const char* name, Context* ctx) {
 }
 
 static voxgig_value* bucket_value(const MetricsBucket* b) {
-  return cmap(5, "count", v_num((double)b->count), "ok", v_num((double)b->ok),
+  voxgig_value* out = cmap(5, "count", v_num((double)b->count), "ok", v_num((double)b->ok),
               "err", v_num((double)b->err), "totalMs", v_num((double)b->total_ms),
               "maxMs", v_num((double)b->max_ms));
+  if (b->has_bytes) {
+    setp(out, "bytes", cmap(2, "read", v_num((double)b->read),
+      "written", v_num((double)b->written)));
+  }
+  return out;
 }
 
 static voxgig_value* metrics_track(Feature* f) {
@@ -154,6 +172,16 @@ static voxgig_value* metrics_track(Feature* f) {
     setp(ops, mf->op_keys[i], bucket_value(&mf->op_buckets[i]));
   }
   return cmap(2, "total", bucket_value(&mf->total), "ops", ops);
+}
+
+// Each bucket is cleaned on its own, so a sensitive word in an operation name
+// cannot mask the counters filed under it.
+static voxgig_value* metrics_counters(MetricsFeature* mf, Context* ctx) {
+  voxgig_value* ops = v_map();
+  for (size_t i = 0; i < mf->ops_len; i++) {
+    setp(ops, mf->op_keys[i], clean_util(ctx, bucket_value(&mf->op_buckets[i])));
+  }
+  return cmap(2, "total", clean_util(ctx, bucket_value(&mf->total)), "ops", ops);
 }
 
 static const FeatureVT METRICS_VT = {

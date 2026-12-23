@@ -2,36 +2,286 @@
 require_relative 'struct/voxgig_struct'
 require_relative '../schema'
 require_relative 'clean'
+require_relative 'option'
 module VoxgigSolardemoUtilities
+  # The auth options a scheme sets, by the key after `auth.` in each option's id.
+  SCHEME_AUTH = %w[prefix name].freeze
+
+  # A credential is one by its record, wherever the model moves it.
+  SECRET_OPTIONS = OPTION_ENTRIES.select { |entry| entry["active"] == true && entry["secret"] == true }.freeze
+
+  # The options whose type the spec cannot default: lists and integers.
+  TYPED_OPTIONS = OPTION_ENTRIES.select { |entry| entry["active"] == true && entry.key?("default") }.freeze
+
+  # The model's options for a feature sit beneath the caller's.
+  # @param cfgfeature [Hash, nil]
+  # @param feature [Hash, nil]
+  # @return [Hash, nil]
+  def self.feature_defaults(cfgfeature, feature)
+    return nil unless feature.nil? || feature.is_a?(Hash)
+    out = (feature || {}).dup
+    (cfgfeature.is_a?(Hash) ? cfgfeature : {}).each do |name, fdef|
+      dflt = fdef.is_a?(Hash) ? fdef["options"] : nil
+      given = out[name]
+      next unless dflt.is_a?(Hash)
+      next if given.nil? && dflt["active"] != true
+      next unless given.nil? || given.is_a?(Hash)
+      out[name] = out.key?(name) ? overlay(VoxgigSolardemoStruct.clone(dflt), given) : VoxgigSolardemoStruct.clone(dflt)
+    end
+    out
+  end
+
+  # The over values on base, which it changes: maps merge at every depth, and
+  # anything else, a list among them, replaces what is beneath it.
+  # @param base [Object]
+  # @param over [Object]
+  # @return [Object]
+  def self.overlay(base, over)
+    return over unless base.is_a?(Hash) && over.is_a?(Hash)
+    over.each { |key, val| base[key] = overlay(base[key], val) }
+    base
+  end
+
+  # The caller's scheme, else the named server's, else the default server's
+  # where the caller gave no base, else the primary.
+  # @param ctx [VoxgigSolardemoContext]
+  # @param cleanctx [VoxgigSolardemoContext, #cleancfg]
+  # @param config [Hash]
+  # @param given [Hash]
+  # @param sdkname [String]
+  # @return [Hash, nil]
+  def self.auth_scheme(ctx, cleanctx, config, given, sdkname)
+    schemes = config["schemes"].is_a?(Array) ? config["schemes"].select { |s| s.is_a?(Hash) } : []
+    return nil if read(given, "auth.active") == false || schemes.empty?
+
+    servers = config["servers"].is_a?(Array) ? config["servers"].select { |s| s.is_a?(Hash) } : []
+    named = read(given, "server.name")
+    givenbase = read(given, "base")
+    server = if named.is_a?(String)
+      servers.find { |s| named == s["name"] }
+    elsif !givenbase.is_a?(String) || givenbase.empty?
+      servers[0]
+    end
+    asked = read(given, "auth.scheme")
+    name = asked.is_a?(String) && !asked.empty? ? asked : (server || {})["scheme"]
+    return schemes[0] if name.nil? || name == ""
+
+    # A declared name, else a kind exactly one scheme has.
+    kinded = schemes.select { |s| name == s["kind"] }
+    found = schemes.find { |s| name == s["name"] } || (kinded.length == 1 ? kinded[0] : nil)
+    names = schemes.map { |s| s["name"] }.reject { |n| n == "" }
+    if found.nil? && 1 < kinded.length
+      raise CleanSupport.clean(cleanctx, ctx.make_error("scheme_ambiguous",
+        "#{sdkname}: the API declares #{kinded.length} '#{name}' schemes: name one of " +
+        kinded.map { |s| s["name"] }.join(", "))), cause: nil
+    end
+    if found.nil?
+      raise CleanSupport.clean(cleanctx, ctx.make_error("scheme_unknown",
+        "#{sdkname}: no auth scheme is named '#{name}': the API declares " +
+        (names.empty? ? "none" : names.join(", ")))), cause: nil
+    end
+
+    # prepare_auth places a credential where the primary scheme does, and nowhere else.
+    where = ->(auth) { (auth.is_a?(Hash) && auth["in"].is_a?(String) && !auth["in"].empty?) ? auth["in"] : "header" }
+    primary = where.(schemes[0]["auth"])
+    if found["kind"] != "hmac" && where.(found["auth"]) != primary
+      raise CleanSupport.clean(cleanctx, ctx.make_error("scheme_placement",
+        "#{sdkname}: the auth scheme '#{name}' sends its credential in the " \
+        "#{where.(found["auth"])}, and this client places one in the #{primary}")), cause: nil
+    end
+
+    found
+  end
+
+  # The spec less the optional entries the options leave out, one per set:
+  # validating their alternatives is the bulk of a client's construction.
+  GIVEN_OPTSPEC = {}
+  GIVEN_OPTSPEC_LOCK = Mutex.new
+
+  def self.given_optspec(optspec, opts)
+    top = unused_optional(optspec, opts)
+    named = unused_optional(VoxgigSolardemoStruct.getprop(optspec, "feature"),
+                            VoxgigSolardemoStruct.getprop(opts, "feature"))
+    return optspec if top.empty? && named.empty?
+
+    GIVEN_OPTSPEC_LOCK.synchronize do
+      GIVEN_OPTSPEC[[top, named]] ||= begin
+        spec = VoxgigSolardemoStruct.clone(optspec)
+        top.each { |name| VoxgigSolardemoStruct.delprop(spec, name) }
+        feature = VoxgigSolardemoStruct.getprop(spec, "feature")
+        named.each { |name| VoxgigSolardemoStruct.delprop(feature, name) }
+        spec.freeze
+      end
+    end
+  end
+
+  # An absent value gives no keys. A map spec left with no named key validates
+  # as open, unless its `$CHILD` names every given key anyway.
+  def self.unused_optional(spec, given)
+    given = {} if given.nil?
+    return [] unless VoxgigSolardemoStruct.ismap(spec) && VoxgigSolardemoStruct.ismap(given)
+
+    names = VoxgigSolardemoStruct.keysof(given)
+    keys = VoxgigSolardemoStruct.keysof(spec)
+    drop = keys.select do |key|
+      !key.include?("$") && !names.include?(key) &&
+        optional_entry?(VoxgigSolardemoStruct.getprop(spec, key))
+    end
+    named = keys.any? { |key| !key.include?("$") && !drop.include?(key) }
+    named || VoxgigSolardemoStruct.haskey(spec, "`$CHILD`") ? drop : []
+  end
+
+  # [`$NOF`, {min: 1}, ..., `$NIL`]: an absent value passes it and stays absent.
+  def self.optional_entry?(spec)
+    count = VoxgigSolardemoStruct.getelem(spec, 1)
+    least = VoxgigSolardemoStruct.getprop(count, "min")
+    VoxgigSolardemoStruct.islist(spec) && VoxgigSolardemoStruct.getelem(spec, 0) == "`$NOF`" &&
+      VoxgigSolardemoStruct.getelem(spec, -1) == "`$NIL`" && VoxgigSolardemoStruct.ismap(count) &&
+      VoxgigSolardemoStruct.keysof(count).length == 1 && least.is_a?(Numeric) && least == 1
+  end
+
+  # A copy of the config's options with the primary's auth options replaced by
+  # the scheme's, each at its option's path.
+  def self.scheme_auth(cfgopts, auth)
+    out = VoxgigSolardemoStruct.clone(cfgopts)
+    SCHEME_AUTH.each do |key|
+      path = OPTION["auth.#{key}"]["path"]
+      auth.key?(key) ? place(out, path, auth[key]) : drop(out, path)
+    end
+    out
+  end
+
+  # An option's value at its path in a map, by its id.
+  def self.read(node, id)
+    entry = OPTION[id]
+    walk(node, entry.nil? ? id : entry["path"])
+  end
+
+  def self.walk(node, path)
+    path.split(".").each do |key|
+      return nil unless node.is_a?(Hash)
+      node = node[key]
+    end
+    node
+  end
+
+  def self.add_secrets(cleanctx, opts)
+    SECRET_OPTIONS.each { |entry| CleanSupport.add_sensitive(cleanctx, walk(opts, entry["path"]), true) }
+  end
+
+  # A value as a caller passes it at a path: `{ a: { b: value } }`.
+  def self.passed(path, value)
+    path.split(".").reverse.reduce(value) { |inner, key| "{ #{key}: #{inner} }" }
+  end
+
+  # Sets a value at a path, making the maps on the way.
+  def self.place(node, path, value)
+    keys = path.split(".")
+    keys[0...-1].each do |key|
+      node[key] = {} unless node[key].is_a?(Hash)
+      node = node[key]
+    end
+    node[keys[-1]] = value
+  end
+
+  def self.drop(node, path)
+    keys = path.split(".")
+    keys[0...-1].each { |key| node = node.is_a?(Hash) ? node[key] : nil }
+    node.delete(keys[-1]) if node.is_a?(Hash)
+  end
+
+  private_class_method :scheme_auth, :read, :walk, :add_secrets, :passed, :place, :drop
+
+  # @param ctx [VoxgigSolardemoContext]
+  # @return [Hash]
   MakeOptions = ->(ctx) {
     options = ctx.options || {}
     options = {} unless options.is_a?(Hash)
 
-    # Merge custom utility overrides.
-    #
+    opts = VoxgigSolardemoStruct.clone(options)
+    opts = {} unless opts.is_a?(Hash)
+
+    config = ctx.config || {}
+    cfgopts = config["options"].is_a?(Hash) ? config["options"] : {}
+    sdkname = VoxgigSolardemoStruct.getpath(config, "main.name")
+    sdkname = "SDK" unless sdkname.is_a?(String) && !sdkname.empty?
+    given = options
+
+    # Registered BEFORE validation, so refusing a mistyped credential is clean too.
+    cleanopts = CleanSupport.defaults
+    [cfgopts, opts].each do |layer|
+      CleanSupport.defaults.each do |key, dflt|
+        val = read(layer, "clean.#{key}")
+        cleanopts[key] = val if !val.nil? && kind_of(val) == kind_of(dflt)
+      end
+    end
+    cleancfg = CleanSupport.make_config(cleanopts)
+    cleanctx = { "cleancfg" => cleancfg }
+    CleanSupport.add_options(cleanctx, opts)
+    (CleanSupport.clean_values(read(cfgopts, "clean.values")) +
+      CleanSupport.clean_values(read(opts, "clean.values"))).each do |raw|
+      CleanSupport.add(cleanctx, raw)
+    end
+
+    # Feature add-order. The feature option may be given as an ordered ARRAY
+    # of { "name" => ..., "active" => ..., ... } entries (the array position
+    # IS the order in which features are added), or as a { "name" => {opts} }
+    # map. An array becomes a map (so merge/validate/init are unchanged) and
+    # its order is kept; a map defaults to test-first so the `test` mock
+    # transport is installed as the base of the transport wrapper chain.
+    fpath = OPTION["feature"]["path"]
+    featureorder = []
+    flist = walk(opts, fpath)
+    if flist.is_a?(Array)
+      fmap = {}
+      flist.each do |entry|
+        next unless entry.is_a?(Hash)
+        name = entry["name"]
+        next if name.nil?
+        fmap[name] = entry.reject { |k, _| k == "name" }
+        featureorder << name
+      end
+      place(opts, fpath, fmap)
+    end
+    add_secrets(cleanctx, opts)
+
+    # Refused before validation: an option in a former form, at a former path,
+    # retired, or a credential no scheme reads, saying why.
+    refused = refused_option(opts)
+    unless refused.nil?
+      raise CleanSupport.clean(cleanctx, ctx.make_error(refused["code"],
+        "#{sdkname}: the #{refused["at"]} option #{refused["text"]}")), cause: nil
+    end
+
+    cfgfeature = config["feature"]
+
+    # Either switch puts the client in test mode; the mock transport is on
+    # unless the caller switched the feature off itself.
+    testpath = feature_path("test", "active")
+    if read(opts, "test.active") == true && cfgfeature.is_a?(Hash) && !cfgfeature["test"].nil? &&
+       !present?(opts, testpath)
+      place(opts, testpath, true)
+    end
+
+    fdefaults = VoxgigSolardemoUtilities.feature_defaults(cfgfeature, walk(opts, fpath))
+    place(opts, fpath, fdefaults) unless fdefaults.nil?
+
+    # The chosen scheme's auth options sit beneath the caller's, as the primary's do.
+    scheme = VoxgigSolardemoUtilities.auth_scheme(ctx, cleanctx, config, given, sdkname)
+    cfgopts = scheme_auth(cfgopts, scheme["auth"]) if scheme.is_a?(Hash) && scheme["auth"].is_a?(Hash)
+
     # A key naming a real utility member REPLACES it; anything else is
-    # attached as a custom extra. This mirrors ts, where the utility is an
-    # open object and one setprop does both.
-    #
-    # Without the replace half this was a no-op: every entry went to
-    # `utility.custom`, which nothing reads, so a caller passing
-    # `"utility" => {"fetcher" => my_transport}` - the documented way to
-    # script the transport, and the seam the shared feature corpus runs on -
-    # was silently ignored while ts and js honoured it.
-    #
-    # Option keys are camelCase, as ts spells them; members here are
-    # snake_case. Converting rather than listing keeps the mapping to one
-    # rule, so a utility added later is overridable without touching this.
-    custom_utils = VoxgigStruct.getprop(options, "utility")
+    # attached as a custom extra, as one setprop does both in ts. Option keys
+    # are camelCase, as ts spells them; members here are snake_case.
+    custom_utils = read(opts, "utility")
     if custom_utils.is_a?(Hash) && ctx.utility
       utility = ctx.utility
       custom_utils.each do |k, v|
         # Public utility names are camelCase and carry no underscore, so an
         # underscore means the caller named something of their own - possibly
         # the INTERNAL spelling of a real member. `make_error` must stay an
-        # extension in `custom`; replacing the pipeline function with it (ts,
-        # js and go all keep it) would break the error path on the next
-        # request, silently.
+        # extension in `custom`; replacing the pipeline function with it
+        # would break the error path on the next request, silently.
         public_name = !k.to_s.include?("_")
         member = k.to_s.gsub(/([A-Z])/) { "_#{$1.downcase}" }
         setter = "#{member}="
@@ -43,161 +293,170 @@ module VoxgigSolardemoUtilities
       end
     end
 
-    # `auth: nil` is the documented way to disable auth outright, and
-    # prepare_auth honours it before it ever reads the apikey. It cannot
-    # survive validate: depending on the struct port a stored null is either
-    # REPLACED by the optspec default - transmitting the credential the
-    # caller withheld - or REJECTED outright. Withhold the key for validate,
-    # then put the nil back. Same fix as ts/js/go make_options.
-    #
-    # Suppliedness cannot be recovered after validate, hence here, and it
-    # must tell an ABSENT auth from a present nil: only the latter is a
-    # suppression.
-    authsuppressed = options.is_a?(Hash) && options.key?('auth') && options['auth'].nil?
-
-    opts = VoxgigStruct.clone(options)
-    opts = {} unless opts.is_a?(Hash)
-
-    opts.delete('auth') if authsuppressed
-
-    config = ctx.config || {}
-    cfgopts = config["options"].is_a?(Hash) ? config["options"] : {}
-
-    # The secret registry exists BEFORE validation, fed from the raw input, so
-    # the constructor's own rejection of a mistyped credential is clean too.
-    cfgclean = cfgopts["clean"].is_a?(Hash) ? VoxgigStruct.clone(cfgopts["clean"]) : nil
-    cleancfg = CleanSupport.make_config(VoxgigStruct.merge(
-      [{}, VoxgigSolardemoSchema::OPTSPEC["clean"], cfgclean, opts["clean"]].select { |c| c.is_a?(Hash) }))
-    cleanctx = { "options" => { "__derived__" => { "clean" => cleancfg } } }
-    CleanSupport.add_options(cleanctx, opts.reject { |k, _| k == "clean" })
-    [cfgopts, opts].each do |block|
-      CleanSupport.splitvalues(VoxgigStruct.getpath(block, "clean.values")).each do |raw|
-        CleanSupport.add(cleanctx, raw)
-      end
-    end
-
-    # Feature add-order. options["feature"] may be given as an ordered ARRAY of
-    # { "name" => ..., "active" => ..., ... } entries (the array position IS the
-    # order in which features are added), or as a { "name" => {opts} } map.
-    # Normalize an array to a map (so merge/validate/init are unchanged) and
-    # remember the explicit order; a map defaults to test-first so the `test`
-    # mock transport is installed as the base of the transport wrapper chain.
-    featureorder = []
-    if opts["feature"].is_a?(Array)
-      fmap = {}
-      opts["feature"].each do |entry|
-        next unless entry.is_a?(Hash)
-        name = entry["name"]
-        next if name.nil?
-        fopts = entry.reject { |k, _| k == "name" }
-        fmap[name] = fopts
-        featureorder << name
-      end
-      opts["feature"] = fmap
-    end
-
-    # THE OPTION SPEC IS GENERATED, NOT WRITTEN HERE.
-    #
-    # `VoxgigSolardemoSchema::OPTSPEC` is built from the model:
-    # `main.kit.optspec` for the standard options, plus one entry per
-    # feature this target carries, taken from that feature's own
-    # `config.options` / `config.optspec`. Editing this file to add an
-    # option would put it back where it was — one of twenty
-    # hand-maintained copies of a schema nothing cross-checked — so add
-    # it to the model instead and every ported target validates it.
-    #
-    # NOT MUTATED. It is a frozen module constant shared by every client
-    # this process constructs; anything defaulted below is applied to the
-    # RESULT, never to the spec.
+    # The spec is generated from the option records and each feature's own
+    # options, so an option is added to the model, never here. It is frozen
+    # and shared by every client: a default is applied to the RESULT only.
     optspec = VoxgigSolardemoSchema::OPTSPEC
 
-    sys_fetch = VoxgigStruct.getpath(opts, "system.fetch")
+    sys_fetch = read(opts, "system.fetch")
 
-    # Clone the config side before merging: `config` is a process-wide
-    # singleton (see Config.shared_config), and merge would otherwise use its
-    # nested hashes as merge TARGETS — one instance's options (server,
-    # headers, ...) would contaminate every instance constructed after it.
-    merged = VoxgigStruct.merge([{}, VoxgigStruct.clone(cfgopts), opts])
+    # Cloned: the process-wide config must not carry one client's options into the next.
+    merged = overlay(VoxgigSolardemoStruct.clone(cfgopts), opts)
+    TYPED_OPTIONS.each do |entry|
+      place(merged, entry["path"], VoxgigSolardemoStruct.clone(entry["default"])) unless present?(merged, entry["path"])
+    end
+    add_secrets(cleanctx, merged)
     begin
-      validated = VoxgigStruct.validate(merged, optspec)
+      validated = VoxgigSolardemoStruct.validate(merged, VoxgigSolardemoUtilities.given_optspec(optspec, merged))
     rescue StandardError => e
       # Not a cause: the raw error would print beneath the cleaned one.
-      raise CleanSupport.clean(cleanctx, e), cause: nil
+      raise CleanSupport.clean(cleanctx, ctx.make_error("options_invalid", e.message)), cause: nil
     end
     opts = validated.is_a?(Hash) ? validated : {}
 
-    # Restore the suppression the optspec default would otherwise erase.
-    opts['auth'] = nil if authsuppressed
+    place(opts, OPTION["system.fetch"]["path"], sys_fetch) unless sys_fetch.nil?
 
-    # Resolve a templated base URL (e.g. https://{tenant_id}.hanko.io).
-    # Every placeholder must resolve to a non-empty value: from
-    # options["server"] (user), else the config default. A placeholder that
-    # resolves to "" is a construction ERROR in live mode — the URL cannot
-    # work — but in test mode substitutes the deterministic value
-    # "test-<name>" so offline tests need no configuration.
-    base = opts["base"]
+    authoff = read(opts, "auth.active") == false
+
+    testmode = read(opts, "test.active") == true || read(opts, "feature.test.active") == true
+
+    unset = testmode ? nil : OPTION_ENTRIES.find { |entry|
+      entry["required"] == true && [nil, ""].include?(walk(opts, entry["path"]))
+    }
+    unless unset.nil?
+      raise CleanSupport.clean(cleanctx, ctx.make_error("option_required",
+        "#{sdkname}: the #{unset["path"]} option is required")), cause: nil
+    end
+
+    # A server named by the caller gives the base URL, unless the caller gave
+    # one, and its variables' defaults, beneath the caller's.
+    basepath = OPTION["base"]["path"]
+    named = read(given, "server.name")
+    givenbase = read(given, "base")
+    variables = read(opts, "server.variable")
+    if named.is_a?(String)
+      servers = config["servers"].is_a?(Array) ? config["servers"].select { |s| s.is_a?(Hash) } : []
+      found = servers.find { |s| named == s["name"] }
+      if found.nil?
+        names = servers.map { |s| s["name"].to_s }
+        raise CleanSupport.clean(cleanctx, ctx.make_error("server_unknown",
+          "#{sdkname}: no server is named '#{named}': the API declares " +
+          (names.empty? ? "none" : names.join(", ")))), cause: nil
+      end
+      place(opts, basepath, found["url"]) unless givenbase.is_a?(String) && !givenbase.empty?
+      own = found["variables"]
+      variables = VoxgigSolardemoStruct.clone(own.is_a?(Hash) ? own : {})
+      caller = read(given, "server.variable")
+      variables = overlay(variables, caller) unless caller.nil?
+      place(opts, OPTION["server.variable"]["path"], variables)
+    end
+
+    # A templated base URL (e.g. https://{tenant_id}.hanko.io) takes each
+    # variable from the caller, else the server's default. One left empty
+    # refuses a live client; test mode fills "test-<name>".
+    base = read(opts, "base")
     if base.is_a?(String) && base.include?("{")
-      testmode = VoxgigStruct.getpath(opts, "test.active") == true ||
-        VoxgigStruct.getpath(opts, "feature.test.active") == true
-      server = opts["server"].is_a?(Hash) ? opts["server"] : {}
-      sdkname = VoxgigStruct.getpath(config, "main.name")
-      sdkname = "SDK" unless sdkname.is_a?(String) && !sdkname.empty?
-      opts["base"] = base.gsub(/\{([A-Za-z0-9_]+)\}/) do
+      values = variables.is_a?(Hash) ? variables : {}
+      place(opts, basepath, base.gsub(/\{([A-Za-z0-9_]+)\}/) do
         name = Regexp.last_match(1)
-        val = server[name]
+        val = values[name]
         val = "" unless val.is_a?(String)
         if val.empty?
           if testmode
             "test-#{name}"
           else
-            raise ArgumentError,
+            raise CleanSupport.clean(cleanctx, ctx.make_error("server_var_required",
               "#{sdkname}: the server variable '#{name}' is required: " \
               "the API base URL is '#{base}' — pass " \
-              "{ \"server\" => { \"#{name}\" => \"...\" } } in the SDK options"
+              "#{passed(OPTION["server.variable"]["path"], "{ #{name}: '...' }")} in the SDK options")), cause: nil
           end
         else
           val
         end
+      end)
+    end
+
+    # An active feature is one this SDK generates, or one an extend instance
+    # carries (station's adopt path): the constructor can add no other.
+    generated = cfgfeature.is_a?(Hash) ? cfgfeature.keys.map(&:to_s).sort : []
+    extend = read(opts, "extend")
+    extended = (extend.is_a?(Array) ? extend : [])
+      .select { |f| f.respond_to?(:get_name) }.map(&:get_name)
+    fmap = walk(opts, fpath)
+    fmap = {} unless fmap.is_a?(Hash)
+    unknown = fmap.keys.map(&:to_s).sort.find do |fname|
+      fopts = fmap[fname]
+      fopts.is_a?(Hash) && fopts["active"] == true &&
+        !generated.include?(fname) && !extended.include?(fname)
+    end
+    unless unknown.nil?
+      raise CleanSupport.clean(cleanctx, ctx.make_error("feature_unknown",
+        "#{sdkname}: no feature is named '#{unknown}': the SDK generates " +
+        (generated.empty? ? "none" : generated.join(", ")))), cause: nil
+    end
+
+    # Refused without the credential the scheme needs, unless auth is off,
+    # the client is in test mode, or the secrets feature supplies it later.
+    credential = config["credential"].is_a?(Array) ? config["credential"] : []
+    credential = scheme["credential"] if scheme.is_a?(Hash) && scheme["credential"].is_a?(Array)
+    missing = credential.reject do |path|
+      val = walk(opts, path)
+      val.is_a?(String) && !val.empty?
+    end
+    if !missing.empty? && !authoff && !testmode && !secrets_active?(opts)
+      raise CleanSupport.clean(cleanctx, ctx.make_error("auth_required",
+        "#{sdkname}: the API requires a credential: set the #{missing.join(" and ")} " \
+        "option#{1 < missing.length ? "s" : ""}, or, for a client that calls only endpoints " \
+        "needing no credential, set #{OPTION["auth.active"]["path"]} to false")), cause: nil
+    end
+
+    if !scheme.nil? && !authoff
+      place(opts, OPTION["auth.scheme"]["path"], scheme["name"])
+      if scheme["kind"] == "hmac" && !testmode && read(opts, "feature.hmac.active") != true
+        which = generated.include?("hmac") ?
+          "is not active: set #{feature_path("hmac", "active")}, or" : "is not in this SDK:"
+        raise CleanSupport.clean(cleanctx, ctx.make_error("hmac_inactive",
+          "#{sdkname}: the auth scheme '#{scheme["name"]}' signs every request, and the hmac " \
+          "feature that signs #{which} choose another scheme with " +
+          OPTION["auth.scheme"]["path"])), cause: nil
       end
     end
 
-    if sys_fetch
-      opts["system"] = {} unless opts["system"].is_a?(Hash)
-      opts["system"]["fetch"] = sys_fetch
+    # The names an explicit array order leaves out follow it test-first, then
+    # sorted, so the outcome is deterministic and `test` is the base transport
+    # of a map. A feature this SDK generates is placed too where its switch
+    # sits outside the map.
+    listed = fmap.keys.select { |k| k.is_a?(String) }
+    names = (listed + generated.select { |n| !listed.include?(n) && read(opts, "feature.#{n}.active") == true })
+      .reject { |n| featureorder.include?(n) }.sort
+    names = ["test"] + names.reject { |n| n == "test" } if names.include?("test")
+    # Station special case, mirroring test's: its transport wrap must sit
+    # immediately outside the base transport (inside every other transport
+    # wrap), so map-form activation hoists it to just after test - or first,
+    # when no test entry exists. Without this the sorted default would init
+    # station last and wrap OUTSIDE the recording features, turning its
+    # wire-truth events into fiction.
+    si = names.index("station")
+    unless si.nil?
+      names.delete_at(si)
+      ti = names.index("test")
+      names.insert(ti.nil? ? 0 : ti + 1, "station")
     end
+    featureorder += names
 
-    # Resolve the feature add-order: an explicit array order (above) wins;
-    # otherwise order the map test-first, then the remaining names sorted, so
-    # the outcome is deterministic and `test` is always the base transport.
-    if featureorder.empty?
-      fmap = opts["feature"]
-      names = fmap.is_a?(Hash) ? fmap.keys.select { |k| k.is_a?(String) }.sort : []
-      if names.include?("test")
-        featureorder = ["test"] + names.reject { |n| n == "test" }
-      else
-        featureorder = names
-      end
-      # Station special case, mirroring test's: its transport wrap must
-      # sit immediately outside the base transport (inside every other
-      # transport wrap), so map-form activation hoists it to just after
-      # test - or first, when no test entry exists. Without this the
-      # sorted default would init station last and wrap OUTSIDE the
-      # recording features, turning its wire-truth events into fiction.
-      si = featureorder.index("station")
-      unless si.nil?
-        featureorder.delete_at(si)
-        ti = featureorder.index("test")
-        featureorder.insert(ti.nil? ? 0 : ti + 1, "station")
-      end
-    end
+    # Beside the options, not in them: `options` hands them to callers.
+    ctx.cleancfg = cleancfg
 
     # Again over the merged result: the config's own defaults can carry one.
-    CleanSupport.add_options(cleanctx, opts.reject { |k, _| k == "clean" })
+    CleanSupport.add_options(cleanctx, opts)
 
-    opts["__derived__"] = {
-      "clean" => cleancfg,
-      "featureorder" => featureorder,
-    }
+    # Last, once the options are final: each is read here, once, by its path.
+    ctx.optable = make_option_table(opts, {
+      "featureorder" => featureorder, "testmode" => testmode,
+      "scheme" => scheme.nil? || authoff ? nil : VoxgigSolardemoStruct.clone(scheme),
+      "allowmethod" => allow_set(read(opts, "allow.method")),
+      "allowop" => allow_set(read(opts, "allow.op")),
+    })
 
     opts
   }

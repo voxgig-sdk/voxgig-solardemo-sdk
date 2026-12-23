@@ -9,7 +9,11 @@ main: kit: target: clojure: {
   package: '@voxgig/sdkgen'
   srcfeature: false
 
-  provides: { sekreto: true, schema: true }
+  codec: tier: 'resumable'
+
+  # `sign`: it carries the hmac signer.
+  provides: { sekreto: true, schema: true, binary: true, sign: true, option: 5 }
+  sign: digest: ['sha256', 'sha512']
 
   deps: &: {
     kind: *'prod' | string
@@ -46,3 +50,6 @@ main: kit: target: clojure: publish: {
 main: kit: target: clojure: feature: {
   trim: false
 }
+
+
+main: kit: target: clojure: make: unix: ['clean']

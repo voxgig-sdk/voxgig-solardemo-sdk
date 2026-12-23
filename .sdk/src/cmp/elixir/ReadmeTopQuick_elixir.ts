@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, entityIdField, opRequestShape, elixirAccessor, entityCollection, exampleVarName, matchExampleItems, entityOps, fact } from '@voxgig/sdkgen'
+import { cmp, Content, entityIdField, opRequestShape, entityCollection, exampleVarName, matchExampleItems, entityOps, fact, entityListVar, entityItemsPhrase } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,9 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { elixirLit, elixirListArgs, elixirString } from './utility_elixir'
+import { elixirLit, elixirListArgs, elixirString, quickClient } from './utility_elixir'
+
+import { LANG, elixirAccessor } from './Language_elixir'
 
 
 const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
@@ -18,17 +20,9 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
 
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
-  const authActive = isAuthActive(model)
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`"apikey" => System.get_env("${envName(model)}_APIKEY")`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`"secret" => System.get_env("${envName(model)}_SECRET")`] : []),
-    ...(0 === svars.length ? [] : [`"server" => %{` +
-      svars.map((v: any) => `"${v.name}" => "<${v.name}>"`).join(', ') + `}`]),
-  ]
-  const ctor = 0 === ctorFields.length
-    ? `${Name}.new()`
-    : `${Name}.new(H.deep(%{${ctorFields.join(', ')}}))`
+  const showKey = fact(model.main[KIT], 'quick').top.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
+  const ctor = quickClient(model, showKey, showSecret)
 
   Content(`\`\`\`elixir
 alias ${Name}.Helpers, as: H
@@ -39,7 +33,7 @@ sdk = ${ctor}
 
   if (exampleEntity) {
     const eName = nom(exampleEntity, 'Name')
-    const eVar = exampleVarName(exampleEntity.name, 'elixir')
+    const eVar = exampleVarName(exampleEntity.name, LANG)
     const eCall = elixirAccessor(exampleEntity, entityCollection(model))
     const opnames = entityOps(exampleEntity)
     const idF = entityIdField(exampleEntity)
@@ -49,10 +43,10 @@ sdk = ${ctor}
 
     if (opnames.includes('list')) {
       Content(`
-# List all ${eName.toLowerCase()}s (a list of entities, one per record; raises on error)
-${eVar}s = ${Name}.Entity.${eName}.list(${eVar}${elixirListArgs(exampleEntity, Name)})
-for i <- 0..(Voxgig.Struct.size(${eVar}s) - 1)//1 do
-  IO.puts(Voxgig.Struct.jsonify(${Name}.Entity.${eName}.data_get(Voxgig.Struct.getelem(${eVar}s, i))))
+# List all ${entityItemsPhrase(eName)} (a list of entities, one per record; raises on error)
+${entityListVar(eVar, LANG)} = ${Name}.Entity.${eName}.list(${eVar}${elixirListArgs(exampleEntity, Name)})
+for i <- 0..(Voxgig.Struct.size(${entityListVar(eVar, LANG)}) - 1)//1 do
+  IO.puts(Voxgig.Struct.jsonify(${Name}.Entity.${eName}.data_get(Voxgig.Struct.getelem(${entityListVar(eVar, LANG)}, i))))
 end
 `)
     }

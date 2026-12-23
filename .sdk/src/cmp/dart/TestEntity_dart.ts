@@ -33,7 +33,7 @@ import {
 
 
 import {
-  projectPath, dartStringLiteral} from './utility_dart'
+  projectPath, dartString, dartStringLiteral} from './utility_dart'
 
 
 // GenCtx is the per-language generation context passed to every OpGen.
@@ -63,8 +63,7 @@ const TestEntity = cmp(function TestEntity(props: any) {
     : ''
   const apikeyLiveField = authActive
     ? `
-        'apikey': env['${PROJENVNAME}_APIKEY'],${secret ? `
-        'secret': env['${PROJENVNAME}_SECRET'],` : ''}`
+        ...credential(env['${PROJENVNAME}_APIKEY']${secret ? `, env['${PROJENVNAME}_SECRET']` : ''}),`
     : ''
 
   // A templated server URL (OpenAPI server variables) makes a LIVE client
@@ -75,9 +74,11 @@ const TestEntity = cmp(function TestEntity(props: any) {
   const serverEnvEntry = svars
     .map((v: any) => `\n    '${serverVarEnv(PROJENVNAME, v.name)}': ${dartStringLiteral(v.dflt)},`).join('')
   const serverLiveField = 0 === svars.length ? '' : `
-        'server': <String, dynamic>{${svars
+        'server': <String, dynamic>{
+          'variable': <String, dynamic>{${svars
       .map((v: any) => `
-          '${v.name}': env['${serverVarEnv(PROJENVNAME, v.name)}'],`).join('')}
+            ${dartString(v.name)}: env['${serverVarEnv(PROJENVNAME, v.name)}'],`).join('')}
+          },
         },`
 
   const ff = projectPath('src/cmp/dart/fragment/')
@@ -98,6 +99,41 @@ const TestEntity = cmp(function TestEntity(props: any) {
       }, () => {
 
         const entops = Object.keys(entity.op || {})
+
+        // A refusal, an HTTP error and a success each leave once through
+        // PreUnexpected or PreDone, whichever op the entity has.
+        const hookop = ['load', 'list', 'remove', 'create', 'update', 'patch']
+          .find((op) => entops.includes(op))
+        Slot({ name: 'hooks' }, () => {
+          if (null == hookop) {
+            return
+          }
+          Content(`test('PreDone and PreUnexpected fire once on every exit', (t) async {
+      for (final refuse in [true, false]) {
+        final probe = HookProbe(refuse);
+        final testsdk = extendedClient({
+          'feature': {
+            'test': {'active': true}
+          },
+          'extend': [probe]
+        });
+        dynamic failed;
+        try {
+          await testsdk.${nom(entity, 'Name')}().${hookop}(<String, dynamic>{});
+        } catch (err) {
+          failed = err;
+        }
+        equal(1, probe.count('PreDone'), 'refuse: \$refuse');
+        equal(null == failed ? 0 : 1, probe.count('PreUnexpected'),
+            'refuse: \$refuse');
+        if (refuse) {
+          equal('probe_refused', (failed as dynamic).code);
+        }
+      }
+    });
+`)
+        })
+
         Slot({ name: 'patch' }, () => {
           if (!entops.includes('create') || !entops.includes('patch')) {
             return
@@ -122,16 +158,16 @@ const TestEntity = cmp(function TestEntity(props: any) {
           news.isEmpty ? <String, dynamic>{} : news.values.first as Map);
 ${createParents.length ? `      final seeded = (fixture['existing']?['${entity.name}'] ?? <String, dynamic>{}) as Map;
       final rec0 = seeded.isEmpty ? <String, dynamic>{} : seeded.values.first as Map;
-` + createParents.map((n) => `      cdata['${n}'] = rec0['${n}'];
+` + createParents.map((n) => `      cdata[${dartString(n)}] = rec0[${dartString(n)}];
 `).join('') : ''}      final created = (await ent.create(cdata)).data();
       final patched = await ent.patch(<String, dynamic>{
         'id': created['id'],
-${patchParents.map((n) => `        '${n}': created['${n}'],
-`).join('')}        '${field}': 'PatchedMark',
+${patchParents.map((n) => `        ${dartString(n)}: created[${dartString(n)}],
+`).join('')}        ${dartString(field)}: 'PatchedMark',
       });
       final data = patched.data();
       ok(data is Map);
-      equal('PatchedMark', data['${field}']);
+      equal('PatchedMark', data[${dartString(field)}]);
       equal(created['id'], patched.match()['id']);
     });
 `)
@@ -178,7 +214,7 @@ ${patchParents.map((n) => `        '${n}': created['${n}'],
         };
       }
 
-      final testsdk = ${model.Name}SDK.test(seed, sdkopts);
+      final testsdk = ${model.Name}SDK.test(seed, atPath(sdkopts));
       final ent = testsdk.${nom(entity, 'Name')}();
 
       final seen = [];
@@ -214,7 +250,7 @@ Map<String, dynamic> basicSetup([dynamic extra]) {
 
   options['entity'] = entityData['existing'];
 
-  var client = ${model.Name}SDK.test(options, extra);
+  var client = ${model.Name}SDK.test(options, atPath(extra));
   final struct = client.utility().struct;
   final merge = struct.merge;
   final transform = struct.transform;
@@ -251,7 +287,7 @@ Map<String, dynamic> basicSetup([dynamic extra]) {
   final live = 'TRUE' == env['${PROJENVNAME}_TEST_LIVE'];
 
   if (live) {
-    client = ${model.Name}SDK(merge([
+    client = ${model.Name}SDK(atPath(merge([
       // FIRST, so the generated fields below win: sdk-test-control.json's
       // test.client.options adds to the live client, it does not redirect it.
       liveClientOptions(),
@@ -262,7 +298,7 @@ Map<String, dynamic> basicSetup([dynamic extra]) {
       // all - so a bare 'extra' silently discarded the apikey and server
       // values above and handed the SDK null.
       extra ?? <String, dynamic>{}
-    ]));
+    ])));
   }
 
   final setup = <String, dynamic>{
@@ -385,7 +421,7 @@ const generateCreate: OpGen = (ctx, step, index) => {
   }
 
   each(step.m, (mi: any) => {
-    Content(`      ${datavar}['${mi.key$}'] = setup['idmap']['${mi.val$}'];
+    Content(`      ${datavar}[${dartString(mi.key$)}] = setup['idmap'][${dartString(mi.val$)}];
 `)
   })
 
@@ -427,7 +463,7 @@ const generateList: OpGen = (ctx, step, index) => {
 `)
 
   each(step.m, (mi: any) => {
-    Content(`      ${matchvar}['${mi.key$}'] = setup['idmap']['${mi.val$}'];
+    Content(`      ${matchvar}[${dartString(mi.key$)}] = setup['idmap'][${dartString(mi.val$)}];
 `)
   })
 
@@ -500,7 +536,7 @@ const generateUpdate: OpGen = (ctx, step, index) => {
 
   each(step.d, (mi: any) => {
     if ('id' !== mi.key$) {
-      Content(`      ${updvar}['${mi.key$}'] = setup['idmap']['${mi.key$}'] ?? setup['idmap']['${mi.val$}'];
+      Content(`      ${updvar}[${dartString(mi.key$)}] = setup['idmap'][${dartString(mi.key$)}] ?? setup['idmap'][${dartString(mi.val$)}];
 `)
     }
   })
@@ -513,7 +549,7 @@ const generateUpdate: OpGen = (ctx, step, index) => {
       const fieldvalue = spec.def.mark
       Content(`
       final ${markdefvar} = <String, dynamic>{
-        'name': '${fieldname}',
+        'name': ${dartString(fieldname)},
         'value': '${fieldvalue}_' + setup['now'].toString(),
       };
       ${updvar}[${markdefvar}['name']] = ${markdefvar}['value'];
@@ -658,7 +694,7 @@ ${parentMatch(step, matchvar)}      await ${entvar}.remove(${matchvar});
 function parentMatch(step: ModelEntityFlowStep, matchvar: string): string {
   return Object.entries((step as any).m || {})
     .filter(([k]: any) => k !== 'id' && !k.endsWith('$'))
-    .map(([key, val]: any) => `      ${matchvar}['${key}'] = setup['idmap']['${key}'] ?? setup['idmap']['${val}'];
+    .map(([key, val]: any) => `      ${matchvar}[${dartString(key)}] = setup['idmap'][${dartString(key)}] ?? setup['idmap'][${dartString(val)}];
 `).join('')
 }
 

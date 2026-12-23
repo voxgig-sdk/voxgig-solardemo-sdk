@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, canonToType, entityIdField, entityOps, elixirAccessor, entityCollection, exampleVarName, matchExampleItems, requestExampleItems, fact } from '@voxgig/sdkgen'
+import { cmp, each, Content, canonToType, entityIdField, entityOps, entityCollection, exampleVarName, matchExampleItems, requestExampleItems, fact, entityListVar, entitySlots, ReadmeEntityFiles } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,6 +8,9 @@ import {
 
 // Type names come from the shared canonToType 'elixir' column (single source of truth).
 import { elixirLit, elixirListArgs, elixirString } from './utility_elixir'
+import { fileLang } from './fileexample_elixir'
+
+import { LANG, elixirAccessor } from './Language_elixir'
 
 
 // Operation method spelling for the Elixir target: each op is a function on
@@ -37,6 +40,9 @@ const ReadmeEntity = cmp(function ReadmeEntity(props: any) {
     return
   }
 
+  // The README shows one entity's files: the first that has a slot.
+  const filer = publishedEntities.find((e: any) => 0 < entitySlots(e).length)
+
   Content(`
 
 ## Entities
@@ -48,7 +54,7 @@ takes an entity handle built from the client:
 
   publishedEntities.map((entity: any) => {
     const EName = entity.Name
-    const eVar = exampleVarName(entity.name, 'elixir')
+    const eVar = exampleVarName(entity.name, LANG)
     const eCall = elixirAccessor(entity, entityCollection(model))
     const opnames = entityOps(entity)
     const fields = Object.values(entity.fields || {})
@@ -96,7 +102,7 @@ takes an entity handle built from the client:
 
       each(fields, (field: any) => {
         const desc = fact(model.main[KIT], 'field')[entity.name]?.[field.n]?.desc.cell ?? ''
-        Content(`| \`${field.n}\` | \`${canonToType(field.t, 'elixir').replace(/\|/g, '\\|')}\` | ${desc} |
+        Content(`| \`${field.n}\` | \`${canonToType(field.t, LANG).replace(/\|/g, '\\|')}\` | ${desc} |
 `)
       })
 
@@ -128,7 +134,7 @@ ${eVar} = ${Name}.Entity.${EName}.load(${eVar}, ${loadArg})
 
 \`\`\`elixir
 ${eVar} = ${Name}.${eCall}(sdk)
-${eVar}s = ${Name}.Entity.${EName}.list(${eVar}${elixirListArgs(entity, Name)})
+${entityListVar(eVar, LANG)} = ${Name}.Entity.${EName}.list(${eVar}${elixirListArgs(entity, Name)})
 \`\`\`
 
 `)
@@ -147,13 +153,17 @@ ${eVar} = ${Name}.${eCall}(sdk)
 ${eVar} = ${Name}.Entity.${EName}.create(${eVar}, ${Name}.Helpers.deep(%{
 `)
       createItems.map((it: any) => {
-        Content(`  ${elixirString(it.name)} => ${elixirLit(it.type, 'example_' + it.name)},  # ${canonToType(it.type, 'elixir')}
+        Content(`  ${elixirString(it.name)} => ${elixirLit(it.type, 'example_' + it.name)},  # ${canonToType(it.type, LANG)}
 `)
       })
       Content(`}))
 \`\`\`
 
 `)
+    }
+
+    if (entity === filer) {
+      ReadmeEntityFiles({ target, entity, lang: fileLang(model, entity, target) })
     }
   })
 })

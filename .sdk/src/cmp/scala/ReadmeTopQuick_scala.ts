@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, entityIdField, opRequestShape, javaMapOf, matchExampleItems, javaMapItems, entityOps, fact } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact, entityItemsPhrase } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,9 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { scalaVarName, scalaPackage, scalaListMatch, scalaLit } from './utility_scala'
+import { scalaVarName, scalaPackage, scalaListMatch, scalaLit, quickClient, quickOptions } from './utility_scala'
+
+import { javaMapItems, javaMapOf } from './Language_scala'
 
 
 const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
@@ -19,7 +21,8 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
 
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
-  const authActive = isAuthActive(model)
+  const showKey = fact(model.main[KIT], 'quick').top.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
 
   const shown = null != exampleEntity &&
     ['list', 'load'].some((op: string) => entityOps(exampleEntity).includes(op))
@@ -29,17 +32,7 @@ import ${scalaPackage(model)}.core.${SDK}
 ${shown ? `import ${scalaPackage(model)}.core.SdkEntity\n` : ''}
 `)
 
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorLines = [
-    ...(authActive ? [`options.put("apikey", System.getenv("${envName(model)}_APIKEY"))`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`options.put("secret", System.getenv("${envName(model)}_SECRET"))`] : []),
-    ...(0 === svars.length ? [] : ['val server = new java.util.LinkedHashMap[String, Object]()',
-      ...svars.map((v: any) => `server.put("${v.name}", "<${v.name}>")`), 'options.put("server", server)']),
-  ]
-  const ctor = 0 === ctorLines.length
-    ? `val client = new ${SDK}()`
-    : ['val options = new java.util.LinkedHashMap[String, Object]()', ...ctorLines,
-      `val client = new ${SDK}(options)`].join('\n')
+  const ctor = quickClient(model, quickOptions(model, showKey, showSecret))
 
   Content(`${ctor}
 
@@ -53,7 +46,7 @@ ${shown ? `import ${scalaPackage(model)}.core.SdkEntity\n` : ''}
     const idF = entityIdField(exampleEntity)
 
     if (opnames.includes('list')) {
-      Content(`// List all ${eNameLower}s (a list of entities, one per record; raises on error)
+      Content(`// List all ${entityItemsPhrase(nom(exampleEntity, 'Name'))} (a list of entities, one per record; raises on error)
 val ${eVar}List = client.${accessor}(null).list(${scalaListMatch(exampleEntity)}, null).asInstanceOf[java.util.List[SdkEntity]]
 ${eVar}List.forEach(${eVar}Item => println(${eVar}Item.data()))
 `)

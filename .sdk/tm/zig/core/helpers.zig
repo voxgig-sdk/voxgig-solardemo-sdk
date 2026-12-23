@@ -132,18 +132,49 @@ pub fn setp(val: Value, key: []const u8, newval: Value) void {
     }
 }
 
-// Whether a comma-separated allow option names the item: whole names, any case.
-pub fn allow_list_has(names: Value, item: []const u8) bool {
-    const list: []const u8 = switch (names) {
-        .string => |text| text,
-        else => return false,
+// The custom action a call names: `$action` in its own request argument.
+pub fn op_action(ctx: anytype) ?[]const u8 {
+    const req: Value = if (std.mem.eql(u8, ctx.op.input, "data")) ctx.reqdata else ctx.reqmatch;
+    return switch (getp(req, "$action")) {
+        .string => |s| if (s.len == 0) null else s,
+        else => null,
     };
-    if (item.len == 0) return false;
-    var it = std.mem.splitScalar(u8, list, ',');
-    while (it.next()) |name| {
-        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, name, " \t\r\n"), item)) return true;
+}
+
+// The keys an operation is looked up and filed by, most specific first:
+// `<entity>.<op>:<action>`, `<entity>.<op>`, `<op>`, `*`.
+pub fn op_keys(ctx: anytype) []const []const u8 {
+    const name = if (ctx.op.name.len == 0) "_" else ctx.op.name;
+    const opentity = ctx.op.entity;
+    const entity: []const u8 = if (opentity.len != 0 and !std.mem.eql(u8, opentity, "_"))
+        opentity
+    else if (ctx.entity) |e|
+        (if (e.get_name().len == 0) "_" else e.get_name())
+    else
+        "_";
+    const base = std.fmt.allocPrint(A(), "{s}.{s}", .{ entity, name }) catch name;
+    if (op_action(ctx)) |action| {
+        const full = std.fmt.allocPrint(A(), "{s}:{s}", .{ base, action }) catch base;
+        return A().dupe([]const u8, &.{ full, base, name, "*" }) catch unreachable;
     }
-    return false;
+    return A().dupe([]const u8, &.{ base, name, "*" }) catch unreachable;
+}
+
+// The key a call is filed under where a consumer reads it: the first of
+// `op_keys`, with the action cleaned.
+pub fn op_file_key(ctx: anytype) []const u8 {
+    const keys = op_keys(ctx);
+    const action = op_action(ctx) orelse return keys[0];
+    const cleaned = get_str(ctx.util().clean(ctx, jo(&.{.{ "action", vstr(action) }})), "action") orelse action;
+    return std.fmt.allocPrint(A(), "{s}:{s}", .{ keys[1], cleaned }) catch keys[0];
+}
+
+// Whether an allow option's list names the item: whole names, any case. The
+// SDK no longer calls this or secrets_active: they are kept for a project's
+// own code, and answer by the rules of utility/option.zig.
+pub fn allow_list_has(names: Value, item: []const u8) bool {
+    const accessor = @import("../utility/option.zig");
+    return accessor.allows(accessor.allow_set(names), item);
 }
 
 // Path read on a Value store.
@@ -151,6 +182,12 @@ pub fn getpath(path: []const []const u8, store: Value) Value {
     const pl = Value.makeList(A()) catch unreachable;
     for (path) |seg| pl.array.append(vstr(seg)) catch {};
     return vs.getpath(A(), pl, store) catch vnull();
+}
+
+// Whether the secrets feature is on in an options map, wherever the model
+// places its switch.
+pub fn secrets_active(options: Value) bool {
+    return @import("../utility/make_options.zig").secrets_active(options);
 }
 
 // Path write on a Value store. The store's *MapRef nodes are mutated in

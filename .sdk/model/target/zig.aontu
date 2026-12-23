@@ -9,7 +9,11 @@ main: kit: target: zig: {
   package: '@voxgig/sdkgen'
   srcfeature: false
 
-  provides: { sekreto: true, schema: true }
+  # `sign`: it carries the hmac signer.
+  provides: { sekreto: true, schema: true, binary: true, sign: true, option: 5 }
+  sign: digest: ['sha256', 'sha512']
+
+  codec: tier: 'resumable'
 
   # Files earlier toolchains generated that this target has RETIRED
   # (vendor-tag rollout): the hand-written struct runner, whose engine half
@@ -46,3 +50,6 @@ main: kit: target: zig: publish: {
 main: kit: target: zig: feature: {
   trim: false
 }
+
+
+main: kit: target: zig: make: unix: ['clean', 'test']

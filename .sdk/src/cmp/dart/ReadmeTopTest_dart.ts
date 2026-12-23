@@ -1,5 +1,5 @@
 
-import { cmp, Content, pickExampleEntity, exampleVarName } from '@voxgig/sdkgen'
+import { cmp, Content, pickExampleEntity, exampleVarName, entityListVar } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -9,6 +9,8 @@ import {
 
 import { dartPackageName } from './Package_dart'
 import { dartTestCall } from './utility_dart'
+
+import { LANG } from './Language_dart'
 
 
 const ReadmeTopTest = cmp(function ReadmeTopTest(props: any) {
@@ -30,7 +32,8 @@ Future<void> main() async {
   if (exampleEntity && primaryOp) {
     const eName = nom(exampleEntity, 'Name')
     const { arg, seed } = dartTestCall(exampleEntity, primaryOp, '  ')
-    const eVar = exampleVarName(eName.toLowerCase(), 'dart') + ('list' === primaryOp ? 's' : '')
+    const one = exampleVarName(eName.toLowerCase(), LANG)
+    const eVar = 'list' === primaryOp ? entityListVar(one, LANG) : one
     Content(`  // The offline mock starts empty: seed the record the call reads.
   final client = ${model.const.Name}SDK.test(${seed});
   final ${eVar} = await client.${eName}().${primaryOp}(${arg});

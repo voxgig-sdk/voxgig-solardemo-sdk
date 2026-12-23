@@ -1,4 +1,4 @@
-import { cmp, Content, pickExampleEntity, exampleVarName, directRoute, cdTarget, fact } from '@voxgig/sdkgen'
+import { cmp, Content, pickExampleEntity, exampleVarName, directRoute, cdTarget, fact, entityListVar, optionPairs } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -6,7 +6,9 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { dartTestCall } from './utility_dart'
+import { DART_FETCH_EXAMPLE, credentialPairs, dartEntries, dartTestCall } from './utility_dart'
+
+import { LANG } from './Language_dart'
 
 
 const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
@@ -21,7 +23,7 @@ const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   // exposes any op (a direct()-only SDK).
   const { entity: exampleEntity, primaryOp } = pickExampleEntity(entity)
   const eName = exampleEntity ? nom(exampleEntity, 'Name') : 'Entity'
-  const eVar = exampleVarName(eName.toLowerCase(), 'dart')
+  const eVar = exampleVarName(eName.toLowerCase(), LANG)
   const testCall = exampleEntity && primaryOp ? dartTestCall(exampleEntity, primaryOp, '') : null
   const testArg = testCall ? testCall.arg : ''
 
@@ -30,8 +32,8 @@ const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const testModeExample = 'list' === primaryOp
     ? `// list returns one entity per record and throws on error;
 // data() reads each mock record.
-final ${eVar}s = await client.${eName}().list(${testArg});
-for (final item in ${eVar}s) {
+final ${entityListVar(eVar, LANG)} = await client.${eName}().list(${testArg});
+for (final item in ${entityListVar(eVar, LANG)}) {
   print(item.data());
 }`
     : primaryOp
@@ -110,23 +112,16 @@ ${testModeExample}
 
 ### Use a custom fetch function
 
-Replace the HTTP transport with your own function:
+Replace the HTTP transport with your own function. It returns the
+response as a map: its \`status\`, \`statusText\` and \`headers\`, its text
+as \`body\`, and a \`json\` function that returns the parsed body. An
+entity operation reads \`json\` only when \`body\` is set.
 
 \`\`\`dart
-Future<dynamic> mockFetch(dynamic url, dynamic init) async {
-  return {
-    'status': 200,
-    'statusText': 'OK',
-    'headers': <String, dynamic>{},
-    'json': () => {'id': 'mock01'},
-  };
-}
+${DART_FETCH_EXAMPLE}
 
-final client = ${model.const.Name}SDK({
-  'base': 'http://localhost:8080',
-  'system': {
-    'fetch': mockFetch,
-  },
+final client = ${model.const.Name}SDK({${dartEntries(optionPairs(model, [...credentialPairs(model),
+    ['base', "'http://localhost:8080'"], ['system.fetch', 'mockFetch']]), '  ', true)}
 });
 \`\`\`
 

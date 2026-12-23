@@ -16,7 +16,7 @@ object MakeContext {
 // cleanAdd for as long as the client lives (features register later).
 final class CleanConfig(
   val active: Boolean,
-  val keys: List[String],
+  @volatile var keys: List[String],
   val values: ArrayList[String],
   val mask: String,
   val hint: Int,
@@ -33,7 +33,6 @@ object Clean {
   private val MAXDEPTH = 32
   private val CIRCULAR = "[circular]"
   private val DROP = new Object()
-  private val SPLIT_RE = "\\s*,\\s*"
 
   // The key of what stands in for a body of bytes; its value is the kind.
   private val BINARY = "binary$"
@@ -49,25 +48,31 @@ object Clean {
   private def normkey(key: Object): String =
     String.valueOf(key).toLowerCase.replace("-", "").replace("_", "")
 
-  private def splitkeys(keys: Object): List[String] =
-    (if (keys == null) "" else String.valueOf(keys)).split(SPLIT_RE).toList
-      .map(k => normkey(k)).filter(k => "" != k)
+  // The names a list of keys gives, each as a key is compared.
+  private def cleanKeys(keys: Object): List[String] =
+    cleanValues(keys).map(k => normkey(k)).filter(k => "" != k)
 
-  def splitvalues(values: Object): List[String] = values match {
-    case null => Nil
+  def cleanValues(values: Object): List[String] = values match {
     case l: JList[_] => l.asInstanceOf[JList[Object]].toArray.toList.collect { case s: String => s }
-    case v => String.valueOf(v).split(SPLIT_RE).toList.filter(s => "" != s)
+    case _ => Nil
   }
 
-  private def count(v: Object, dflt: Int): Int = {
-    val n: Double = v match {
-      case n: java.lang.Number => n.doubleValue()
-      case s: String =>
-        try s.trim.toDouble
-        catch { case _: NumberFormatException => return dflt }
-      case _ => return dflt
+  private def count(v: Object, dflt: Int): Int = v match {
+    case n: java.lang.Number =>
+      val d = n.doubleValue()
+      if (d == Math.floor(d) && 0 <= d && d <= Int.MaxValue) d.toInt else dflt
+    case _ => dflt
+  }
+
+  // Each clean setting's default: the table's where the spec holds a type, else the spec's.
+  def cleanDefaults(): JMap[String, Object] = {
+    val out = new LinkedHashMap[String, Object]()
+    for (key <- List("active", "keys", "values", "mask", "hint", "min")) {
+      val entry = OptionUtility.OPTION.get("clean." + key)
+      out.put(key, if (entry != null && entry.default != null) entry.default
+        else OptionUtility.walk(Schema.optspec, if (entry == null) "clean." + key else entry.path))
     }
-    if (n.isNaN || n.isInfinite || n < 0) dflt else Math.floor(n).toInt
+    out
   }
 
   def makeCleanConfig(cleanopts: Object): CleanConfig = {
@@ -75,7 +80,7 @@ object Clean {
     def get(k: String): Object = if (opts == null) null else opts.get(k)
     new CleanConfig(
       java.lang.Boolean.FALSE != get("active"),
-      splitkeys(get("keys")),
+      cleanKeys(get("keys")),
       new ArrayList[String](),
       get("mask") match { case s: String => s; case _ => "[redacted]" },
       count(get("hint"), 0),
@@ -83,17 +88,14 @@ object Clean {
     )
   }
 
-  // A context without options (makeError accepts a bare one) still masks by
-  // the schema defaults.
+  // A context without a registry (makeError accepts a bare one) still masks
+  // by the defaults.
   private def cleanConfig(ctx: Context): CleanConfig = {
-    if (ctx != null && ctx.options != null) {
-      val derived = Helpers.toMapAny(ctx.options.get("__derived__"))
-      if (derived != null) derived.get("clean") match {
-        case c: CleanConfig => return c
-        case _ =>
-      }
+    if (ctx != null) ctx.cleancfg match {
+      case c: CleanConfig => return c
+      case _ =>
     }
-    makeCleanConfig(Schema.optspec.get("clean"))
+    makeCleanConfig(cleanDefaults())
   }
 
   // encodeURIComponent, byte for byte: URLEncoder differs on space and `~!'()*`.
@@ -219,10 +221,24 @@ object Clean {
     val body = Struct.getprop(ctx.point, "body")
     if ("raw" == Struct.getprop(body, "kind") &&
         java.lang.Boolean.TRUE == Struct.getprop(body, "binary")) {
-      val raw = if (ctx.reqdata == null) null else ctx.reqdata.get(Media.RawBody)
+      val lifted = if (ctx.sources == null) null else ctx.sources.get(Media.RawBody)
+      val raw = if (lifted != null) lifted else if (ctx.reqdata == null) null else ctx.reqdata.get(Media.RawBody)
+      val data = raw match { case s: BinarySource => s.data; case _ => null }
       val media = Struct.getprop(body, "media") match { case s: String => s; case _ => null }
       bodies = bodies :+ new BinaryBody(
-        List(if (ctx.spec == null) null else ctx.spec.body, raw).filter(isBody), media, true)
+        List(if (ctx.spec == null) null else ctx.spec.body, raw, data).filter(isBody), media, true)
+    }
+
+    // An encoded multipart body, and a form body that carries a file.
+    val kind = Struct.getprop(body, "kind")
+    val files = Struct.getprop(body, "fields") match {
+      case l: JList[_] => l.toArray.exists(f => java.lang.Boolean.TRUE == Struct.getprop(f, "binary"))
+      case _ => false
+    }
+    if ("multipart" == kind || ("form" == kind && files)) {
+      val sent = Response.headerValue(if (ctx.spec == null) null else ctx.spec.headers, "content-type")
+      bodies = bodies :+ new BinaryBody(
+        List(if (ctx.spec == null) null else ctx.spec.body).filter(isBody), if (sent.isEmpty) null else sent, true)
     }
 
     val response = ctx.response
@@ -230,7 +246,8 @@ object Clean {
       val ctype = Response.headerValue(response.headers, "content-type")
       if (Response.isBinaryResponse(ctx.point, ctype)) {
         bodies = bodies :+ new BinaryBody(
-          List(response.body).filter(isBody), if (ctype.isEmpty) null else ctype, false)
+          List(response.body, if (ctx.result == null) null else ctx.result.text).filter(isBody),
+          if (ctype.isEmpty) null else ctype, false)
       }
     }
 
@@ -299,6 +316,7 @@ object Clean {
         out.put("statusText", r.statusText)
         out.put("headers", r.headers)
         out.put("body", r.body)
+        out.put("text", r.text)
         out.put("resdata", r.resdata)
         out.put("resmatch", r.resmatch)
         out.put("err", r.err)
@@ -354,6 +372,12 @@ object Clean {
     if (MAXDEPTH <= depth || seen.containsKey(v)) return CIRCULAR
 
     if (sensitiveKey(cfg, key)) return cfg.mask
+
+    v match {
+      case source: BinarySourceBase => return source.describe()
+      case plan: BodyPlan => return plan.describe()
+      case _ =>
+    }
 
     val desc = describeBinary(v, bin)
     if (desc != null) return desc
@@ -437,6 +461,13 @@ object Clean {
   private[utility] def addSensitiveWith(cfg: CleanConfig, v: Object): Unit =
     addSensitive(cfg, v, false, 0, new IdentityHashMap[Object, Object]())
 
+  private[utility] def cleanAddSensitive(ctx: Context, v: Object): Unit =
+    addSensitiveWith(cleanConfig(ctx), v)
+
+  // A credential by its record: every scalar it holds, whatever its key.
+  private[utility] def addSecret(cfg: CleanConfig, v: Object): Unit =
+    addSensitive(cfg, v, true, 0, new IdentityHashMap[Object, Object]())
+
   private def addSensitive(cfg: CleanConfig, v: Object, under: Boolean, depth: Int,
       seen: IdentityHashMap[Object, Object]): Unit = {
     if (v == null || MAXDEPTH <= depth) return
@@ -466,9 +497,29 @@ object Clean {
     if (explain == null) return
     val cleaned = Helpers.toMapAny(clean(ctx, explain))
     if (cleaned != null && (cleaned ne explain)) {
+      val live = Helpers.toMapAny(explain.get("fetchdef"))
+      val copied = Helpers.toMapAny(cleaned.get("fetchdef"))
+      if (live != null && copied != null) cleaned.put("fetchdef", sentFetchdef(copied, live))
       explain.clear()
       explain.putAll(cleaned)
     }
+  }
+
+  // The body is serialised here, where clean cannot mask a field by its name,
+  // so only its size is kept; explain.spec.body holds the payload. A record
+  // cleaned before has no body left, and keeps the size it was given.
+  private def sentFetchdef(cleaned: JMap[String, Object], live: JMap[String, Object]): JMap[String, Object] = {
+    val fetchdef = new LinkedHashMap[String, Object]()
+    for (key <- Seq("url", "method", "headers")) {
+      if (cleaned.containsKey(key)) fetchdef.put(key, cleaned.get(key))
+    }
+    val size: Object = live.get("body") match {
+      case s: String => java.lang.Integer.valueOf(s.length)
+      case b: Array[Byte] => java.lang.Integer.valueOf(b.length)
+      case _ => live.get("bodySize")
+    }
+    if (size != null) fetchdef.put("bodySize", size)
+    fetchdef
   }
 
   // Whether a named value is a secret: by its name, or by a registered value
@@ -502,12 +553,8 @@ object Done {
 }
 
 object Param {
-  def param(ctx: Context, paramdef: Object): Object = {
-    val pt = Struct.typify(paramdef)
-
-    val key: String =
-      if (0 < (Struct.T_string & pt)) paramdef match { case s: String => s; case _ => "" }
-      else Struct.getprop(paramdef, "name") match { case s: String => s; case _ => "" }
+  def param(ctx: Context, paramdef: ParamDef): Object = {
+    val key = if (paramdef.name == null) "" else paramdef.name
 
     val akey = alias(ctx.point, key)
     if (ctx.spec != null && "" != akey &&
@@ -515,11 +562,11 @@ object Param {
       ctx.spec.alias.put(akey, key)
     }
 
-    value(ctx, ctx.point, key)
+    paramValue(ctx, ctx.point, key)
   }
 
   // The name a point gives a parameter in the call, if it renames it.
-  private def alias(point: Object, key: String): String = {
+  def alias(point: Object, key: String): String = {
     if (point == null) return ""
     val aliasMap = Helpers.toMapAny(Struct.getprop(point, "alias"))
     if (aliasMap == null) return ""
@@ -527,8 +574,9 @@ object Param {
   }
 
   // The value the call or its entity gives a point's parameter, under its
-  // name or the point's alias for it.
-  def value(ctx: Context, point: Object, key: String): Object = {
+  // name or the point's alias for it, else the client's default for a
+  // declared one.
+  def paramValue(ctx: Context, point: Object, key: String): Object = {
     val akey = alias(point, key)
 
     var v = Struct.getprop(ctx.reqmatch, key, null)
@@ -540,7 +588,90 @@ object Param {
       v = Struct.getprop(ctx.reqdata, akey, null)
       if (v == null) v = Struct.getprop(ctx.data, akey, null)
     }
+    if (v == null) {
+      ParamDef.list(point).find(pd => key == pd.name).foreach { pd =>
+        v = paramDefault(ctx, key, pd.orig)
+      }
+    }
     v
+  }
+
+  // The client's params option for a parameter, under the model's name for
+  // it, else the API's.
+  def paramDefault(ctx: Context, name: String, orig: String = null): Object = {
+    val params = OptionUtility.option(ctx, OptionUtility.OPTION.get("params"))
+
+    var v = Struct.getprop(params, name, null)
+    if (v == null && orig != null && orig.nonEmpty) v = Struct.getprop(params, orig, null)
+    v
+  }
+
+  // A model-names table beside the config it came from.
+  private final class ModelNames(val config: JMap[String, Object], val names: Map[String, List[String]])
+
+  @volatile private var modelNamesLast: ModelNames = null
+
+  private def values(v: Object): Seq[AnyRef] = v match {
+    case m: JMap[_, _] => m.values.toArray.toSeq
+    case _ => Seq.empty
+  }
+
+  private def items(v: Object): Seq[AnyRef] = v match {
+    case l: JList[_] => l.toArray.toSeq
+    case _ => Seq.empty
+  }
+
+  // The model's names for each name the API gives a path parameter, sorted,
+  // from every point the config declares. Derived once per config.
+  private def modelNames(config: JMap[String, Object]): Map[String, List[String]] = {
+    val last = modelNamesLast
+    if (config != null && last != null && (last.config eq config)) return last.names
+
+    val found = scala.collection.mutable.Map[String, scala.collection.mutable.TreeSet[String]]()
+    for {
+      entity <- values(Struct.getprop(config, "entity", null))
+      op <- values(Struct.getprop(entity, "op", null))
+      point <- items(Struct.getprop(op, "points", null))
+      pd <- ParamDef.list(point)
+    } {
+      (pd.name, pd.orig) match {
+        case (name: String, orig: String) if name.nonEmpty && orig.nonEmpty =>
+          found.getOrElseUpdate(orig, scala.collection.mutable.TreeSet[String]()) += name
+        case _ =>
+      }
+    }
+
+    val names = found.map { case (orig, named) => orig -> named.toList }.toMap
+    if (config != null) modelNamesLast = new ModelNames(config, names)
+    names
+  }
+
+  // The client's params option for a placeholder of a direct call's path,
+  // which has no point to name its parameter: under the first model name the
+  // API's name stands for, in sorted order, that the option holds, else the
+  // API's.
+  private def directDefault(ctx: Context, name: String): Object =
+    modelNames(ctx.config).getOrElse(name, Nil).iterator
+      .map(model => paramDefault(ctx, model))
+      .find(_ != null)
+      .getOrElse(paramDefault(ctx, name))
+
+  private val Placeholder = "\\{([^{}/]+)\\}".r
+
+  // A direct call's path parameters: the call's own, and the client's params
+  // option for each other placeholder its path names.
+  def directParams(ctx: Context, path: String, params: JMap[String, Object]): JMap[String, Object] = {
+    val out = new LinkedHashMap[String, Object]()
+    if (params != null) out.putAll(params)
+
+    for (found <- Placeholder.findAllMatchIn(if (path == null) "" else path)) {
+      val name = found.group(1)
+      if (out.get(name) == null) {
+        val v = directDefault(ctx, name)
+        if (v != null) out.put(name, v)
+      }
+    }
+    out
   }
 
   // The arguments a point declares in one location, query or header, each as

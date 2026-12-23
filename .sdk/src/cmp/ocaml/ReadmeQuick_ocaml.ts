@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, opRequestShape, entityIdField, entityDataIdField, entityOps, matchExampleItems, requiredItems, requestExampleItems, sendsId, fact, seriesList } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, opRequestShape, entityIdField, entityDataIdField, entityOps, matchExampleItems, requiredItems, requestExampleItems, sendsId, fact, seriesList, entityListVar, hasParamAncestors } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,9 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { ocamlVarName, ocamlListMatch, ocamlString } from './utility_ocaml'
+import { ocamlVarName, ocamlListMatch, ocamlString, quickClient } from './utility_ocaml'
+
+import { LANG } from './Language_ocaml'
 
 
 const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
@@ -22,25 +24,17 @@ const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
   // op, and a required non-id load param to demonstrate (the parent key).
   const nestedEntity = Object.values(entity).find((e: any) =>
     e.active !== false &&
-    e.relations && e.relations.ancestors && 0 < e.relations.ancestors.length &&
+    hasParamAncestors(e) &&
     entityOps(e).includes('load') &&
     opRequestShape(e, 'load').items.some((it: any) =>
       !it.optional && it.name !== entityIdField(e))
   ) as any
 
-  const authActive = isAuthActive(model)
+  const showKey = fact(model.main[KIT], 'quick').readme.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
   // The constructor refuses a templated URL it has no value for, so the quick
   // start passes each variable the URL uses with no default.
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`("apikey", Str (Sys.getenv "${envName(model)}_APIKEY"))`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`("secret", Str (Sys.getenv "${envName(model)}_SECRET"))`] : []),
-    ...(0 === svars.length ? [] : [`("server", jo [` +
-      svars.map((v: any) => `("${v.name}", Str "<${v.name}>")`).join('; ') + `])`]),
-  ]
-  const ctor = 0 === ctorFields.length
-    ? `Sdk_client.make0 ()`
-    : `Sdk_client.make (jo [${ctorFields.join('; ')}])`
+  const ctor = quickClient(model, showKey, showSecret)
 
   Content(`### ${++step}. Create a client
 
@@ -83,8 +77,8 @@ record with \`e_data_get\`.
 
 \`\`\`ocaml
 (try
-   let ${fn}s = (Sdk_client.${fn} client Noval).e_list ${ocamlListMatch(exampleEntity)} Noval in
-   List.iter (fun e -> print_endline (stringify (e.e_data_get ()))) ${fn}s
+   let ${entityListVar(fn, LANG)} = (Sdk_client.${fn} client Noval).e_list ${ocamlListMatch(exampleEntity)} Noval in
+   List.iter (fun e -> print_endline (stringify (e.e_data_get ()))) ${entityListVar(fn, LANG)}
  with Sdk_error.E err -> Printf.eprintf "list failed: %s\\n" (Sdk_error.message err))
 \`\`\`
 

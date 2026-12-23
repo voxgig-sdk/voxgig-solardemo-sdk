@@ -6,7 +6,7 @@ void tests() {
   describe('exists', () {
     test('test-mode', (t) async {
       final testsdk = VoxgigSolardemoSDK.test();
-      equal(true, null != testsdk);
+      equal('test', testsdk.mode);
     });
   });
 }

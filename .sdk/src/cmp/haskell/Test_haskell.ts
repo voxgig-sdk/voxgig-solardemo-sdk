@@ -3,9 +3,9 @@ import type {
   ModelEntity
 } from '@voxgig/apidef'
 
-import { cmp, each, Folder, File, Content, entityCollection, opParams } from '@voxgig/sdkgen'
+import { cmp, each, Folder, File, Content, entityCollection, opParams, opReachable } from '@voxgig/sdkgen'
 
-import { hsVarName } from './utility_haskell'
+import { hsString, hsVarName } from './utility_haskell'
 import { ReadmeExamplesTest } from './ReadmeExamplesTest_haskell'
 import { TestClean } from './TestClean_haskell'
 
@@ -13,7 +13,7 @@ import { TestClean } from './TestClean_haskell'
 // test/SdkGenTests.hs — model-driven per-entity tests: an instance test, a
 // CRUD basic-flow test driven through the in-memory mock (test mode), and a
 // direct() call test against an injected system.fetch mock. Only ops the
-// entity actually defines are exercised.
+// entity defines, and that a call without an action reaches, are exercised.
 const Test = cmp(function Test(props: any) {
   const { model } = props.ctx$
   const { target } = props
@@ -33,19 +33,12 @@ const Test = cmp(function Test(props: any) {
 
       each(entity, (e: any) => {
         const fn = hsVarName(e.name)
-        const ops = Object.keys(e.op || {})
-        const hasCreate = ops.includes('create')
-        const hasList = ops.includes('list')
-        const hasLoad = ops.includes('load')
-        const hasUpdate = ops.includes('update')
-        const hasPatch = ops.includes('patch')
-        const hasRemove = ops.includes('remove')
 
         // A child's route names its parents, so each call gives them with its id.
         const parents = (op: string) => null == e.op?.[op] ? [] :
           [...new Set<string>(opParams(e.op[op]).map((p: any) => p.n))].filter((n) => 'id' !== n)
         const fill = (mv: string, from: string, op: string, indent: string) =>
-          parents(op).map((n) => `${indent}setp ${mv} "${n}" =<< getp ${from} "${n}"\n`).join('')
+          parents(op).map((n) => `${indent}setp ${mv} ${hsString(n)} =<< getp ${from} ${hsString(n)}\n`).join('')
 
         // A child's create gives its parents too, from a seeded record as list
         // does: the fixture's new records carry no parent ids.
@@ -60,6 +53,18 @@ const Test = cmp(function Test(props: any) {
           const cand = Object.keys(nf).find((k) => k !== 'id' && !k.endsWith('$') && !routed.has(k))
           if (cand) updField = cand
         } catch (_e) { }
+
+        // What each call gives, as the flow guard reckons it: a create sends
+        // the record's fields, which the entity then holds.
+        const fields: string[] = Object.values(e.fields || {}).map((f: any) => f?.n).filter(Boolean)
+        const reaches = (op: string, given: string[]) =>
+          null != e.op?.[op] && opReachable(e.op[op], [...given, ...parents(op)])
+        const hasList = reaches('list', [])
+        const hasLoad = reaches('load', ['id'])
+        const hasCreate = reaches('create', fields.filter((f) => 'id' !== f))
+        const hasUpdate = reaches('update', ['id', updField, ...fields])
+        const hasPatch = reaches('patch', ['id', updField, ...fields])
+        const hasRemove = reaches('remove', ['id', ...fields])
 
         const instFn = `${fn}InstanceTest`
         const basicFn = `${fn}BasicTest`
@@ -105,7 +110,7 @@ ${parents('list').length ? `    entmap <- getp existing "${e.name}"
     case ids of
       [] -> pure True
       (id0 : _) -> do
-        m <- jo [("id", VStr id0)]; ctrl <- emptyMap
+        m <- jo [("id", Str id0)]; ctrl <- emptyMap
 ${parents('load').length ? '        rec0 <- getp entmap id0\n' + fill('m', 'rec0', 'load', '        ') : ''}        loaded <- eLoad ent m ctrl
         ld <- eDataGet loaded
         lid <- getp ld "id"
@@ -138,14 +143,13 @@ ${createFill}    ctrl <- emptyMap
     created <- eCreate ent d ctrl
     cd <- eDataGet created
     cid <- getp cd "id"
-    upd <- jo [("id", cid), ("${updField}", VStr "UpdatedMark")]
+    upd <- jo [("id", cid), (${hsString(updField)}, Str "UpdatedMark")]
 ${fill('upd', 'cd', 'update', '    ')}    ctrl2 <- emptyMap
     updated <- eUpdate ent upd ctrl2
     ud <- eDataGet updated
-    uv <- getp ud "${updField}"
-    um <- readIORef (eMatch updated)
-    umid <- getp um "id"
-    pure (ismap ud && vstring uv == "UpdatedMark" && vstring umid == vstring cid)
+    uv <- getp ud ${hsString(updField)}
+    udid <- getp ud "id"
+    pure (ismap ud && vstring uv == "UpdatedMark" && vstring udid == vstring cid)
 `
         }
         if (hasCreate && hasPatch) {
@@ -157,14 +161,13 @@ ${createFill}    ctrl <- emptyMap
     created <- eCreate ent d ctrl
     cd <- eDataGet created
     cid <- getp cd "id"
-    pat <- jo [("id", cid), ("${updField}", VStr "PatchedMark")]
+    pat <- jo [("id", cid), (${hsString(updField)}, Str "PatchedMark")]
 ${fill('pat', 'cd', 'patch', '    ')}    ctrl2 <- emptyMap
     patched <- ePatch ent pat ctrl2
     pd <- eDataGet patched
-    pv <- getp pd "${updField}"
-    pm <- readIORef (eMatch patched)
-    pmid <- getp pm "id"
-    pure (ismap pd && vstring pv == "PatchedMark" && vstring pmid == vstring cid)
+    pv <- getp pd ${hsString(updField)}
+    pdid <- getp pd "id"
+    pure (ismap pd && vstring pv == "PatchedMark" && vstring pdid == vstring cid)
 `
         }
         if (hasCreate && hasRemove) {
@@ -196,21 +199,25 @@ ${fill('rm', 'cd', 'remove', '    ')}    -- \`remove\` resolves to the entity, m
 ${directFn} :: Counters -> IO ()
 ${directFn} c = runTest c "${e.name}.direct" $ do
   calls <- newIORef (0 :: Int)
+  body <- jsonifyCompact =<< jo [("id", Str "direct01")]
   let mock = VFunc (\\_ _ _ _ -> do
         modifyIORef calls (+ 1)
-        d <- jo [("id", VStr "direct01")]
-        jo [("status", VNum 200), ("statusText", VStr "OK"), ("json", jsonThunk d)])
+        d <- jo [("id", Str "direct01")]
+        jo [("status", VNum 200), ("statusText", Str "OK"), ("json", jsonThunk d), ("body", Str body)])
   sys <- jo [("fetch", mock)]
-  opts <- jo [("base", VStr "http://localhost:8080"), ("system", sys)]
-  sdk <- C.newSdk opts
-  args <- jo [("path", VStr "/${e.name}/x"), ("method", VStr "GET")]
+  off <- jo [("active", VBool False)]
+  opts <- jo [("base", Str "http://localhost:8080"), ("auth", off), ("system", sys)]
+  sdk <- newSdkAt opts
+  args <- jo [("path", Str "/${e.name}/x"), ("method", Str "GET")]
   res <- F.direct sdk args
   ok <- getp res "ok"
   st <- getp res "status"
   dat <- getp res "data"
   did <- getp dat "id"
+  text <- getp res "text"
   n <- readIORef calls
-  pure (isTrueV ok && toInt st == 200 && vstring did == "direct01" && n == 1)
+  pure (isTrueV ok && toInt st == 200 && vstring did == "direct01"
+    && (case text of Str t -> t == body; _ -> False) && n == 1)
 `
 
         if (hasList) {
@@ -219,11 +226,11 @@ ${directFn} c = runTest c "${e.name}.direct" $ do
           defs += `
 ${streamFn} :: Counters -> IO ()
 ${streamFn} c = do
-  let parentVals = [${parents('list').map((n) => `("${n}", VStr "P1")`).join(', ')}]
+  let parentVals = [${parents('list').map((n) => `(${hsString(n)}, Str "P1")`).join(', ')}]
       mkSeed = do
-        r1 <- jo ([("id", VStr "S1"), ("name", VStr "a")] ++ parentVals)
-        r2 <- jo ([("id", VStr "S2"), ("name", VStr "b")] ++ parentVals)
-        r3 <- jo ([("id", VStr "S3"), ("name", VStr "c")] ++ parentVals)
+        r1 <- jo ([("id", Str "S1"), ("name", Str "a")] ++ parentVals)
+        r2 <- jo ([("id", Str "S2"), ("name", Str "b")] ++ parentVals)
+        r3 <- jo ([("id", Str "S3"), ("name", Str "c")] ++ parentVals)
         recs <- jo [("S1", r1), ("S2", r2), ("S3", r3)]
         jo [("${e.name}", recs)]
       hasStreaming = do
@@ -253,7 +260,7 @@ ${streamFn} c = do
     if not hs then pure True else do
       seed <- mkSeed; opts <- jo [("entity", seed)]
       stg <- jo [("active", VBool True)]; strm <- jo [("streaming", stg)]; sopts <- jo [("feature", strm)]
-      sdk <- C.testSdk opts sopts
+      sdk <- testSdkAt opts sopts
       ent <- C.${fn} sdk VNoval
       em1 <- jo parentVals
       items <- eStream ent "list" em1 VNoval
@@ -262,8 +269,9 @@ ${streamFn} c = do
     hs <- hasStreaming
     if not hs then pure True else do
       seed <- mkSeed; opts <- jo [("entity", seed)]
-      stg <- jo [("active", VBool True), ("chunkSize", VNum 2)]; strm <- jo [("streaming", stg)]; sopts <- jo [("feature", strm)]
-      sdk <- C.testSdk opts sopts
+      chunk <- jo [("size", VNum 2)]
+      stg <- jo [("active", VBool True), ("chunk", chunk)]; strm <- jo [("streaming", stg)]; sopts <- jo [("feature", strm)]
+      sdk <- testSdkAt opts sopts
       ent <- C.${fn} sdk VNoval
       em1 <- jo parentVals
       batches <- eStream ent "list" em1 VNoval
@@ -273,6 +281,7 @@ ${streamFn} c = do
       })
 
       Content(`-- Generated model-driven entity + direct tests.
+{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 module SdkGenTests (genTests) where
@@ -280,7 +289,7 @@ module SdkGenTests (genTests) where
 import Control.Exception (SomeException, try)
 import Data.IORef
 
-import VoxgigStruct (Value (..), emptyMap, keysof, ismap, islist, isNoval, clone)
+import VoxgigStruct (Value (..), pattern Str, emptyMap, keysof, ismap, islist, isNoval, clone)
 import SdkTypes
 import SdkHelpers
 import qualified SdkFeatures as F

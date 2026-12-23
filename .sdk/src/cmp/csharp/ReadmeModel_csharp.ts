@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, isAuthActive, fact, clientOptions, entityOps, entityPath, introOps } from '@voxgig/sdkgen'
+import { cmp, each, Content, isAuthActive, fact, optionDocs, entityOps, entityPath, introOps } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -30,9 +30,8 @@ const ReadmeModel = cmp(function ReadmeModel(props: any) {
     .filter((o) => opUnion.has(o)).map((o) => opRowDefs[o] + '\n').join('')
   const listResult = opUnion.has('list') ? ', and `List` a list of entities, one per\nrecord, as `object?`' : ''
 
-  const OPTION_KIND: Record<string, string> = { string: 'string', map: 'Dictionary', list: 'List' }
-  const optionRows = clientOptions(model)
-    .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+  const optionRows = optionDocs(model)
+    .map((o: any) => '| `' + o.name + '` | ' + o.typeCell + ' | ' + o.desc + ' |\n').join('')
 
   Content(`### ${model.const.Name}SDK
 
@@ -59,7 +58,7 @@ Creates a test-mode client with mock transport. Both arguments may be \`null\`.
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| \`OptionsMap\` | \`() -> Dictionary\` | Deep copy of current SDK options. |
+| \`Options\` | \`() -> Dictionary\` | Deep copy of current SDK options. |
 | \`GetUtility\` | \`() -> Utility\` | Copy of the SDK utility object. |
 | \`Prepare\` | \`(fetchargs) -> Dictionary\` | Build an HTTP request definition without sending. Raises on error. |
 | \`Direct\` | \`(fetchargs) -> Dictionary\` | Build and send an HTTP request. Returns a result dictionary (branch on \`ok\`). |
@@ -97,7 +96,10 @@ The \`Direct()\` escape hatch never raises — it returns a result
 | \`status\` | \`int\` | HTTP status code. |
 | \`headers\` | \`Dictionary\` | Response headers. |
 | \`data\` | \`object?\` | Parsed JSON response body. |
+| \`text\` | \`string\` | Response body as received, before parsing. |
 
+\`text\` is empty when the response has no body, and absent when the body is
+bytes rather than text or the client is in test mode.
 On error, \`ok\` is \`false\` and \`err\` contains the error value.
 
 `)

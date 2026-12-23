@@ -5,7 +5,7 @@ import {
   File, Content,
 } from '@voxgig/sdkgen'
 
-import { canonToType, opTypeName, opRequestShape, warnEntityTypeCollisions , deriveEntityNames } from '@voxgig/sdkgen'
+import { canonToType, opTypeName, opTypeShape, warnEntityTypeCollisions , deriveEntityNames } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -14,8 +14,10 @@ import {
 
 import { kotlinPackage } from './utility_kotlin'
 
+import { LANG } from './Language_kotlin'
 
-// Kotlin hard keywords that cannot be a (non-escaped) property name.
+
+// Kotlin hard keywords, which a property takes backquoted.
 const KOTLIN_KEYWORDS = new Set<string>([
   'as', 'break', 'class', 'continue', 'do', 'else', 'false', 'for', 'fun',
   'if', 'in', 'interface', 'is', 'null', 'object', 'package', 'return',
@@ -25,16 +27,24 @@ const KOTLIN_KEYWORDS = new Set<string>([
 
 
 function kotlinIdent(name: string): boolean {
-  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !KOTLIN_KEYWORDS.has(name)
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)
 }
 
 
-const LANG = 'kotlin'
+function kotlinProp(name: string): string {
+  return KOTLIN_KEYWORDS.has(name) ? '`' + name + '`' : name
+}
 
 
-function emitRecord(typeName: string, items: any[], log?: any): void {
+// A data class's copy$default takes the instance, each field, an int mask for
+// every 32 of them and a marker, and the JVM caps a method's parameter slots at
+// 255. Past that kotlinc still compiles the class, and the JVM refuses to load it.
+const DATA_CLASS_MAX_FIELDS = 245
+
+
+function usableItems(typeName: string, items: any[], log?: any): any[] {
   const seen = new Set<string>()
-  const usable = items.filter((it: any) => {
+  return items.filter((it: any) => {
     if (!it || null == it.name) {
       return false
     }
@@ -55,6 +65,16 @@ function emitRecord(typeName: string, items: any[], log?: any): void {
     seen.add(it.name)
     return true
   })
+}
+
+
+function pastParameterLimit(usable: any[]): boolean {
+  return DATA_CLASS_MAX_FIELDS < usable.length
+}
+
+
+function emitRecord(typeName: string, items: any[], log?: any): void {
+  const usable = usableItems(typeName, items, log)
 
   if (0 === usable.length) {
     Content(`  class ${typeName}
@@ -63,12 +83,65 @@ function emitRecord(typeName: string, items: any[], log?: any): void {
     return
   }
 
+  if (pastParameterLimit(usable)) {
+    const props = usable
+      .map((it: any) => `    var ${kotlinProp(it.name)}: ${canonToType(it.type, LANG)} = null\n`)
+      .join('')
+    Content(`  // More fields than a data class holds: its copy method would take more
+  // parameters than a JVM method can.
+  class ${typeName} {
+${props}  }
+
+`)
+    return
+  }
+
   const params = usable
-    .map((it: any) => `val ${it.name}: ${canonToType(it.type, LANG)}`)
+    .map((it: any) => `val ${kotlinProp(it.name)}: ${canonToType(it.type, LANG)}`)
     .join(', ')
   Content(`  data class ${typeName}(${params})
 
 `)
+}
+
+
+function declaredTypes(model: any): { name: string, items: any[] }[] {
+  const entity = getModelPath(model, `main.${KIT}.entity`, { only_active: false, required: false })
+  // Every entity, active or not: a Root scaffolded before create-sdkgen
+  // filtered on `active` still generates class files for inactive entities,
+  // and a project keeps its Root until it re-scaffolds. Filter on `name`
+  // (always present), not `active`.
+  const entityList = deriveEntityNames(entity)
+  // Derive the PascalCase Name up-front — it is set LAZILY by names(), so an
+  // entity not yet named (e.g. a fieldless placeholder) would otherwise read
+  // `Name = undefined` below. Parity with the go/py/csharp/java emitter's fix.
+
+  const types: { name: string, items: any[] }[] = []
+  entityList.forEach((ent: any) => {
+    const Name = ent.Name
+    const fields = (ent.fields ? each(ent.fields) : [])
+      .filter((f: any) => f.a !== false)
+
+    types.push({ name: Name, items: fields.map((f: any) => ({ name: f.n, type: f.t })) })
+
+    const ops = ent.op || {}
+    ;['load', 'list', 'create', 'update', 'patch', 'remove'].forEach((opname: string) => {
+      if (null == ops[opname]) {
+        return
+      }
+
+      types.push({ name: opTypeName(Name, opname), items: opTypeShape(ent, opname).items })
+    })
+  })
+  return types
+}
+
+
+// The types the module declares as a class of members, not a data class.
+function plainClassTypes(model: any): string[] {
+  return declaredTypes(model)
+    .filter((type) => pastParameterLimit(usableItems(type.name, type.items)))
+    .map((type) => type.name)
 }
 
 
@@ -80,14 +153,7 @@ const EntityTypes = cmp(function EntityTypes(props: any) {
   const kotlinpackage = props.kotlinpackage || kotlinPackage(model)
 
   const entity = getModelPath(model, `main.${KIT}.entity`, { only_active: false, required: false })
-  // Every entity, active or not: a Root scaffolded before create-sdkgen
-  // filtered on `active` still generates class files for inactive entities,
-  // and a project keeps its Root until it re-scaffolds. Filter on `name`
-  // (always present), not `active`.
-  const entityList = deriveEntityNames(entity)
-  // Derive the PascalCase Name up-front — it is set LAZILY by names(), so an
-  // entity not yet named (e.g. a fieldless placeholder) would otherwise read
-  // `Name = undefined` below. Parity with the go/py/csharp/java emitter's fix.
+  const types = declaredTypes(model)
 
   warnEntityTypeCollisions(entity, log, LANG)
 
@@ -113,27 +179,7 @@ object ${model.const.Name}Types {
 
 `)
 
-    entityList.forEach((ent: any) => {
-      const Name = ent.Name
-      const fields = (ent.fields ? each(ent.fields) : [])
-        .filter((f: any) => f.a !== false)
-
-      emitRecord(Name, fields.map((f: any) => ({
-        name: f.n, type: f.t,
-      })), log)
-
-      const ops = ent.op || {}
-      ;['load', 'list', 'create', 'update', 'patch', 'remove'].forEach((opname: string) => {
-        if (null == ops[opname]) {
-          return
-        }
-
-        const typeName = opTypeName(Name, opname)
-        const { items } = opRequestShape(ent, opname)
-
-        emitRecord(typeName, items, log)
-      })
-    })
+    types.forEach((type) => emitRecord(type.name, type.items, log))
 
     Content(`}
 `)
@@ -143,4 +189,5 @@ object ${model.const.Name}Types {
 
 export {
   EntityTypes,
+  plainClassTypes,
 }

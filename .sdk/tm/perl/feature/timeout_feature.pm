@@ -3,8 +3,10 @@
 # Per-request timeout. Wraps the active transport with a deadline of "ms"
 # milliseconds (default 30000; <= 0 disables). The transport is synchronous
 # (HTTP::Tiny), so a hanging request is interrupted with a SIGALRM timer
-# (Time::HiRes::ualarm) where the platform has one; where it has none
-# (Windows) the deadline is checked once the call returns. When an
+# (Time::HiRes::ualarm) where the platform has one, and a response that
+# arrives past the deadline is a timeout all the same: the alarm cuts a
+# wait short only where the platform lets it (macos restarts the wait a
+# transport sleeps in), and Windows has no alarm at all. When an
 # injectable "now" clock is supplied the elapsed clock time is checked
 # instead, so tests can assert the deadline deterministically. Expiry
 # yields an error with code "timeout".
@@ -21,6 +23,7 @@ BEGIN { $__dir = File::Basename::dirname(Cwd::abs_path(__FILE__)) }
 require(Cwd::abs_path("$__dir/../lib/Voxgig/Struct.pm"));
 require(Cwd::abs_path("$__dir/../core/helpers.pm"));
 require(Cwd::abs_path("$__dir/base_feature.pm"));
+require(Cwd::abs_path("$__dir/../utility/transfer.pm"));
 
 package VoxgigSolardemoTimeoutFeature;
 
@@ -59,6 +62,11 @@ sub init {
 
 sub with_timeout {
   my ($self, $ctx, $url, $fetchdef, $inner) = @_;
+  # A file transfer is bounded by its connect and idle limits instead.
+  return VoxgigSolardemoUtilities::timed_transfer($ctx, $fetchdef,
+    sub { $inner->($ctx, $url, $_[0]) })
+    if defined VoxgigSolardemoUtilities::transfer_of($ctx, $fetchdef);
+
   my $ms = defined $self->{options}{ms} ? $self->{options}{ms} : 30000;
   return $inner->($ctx, $url, $fetchdef) if $ms <= 0;
 
@@ -86,14 +94,15 @@ sub with_timeout {
   };
   my $e = $@;
   eval { Time::HiRes::ualarm(0) } if $armed;
-  if (!$ok) {
+  # HTTP::Tiny turns the alarm's die into a 599 answer, so the call returns.
+  if (!$ok || $timed_out) {
     if ($timed_out) {
       $self->_track($ctx, $ms);
       return (undef, $ctx->make_error('timeout', "Request exceeded timeout of ${ms}ms"));
     }
     die $e;
   }
-  if (!$armed && (Time::HiRes::time() - $start) * 1000 > $ms) {
+  if ((Time::HiRes::time() - $start) * 1000 > $ms) {
     $self->_track($ctx, $ms);
     return (undef, $ctx->make_error('timeout', "Request exceeded timeout of ${ms}ms"));
   }

@@ -11,6 +11,11 @@ pub struct ProjectNameError {
     pub result: Value,
     pub spec: Value,
     pub status: i64,
+    // The caller's fetcher error or a refused retry's failure; `timeout` is a lapsed transfer limit.
+    pub cause: Option<std::rc::Rc<dyn std::error::Error>>,
+    pub timeout: Value,
+    // A failed save's resume token, where it kept its partial.
+    pub resume: Option<crate::core::control::ResumeToken>,
 }
 
 impl ProjectNameError {
@@ -22,7 +27,18 @@ impl ProjectNameError {
             result: Value::Noval,
             spec: Value::Noval,
             status: -1,
+            cause: None,
+            timeout: Value::Noval,
+            resume: None,
         }
+    }
+
+    /// A fetcher's error carrying the caller's own: the SDK error it becomes
+    /// keeps it as its source, so a caller can downcast it.
+    pub fn with_cause(code: &str, msg: &str, cause: impl std::error::Error + 'static) -> ProjectNameError {
+        let mut err = ProjectNameError::new(code, msg);
+        err.cause = Some(std::rc::Rc::new(cause));
+        err
     }
 
     pub fn not_found(&self) -> bool {
@@ -32,14 +48,21 @@ impl ProjectNameError {
     /// The error as a record. What makeError attached is already cleaned;
     /// the error carries no context.
     pub fn to_value(&self) -> Value {
-        jo(vec![
+        let out = jo(vec![
             ("sdk", Value::str(self.sdk.clone())),
             ("code", Value::str(self.code.clone())),
             ("message", Value::str(self.msg.clone())),
             ("status", Value::Num(self.status as f64)),
             ("result", self.result.clone()),
             ("spec", self.spec.clone()),
-        ])
+        ]);
+        if !self.timeout.is_noval() {
+            crate::core::helpers::setp(&out, "timeout", self.timeout.clone());
+        }
+        if let Some(token) = &self.resume {
+            crate::core::helpers::setp(&out, "resume", token.to_value());
+        }
+        out
     }
 
     pub fn to_json(&self) -> String {
@@ -57,6 +80,7 @@ impl std::fmt::Debug for ProjectNameError {
             .field("status", &self.status)
             .field("result", &self.result)
             .field("spec", &self.spec)
+            .field("resume", &self.resume)
             .finish()
     }
 }
@@ -67,4 +91,8 @@ impl std::fmt::Display for ProjectNameError {
     }
 }
 
-impl std::error::Error for ProjectNameError {}
+impl std::error::Error for ProjectNameError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause.as_deref()
+    }
+}

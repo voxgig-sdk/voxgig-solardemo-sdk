@@ -6,7 +6,7 @@ import {
   File, Content,
 } from '@voxgig/sdkgen'
 
-import { canonToType, opTypeName, opRequestShape, warnEntityTypeCollisions , deriveEntityNames } from '@voxgig/sdkgen'
+import { canonToType, opTypeName, opTypeShape, warnEntityTypeCollisions , deriveEntityNames } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -15,11 +15,15 @@ import {
 
 import { scalaPackage } from './utility_scala'
 
+import { LANG } from './Language_scala'
 
-const LANG = 'scala'
+
+// A case class's constructor takes the instance and each field, and the JVM
+// caps a method's parameter slots at 255.
+const CASE_CLASS_MAX_FIELDS = 254
 
 
-// Scala reserved words that cannot be a case-class parameter name.
+// Scala reserved words, which a case-class parameter takes backquoted.
 const SCALA_KEYWORDS = new Set<string>([
   'abstract', 'case', 'catch', 'class', 'def', 'do', 'else', 'enum', 'export',
   'extends', 'false', 'final', 'finally', 'for', 'forSome', 'given', 'if',
@@ -32,13 +36,19 @@ const SCALA_KEYWORDS = new Set<string>([
 
 // A bare `_` is the wildcard, backquoted or not.
 function scalaIdent(name: string): boolean {
-  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !SCALA_KEYWORDS.has(name) && '_' !== name
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && '_' !== name
 }
 
 
-function emitCaseClass(typeName: string, items: any[], log?: any): void {
+// A name ending in `_` lexes with the colon after it as one identifier.
+function scalaParam(name: string): string {
+  return SCALA_KEYWORDS.has(name) || name.endsWith('_') ? '`' + name + '`' : name
+}
+
+
+function usableItems(typeName: string, items: any[], log?: any): any[] {
   const seen = new Set<string>()
-  const usable = items.filter((it: any) => {
+  return items.filter((it: any) => {
     if (!it || null == it.name) {
       return false
     }
@@ -59,6 +69,16 @@ function emitCaseClass(typeName: string, items: any[], log?: any): void {
     seen.add(it.name)
     return true
   })
+}
+
+
+function pastParameterLimit(usable: any[]): boolean {
+  return CASE_CLASS_MAX_FIELDS < usable.length
+}
+
+
+function emitCaseClass(typeName: string, items: any[], log?: any): void {
+  const usable = usableItems(typeName, items, log)
 
   if (0 === usable.length) {
     Content(`  final case class ${typeName}()
@@ -67,14 +87,65 @@ function emitCaseClass(typeName: string, items: any[], log?: any): void {
     return
   }
 
-  // A name ending in `_` lexes with the colon after it as one identifier.
+  if (pastParameterLimit(usable)) {
+    const vars = usable
+      .map((it: any) => `    var ${scalaParam(it.name)}: ${canonToType(it.type, LANG)} = null\n`)
+      .join('')
+    Content(`  // More fields than a case class holds: its constructor would take more
+  // parameters than a JVM method can.
+  final class ${typeName} {
+${vars}  }
+
+`)
+    return
+  }
+
   const params = usable
-    .map((it: any) => `${it.name.endsWith('_') ? '`' + it.name + '`' : it.name}: ` +
-      canonToType(it.type, LANG))
+    .map((it: any) => `${scalaParam(it.name)}: ${canonToType(it.type, LANG)}`)
     .join(', ')
   Content(`  final case class ${typeName}(${params})
 
 `)
+}
+
+
+function declaredTypes(model: any): { name: string, items: any[] }[] {
+  const entity = getModelPath(model, `main.${KIT}.entity`, { only_active: false, required: false })
+  // Every entity, active or not: a Root scaffolded before create-sdkgen
+  // filtered on `active` still generates class files for inactive entities,
+  // and a project keeps its Root until it re-scaffolds. Filter on `name`
+  // (always present), not `active`.
+  const entityList = deriveEntityNames(entity)
+  // Derive the PascalCase Name up-front — it is set LAZILY by names(), so an
+  // entity not yet named (e.g. a fieldless placeholder) would otherwise read
+  // `Name = undefined` below. Parity with the go/py/java/csharp emitter's fix.
+
+  const types: { name: string, items: any[] }[] = []
+  entityList.forEach((ent: any) => {
+    const Name = ent.Name
+    const fields = (ent.fields ? each(ent.fields) : [])
+      .filter((f: any) => f.a !== false)
+
+    types.push({ name: Name, items: fields.map((f: any) => ({ name: f.n, type: f.t })) })
+
+    const ops = ent.op || {}
+    ;['load', 'list', 'create', 'update', 'patch', 'remove'].forEach((opname: string) => {
+      if (null == ops[opname]) {
+        return
+      }
+
+      types.push({ name: opTypeName(Name, opname), items: opTypeShape(ent, opname).items })
+    })
+  })
+  return types
+}
+
+
+// The types the module declares as a class of members, not a case class.
+function plainClassTypes(model: any): string[] {
+  return declaredTypes(model)
+    .filter((type) => pastParameterLimit(usableItems(type.name, type.items)))
+    .map((type) => type.name)
 }
 
 
@@ -86,14 +157,7 @@ const EntityTypes = cmp(function EntityTypes(props: any) {
   const scalapackage = props.scalapackage || scalaPackage(model)
 
   const entity = getModelPath(model, `main.${KIT}.entity`, { only_active: false, required: false })
-  // Every entity, active or not: a Root scaffolded before create-sdkgen
-  // filtered on `active` still generates class files for inactive entities,
-  // and a project keeps its Root until it re-scaffolds. Filter on `name`
-  // (always present), not `active`.
-  const entityList = deriveEntityNames(entity)
-  // Derive the PascalCase Name up-front — it is set LAZILY by names(), so an
-  // entity not yet named (e.g. a fieldless placeholder) would otherwise read
-  // `Name = undefined` below. Parity with the go/py/java/csharp emitter's fix.
+  const types = declaredTypes(model)
 
   warnEntityTypeCollisions(entity, log, LANG)
 
@@ -119,27 +183,7 @@ object ${model.const.Name}Types {
 
 `)
 
-    entityList.forEach((ent: any) => {
-      const Name = ent.Name
-      const fields = (ent.fields ? each(ent.fields) : [])
-        .filter((f: any) => f.a !== false)
-
-      emitCaseClass(Name, fields.map((f: any) => ({
-        name: f.n, type: f.t,
-      })), log)
-
-      const ops = ent.op || {}
-      ;['load', 'list', 'create', 'update', 'patch', 'remove'].forEach((opname: string) => {
-        if (null == ops[opname]) {
-          return
-        }
-
-        const typeName = opTypeName(Name, opname)
-        const { items } = opRequestShape(ent, opname)
-
-        emitCaseClass(typeName, items, log)
-      })
-    })
+    types.forEach((type) => emitCaseClass(type.name, type.items, log))
 
     Content(`}
 `)
@@ -149,4 +193,5 @@ object ${model.const.Name}Types {
 
 export {
   EntityTypes,
+  plainClassTypes,
 }

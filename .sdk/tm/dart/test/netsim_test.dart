@@ -18,9 +18,11 @@ void tests() {
       equal(false, res['ok'], 'offline network must fail the call');
     });
 
-    test('failStatus simulation surfaces the error status', (t) async {
+    test('a simulated failure surfaces its status', (t) async {
       final sdk = VoxgigSolardemoSDK.test({
-        'net': {'failTimes': 1, 'failStatus': 503}
+        'net': {
+          'fail': {'times': 1, 'status': 503}
+        }
       });
       final res = await sdk.direct({'path': '/ping'});
       equal(false, res['ok']);
@@ -30,7 +32,9 @@ void tests() {
     test('latency simulation delays the request', (t) async {
       const delay = 60;
       final sdk = VoxgigSolardemoSDK.test({
-        'net': {'latency': delay}
+        'net': {
+          'latency': {'min': delay, 'max': delay}
+        }
       });
       final start = DateTime.now().millisecondsSinceEpoch;
       await sdk.direct({'path': '/ping'});
@@ -42,7 +46,7 @@ void tests() {
 
     test('a plain test SDK still works with no net simulation', (t) async {
       final sdk = VoxgigSolardemoSDK.test();
-      equal(true, null != sdk);
+      equal('test', sdk.mode);
     });
   });
 }

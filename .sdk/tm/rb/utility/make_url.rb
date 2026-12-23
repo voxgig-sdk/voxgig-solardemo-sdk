@@ -1,6 +1,8 @@
 # VoxgigSolardemo SDK utility: make_url
 require_relative 'struct/voxgig_struct'
 module VoxgigSolardemoUtilities
+  # @param ctx [VoxgigSolardemoContext]
+  # @return [Array(String, nil), Array(nil, VoxgigSolardemoError)]
   MakeUrl = ->(ctx) {
     spec = ctx.spec
     result = ctx.result
@@ -8,7 +10,7 @@ module VoxgigSolardemoUtilities
     return "", ctx.make_error("url_no_spec", "Expected context spec property to be defined.") unless spec
     return "", ctx.make_error("url_no_result", "Expected context result property to be defined.") unless result
 
-    url = VoxgigStruct.join([spec.base, spec.prefix, spec.path, spec.suffix], "/", true)
+    url = VoxgigSolardemoStruct.join([spec.base, spec.prefix, spec.path, spec.suffix], "/", true)
     resmatch = {}
 
     # Sent with the request, never recorded as the entity's match.
@@ -16,7 +18,7 @@ module VoxgigSolardemoUtilities
 
     # A route ending in a slash keeps it, as defined or as passed to direct(), for
     # Django, and a host with no path takes /, or luasocket reads a query as the host.
-    orig = ctx.point ? VoxgigStruct.getprop(ctx.point, "orig") : nil
+    orig = ctx.point ? VoxgigSolardemoStruct.getprop(ctx.point, "orig") : nil
     slashed = (orig.is_a?(String) && orig.end_with?("/")) ||
       (spec.path.is_a?(String) && spec.path.end_with?("/"))
     if slashed && spec.suffix.to_s.empty? && !url.end_with?("/")
@@ -25,7 +27,7 @@ module VoxgigSolardemoUtilities
     authority = url.index("://")
     url += "/" if authority && 0 < authority && url[(authority + 3)..] !~ %r{[/?#]}
 
-    param_items = VoxgigStruct.items(spec.params)
+    param_items = VoxgigSolardemoStruct.items(spec.params)
     if param_items
       param_items.each do |item|
         key = item[0]
@@ -37,7 +39,7 @@ module VoxgigSolardemoUtilities
           if [".", ".."].include?(val_str)
             return "", ctx.make_error("url_param_invalid", "URL path parameter #{key} cannot be \"#{val_str}\".")
           end
-          encoded = VoxgigStruct.escurl(val_str)
+          encoded = VoxgigSolardemoStruct.escurl(val_str)
           url = url.gsub(placeholder, encoded)
           resmatch[key] = val
         end
@@ -55,15 +57,16 @@ module VoxgigSolardemoUtilities
 
     # Append query string from spec.query.
     qsep = "?"
-    query_items = VoxgigStruct.items(spec.respond_to?(:query) ? spec.query : nil)
+    query_items = VoxgigSolardemoStruct.items(spec.respond_to?(:query) ? spec.query : nil)
     if query_items
       query_items.each do |item|
         key = item[0]
         val = item[1]
         if val && key.is_a?(String)
-          val_str = val.is_a?(String) ? val : val.to_s
-          url += qsep + VoxgigStruct.escurl(key) + "=" + VoxgigStruct.escurl(val_str)
-          qsep = "&"
+          MakeUrlQueryPairs.call(ctx, key, val).each do |pair|
+            url += qsep + pair
+            qsep = "&"
+          end
           resmatch[key] = val unless authquery.include?(key)
         end
       end
@@ -71,5 +74,33 @@ module VoxgigSolardemoUtilities
 
     result.resmatch = resmatch
     return url, nil
+  }
+
+  MAKE_URL_QUERY_DELIMITER = {
+    "spaceDelimited" => "%20", "pipeDelimited" => "%7C", "tabDelimited" => "%09"
+  }.freeze
+
+  # A query value as its parameter's style and explode send it, where OpenAPI's
+  # default is form and exploded. An empty list or map sends nothing.
+  MakeUrlQueryPairs = ->(ctx, key, val) {
+    esc = ->(v) { VoxgigSolardemoStruct.escurl(v.is_a?(String) ? v : v.to_s) }
+    islist = VoxgigSolardemoStruct.islist(val)
+    ismap = VoxgigSolardemoStruct.ismap(val)
+    return [esc.(key) + "=" + esc.(val)] unless islist || ismap
+    ql = ctx.point ? VoxgigSolardemoStruct.getpath(ctx.point, "args.query") : nil
+    ql = [] unless ql.is_a?(Array)
+    arg = ql.find { |a| key == VoxgigSolardemoStruct.getprop(a, "orig") } ||
+      ql.find { |a| key == VoxgigSolardemoStruct.getprop(a, "name") }
+    style = VoxgigSolardemoStruct.getprop(arg, "style")
+    style = "form" unless style.is_a?(String)
+    explode = VoxgigSolardemoStruct.getprop(arg, "explode")
+    explode = "form" == style unless [true, false].include?(explode)
+    entries = VoxgigSolardemoStruct.items(val)
+    if ismap && "deepObject" == style
+      return entries.map { |k, v| esc.(key + "[" + k + "]") + "=" + esc.(v) }
+    end
+    return entries.map { |k, v| esc.(islist ? key : k) + "=" + esc.(v) } if explode
+    parts = entries.flat_map { |k, v| islist ? [esc.(v)] : [esc.(k), esc.(v)] }
+    parts.empty? ? [] : [esc.(key) + "=" + parts.join(MAKE_URL_QUERY_DELIMITER.fetch(style, ","))]
   }
 end

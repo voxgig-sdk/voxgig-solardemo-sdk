@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, isAuthActive, entityClassName, entityCollection, fact, clientOptions, entityOps, entityPath, introOps } from '@voxgig/sdkgen'
+import { cmp, each, Content, isAuthActive, entityClassName, entityCollection, fact, optionDocs, entityOps, entityPath, introOps } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -32,10 +32,9 @@ const ReadmeModel = cmp(function ReadmeModel(props: any) {
     .filter((o) => opUnion.has(o)).map((o) => opRowDefs[o] + '\n').join('')
   const listResult = opUnion.has('list') ? ', and `list` a `std::vector` of\nentities, one per record' : ''
 
-  // A closed value union holds no feature instance, so there is no `extend`.
-  const OPTION_KIND: Record<string, string> = { string: 'std::string', map: 'Value', list: '' }
-  const optionRows = clientOptions(model).filter((o: any) => 'extend' !== o.name)
-    .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+  // A closed value union holds no feature instance or function: no `extend` or `utility`.
+  const optionRows = optionDocs(model, ['extend', 'utility'])
+    .map((o: any) => '| `' + o.name + '` | ' + o.typeCell + ' | ' + o.desc + ' |\n').join('')
 
   Content(`### ${model.const.Name}SDK
 
@@ -66,7 +65,7 @@ also provided.
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| \`optionsMap\` | \`() -> Value\` | Deep copy of current SDK options. |
+| \`options\` | \`() -> Value\` | Deep copy of current SDK options. |
 | \`getUtility\` | \`() -> UtilityPtr\` | Copy of the SDK utility object. |
 | \`prepare\` | \`(fetchargs) -> Value\` | Build an HTTP request definition without sending. Throws on error. |
 | \`direct\` | \`(fetchargs) -> Value\` | Build and send an HTTP request. Returns a result Value (branch on \`ok\`). |
@@ -105,7 +104,10 @@ you branch on via \`getp(result, "ok")\`:
 | \`status\` | \`int\` | HTTP status code. |
 | \`headers\` | \`Value\` | Response headers. |
 | \`data\` | \`Value\` | Parsed JSON response body. |
+| \`text\` | \`string\` | Response body as received, before parsing. |
 
+\`text\` is empty when the response has no body, and absent when the body is
+bytes rather than text or the client is in test mode.
 On error, \`ok\` is \`false\` and \`err\` contains the error value.
 
 `)

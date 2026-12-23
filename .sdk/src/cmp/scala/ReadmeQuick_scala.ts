@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, opRequestShape, entityIdField, entityOps, javaMapOf, matchExampleItems, requiredItems, javaMapItems, requestExampleItems, sendsId, fact, seriesList } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, opRequestShape, entityIdField, entityOps, matchExampleItems, requiredItems, requestExampleItems, sendsId, fact, seriesList, hasParamAncestors } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,9 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { scalaVarName, scalaPackage, scalaListMatch, scalaLit } from './utility_scala'
+import { scalaVarName, scalaPackage, scalaListMatch, scalaLit, quickClient, quickOptions } from './utility_scala'
+
+import { javaMapItems, javaMapOf } from './Language_scala'
 
 
 const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
@@ -25,27 +27,18 @@ const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
   // param to demonstrate (the parent key, e.g. page_id).
   const nestedEntity = Object.values(entity).find((e: any) =>
     e.active !== false &&
-    e.relations && e.relations.ancestors && 0 < e.relations.ancestors.length &&
+    hasParamAncestors(e) &&
     entityOps(e).includes('load') &&
     opRequestShape(e, 'load').items.some((it: any) =>
       !it.optional && it.name !== entityIdField(e))
   ) as any
 
-  const authActive = isAuthActive(model)
+  const showKey = fact(model.main[KIT], 'quick').readme.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
 
   // The constructor refuses a templated URL it has no value for, so the quick
   // start passes each variable the URL uses with no default.
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorLines = [
-    ...(authActive ? [`options.put("apikey", System.getenv("${envName(model)}_APIKEY"))`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`options.put("secret", System.getenv("${envName(model)}_SECRET"))`] : []),
-    ...(0 === svars.length ? [] : ['val server = new java.util.LinkedHashMap[String, Object]()',
-      ...svars.map((v: any) => `server.put("${v.name}", "<${v.name}>")`), 'options.put("server", server)']),
-  ]
-  const ctor = 0 === ctorLines.length
-    ? `val client = new ${SDK}()`
-    : ['val options = new java.util.LinkedHashMap[String, Object]()', ...ctorLines,
-      `val client = new ${SDK}(options)`].join('\n')
+  const ctor = quickClient(model, quickOptions(model, showKey, showSecret))
 
   Content(`### ${++step}. Create a client
 

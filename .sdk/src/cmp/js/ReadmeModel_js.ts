@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, isAuthActive, entityClassName, entityCollection, fact, clientOptions, entityOps, entityPath, introOps } from '@voxgig/sdkgen'
+import { cmp, each, Content, isAuthActive, entityClassName, entityCollection, fact, optionDocs, entityOps, entityPath, introOps } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -50,9 +50,8 @@ const ReadmeModel = cmp(function ReadmeModel(props: any) {
   }
   const returnBullets = retBullets.join('\n')
 
-  const OPTION_KIND: Record<string, string> = { string: 'string', map: 'object', list: 'Feature[]' }
-  const optionRows = clientOptions(model)
-    .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+  const optionRows = optionDocs(model)
+    .map((o: any) => '| `' + o.name + '` | ' + o.typeCell + ' | ' + o.desc + ' |\n').join('')
 
   Content(`### ${model.const.Name}SDK
 
@@ -97,7 +96,7 @@ ${0 === entityList.length ? '' : (sameOps ? 'All entities share the same interfa
 | Method | Signature | Description |
 | --- | --- | --- |
 ${opRows}| \`data\` | \`data(data?: Partial<Entity>): Entity\` | Get or set entity data. |
-| \`match\` | \`match(match?: Partial<Entity>): Partial<Entity>\` | Get or set entity match criteria. |
+| \`match\` | \`match(match?: object): object\` | Get or set entity match criteria: any field of the record, or a path parameter of one of its routes. |
 | \`make\` | \`make(): Entity\` | Create a new instance with the same options. |
 | \`client\` | \`client(): ${model.const.Name}SDK\` | Return the parent SDK client. |
 | \`entopts\` | \`entopts(): object\` | Return a copy of the entity options. |
@@ -122,10 +121,14 @@ The \`direct()\` method returns:
   ok: true,
   status: 200,
   headers: {},
-  data: {}
+  data: {},
+  text: '{}'
 }
 \`\`\`
 
+\`text\` is the response body as it arrived, before parsing: empty when the
+response has no body, and absent when the body is bytes rather than text or
+the client is in test mode.
 On error, \`ok\` is \`false\` and an \`err\` property contains the error.
 
 ### FetchDef shape

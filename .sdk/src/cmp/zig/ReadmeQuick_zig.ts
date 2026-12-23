@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, opRequestShape, entityIdField, entityOps, matchExampleItems, requiredItems, requestExampleItems, sendsId, fact, seriesList } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, opRequestShape, entityIdField, entityOps, matchExampleItems, requiredItems, requestExampleItems, sendsId, fact, seriesList, entityListVar, hasParamAncestors } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,9 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { zigVarName, zigListMatch } from './utility_zig'
+import { quickClient, zigVarName, zigListMatch } from './utility_zig'
+
+import { LANG } from './Language_zig'
 
 
 const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
@@ -23,25 +25,17 @@ const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
   // param to demonstrate (the parent key, e.g. page_id).
   const nestedEntity = Object.values(entity).find((e: any) =>
     e.active !== false &&
-    e.relations && e.relations.ancestors && 0 < e.relations.ancestors.length &&
+    hasParamAncestors(e) &&
     entityOps(e).includes('load') &&
     opRequestShape(e, 'load').items.some((it: any) =>
       !it.optional && it.name !== entityIdField(e))
   ) as any
 
-  const authActive = isAuthActive(model)
+  const showKey = fact(model.main[KIT], 'quick').readme.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
   // The constructor refuses a templated URL it has no value for, so the quick
   // start passes each variable the URL uses with no default.
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`.{ "apikey", h.vstr(init.environ_map.get("${envName(model)}_APIKEY") orelse "") },`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`.{ "secret", h.vstr(init.environ_map.get("${envName(model)}_SECRET") orelse "") },`] : []),
-    ...(0 === svars.length ? [] : [`.{ "server", h.jo(&.{ ` +
-      svars.map((v: any) => `.{ "${v.name}", h.vstr("<${v.name}>") }`).join(', ') + ` }) },`]),
-  ]
-  const ctor = 0 === ctorFields.length
-    ? `sdk.${model.const.Name}SDK.new(h.vnull())`
-    : `sdk.${model.const.Name}SDK.new(h.jo(&.{${ctorFields.map((f: string) => '\n    ' + f).join('')}\n}))`
+  const ctor = quickClient(model, showKey, showSecret)
 
   // A type-correct zig expression constructing a voxgig struct Value.
   const zigLit = (type: any, placeholder: string = 'example'): string => {
@@ -61,7 +55,7 @@ const std = @import("std");
 const sdk = @import("sdk");
 const h = sdk.h;
 
-${authActive ? '// init is the std.process.Init that main receives.\n' : ''}const client = switch (${ctor}) {
+${showKey ? '// init is the std.process.Init that main receives.\n' : ''}const client = switch (${ctor}) {
     .ok => |c| c,
     .err => |e| std.debug.panic("{s}", .{e.msg}),
 };
@@ -85,8 +79,8 @@ it. \`asEntity().data(null)\` reads an entity's record.
 
 \`\`\`zig
 switch (client.${method}(h.vnull()).list(${zigListMatch(exampleEntity)}, h.vnull())) {
-    .ok => |${eVar}s| {
-        for (${eVar}s) |${eVar}| {
+    .ok => |${entityListVar(eVar, LANG)}| {
+        for (${entityListVar(eVar, LANG)}) |${eVar}| {
             std.debug.print("{s}\\n", .{h.stringify(${eVar}.asEntity().data(null))});
         }
     },

@@ -16,6 +16,8 @@ typedef struct entyvar_entity {
   Context* entctx;
   // Set when a remove marks this instance deleted.
   bool deleted;
+  // The binary feature's record of this instance, where it is a session.
+  BinarySessionState* session;
 } entyvar_entity;
 
 typedef void (*entyvar_postdone_fn)(entyvar_entity* self, Context* ctx);
@@ -33,6 +35,14 @@ static Entity* entyvar_create(Entity* e, voxgig_value* reqdata, voxgig_value* ct
 static Entity* entyvar_update(Entity* e, voxgig_value* reqdata, voxgig_value* ctrl, PNError** err);
 static Entity* entyvar_patch(Entity* e, voxgig_value* reqdata, voxgig_value* ctrl, PNError** err);
 static Entity* entyvar_remove(Entity* e, voxgig_value* reqmatch, voxgig_value* ctrl, PNError** err);
+static Entity* entyvar_create_with(Entity* e, voxgig_value* reqdata, const BinaryField* sources,
+                                   size_t nsources, voxgig_value* ctrl, PNError** err);
+static Entity* entyvar_update_with(Entity* e, voxgig_value* reqdata, const BinaryField* sources,
+                                   size_t nsources, voxgig_value* ctrl, PNError** err);
+static Entity* entyvar_patch_with(Entity* e, voxgig_value* reqdata, const BinaryField* sources,
+                                  size_t nsources, voxgig_value* ctrl, PNError** err);
+static const BinarySlotDef* entyvar_binary_slots(Entity* e, size_t* n);
+static ProjectNameSDK* entyvar_client(Entity* e);
 static void entyvar_mark_deleted(Entity* e);
 static bool entyvar_deleted(Entity* e);
 
@@ -40,8 +50,18 @@ static Context* entyvar_ent_ctx(entyvar_entity* self) {
   return self->entctx;
 }
 
-Entity* entyvar_entity_new(ProjectNameSDK* client, voxgig_value* entopts) {
-  entopts = voxgig_is_map(entopts) ? entopts : voxgig_new_map();
+// `active` is the one entity option; any other member of the accessor's
+// argument starts the match, so an argument holding `planet_id` names the parent.
+Entity* entyvar_entity_new(ProjectNameSDK* client, voxgig_value* entarg) {
+  voxgig_value* entopts = voxgig_new_map();
+  voxgig_value* mtch = voxgig_new_map();
+  if (voxgig_is_map(entarg)) {
+    voxgig_map* m = voxgig_as_map(entarg);
+    for (size_t i = 0; i < m->len; i++) {
+      const char* key = m->entries[i].key;
+      setp(0 == strcmp(key, "active") ? entopts : mtch, key, voxgig_clone(m->entries[i].value));
+    }
+  }
 
   bool act;
   if (!get_bool(entopts, "active", &act)) {
@@ -57,7 +77,7 @@ Entity* entyvar_entity_new(ProjectNameSDK* client, voxgig_value* entopts) {
   self->utility = sdk_get_utility(client);
   self->entopts = entopts;
   self->data = voxgig_new_map();
-  self->mtch = voxgig_new_map();
+  self->mtch = mtch;
   self->entctx = NULL;
 
   CtxSpec cs;
@@ -72,6 +92,13 @@ Entity* entyvar_entity_new(ProjectNameSDK* client, voxgig_value* entopts) {
   return (Entity*)self;
 }
 
+// A failed step leaves through make_error, then PreDone, which it skipped.
+static voxgig_value* entyvar_failed(Context* ctx, PNError* e, PNError** err) {
+  voxgig_value* out = make_error_util(ctx, e, err);
+  feature_hook_util(ctx, "PreDone");
+  return out;
+}
+
 // Pipeline: make_point -> make_spec -> make_request -> make_response ->
 // make_result -> post_done -> done. Feature hooks fire between stages.
 static voxgig_value* entyvar_run_op(entyvar_entity* self, Context* ctx,
@@ -83,31 +110,31 @@ static voxgig_value* entyvar_run_op(entyvar_entity* self, Context* ctx,
   // #PrePoint-Hook
 
   voxgig_value* point = make_point_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return entyvar_failed(ctx, e, err);
   ctx_out_set_point_val(ctx, point);
 
   // #PreSpec-Hook
 
   Spec* spec = make_spec_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return entyvar_failed(ctx, e, err);
   ctx->out_spec = spec;
 
   // #PreRequest-Hook
 
   Response* resp = make_request_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return entyvar_failed(ctx, e, err);
   ctx->out_request = resp;
 
   // #PreResponse-Hook
 
   Response* resp2 = make_response_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return entyvar_failed(ctx, e, err);
   ctx->out_response = resp2;
 
   // #PreResult-Hook
 
   SdkResult* result = make_result_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return entyvar_failed(ctx, e, err);
   ctx->out_result = result;
 
   // #PreDone-Hook
@@ -176,27 +203,27 @@ voxgig_value* entyvar_stream(Entity* e, const char* action, voxgig_value* args,
 
   feature_hook_util(ctx, "PrePoint");
   voxgig_value* point = make_point_util(ctx, &pe);
-  if (pe) return entyvar_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return entyvar_stream_items(entyvar_failed(ctx, pe, err), err);
   ctx_out_set_point_val(ctx, point);
 
   feature_hook_util(ctx, "PreSpec");
   Spec* spec = make_spec_util(ctx, &pe);
-  if (pe) return entyvar_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return entyvar_stream_items(entyvar_failed(ctx, pe, err), err);
   ctx->out_spec = spec;
 
   feature_hook_util(ctx, "PreRequest");
   Response* resp = make_request_util(ctx, &pe);
-  if (pe) return entyvar_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return entyvar_stream_items(entyvar_failed(ctx, pe, err), err);
   ctx->out_request = resp;
 
   feature_hook_util(ctx, "PreResponse");
   Response* resp2 = make_response_util(ctx, &pe);
-  if (pe) return entyvar_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return entyvar_stream_items(entyvar_failed(ctx, pe, err), err);
   ctx->out_response = resp2;
 
   feature_hook_util(ctx, "PreResult");
   SdkResult* result = make_result_util(ctx, &pe);
-  if (pe) return entyvar_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return entyvar_stream_items(entyvar_failed(ctx, pe, err), err);
   ctx->out_result = result;
 
   feature_hook_util(ctx, "PreDone");
@@ -211,6 +238,10 @@ voxgig_value* entyvar_stream(Entity* e, const char* action, voxgig_value* args,
   }
 
   return entyvar_stream_items(done_util(ctx, err), err);
+}
+
+static ProjectNameSDK* entyvar_client(Entity* e) {
+  return ((entyvar_entity*)e)->client;
 }
 
 static const char* entyvar_get_name(Entity* e) {
@@ -262,6 +293,14 @@ static voxgig_value* entyvar_matchv(Entity* e, voxgig_value* args) {
 
 // #RemoveOp
 
+// #BinarySlot
+
+// #SessionDriver
+
+static BinarySessionState** entyvar_session_state(Entity* e) {
+  return &((entyvar_entity*)e)->session;
+}
+
 // A remove resolves to the entity, marked deleted. The instance KEEPS the
 // data it held - a caller can still read what was deleted - but it is no
 // longer a live record.
@@ -286,4 +325,11 @@ static const EntityVT entyvar_VT = {
   entyvar_update,
   entyvar_patch,
   entyvar_remove,
+  entyvar_create_with,
+  entyvar_update_with,
+  entyvar_patch_with,
+  entyvar_binary_slots,
+  entyvar_client,
+  SESSION_DEF_REF,
+  entyvar_session_state,
 };

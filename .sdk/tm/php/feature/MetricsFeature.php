@@ -4,9 +4,12 @@ declare(strict_types=1);
 // VoxgigSolardemo SDK metrics feature
 
 require_once __DIR__ . '/BaseFeature.php';
+require_once __DIR__ . '/../utility/Transfer.php';
+require_once __DIR__ . '/../utility/OpKey.php';
 
 // Statistics capture. Records per-operation counters and latency for every
-// call: totals plus a breakdown keyed by `<entity>.<op>`. Timing starts at
+// call: totals plus a breakdown keyed by `<entity>.<op>`, or
+// `<entity>.<op>:<action>` for a custom action. Timing starts at
 // endpoint resolution (PrePoint) and stops when the call returns (PreDone)
 // or fails (PreUnexpected) — exactly once per operation (a PreDone followed
 // by an unexpected failure finds no start marker and no-ops). Aggregates
@@ -89,8 +92,7 @@ class VoxgigSolardemoMetricsFeature extends VoxgigSolardemoBaseFeature
         unset($this->starts[$ctx]);
 
         $client = $this->client;
-        $key = ($ctx->op->entity !== '' ? $ctx->op->entity : '_')
-            . '.' . ($ctx->op->name !== '' ? $ctx->op->name : '_');
+        $key = VoxgigSolardemoOpKey::fileKey($ctx);
 
         if (!isset($client->_metrics['ops'][$key])) {
             $client->_metrics['ops'][$key] =
@@ -99,6 +101,40 @@ class VoxgigSolardemoMetricsFeature extends VoxgigSolardemoBaseFeature
 
         $this->_bump($client->_metrics['total'], $ok, $dur);
         $this->_bump($client->_metrics['ops'][$key], $ok, $dur);
+
+        // Bytes a file transfer moved, beside the counts; never the bytes.
+        $moved = VoxgigSolardemoTransfer::moved($ctx);
+        if (null !== $moved && is_int($moved['bytes'] ?? null)) {
+            $way = 'read' === $moved['direction'] ? 'read' : 'written';
+            $this->_bytes($client->_metrics['total'], $way, $moved['bytes']);
+            $this->_bytes($client->_metrics['ops'][$key], $way, $moved['bytes']);
+        }
+
+        $sink = $this->options['sink'] ?? null;
+        if (is_callable($sink)) {
+            try {
+                $sink($this->_counters($ctx, $client->_metrics));
+            } catch (\Throwable $e) {
+            }
+        }
+    }
+
+    private function _bytes(array &$bucket, string $way, int|float $bytes): void
+    {
+        $bucket['bytes'] ??= ['read' => 0, 'written' => 0];
+        $bucket['bytes'][$way] += $bytes;
+    }
+
+    // Each bucket is cleaned on its own, so a sensitive word in an operation
+    // name cannot mask the counters filed under it.
+    private function _counters(VoxgigSolardemoContext $ctx, array $metrics): array
+    {
+        $clean = $ctx->utility->clean;
+        $ops = [];
+        foreach ($metrics['ops'] as $name => $bucket) {
+            $ops[$name] = $clean($ctx, $bucket);
+        }
+        return ['total' => $clean($ctx, $metrics['total']), 'ops' => $ops];
     }
 
     private function _bump(array &$bucket, bool $ok, float $dur): void

@@ -6,12 +6,17 @@ use warnings;
 use File::Basename ();
 use Cwd ();
 use Scalar::Util ();
+use Digest::SHA ();
+use MIME::Base64 ();
 
 my $__dir;
 BEGIN { $__dir = File::Basename::dirname(Cwd::abs_path(__FILE__)) }
 require(Cwd::abs_path("$__dir/../lib/Voxgig/Struct.pm"));
 require(Cwd::abs_path("$__dir/../core/helpers.pm"));
 require(Cwd::abs_path("$__dir/base_feature.pm"));
+require(Cwd::abs_path("$__dir/../utility/media.pm"));
+require(Cwd::abs_path("$__dir/../utility/transfer.pm"));
+require(Cwd::abs_path("$__dir/../utility/param.pm"));
 
 package VoxgigSolardemoTestFeature;
 
@@ -36,6 +41,184 @@ sub declared_id_field {
 
 our @ISA = ('VoxgigSolardemoBaseFeature');
 
+my $SLOT_CHUNK = 65536;
+
+# What a point moves: bytes out of a slot, bytes into one, or a multipart body
+# whose binary fields each fill a slot. An unnamed raw write is a slot's only
+# beside an unnamed read among the entity's load points; else it is the
+# operation's own body, and its bytes are not kept.
+sub slot_kind {
+  my ($point, $opname, $loads) = @_;
+  my $writes = grep { $_ eq $opname } qw(create update patch);
+  my $res = VoxgigSolardemoHelpers::gp($point, 'response');
+  my $body = VoxgigSolardemoHelpers::gp($point, 'body');
+  my $true = sub { VoxgigSolardemoHelpers::is_true($_[0]) };
+  return 'read' if 'load' eq $opname && 'raw' eq (VoxgigSolardemoHelpers::gp($res, 'kind') // '')
+    && $true->(VoxgigSolardemoHelpers::gp($res, 'binary'));
+  if ($writes && 'raw' eq (VoxgigSolardemoHelpers::gp($body, 'kind') // '')
+    && $true->(VoxgigSolardemoHelpers::gp($body, 'binary'))) {
+    my $named = sub { defined VoxgigSolardemoHelpers::gp(VoxgigSolardemoHelpers::gp($_[0], 'select'), '$action') };
+    return 'write' if $named->($point) || grep { !$named->($_) && 'read' eq (slot_kind($_, 'load') // '') }
+      (Voxgig::Struct::islist($loads) ? @$loads : ());
+    return undef;
+  }
+  if ($writes && 'multipart' eq (VoxgigSolardemoHelpers::gp($body, 'kind') // '')) {
+    my $fields = VoxgigSolardemoHelpers::gp($body, 'fields');
+    return 'parts' if grep { $true->(VoxgigSolardemoHelpers::gp($_, 'binary')) }
+      (Voxgig::Struct::islist($fields) ? @$fields : ());
+  }
+  return undef;
+}
+
+sub _path_params {
+  my ($point) = @_;
+  my $parts = VoxgigSolardemoHelpers::gp($point, 'parts');
+  return map { /\A\{([^{}\/]+)\}\z/ ? ($1) : () }
+    grep { defined $_ && !ref $_ } (Voxgig::Struct::islist($parts) ? @$parts : ());
+}
+
+sub _seed_bytes {
+  my ($value) = @_;
+  return pack('C*', @$value) if ref $value eq 'ARRAY';
+  return '' unless defined $value && !ref $value;
+  my $bytes = "$value";
+  utf8::encode($bytes) if utf8::is_utf8($bytes);
+  return $bytes;
+}
+
+# The whole request body as bytes: the server reads what was sent.
+sub _body_bytes {
+  my ($body) = @_;
+  return '' unless defined $body;
+  if (ref $body eq 'CODE') {
+    my $out = '';
+    while (defined(my $chunk = $body->())) {
+      $out .= _seed_bytes($chunk);
+    }
+    return $out;
+  }
+  if (ref $body && Scalar::Util::openhandle($body)) {
+    local $/;
+    my $data = <$body>;
+    return defined $data ? $data : '';
+  }
+  return _seed_bytes(ref $body ? Voxgig::Struct::jsonify($body) : $body);
+}
+
+# The parts of a multipart body: name, the declared content type, the bytes.
+sub _multipart_parts {
+  my ($bytes, $type) = @_;
+  my ($boundary) = ($type // '') =~ /boundary=(?:"([^"]+)"|([^;\s]+))/i;
+  $boundary //= $2;
+  return undef unless defined $boundary;
+  my $delim = "--$boundary";
+  my @parts;
+  my $at = index($bytes, $delim);
+  while (0 <= $at) {
+    my $start = $at + length $delim;
+    return \@parts if '--' eq substr($bytes, $start, 2);
+    my $next = index($bytes, "\r\n$delim", $start);
+    return undef if $next < 0;
+    my $part = substr($bytes, $start + 2, $next - $start - 2);
+    my $split = index($part, "\r\n\r\n");
+    return undef if $split < 0;
+    my $head = substr($part, 0, $split);
+    if ($head =~ /^content-disposition:[^\r\n]*;\s*name="([^"]*)"/im) {
+      my $name = $1;
+      my ($ctype) = $head =~ /^content-type:\s*([^\r\n]*)$/im;
+      push @parts, { name => $name, type => $ctype, data => substr($part, $split + 4) };
+    }
+    $at = $next + 2;
+  }
+  return undef;
+}
+
+sub _etag_list {
+  my ($header) = @_;
+  return grep { '' ne $_ } map { my $t = $_; $t =~ s/^\s+|\s+$//g; $t } split /,/, $header;
+}
+
+# The 412 or 304 a request's conditions call for (RFC 9110 13.2.2), if any.
+sub _precondition {
+  my ($stored, $headers, $read) = @_;
+  my $if_match = VoxgigSolardemoUtilities::header_value($headers, 'if-match');
+  $if_match =~ s/^\s+|\s+$//g;
+  if ('' ne $if_match) {
+    return 412 if !$stored
+      || ('*' ne $if_match && !grep { $_ eq $stored->{etag} } _etag_list($if_match));
+  }
+  my $if_none = VoxgigSolardemoUtilities::header_value($headers, 'if-none-match');
+  $if_none =~ s/^\s+|\s+$//g;
+  if ('' ne $if_none && $stored) {
+    (my $mine = $stored->{etag}) =~ s{\AW/}{};
+    if ('*' eq $if_none || grep { (my $t = $_) =~ s{\AW/}{}; $t eq $mine } _etag_list($if_none)) {
+      return $read ? 304 : 412;
+    }
+  }
+  return undef;
+}
+
+# One range of `bytes=a-b`, `bytes=a-` or `bytes=-n`. Anything else is
+# ignored, as a server may: the whole answers. 'none' is unsatisfiable.
+sub _range_of {
+  my ($header, $size) = @_;
+  my ($a, $b) = ($header // '') =~ /\A\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*\z/i;
+  return undef if !defined $a || ('' eq $a && '' eq $b);
+  if ('' eq $a) {
+    return 'none' if 0 == $b || 0 == $size;
+    return { start => ($size - $b < 0 ? 0 : $size - $b), end => $size - 1 };
+  }
+  return 'none' if $size <= $a;
+  my $end = '' eq $b ? $size - 1 : $b;
+  return undef if $end < $a;
+  return { start => 0 + $a, end => ($end < $size - 1 ? 0 + $end : $size - 1) };
+}
+
+# An answer of bytes: a reader in chunks, as the default transport gives one.
+sub _bytes_answer {
+  my ($status, $text, $headers, $data) = @_;
+  my $at = 0;
+  return ({
+    status => $status,
+    statusText => $text,
+    headers => $headers,
+    json => sub { undef },
+    (defined $data ? (stream => sub {
+      return undef if length($data) <= $at;
+      my $chunk = substr($data, $at, $SLOT_CHUNK);
+      $at += $SLOT_CHUNK;
+      return $chunk;
+    }) : ()),
+  }, undef);
+}
+
+sub _describe_slot {
+  my ($stored) = @_;
+  return { size => length $stored->{data}, type => $stored->{type}, etag => $stored->{etag} };
+}
+
+sub _tagged {
+  my ($stored) = @_;
+  unless (defined $stored->{etag}) {
+    my $sum = Digest::SHA::sha256($stored->{data});
+    $stored->{digest} //= 'sha-256=:' . MIME::Base64::encode_base64($sum, '') . ':';
+    $stored->{etag} = '"' . unpack('H*', substr($sum, 0, 16)) . '"';
+  }
+  return $stored;
+}
+
+# An upload's `Repr-Digest` in SHA-256 or SHA-512, where it sends one, must
+# match what arrived.
+sub _digest_holds {
+  my ($header, $data) = @_;
+  for my $pair (['sha-256', 256], ['sha-512', 512]) {
+    if (($header // '') =~ /(?:\A|,)\s*\Q$pair->[0]\E\s*=\s*:([^:]*):/i) {
+      return $1 eq MIME::Base64::encode_base64(Digest::SHA->new($pair->[1])->add($data)->digest, '');
+    }
+  }
+  return 1;
+}
+
 sub new {
   my ($class) = @_;
   my $self = VoxgigSolardemoBaseFeature::new($class);
@@ -45,6 +228,7 @@ sub new {
   $self->{client} = undef;
   $self->{options} = undef;
   $self->{netcalls} = 0;
+  $self->{bytes} = {};
   return $self;
 }
 
@@ -52,9 +236,15 @@ sub init {
   my ($self, $ctx, $options) = @_;
   $self->{client} = $ctx->{client};
   $self->{options} = $options;
+  my $own = Voxgig::Struct::ismap($options) ? $options : {};
 
-  my $entity = VoxgigSolardemoHelpers::gp($options, 'entity');
-  $entity = {} unless Voxgig::Struct::ismap($entity);
+  my $entity = $own->{entity};
+  unless (Voxgig::Struct::ismap($entity)) {
+    $entity = {};
+    $own->{entity} = $entity;
+  }
+  $self->{bytes} = {};
+  $self->_seed_slots($own->{binary});
 
   $self->{client}{mode} = 'test';
 
@@ -104,7 +294,8 @@ sub init {
       'status' => $status,
       'statusText' => 'OK',
       'json' => sub { $payload },
-      'body' => 'not-used',
+      # A stream, not text: the mock offers no text.
+      'body' => do { open(my $fh, '<', \'not-used'); $fh },
     };
     if (Voxgig::Struct::ismap($extra)) {
       $out->{$_} = $extra->{$_} for keys %$extra;
@@ -116,27 +307,20 @@ sub init {
     my ($fctx, $_fullurl, $_fetchdef) = @_;
 
     my $op = $fctx->{op};
+    # A record created for an entity nothing seeded is kept for the next call.
     my $entmap = VoxgigSolardemoHelpers::gp($entity, $op->{entity});
-    $entmap = {} unless Voxgig::Struct::ismap($entmap);
+    unless (Voxgig::Struct::ismap($entmap)) {
+      $entmap = {};
+      $entity->{ $op->{entity} } = $entmap;
+    }
 
-    # For single-entity ops (load, remove) with an empty explicit match, fall
-    # back to the id the entity client already knows from a prior create/load
-    # (in fctx.match / fctx.data). Mirrors the TS mock where param() resolves
-    # the id from that accumulated state.
-    my $resolve_match = sub {
-      my ($explicit) = @_;
-      return $explicit
-        if Voxgig::Struct::ismap($explicit) && !Voxgig::Struct::isempty($explicit);
-      for my $src ($fctx->{match}, $fctx->{data}) {
-        next unless defined $src;
-        my $v = VoxgigSolardemoHelpers::gp($src, 'id');
-        return { 'id' => $v } if defined $v && "$v" ne '__UNDEFINED__';
-      }
-      return {};
-    };
+    my $slotkind = slot_kind($fctx->{point}, $op->{name},
+      VoxgigSolardemoHelpers::gpath($fctx->{config}, ['entity', $op->{entity}, 'op', 'load', 'points']));
+    return $test_self->_slot_answer($fctx, $op, $entmap, $_fetchdef, $slotkind, $respond)
+      if defined $slotkind && ('read' eq $slotkind || 'write' eq $slotkind);
 
     if ('load' eq $op->{name}) {
-      my $args = $test_self->build_args($fctx, $op, $resolve_match->($fctx->{reqmatch}));
+      my $args = $test_self->build_args($fctx, $op, $fctx->{reqmatch});
       my $found = Voxgig::Struct::select($entmap, $args);
       my $ent = VoxgigSolardemoHelpers::ge($found, 0);
       return $respond->($fctx, 404, undef, { 'statusText' => 'Not found' })
@@ -157,24 +341,7 @@ sub init {
       return $respond->($fctx, 200, $out, undef);
     }
     elsif ('update' eq $op->{name} || 'patch' eq $op->{name}) {
-      # Match the existing entity by id only (or its alias). reqdata also
-      # contains the new field values, which would otherwise cause select
-      # to filter out the entity we want to update. When reqdata has no id,
-      # fall back to the id the entity client carries from a prior
-      # create/load (in fctx.match / fctx.data), mirroring the TS mock
-      # where param(ctx,'id') resolves from accumulated state.
-      my $update_match = {};
-      if (Voxgig::Struct::ismap($fctx->{reqdata})) {
-        $update_match->{id} = $fctx->{reqdata}{id} if exists $fctx->{reqdata}{id};
-        if ($op->{alias}) {
-          my $alias_id = VoxgigSolardemoHelpers::gp($op->{alias}, 'id');
-          if (defined $alias_id && exists $fctx->{reqdata}{$alias_id}) {
-            $update_match->{$alias_id} = $fctx->{reqdata}{$alias_id};
-          }
-        }
-      }
-      $update_match = $resolve_match->({}) unless keys %$update_match;
-      my $args = $test_self->build_args($fctx, $op, $update_match);
+      my $args = $test_self->build_args($fctx, $op, _record($fctx->{reqdata}));
       my $found = Voxgig::Struct::select($entmap, $args);
       my $ent = VoxgigSolardemoHelpers::ge($found, 0);
       # update miss: 404, never another record
@@ -185,10 +352,12 @@ sub init {
       }
       Voxgig::Struct::delprop($ent, '$KEY');
       my $out = Voxgig::Struct::clone($ent);
+      return $test_self->_parts_answer($fctx, $op->{entity}, $ent->{id}, $_fetchdef,
+        sub { $respond->($fctx, 200, $out, undef) }) if defined $slotkind;
       return $respond->($fctx, 200, $out, undef);
     }
     elsif ('remove' eq $op->{name}) {
-      my $args = $test_self->build_args($fctx, $op, $resolve_match->($fctx->{reqmatch}));
+      my $args = $test_self->build_args($fctx, $op, $fctx->{reqmatch});
       my $found = Voxgig::Struct::select($entmap, $args);
       my $ent = VoxgigSolardemoHelpers::ge($found, 0);
       # Remove only the first matched entity. If nothing matches,
@@ -201,7 +370,7 @@ sub init {
     }
     elsif ('create' eq $op->{name}) {
       $test_self->build_args($fctx, $op, $fctx->{reqdata});
-      my $id = $fctx->{utility}{param}->($fctx, 'id');
+      my $id = VoxgigSolardemoUtilities::param_value($fctx, $fctx->{point}, 'id');
       $id = sprintf('%04x%04x%04x%04x',
         int(rand(0x10000)), int(rand(0x10000)),
         int(rand(0x10000)), int(rand(0x10000))) unless defined $id;
@@ -214,6 +383,8 @@ sub init {
         $entmap->{"$id"} = $ent if defined $id && !ref $id;
         Voxgig::Struct::delprop($ent, '$KEY');
         my $out = Voxgig::Struct::clone($ent);
+        return $test_self->_parts_answer($fctx, $op->{entity}, $id, $_fetchdef,
+          sub { $respond->($fctx, 200, $out, undef) }) if defined $slotkind;
         return $respond->($fctx, 200, $out, undef);
       }
       return $respond->($fctx, 200, $ent, undef);
@@ -227,7 +398,7 @@ sub init {
   # per test via `SDK->test({ net => { latency => ..., ... } })`. When
   # "net" is absent the mock behaves exactly as before (no wrapping), so
   # existing generated tests are unaffected.
-  my $net = VoxgigSolardemoHelpers::gp($options, 'net');
+  my $net = $own->{net};
   $net = undef unless Voxgig::Struct::ismap($net);
   $ctx->{utility}{fetcher} = defined $net
     ? $self->make_netsim($net, $test_fetcher)
@@ -266,14 +437,8 @@ sub make_netsim {
   };
 
   my $do_sleep = sub {
-    my ($ms) = @_;
-    return if !defined $ms || $ms <= 0;
-    if (ref $net->{sleep} eq 'CODE') {
-      $net->{sleep}->($ms);
-    }
-    else {
-      VoxgigSolardemoHelpers::sleep_ms($ms);
-    }
+    my ($ms, $fetchdef) = @_;
+    return VoxgigSolardemoHelpers::wait_ms($ms, $net->{sleep}, $fetchdef);
   };
 
   my $n = sub {
@@ -283,6 +448,8 @@ sub make_netsim {
   };
 
   my $test_self = $self;
+  my $faults = VoxgigSolardemoUtilities::body_faults($net->{body},
+    sub { VoxgigSolardemoHelpers::wait_ms($_[0], $net->{sleep}, undef) });
 
   return sub {
     my ($fctx, $fullurl, $fetchdef) = @_;
@@ -290,31 +457,37 @@ sub make_netsim {
     my $call = $test_self->{netcalls};
 
     if (VoxgigSolardemoHelpers::is_true($net->{offline})) {
-      $do_sleep->($pick_latency->());
+      return (undef, $fctx->make_error('request_aborted', 'request aborted'))
+        if $do_sleep->($pick_latency->(), $fetchdef);
       return (undef, $fctx->make_error('netsim_offline',
         "Simulated network offline (URL was: \"$fullurl\")"));
     }
 
     if ($call <= $n->($net->{errorTimes})) {
-      $do_sleep->($pick_latency->());
+      return (undef, $fctx->make_error('request_aborted', 'request aborted'))
+        if $do_sleep->($pick_latency->(), $fetchdef);
       return (undef, $fctx->make_error('netsim_conn',
         "Simulated connection error (call $call)"));
     }
 
     if ($call <= $n->($net->{failTimes})) {
-      $do_sleep->($pick_latency->());
+      return (undef, $fctx->make_error('request_aborted', 'request aborted'))
+        if $do_sleep->($pick_latency->(), $fetchdef);
       my $status = defined $net->{failStatus} ? $net->{failStatus} : 503;
       return ({
         'status' => $status,
         'statusText' => 'Simulated Failure',
-        'body' => 'not-used',
+        'body' => do { open(my $fh, '<', \'not-used'); $fh },
         'json' => sub { undef },
         'headers' => {},
       }, undef);
     }
 
-    $do_sleep->($pick_latency->());
-    return $inner->($fctx, $fullurl, $fetchdef);
+    return (undef, $fctx->make_error('request_aborted', 'request aborted'))
+      if $do_sleep->($pick_latency->(), $fetchdef);
+    my ($res, $err) = $inner->($fctx, $fullurl, $fetchdef);
+    return ($res, $err) if defined $err;
+    return ($faults->($fctx, $res, $fetchdef), undef);
   };
 }
 
@@ -349,6 +522,156 @@ sub _pick_point {
   return $point;
 }
 
+# Slots described, never their bytes:
+# `{ entity => { id => { slot => { size, type, etag } } } }`.
+sub slots {
+  my ($self) = @_;
+  my $out = {};
+  for my $key (sort keys %{ $self->{bytes} }) {
+    my ($entity, $id, $slot) = split /\x00/, $key, 3;
+    $out->{$entity}{$id}{$slot} = _describe_slot(_tagged($self->{bytes}{$key}));
+  }
+  return $out;
+}
+
+sub _slot_key { join("\x00", map { defined $_ ? "$_" : '' } @_[1 .. 3]) }
+
+# `binary => { <entity> => { <id> => { <slot> => content | { data, type, digest } } } }`,
+# where content is a string (its UTF-8), bytes, or a list of byte values. The
+# entity's unnamed slot is seeded as `$body`. A seed with no type is answered
+# as the type its operation declares. A seeded digest is answered as given, so
+# a test can serve one that does not match.
+sub _seed_slots {
+  my ($self, $seeds) = @_;
+  return unless Voxgig::Struct::ismap($seeds);
+  for my $entity (keys %$seeds) {
+    my $ids = $seeds->{$entity};
+    next unless Voxgig::Struct::ismap($ids);
+    for my $id (keys %$ids) {
+      my $slots = $ids->{$id};
+      next unless Voxgig::Struct::ismap($slots);
+      for my $slot (keys %$slots) {
+        my $seed = $slots->{$slot};
+        my $plain = Voxgig::Struct::ismap($seed);
+        my $typed = $plain && defined $seed->{type} && !ref $seed->{type};
+        my $stored = { data => _seed_bytes($plain ? $seed->{data} : $seed),
+          type => ($typed ? $seed->{type} : 'application/octet-stream') };
+        $stored->{untyped} = 1 unless $typed;
+        $stored->{digest} = $seed->{digest}
+          if $plain && defined $seed->{digest} && !ref $seed->{digest};
+        $self->{bytes}{ $self->_slot_key($entity, $id, '$body' eq $slot ? '' : $slot) } = $stored;
+      }
+    }
+  }
+  return;
+}
+
+# The record a slot point names by its path parameters. A point with none
+# names the entity's one record: the first by key, where more are held.
+sub _slot_record {
+  my ($self, $ctx, $op, $entmap) = @_;
+  my @names = _path_params($ctx->{point});
+  my %want = map { ($_ => VoxgigSolardemoUtilities::param_value($ctx, $ctx->{point}, $_)) } @names;
+  return undef if grep { !defined $want{$_} } @names;
+  for my $key (sort keys %$entmap) {
+    my $ent = $entmap->{$key};
+    next unless Voxgig::Struct::ismap($ent);
+    my $hit = 1;
+    for my $name (@names) {
+      my $have = $ent->{$name};
+      my $alias = $op->{alias} ? VoxgigSolardemoHelpers::gp($op->{alias}, $name) : undef;
+      $have = $ent->{$alias} if !defined $have && defined $alias && !ref $alias;
+      $have = $ent->{id} if !defined $have && 1 == @names;
+      $hit = 0 unless defined $have && "$have" eq "$want{$name}";
+    }
+    return $ent if $hit;
+  }
+  return undef;
+}
+
+sub _slot_answer {
+  my ($self, $ctx, $op, $entmap, $fetchdef, $way, $respond) = @_;
+  my $ent = $self->_slot_record($ctx, $op, $entmap);
+  return $respond->($ctx, 404, undef, { 'statusText' => 'Not found' }) unless $ent;
+
+  my $slot = VoxgigSolardemoHelpers::gpath($ctx->{point}, 'select.$action') // '';
+  my $key = $self->_slot_key($op->{entity}, $ent->{id}, $slot);
+  my $headers = ref $fetchdef eq 'HASH' && ref $fetchdef->{headers} eq 'HASH' ? $fetchdef->{headers} : {};
+  my $stored = $self->{bytes}{$key};
+  _tagged($stored) if $stored;
+
+  if ('write' eq $way) {
+    my $data = _body_bytes(ref $fetchdef eq 'HASH' ? $fetchdef->{body} : undef);
+    return $respond->($ctx, 412, undef, { 'statusText' => 'Precondition Failed' })
+      if defined _precondition($stored, $headers, 0);
+    return $respond->($ctx, 400, undef, { 'statusText' => 'Digest Mismatch' })
+      unless _digest_holds(VoxgigSolardemoUtilities::header_value($headers, 'repr-digest'), $data);
+    my $type = VoxgigSolardemoUtilities::header_value($headers, 'content-type');
+    $type =~ s/^\s+|\s+$//g;
+    $stored = _tagged({ data => $data, type => ('' eq $type ? 'application/octet-stream' : $type) });
+    $self->{bytes}{$key} = $stored;
+    $self->_explain_slot($ctx, $stored);
+    return $respond->($ctx, 200, Voxgig::Struct::clone($ent), { headers => { etag => $stored->{etag} } });
+  }
+
+  return $respond->($ctx, 404, undef, { 'statusText' => 'Not found' }) unless $stored;
+  $self->_explain_slot($ctx, $stored);
+
+  my $size = length $stored->{data};
+  my $media = VoxgigSolardemoHelpers::gpath($ctx->{point}, 'response.media');
+  my $type = $stored->{untyped} && defined $media && !ref $media ? $media : $stored->{type};
+  my %tags = (etag => $stored->{etag}, 'accept-ranges' => 'bytes', 'repr-digest' => $stored->{digest});
+
+  my $failed = _precondition($stored, $headers, 1);
+  return _bytes_answer(412, 'Precondition Failed', {}) if defined $failed && 412 == $failed;
+  return _bytes_answer(304, 'Not Modified', { etag => $tags{etag} }) if defined $failed;
+
+  my $if_range = VoxgigSolardemoUtilities::header_value($headers, 'if-range');
+  $if_range =~ s/^\s+|\s+$//g;
+  my $range = '' eq $if_range || $if_range eq $stored->{etag}
+    ? _range_of(VoxgigSolardemoUtilities::header_value($headers, 'range'), $size) : undef;
+
+  return _bytes_answer(416, 'Range Not Satisfiable', { 'content-range' => "bytes */$size" })
+    if defined $range && !ref $range;
+  if (ref $range) {
+    return _bytes_answer(206, 'Partial Content', { %tags, 'content-type' => $type,
+      'content-length' => $range->{end} - $range->{start} + 1,
+      'content-range' => "bytes $range->{start}-$range->{end}/$size" },
+      substr($stored->{data}, $range->{start}, $range->{end} - $range->{start} + 1));
+  }
+  return _bytes_answer(200, 'OK', { %tags, 'content-type' => $type,
+    'content-length' => $size }, $stored->{data});
+}
+
+# A multipart write fills a slot per binary field, named for the field.
+sub _parts_answer {
+  my ($self, $ctx, $entity, $id, $fetchdef, $answer) = @_;
+  my $fields = VoxgigSolardemoHelpers::gpath($ctx->{point}, 'body.fields');
+  my %binary = map { (VoxgigSolardemoHelpers::gp($_, 'name') => 1) }
+    grep { VoxgigSolardemoHelpers::is_true(VoxgigSolardemoHelpers::gp($_, 'binary')) }
+    (Voxgig::Struct::islist($fields) ? @$fields : ());
+  my $headers = ref $fetchdef eq 'HASH' ? $fetchdef->{headers} : undef;
+  my $parts = _multipart_parts(_body_bytes(ref $fetchdef eq 'HASH' ? $fetchdef->{body} : undef),
+    VoxgigSolardemoUtilities::header_value($headers, 'content-type'));
+  return ({ status => 400, statusText => 'Bad Request', json => sub { undef } }, undef)
+    unless $parts;
+  for my $part (@$parts) {
+    next unless $binary{ $part->{name} };
+    $self->{bytes}{ $self->_slot_key($entity, $id, $part->{name}) } = _tagged({
+      data => $part->{data}, type => (defined $part->{type} && '' ne $part->{type}
+        ? $part->{type} : 'application/octet-stream') });
+  }
+  return $answer->();
+}
+
+sub _explain_slot {
+  my ($self, $ctx, $stored) = @_;
+  my $explain = $ctx->{ctrl} ? $ctx->{ctrl}{explain} : undef;
+  return unless ref $explain eq 'HASH';
+  $explain->{test} = { %{ $explain->{test} || {} }, slot => _describe_slot($stored) };
+  return;
+}
+
 sub build_args {
   my ($self, $ctx, $op, $args) = @_;
   my $opname = $op->{name};
@@ -361,7 +684,8 @@ sub build_args {
   # (e.g. GET /result?trace_id=), which has no path param at all.
   my $reqd = [];
   for my $kind ('params', 'query') {
-    my $args_path = VoxgigSolardemoHelpers::gpath($point, "args.$kind");
+    # select marks each child it reads, and the point is the shared config's.
+    my $args_path = Voxgig::Struct::clone(VoxgigSolardemoHelpers::gpath($point, "args.$kind"));
     my $reqd_args = Voxgig::Struct::select($args_path,
       { 'reqd' => Voxgig::Struct::JTRUE() });
     my $names = Voxgig::Struct::transform($reqd_args, ['`$EACH`', '', '`$KEY.name`']);
@@ -371,24 +695,45 @@ sub build_args {
   my $qand = [];
   my $q = { '`$AND`' => $qand };
 
-  if ($args) {
-    my $keys = Voxgig::Struct::keysof($args);
-    if ($keys) {
-      for my $key (@$keys) {
-        my $is_id = ('id' eq $key);
-        my $selected = Voxgig::Struct::select($reqd, $key);
-        my $is_reqd = !Voxgig::Struct::isempty($selected);
+  my $idfrom = VoxgigSolardemoHelpers::gpath($ctx->{config}, "entity.$entname.id.from");
+  $idfrom = {} unless Voxgig::Struct::ismap($idfrom);
 
-        if ($is_id || $is_reqd) {
-          my $v = $ctx->{utility}{param}->($ctx, $key);
-          my $ka = $op->{alias} ? VoxgigSolardemoHelpers::gp($op->{alias}, $key) : undef;
+  my @names = $args ? @{ Voxgig::Struct::keysof($args) || [] } : ();
 
-          my $qor = [{ $key => $v }];
-          push @$qor, { $ka => $v } if defined $ka && !ref $ka;
+  # With no id in the call, the entity's held id (or composite parts) stands in.
+  unless (defined VoxgigSolardemoHelpers::gp($args, 'id')) {
+    my $parts = VoxgigSolardemoHelpers::gpath($ctx->{config}, "entity.$entname.id.parts");
+    $parts = ('list' eq $opname ? [] : ['id']) unless Voxgig::Struct::islist($parts);
+    for my $part (@$parts) {
+      my $pname = "$part";
+      push @names, $pname
+        if !grep({ $_ eq $pname } @names)
+        && (_held($ctx->{match}, $pname) || _held($ctx->{data}, $pname));
+    }
+  }
 
-          push @$qand, { '`$OR`' => $qor };
-        }
+  for my $key (@names) {
+    my $is_id = ('id' eq $key);
+    my $selected = Voxgig::Struct::select($reqd, $key);
+    my $is_reqd = !Voxgig::Struct::isempty($selected);
+
+    if ($is_id || $is_reqd) {
+      my $v = VoxgigSolardemoUtilities::param_value($ctx, $ctx->{point}, $key);
+      my $ka = $op->{alias} ? VoxgigSolardemoHelpers::gp($op->{alias}, $key) : undef;
+
+      my $qor = [{ $key => $v }];
+      push @$qor, { $ka => $v } if defined $ka && !ref $ka;
+
+      # An alternative, never a replacement: a seed keeping the parameter
+      # flat is still found.
+      my $kf = $idfrom->{$key};
+      if (defined $kf && !ref $kf && $kf ne $key) {
+        my $nest = $v;
+        $nest = { $_ => $nest } for reverse split /\./, $kf;
+        push @$qor, $nest;
       }
+
+      push @$qand, { '`$OR`' => $qor };
     }
   }
 
@@ -398,6 +743,13 @@ sub build_args {
   }
 
   return $q;
+}
+
+sub _held {
+  my ($src, $key) = @_;
+  return 0 unless defined $src;
+  my $v = VoxgigSolardemoHelpers::gp($src, $key);
+  return defined $v && "$v" ne '__UNDEFINED__';
 }
 
 1;

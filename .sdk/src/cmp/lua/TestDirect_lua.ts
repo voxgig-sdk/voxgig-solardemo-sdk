@@ -21,14 +21,21 @@ import {
   pointIsGraphql,
   graphqlDirectSkip,
   liveExampleIds,
+  directPoint,
   liveQueryExamples,
   liveEntity,
   liveDirectGetOnly, liveExcludedLines, liveExcludedSummary, LIVE_GETONLY_ENV,
   liveDirectDiscovery,
   fact,
+  stringLiteral,
 } from '@voxgig/sdkgen'
 
 import { formatLuaValue } from './utility_lua'
+
+import { LANG } from './Language_lua'
+
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
 
 
 // Blocked without the ids its request needs, rather than sent with nil.
@@ -46,7 +53,7 @@ function getOnlyKeysBlock(model: any, entity: any, test: string, keys: string[])
 
 function liveKeysBlock(keys: string[], entidEnvVar: string): string {
   return 0 === keys.length ? '' : `    if setup.live then
-      for _, _live_key in ipairs({${keys.map((k) => JSON.stringify(k)).join(', ')}}) do
+      for _, _live_key in ipairs({${keys.map((k) => lit(k)).join(', ')}}) do
         if setup.idmap[_live_key] == nil then
           runner.live_miss(pending, LIVE_STRICT, "Live test blocked: needs " .. _live_key .. " via ${entidEnvVar}")
         end
@@ -106,10 +113,10 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const authActive = isAuthActive(model)
   const authSecret = authActive && fact(model.main[KIT], 'auth').secret
   const apikeyEnvEntry = authActive
-    ? `\n    ["${ENVVAR.apikey}"] = "",${authSecret ? `\n    ["${ENVVAR.secret}"] = "",` : ''}`
+    ? `\n    [${lit(ENVVAR.apikey)}] = "",${authSecret ? `\n    [${lit(ENVVAR.secret)}] = "",` : ''}`
     : ''
   const apikeyLiveField = authActive
-    ? `\n      apikey = env["${ENVVAR.apikey}"],${authSecret ? `\n      secret = env["${ENVVAR.secret}"],` : ''}`
+    ? `\n    for _k, _v in pairs(runner.credential(env[${lit(ENVVAR.apikey)}]${authSecret ? `, env[${lit(ENVVAR.secret)}]` : ''})) do\n      merged_opts[_k] = _v\n    end`
     : ''
 
   // A templated server URL (OpenAPI server variables) makes a LIVE client
@@ -118,12 +125,12 @@ const TestDirect = cmp(function TestDirect(props: any) {
   // takes them from the environment the same way it takes the apikey.
   const svars = fact(model.main[KIT], 'server')
   const serverEnvEntry = svars
-    .map((v: any) => `\n    ["${ENVVAR.server[v.name]}"] = ${formatLuaValue(v.dflt)},`).join('')
+    .map((v: any) => `\n    [${lit(ENVVAR.server[v.name])}] = ${formatLuaValue(v.dflt)},`).join('')
   const serverLiveField = 0 === svars.length ? '' : `
-      server = {${svars
+      server = { variable = {${svars
       .map((v: any) => `
-        ["${v.name}"] = env["${ENVVAR.server[v.name]}"],`).join('')}
-      },`
+        [${lit(v.name)}] = env[${lit(ENVVAR.server[v.name])}],`).join('')}
+      } },`
 
   const opnames = Object.keys(entity.op || {})
   const hasLoad = opnames.includes('load')
@@ -136,7 +143,7 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const loadOp = entity.op?.load
   const listOp = entity.op?.list
 
-  const loadPoint = loadOp?.points?.[0]
+  const loadPoint = directPoint(entity, 'load')
   const loadPath = loadPoint ? normalizePathParams(pointParts(loadPoint), loadPoint?.g?.params || [], loadPoint?.r?.param) + pointSlash(loadPoint) : ''
   const allLoadParams = loadPoint?.g?.params || []
   // Some upstream OpenAPI specs declare a parameter as `in: path` even when
@@ -156,27 +163,27 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const loadParams = allLoadParams.filter((p: any) =>
     _renamedPlaceholders.has(p.n) || _renamedPlaceholders.has(p.or))
 
-  const listPoint = listOp?.points?.[0]
+  const listPoint = directPoint(entity, 'list')
   const listPath = listPoint ? normalizePathParams(pointParts(listPoint), listPoint?.g?.params || [], listPoint?.r?.param) + pointSlash(listPoint) : ''
   const listParams = listPoint?.g?.params || []
 
   // Required query params with spec-provided examples — needed in live mode.
   const loadLiveQueryLines = liveQueryExamples(loadPoint)
-    .map(([name, ex]) => `      query["${name}"] = ${formatLuaValue(ex)}`)
+    .map(([name, ex]) => `      query[${lit(name)}] = ${formatLuaValue(ex)}`)
     .join('\n')
 
   const loadAllHaveExamples =
     loadParams.length > 0 &&
     loadParams.every((p: any) => undefined !== p.ex && null !== p.ex)
   const loadExampleLines = loadAllHaveExamples
-    ? loadParams.map((p: any) => `      params["${p.n}"] = ${JSON.stringify(p.ex)}`).join('\n')
+    ? loadParams.map((p: any) => `      params[${lit(p.n)}] = ${formatLuaValue(p.ex)}`).join('\n')
     : ''
 
   const entidEnvVar = ENVVAR.entid[entity.name]
 
   const exampleIds = liveExampleIds(entity)
   const listLiveQueryLines = liveQueryExamples(listPoint)
-    .map(([name, ex]) => `      query["${name}"] = ${formatLuaValue(ex)}\n`).join('')
+    .map(([name, ex]) => `      query[${lit(name)}] = ${formatLuaValue(ex)}\n`).join('')
 
   // The *_ENTID key a live test reads a parameter's value from.
   const liveKey = (param: any): string =>
@@ -208,7 +215,7 @@ describe("${entity.Name}Direct", function()
 
     if (hasList && pointIsGraphql(listPoint)) {
       Content(`  it("should direct-list-${entity.name}", function()
-    pending("${graphqlDirectSkip('list', entity.name)}")
+    pending(${lit(graphqlDirectSkip('list', entity.name))})
   end)
 
 `)
@@ -234,15 +241,15 @@ ${getOnlyKeysBlock(model, entity, 'direct-list-' + entity.name, listParams.map(l
 ${listLiveQueryLines ? '    if setup.live then\n' + listLiveQueryLines + '    end\n' : ''}`)
       listParams.forEach((lp: any, i: number) => {
         Content(`    if setup.live then
-      params["${lp.n}"] = setup.idmap["${liveKey(lp)}"]
+      params[${lit(lp.n)}] = setup.idmap[${lit(liveKey(lp))}]
     else
-      params["${lp.n}"] = "direct0${i + 1}"
+      params[${lit(lp.n)}] = "direct0${i + 1}"
     end
 `)
       })
       Content(`
     local result, err = client:direct({
-      path = "${listPath}",
+      path = ${lit(listPath)},
       method = "GET",
       params = params,
       query = query,
@@ -261,6 +268,7 @@ ${listLiveQueryLines ? '    if setup.live then\n' + listLiveQueryLines + '    en
       assert.are.equal(200, helpers.to_int(result["status"]))
       assert.is_table(result["data"])
       assert.are.equal(2, #result["data"])
+      assert.are.equal(setup.body, result["text"])
       assert.are.equal(1, #setup.calls)
     end
   end)
@@ -270,7 +278,7 @@ ${listLiveQueryLines ? '    if setup.live then\n' + listLiveQueryLines + '    en
 
     if (hasLoad && pointIsGraphql(loadPoint)) {
       Content(`  it("should direct-load-${entity.name}", function()
-    pending("${graphqlDirectSkip('load', entity.name)}")
+    pending(${lit(graphqlDirectSkip('load', entity.name))})
   end)
 
 `)
@@ -307,9 +315,9 @@ ${loadLiveQueryLines ? loadLiveQueryLines + '\n' : ''}`)
         const listQuery = liveQueryExamples(listPoint)
           .map(([name, ex]) => `[${formatLuaValue(name)}] = ${formatLuaValue(ex)}`).join(', ')
         Content(`      local list_result, list_err = client:direct({
-        path = "${listPath}",
+        path = ${lit(listPath)},
         method = "GET",
-        params = {${listParams.map((p: any) => `["${p.n}"] = setup.idmap["${liveKey(p)}"]`).join(', ')}},${'' === listQuery ? '' : `
+        params = {${listParams.map((p: any) => `[${lit(p.n)}] = setup.idmap[${lit(liveKey(p))}]`).join(', ')}},${'' === listQuery ? '' : `
         query = {${listQuery}},`}
       })
       if not live_ok(list_result, list_err) then
@@ -323,33 +331,33 @@ ${loadLiveQueryLines ? loadLiveQueryLines + '\n' : ''}`)
         runner.live_empty(pending, "The account has no ${entity.name} record to load")
       end
       local first = type(records[1]) == "table" and records[1] or {}
-      local found = first["${idField}"]
+      local found = first[${lit(idField)}]
       if found == nil then
         runner.live_miss(pending, LIVE_STRICT, "Live load blocked: discovery returned no usable identity")
       end
-      params["${idParam}"] = found
+      params[${lit(idParam)}] = found
 `)
         for (const p of loadParams.filter((p: any) => idParam !== p.n)) {
-          Content(`      params["${p.n}"] = setup.idmap["${liveKey(p)}"]
+          Content(`      params[${lit(p.n)}] = setup.idmap[${lit(liveKey(p))}]
 `)
         }
       }
       else {
         for (const p of loadParams) {
-          Content(`      params["${p.n}"] = setup.idmap["${liveKey(p)}"]
+          Content(`      params[${lit(p.n)}] = setup.idmap[${lit(liveKey(p))}]
 `)
         }
       }
       Content(`    else
 `)
       for (let i = 0; i < loadParams.length; i++) {
-        Content(`      params["${loadParams[i].n}"] = "direct0${i + 1}"
+        Content(`      params[${lit(loadParams[i].n)}] = "direct0${i + 1}"
 `)
       }
       Content(`    end
 
     local result, err = client:direct({
-      path = "${loadPath}",
+      path = ${lit(loadPath)},
       method = "GET",
       params = params,
       query = query,
@@ -370,6 +378,7 @@ ${loadLiveQueryLines ? loadLiveQueryLines + '\n' : ''}`)
       if type(result["data"]) == "table" then
         assert.are.equal("direct01", result["data"]["id"])
       end
+      assert.are.equal(setup.body, result["text"])
       assert.are.equal(1, #setup.calls)
     end
   end)
@@ -386,15 +395,15 @@ function ${entity.name}_direct_setup(mockres)
   local calls = {}
 
   local env = runner.env_override({
-    ["${entidEnvVar}"] = {},
-    ["${ENVVAR.live}"] = "FALSE",${apikeyEnvEntry}${serverEnvEntry}
+    [${lit(entidEnvVar)}] = {},
+    [${lit(ENVVAR.live)}] = "FALSE",${apikeyEnvEntry}${serverEnvEntry}
   })
 
-  local live = env["${ENVVAR.live}"] == "TRUE"
+  local live = env[${lit(ENVVAR.live)}] == "TRUE"
 
   if live then
-    local merged_opts = {${apikeyLiveField}${serverLiveField}
-    }
+    local merged_opts = {${serverLiveField}
+    }${apikeyLiveField}
     -- sdk-test-control.json's test.client.options goes UNDER the generated
     -- fields: it adds to the live client, it does not redirect it.
     for _k, _v in pairs(runner.live_client_options()) do
@@ -402,13 +411,13 @@ function ${entity.name}_direct_setup(mockres)
         merged_opts[_k] = _v
       end
     end
-    local client = sdk.new(merged_opts)
-    local idmap = env["${entidEnvVar}"]
+    local client = sdk.new(runner.at_path(merged_opts))
+    local idmap = env[${lit(entidEnvVar)}]
 ${0 === exampleIds.length ? '' : `    if type(idmap) ~= "table" then
       idmap = {}
     end
     -- A path parameter's example stands in for an id *_ENTID does not give.
-    for _k, _v in pairs({${exampleIds.map(([key, ex]) => `["${key}"] = ${formatLuaValue(ex)}`).join(', ')}}) do
+    for _k, _v in pairs({${exampleIds.map(([key, ex]) => `[${lit(key)}] = ${formatLuaValue(ex)}`).join(', ')}}) do
       if idmap[_k] == nil then
         idmap[_k] = _v
       end
@@ -421,6 +430,11 @@ ${0 === exampleIds.length ? '' : `    if type(idmap) ~= "table" then
     }
   end
 
+  if mockres == nil then
+    mockres = { id = "direct01" }
+  end
+  local body = json.encode(mockres)
+
   local function mock_fetch(url, init)
     table.insert(calls, { url = url, init = init })
     return {
@@ -428,27 +442,26 @@ ${0 === exampleIds.length ? '' : `    if type(idmap) ~= "table" then
       statusText = "OK",
       headers = {},
       json = function()
-        if mockres ~= nil then
-          return mockres
-        end
-        return { id = "direct01" }
+        return mockres
       end,
-      body = "mock",
+      body = body,
     }, nil
   end
 
-  local client = sdk.new({
+  local client = sdk.new(runner.at_path({
+    auth = { active = false },
     base = "http://localhost:8080",
     system = {
       fetch = mock_fetch,
     },
-  })
+  }))
 
   return {
     client = client,
     calls = calls,
     live = false,
     idmap = {},
+    body = body,
   }
 end
 `)

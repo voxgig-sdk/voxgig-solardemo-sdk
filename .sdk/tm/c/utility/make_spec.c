@@ -3,7 +3,9 @@
 #include "sdk.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 Spec* make_spec_util(Context* ctx, PNError** err) {
   *err = NULL;
@@ -22,12 +24,11 @@ Spec* make_spec_util(Context* ctx, PNError** err) {
   }
 
   voxgig_value* point = ctx->point;
-  voxgig_value* options = ctx->options;
 
   voxgig_value* specmap = voxgig_new_map();
-  setp(specmap, "base", getp(options, "base"));
-  setp(specmap, "prefix", getp(options, "prefix"));
-  setp(specmap, "suffix", getp(options, "suffix"));
+  setp(specmap, "base", option_value(ctx, option_entry("base")));
+  setp(specmap, "prefix", option_value(ctx, option_entry("path.prefix")));
+  setp(specmap, "suffix", option_value(ctx, option_entry("path.suffix")));
   setp(specmap, "parts", getp(point, "parts"));
   setp(specmap, "step", v_str("start"));
 
@@ -37,13 +38,13 @@ Spec* make_spec_util(Context* ctx, PNError** err) {
   const char* method = prepare_method_util(ctx);
   spec_set_method(spec, method);
 
-  voxgig_value* allow_method_v = getpath2(options, "allow", "method");
-  const char* allow_method = voxgig_is_string(allow_method_v) ? voxgig_as_string(allow_method_v) : "";
-  if (!allow_list_has(allow_method_v, method)) {
+  if (!allows(option_value(ctx, DERIVED.allowmethod), method)) {
+    char* allow_method = allow_text(option_value(ctx, option_entry("allow.method")));
     char buf[512];
     snprintf(buf, sizeof(buf),
-             "Method \"%s\" not allowed by SDK option allow.method value: \"%s\"",
-             method, allow_method);
+             "Method \"%s\" not allowed by SDK option %s value: \"%s\"",
+             method, option_path("allow.method"), allow_method);
+    free(allow_method);
     *err = context_make_error(ctx, "spec_method_allow", buf);
     return NULL;
   }
@@ -51,6 +52,37 @@ Spec* make_spec_util(Context* ctx, PNError** err) {
   spec->params = prepare_params_util(ctx);
   spec->query = prepare_query_util(ctx);
   spec->headers = prepare_headers_util(ctx);
+
+  // A call's accept names one declared response type, and wins over the client's.
+  if (ctx->ctrl && ctx->ctrl->accept) {
+    const char* accept = media_chosen(ctx->point, ctx->ctrl->accept);
+    if (NULL == accept) {
+      voxgig_value* declared = media_declared(ctx->point);
+      voxgig_list* dl = voxgig_as_list(declared);
+      char names[512] = "";
+      for (size_t i = 0; i < dl->len; i++) {
+        if (0 < i) strncat(names, ", ", sizeof(names) - strlen(names) - 1);
+        strncat(names, voxgig_as_string(dl->items[i]), sizeof(names) - strlen(names) - 1);
+      }
+      voxgig_release(declared);
+      char buf[768];
+      snprintf(buf, sizeof(buf),
+               "Accept \"%s\" is not a response type operation \"%s\" declares (declared: %s).",
+               ctx->ctrl->accept, ctx->op ? ctx->op->name : "", '\0' == names[0] ? "none" : names);
+      *err = context_make_error(ctx, "spec_accept_undeclared", buf);
+      return NULL;
+    }
+    voxgig_strvec keys = voxgig_keysof(spec->headers);
+    for (size_t i = 0; i < keys.len; i++) {
+      if (0 == strcasecmp(keys.data[i], "accept")) {
+        voxgig_value* key = voxgig_new_string(keys.data[i]);
+        voxgig_delprop(spec->headers, key);
+        voxgig_release(key);
+      }
+    }
+    voxgig_strvec_free(&keys);
+    setp(spec->headers, "accept", voxgig_new_string(accept));
+  }
 
   voxgig_value* pkind = getp(ctx->point, "kind");
   bool is_graphql = voxgig_is_string(pkind) &&
@@ -70,7 +102,8 @@ Spec* make_spec_util(Context* ctx, PNError** err) {
     setp(spec->headers, "content-type",
          voxgig_new_string(GRAPHQL_CONTENT_TYPE));
   } else {
-    spec->body = prepare_body_util(ctx);
+    spec->body = prepare_body_util(ctx, err);
+    if (*err) return NULL;
     char* path = prepare_path_util(ctx);
     spec_set_path(spec, path);
   }

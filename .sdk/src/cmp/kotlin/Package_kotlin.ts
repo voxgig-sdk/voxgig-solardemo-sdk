@@ -21,9 +21,16 @@ import { kotlinString } from './utility_kotlin'
 // the kotlin analog of go.mod. Runtime dependencies come from collectDeps (the
 // kotlin target ships none by default — struct is vendored and JSON/HTTP are
 // JVM/JDK built-ins); JUnit + kotlin-test are the only test-scope deps.
+
+// The Gradle daemon's heap ceiling. The Kotlin compiler runs inside it.
+const DAEMON_HEAP = '3g'
+
 const Package = cmp(async function Package(props: any) {
   const ctx$ = props.ctx$
   const target = props.target
+  const sdkrel = ctx$.stdrep.SDKREL
+  const testReads = [...new Set([sdkrel + '/.env.local', 'test/sdk-test-control.json', 'README.md',
+    'REFERENCE.md', sdkrel + '/README.md'].map((path) => path.replace(/^\.\//, '')))]
 
   const model: Model = ctx$.model
 
@@ -42,6 +49,19 @@ const Package = cmp(async function Package(props: any) {
       })
     }
   }
+
+  // The daemon's jvmargs are the same in every generated project, so one
+  // daemon serves them all.
+  File({ name: 'gradle.properties' }, () => {
+    Content(`# A setting in ~/.gradle/gradle.properties, such as
+# org.gradle.jvmargs=-Xmx4g, takes precedence over this file.
+org.gradle.jvmargs=-Xmx${DAEMON_HEAP} -XX:MaxMetaspaceSize=512m -XX:+UseSerialGC
+org.gradle.daemon.idletimeout=600000
+org.gradle.parallel=false
+org.gradle.workers.max=2
+kotlin.compiler.execution.strategy=in-process
+`)
+  })
 
   File({ name: 'settings.gradle.kts' }, () => {
     Content(`rootProject.name = "${artifactId}"
@@ -88,11 +108,19 @@ sourceSets["test"].resources.setSrcDirs(emptyList<String>())
 
 tasks.test {
     useJUnitPlatform()
+    // One test JVM. A larger heap: gradle test -PtestMaxHeap=1g
+    maxParallelForks = 1
+    maxHeapSize = providers.gradleProperty("testMaxHeap").getOrElse("512m")
+    // Test classes in @Order, so test/SharedConfigTest.kt runs after every other.
+    systemProperty("junit.jupiter.testclass.order.default", "org.junit.jupiter.api.ClassOrderer\\$OrderAnnotation")
     // The canary sweep (test/CleanTest.kt) reports what it swept on stdout,
     // and the generator's compile lane reads that line from gradle's output.
     testLogging {
         showStandardStreams = true
     }
+    // Files the tests read, so that a change to one runs them again.
+    inputs.files(fileTree(${kotlinString(sdkrel + '/.sdk/test')})).withPropertyName("sdkTestData")
+    inputs.files(${testReads.map(kotlinString).join(', ')}).withPropertyName("testReads")
 }
 
 // Keep the Java and Kotlin compile tasks on the same bytecode target (the

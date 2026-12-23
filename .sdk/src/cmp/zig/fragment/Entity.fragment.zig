@@ -8,6 +8,7 @@ const types = @import("../core/types.zig");
 const ctxmod = @import("../core/context.zig");
 const utility_mod = @import("../core/utility.zig");
 const sdk = @import("../core/sdk.zig");
+const binmod = @import("../core/binary.zig");
 
 const Value = h.Value;
 const Context = ctxmod.Context;
@@ -35,6 +36,8 @@ pub const EntListResult = union(enum) {
 };
 
 pub const EntyClass = struct {
+    pub const Result = EntResult;
+
     name: []const u8 = "entityname",
     client: *sdk.ProjectNameSDK,
     utility: *Utility,
@@ -44,12 +47,22 @@ pub const EntyClass = struct {
     entctx: ?*Context = null,
     // Set when a remove marks this instance deleted.
     deleted: bool = false,
+    binary_info: binmod.SlotInfos = .empty,
+    binary_tokens: binmod.SlotTokens = .empty,
+    // #SessionField
 
-    pub fn new(client: *sdk.ProjectNameSDK, entopts_in: Value) *EntyClass {
-        const entopts: Value = switch (entopts_in) {
-            .object => entopts_in,
-            else => h.omap(),
-        };
+    // `active` is the one entity option; any other member of the accessor's
+    // argument starts the match, so an argument holding `planet_id` names the parent.
+    pub fn new(client: *sdk.ProjectNameSDK, entarg: Value) *EntyClass {
+        const entopts = h.omap();
+        const start = h.omap();
+        if (entarg == .object) {
+            var it = entarg.object.iterator();
+            while (it.next()) |kv| {
+                const into = if (std.mem.eql(u8, kv.key_ptr.*, "active")) entopts else start;
+                h.setp(into, kv.key_ptr.*, h.clone(kv.value_ptr.*));
+            }
+        }
         const act = h.get_bool(entopts, "active");
         if (act == null) {
             h.setp(entopts, "active", h.vbool(true));
@@ -64,7 +77,7 @@ pub const EntyClass = struct {
             .utility = client.get_utility(),
             .entopts = entopts,
             .data = h.omap(),
-            .mtch = h.omap(),
+            .mtch = start,
             .entctx = null,
         };
 
@@ -112,32 +125,39 @@ pub const EntyClass = struct {
         return self.deleted;
     }
 
+    // A failed step leaves through make_error, then PreDone, which it skipped.
+    fn opFailed(self: *EntyClass, ctx: *Context) OpResult {
+        const res = self.opError(ctx);
+        self.utility.feature_hook(ctx, "PreDone");
+        return res;
+    }
+
     fn run_op(self: *EntyClass, ctx: *Context, post_done: *const fn (*EntyClass, *Context) void) OpResult {
         const utility = self.utility;
 
         // #PrePoint-Hook
 
-        const point = utility.make_point(ctx) catch return self.opError(ctx);
+        const point = utility.make_point(ctx) catch return self.opFailed(ctx);
         ctx.out_set("point", OutVal{ .val = point });
 
         // #PreSpec-Hook
 
-        const spec = utility.make_spec(ctx) catch return self.opError(ctx);
+        const spec = utility.make_spec(ctx) catch return self.opFailed(ctx);
         ctx.out_set("spec", OutVal{ .spec = spec });
 
         // #PreRequest-Hook
 
-        const resp = utility.make_request(ctx) catch return self.opError(ctx);
+        const resp = utility.make_request(ctx) catch return self.opFailed(ctx);
         ctx.out_set("request", OutVal{ .response = resp });
 
         // #PreResponse-Hook
 
-        const resp2 = utility.make_response(ctx) catch return self.opError(ctx);
+        const resp2 = utility.make_response(ctx) catch return self.opFailed(ctx);
         ctx.out_set("response", OutVal{ .response = resp2 });
 
         // #PreResult-Hook
 
-        const result = utility.make_result(ctx) catch return self.opError(ctx);
+        const result = utility.make_result(ctx) catch return self.opFailed(ctx);
         ctx.out_set("result", OutVal{ .result = result });
 
         // #PreDone-Hook
@@ -207,23 +227,23 @@ pub const EntyClass = struct {
         // active streaming feature attaches result.stream on PreResult). A
         // failed step leaves through make_error, as an operation's does.
         utility.feature_hook(ctx, "PrePoint");
-        const point = utility.make_point(ctx) catch return streamItems(self.opError(ctx));
+        const point = utility.make_point(ctx) catch return streamItems(self.opFailed(ctx));
         ctx.out_set("point", OutVal{ .val = point });
 
         utility.feature_hook(ctx, "PreSpec");
-        const spec = utility.make_spec(ctx) catch return streamItems(self.opError(ctx));
+        const spec = utility.make_spec(ctx) catch return streamItems(self.opFailed(ctx));
         ctx.out_set("spec", OutVal{ .spec = spec });
 
         utility.feature_hook(ctx, "PreRequest");
-        const resp = utility.make_request(ctx) catch return streamItems(self.opError(ctx));
+        const resp = utility.make_request(ctx) catch return streamItems(self.opFailed(ctx));
         ctx.out_set("request", OutVal{ .response = resp });
 
         utility.feature_hook(ctx, "PreResponse");
-        const resp2 = utility.make_response(ctx) catch return streamItems(self.opError(ctx));
+        const resp2 = utility.make_response(ctx) catch return streamItems(self.opFailed(ctx));
         ctx.out_set("response", OutVal{ .response = resp2 });
 
         utility.feature_hook(ctx, "PreResult");
-        const result = utility.make_result(ctx) catch return streamItems(self.opError(ctx));
+        const result = utility.make_result(ctx) catch return streamItems(self.opFailed(ctx));
         ctx.out_set("result", OutVal{ .result = result });
 
         utility.feature_hook(ctx, "PreDone");
@@ -270,6 +290,7 @@ pub const EntyClass = struct {
         .make = v_make,
         .data = v_data,
         .matchv = v_matchv,
+        // #SessionVtable
     };
 
     pub fn asEntity(self: *EntyClass) Entity {
@@ -303,16 +324,12 @@ pub const EntyClass = struct {
     }
 
     // ---- CRUD operations ----
-
     // #LoadOp
-
     // #ListOp
-
     // #CreateOp
-
     // #UpdateOp
-
     // #PatchOp
-
     // #RemoveOp
+    // #BinarySlot
+    // #SessionDriver
 };

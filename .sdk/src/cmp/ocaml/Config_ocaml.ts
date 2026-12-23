@@ -9,6 +9,7 @@ import {
   isConfigData,
   targetFeatures,
   templateSafe,
+  JSON_LANG,
 } from '@voxgig/sdkgen'
 
 
@@ -23,6 +24,8 @@ import {
   formatOcamlValue,
   ocamlString,
 } from './utility_ocaml'
+
+import { LANG } from './Language_ocaml'
 
 
 type SecretsBuild = {
@@ -112,6 +115,44 @@ function secretsBuild(model: Model, target: any): SecretsBuild | null {
 }
 
 
+type BinaryBuild = {
+  plugins: string[]
+  syms: string[]
+  files: string[]
+  dirs: string[]
+  unix: boolean
+}
+
+
+// The binary feature's active plugins for this target: their constructors,
+// in the order Config lists them, and the modules and folders the build
+// compiles. The fs plugin is the one that links unix.
+function binaryBuild(model: Model, target: any): BinaryBuild | null {
+  const feature = targetFeatures(model, target)
+  if (null == (feature as any).binary) return null
+
+  const declared = getModelPath(model,
+    `main.${KIT}.feature.binary.plugin`,
+    { required: false, only_active: false }) || {}
+
+  const out: BinaryBuild = { plugins: [], syms: [], files: [], dirs: [], unix: false }
+  each(declared, (plugin: any) => {
+    if (true !== plugin.active) return
+    const defs: Record<string, string> = plugin.def?.[target.name] || {}
+    if (0 === Object.keys(defs).length) return
+    out.plugins.push(plugin.name)
+    if ('fs' === plugin.name) out.unix = true
+    for (const [sym, path] of Object.entries(defs)) {
+      out.syms.push(sym)
+      out.files.push(String(path))
+      const dir = String(path).replace(/\/[^/]+$/, '')
+      if (!out.dirs.includes(dir)) out.dirs.push(dir)
+    }
+  })
+  return out
+}
+
+
 // sdk_config.ml: make_config () builds the embedded API model as a value;
 // make_feature name is the N-feature-safe factory the client uses to
 // instantiate features named in the options (mirrors go/rust Config).
@@ -129,7 +170,7 @@ const Config = cmp(async function Config(props: any) {
   const secrets = secretsBuild(model, target)
 
   const { def: config, json } = configDefinition(model, target.name)
-  const configJson = templateSafe('json', json)
+  const configJson = templateSafe(JSON_LANG, json)
   const asData = isConfigData(configJson, configReprSetting(model))
 
   File({ name: 'sdk_config.' + target.ext }, () => {
@@ -142,6 +183,7 @@ const Config = cmp(async function Config(props: any) {
  * literal is smaller and far easier to read when debugging.
  *
  * make_config () — the embedded API model as a voxgig struct value.
+ * shared_config () — the one every client of the process reads.
  * make_feature name — the N-feature-safe factory the client uses. *)
 
 open Voxgig_struct
@@ -160,6 +202,7 @@ let make_config () : value =
     Content(`(* Generated API configuration (mirrors go core/config.go).
  *
  * make_config () — the embedded API model as a voxgig struct value.
+ * shared_config () — the one every client of the process reads.
  * make_feature name — the N-feature-safe factory the client uses. *)
 
 open Voxgig_struct
@@ -168,9 +211,24 @@ open Sdk_helpers
 open Sdk_features
 
 let make_config () : value =
-  ${templateSafe('ocaml', formatOcamlValue(config, 1))}
+  ${templateSafe(LANG, formatOcamlValue(config, 1))}
 `)
     }
+
+    Content(`
+let shared_config_slot : value option Atomic.t = Atomic.make None
+
+(* The config every client of this process shares, built on first use. The
+ * SDK only reads it, so treat it as read-only; make_config () gives a private
+ * copy. Threads racing to build it all get the one stored first. *)
+let shared_config () : value =
+  match Atomic.get shared_config_slot with
+  | Some config -> config
+  | None ->
+    let config = make_config () in
+    if Atomic.compare_and_set shared_config_slot None (Some config) then config
+    else match Atomic.get shared_config_slot with Some stored -> stored | None -> config
+`)
 
     if (null == secrets) {
       Content(`
@@ -215,6 +273,16 @@ let secrets_transport (url : string) (fetchdef : value) : value =
 `)
       }
     }
+    const binary = binaryBuild(model, target)
+    if (null != binary) {
+      Content(`
+(* The binary feature's plugins the model selected (${0 === binary.plugins.length ? 'none' : binary.plugins.join(', ')}). A typed list of
+ * its own: secrets' table holds secrets' definitions, and the two types
+ * differ. *)
+let binary_plugins () : binary_plugin list = [${binary.syms.map((sym: string) => sym + ' ()').join('; ')}]
+`)
+    }
+
     // The factory, AFTER the definitions it names: OCaml binds top to bottom.
     Content(`
 let make_feature (name : string) : feature =
@@ -234,6 +302,16 @@ let make_feature (name : string) : feature =
       }
     })
 
+    if (null != binary) {
+      Content(`  | "binary" -> BinaryFeature.make ~plugins:(binary_plugins ()) ()
+`)
+    }
+
+    if (null != (feature as any).hmac) {
+      Content(`  | "hmac" -> Hmac_feature.make ()
+`)
+    }
+
     if (null != secrets) {
       Content(`  | "secrets" -> Secrets_feature.make ~plugins:(feature_plugins "secrets")${secrets.tls ? ' ~transport:secrets_transport' : ''} ()
 `)
@@ -248,5 +326,6 @@ let make_feature (name : string) : feature =
 
 export {
   Config,
+  binaryBuild,
   secretsBuild,
 }

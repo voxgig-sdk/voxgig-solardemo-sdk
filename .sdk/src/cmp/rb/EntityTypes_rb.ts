@@ -6,15 +6,14 @@ import {
   File, Content,
 } from '@voxgig/sdkgen'
 
-import { canonToType, opTypeName, opRequestShape, warnEntityTypeCollisions , deriveEntityNames, rbTypeName, entityCollection } from '@voxgig/sdkgen'
+import { canonToType, opTypeName, opTypeShape, warnEntityTypeCollisions , deriveEntityNames, entityCollection } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
-
-const LANG = 'rb'
+import { LANG, rbTypeName } from './Language_rb'
 
 
 // A Ruby symbol literal for a member name: bare for identifiers, quoted otherwise.
@@ -40,18 +39,17 @@ function emitStruct(
   })
 
   if (0 === members.length) {
-    block += `class ${typeName}\nend\n\n`
-    Content(block)
-    return
+    block += `class ${typeName}\nend\n`
+  }
+  else {
+    block += `${typeName} = Struct.new(\n`
+    members.forEach((m) => {
+      block += `  ${symName(m.name)},\n`
+    })
+    block += `  keyword_init: true\n)\n`
   }
 
-  block += `${typeName} = Struct.new(\n`
-  members.forEach((m) => {
-    block += `  ${symName(m.name)},\n`
-  })
-  block += `  keyword_init: true\n)\n\n`
-
-  Content(block)
+  Content(block.replace(/^(?=.)/gm, '  ') + '\n')
 }
 
 
@@ -66,7 +64,7 @@ const EntityTypes = cmp(function EntityTypes(props: any) {
 
   warnEntityTypeCollisions(entity, log, LANG)
 
-  File({ name: model.const.Name + '_types.' + LANG }, () => {
+  File({ name: model.const.Name + '_types.' + LANG.name }, () => {
 
     Content(`# frozen_string_literal: true
 
@@ -78,6 +76,7 @@ const EntityTypes = cmp(function EntityTypes(props: any) {
 # @voxgig/apidef VALID_CANON). Ruby types are unenforced; these YARD
 # annotations document the shapes. Do not edit by hand.
 
+module ${model.const.Name}
 `)
 
     entityList.forEach((ent: any) => {
@@ -99,7 +98,7 @@ const EntityTypes = cmp(function EntityTypes(props: any) {
         }
 
         const typeName = opTypeName(Name, opname)
-        const { items } = opRequestShape(ent, opname)
+        const { items } = opTypeShape(ent, opname)
 
         emitStruct(
           typeName,
@@ -108,6 +107,9 @@ const EntityTypes = cmp(function EntityTypes(props: any) {
         )
       })
     })
+
+    Content(`end
+`)
   })
 })
 

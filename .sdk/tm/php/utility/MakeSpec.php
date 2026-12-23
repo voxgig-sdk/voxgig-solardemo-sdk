@@ -5,11 +5,17 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/Graphql.php';
 require_once __DIR__ . '/PrepareMethod.php';
+require_once __DIR__ . '/Option.php';
+require_once __DIR__ . '/Media.php';
 
 require_once __DIR__ . '/../core/Spec.php';
 
 class VoxgigSolardemoMakeSpec
 {
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @return array{0: ?VoxgigSolardemoSpec, 1: ?VoxgigSolardemoError}
+     */
     public static function call(VoxgigSolardemoContext $ctx): array
     {
         if (isset($ctx->out['spec'])) {
@@ -23,12 +29,11 @@ class VoxgigSolardemoMakeSpec
         }
 
         $point = $ctx->point;
-        $options = $ctx->options;
         $utility = $ctx->utility;
 
-        $base = \Voxgig\Struct\Struct::getprop($options, 'base') ?? '';
-        $prefix = \Voxgig\Struct\Struct::getprop($options, 'prefix') ?? '';
-        $suffix = \Voxgig\Struct\Struct::getprop($options, 'suffix') ?? '';
+        $base = VoxgigSolardemoOption::option($ctx, VoxgigSolardemoOption::entry('base')) ?? '';
+        $prefix = VoxgigSolardemoOption::option($ctx, VoxgigSolardemoOption::entry('path.prefix')) ?? '';
+        $suffix = VoxgigSolardemoOption::option($ctx, VoxgigSolardemoOption::entry('path.suffix')) ?? '';
 
         $parts = [];
         if ($point) {
@@ -49,18 +54,40 @@ class VoxgigSolardemoMakeSpec
         // never a silently-allowed empty method.
         $method = ($utility->prepare_method)($ctx);
 
-        $allow_method = \Voxgig\Struct\Struct::getpath($options, 'allow.method');
-        if (!VoxgigSolardemoPrepareMethod::allowed($allow_method, $method)) {
+        if (!VoxgigSolardemoOption::allows(
+            VoxgigSolardemoOption::option($ctx, VoxgigSolardemoOption::derived('allowmethod')), $method)) {
             $shown = is_string($method) ? $method : '';
-            $list = is_string($allow_method) ? $allow_method : '';
+            $allow_method = VoxgigSolardemoOption::option($ctx, VoxgigSolardemoOption::entry('allow.method'));
+            $list = VoxgigSolardemoOption::listed($allow_method);
             return [null, $ctx->make_error('spec_method_allow',
-                "Method \"{$shown}\" not allowed by SDK option allow.method value: \"{$list}\"")];
+                "Method \"{$shown}\" not allowed by SDK option " .
+                VoxgigSolardemoOption::path('allow.method') . " value: \"{$list}\"")];
         }
         $ctx->spec->method = $method;
 
         $ctx->spec->params = ($utility->prepare_params)($ctx);
         $ctx->spec->query = ($utility->prepare_query)($ctx);
         $ctx->spec->headers = ($utility->prepare_headers)($ctx);
+
+        // A call's accept names one declared response type, and wins over the client's.
+        $want = $ctx->ctrl->accept ?? null;
+        if (null !== $want) {
+            $accept = VoxgigSolardemoMedia::chosenMedia($point, $want);
+            if (null === $accept) {
+                $declared = implode(', ', VoxgigSolardemoMedia::declaredMedia($point));
+                return [null, $ctx->make_error('spec_accept_undeclared',
+                    "Accept \"{$want}\" is not a response type operation \"{$ctx->op->name}\" " .
+                    'declares (declared: ' . ('' === $declared ? 'none' : $declared) . ').')];
+            }
+            $headers = is_array($ctx->spec->headers) ? $ctx->spec->headers : [];
+            foreach (array_keys($headers) as $key) {
+                if ('accept' === strtolower((string)$key)) {
+                    unset($headers[$key]);
+                }
+            }
+            $headers['accept'] = $accept;
+            $ctx->spec->headers = $headers;
+        }
 
         if ('graphql' === \Voxgig\Struct\Struct::getprop($point, 'kind')) {
             // GraphQL addresses one endpoint: no path parts, no query
@@ -77,6 +104,9 @@ class VoxgigSolardemoMakeSpec
             $ctx->spec->headers['content-type'] = VoxgigSolardemoGraphql::CONTENT_TYPE;
         } else {
             $ctx->spec->body = ($utility->prepare_body)($ctx);
+            if ($ctx->spec->body instanceof VoxgigSolardemoError) {
+                return [null, $ctx->spec->body];
+            }
             $ctx->spec->path = ($utility->prepare_path)($ctx);
         }
 

@@ -9,6 +9,7 @@ import java.util.function.{BiFunction, Consumer, Function => JFunction, IntConsu
 
 import SCALAPACKAGE.core._
 import SCALAPACKAGE.feature._
+import SCALAPACKAGE.utility.OptionUtility
 import SCALAPACKAGE.utility.struct.Struct
 
 object SdkTestMain {
@@ -112,7 +113,12 @@ object SdkTestMain {
     var headers: JMap[String, Object] = null
     var body: Object = null
     var ctrl: JMap[String, Object] = null
+    var reqmatch: JMap[String, Object] = null
+    var reqdata: JMap[String, Object] = null
     def withOp(o: String): FhOpSpec = { op = o; this }
+    def withEntity(e: String): FhOpSpec = { entity = e; this }
+    def withReqmatch(m: JMap[String, Object]): FhOpSpec = { reqmatch = m; this }
+    def withReqdata(d: JMap[String, Object]): FhOpSpec = { reqdata = d; this }
     def withPath(p: String): FhOpSpec = { path = p; this }
     def withMethod(m: String): FhOpSpec = { method = m; this }
     def withHeaders(h: JMap[String, Object]): FhOpSpec = { headers = h; this }
@@ -128,6 +134,10 @@ object SdkTestMain {
     var result: Result = null
     var ctx: Context = null
   }
+
+  // Which request argument an operation reads, as the generated Context decides.
+  def fhOpInput(op: String): String =
+    if ("create" == op || "update" == op || "patch" == op) "data" else "match"
 
   def fhDefaultMethod(op: String): String = op match {
     case "create" => "POST"; case "update" | "patch" => "PATCH"; case "remove" => "DELETE"; case _ => "GET"
@@ -166,9 +176,11 @@ object SdkTestMain {
       val ctxmap = new LinkedHashMap[String, Object]()
       ctxmap.put("opname", opname)
       ctxmap.put("ctrl", ctrl)
+      ctxmap.put("reqmatch", if (o.reqmatch == null) new LinkedHashMap[String, Object]() else o.reqmatch)
+      ctxmap.put("reqdata", if (o.reqdata == null) new LinkedHashMap[String, Object]() else o.reqdata)
       val ctx = utility.makeContext(ctxmap, rootctx)
       val opdef = new LinkedHashMap[String, Object]()
-      opdef.put("entity", entity); opdef.put("name", opname)
+      opdef.put("entity", entity); opdef.put("name", opname); opdef.put("input", fhOpInput(opname))
       ctx.op = new Operation(opdef)
 
       utility.featureHook(ctx, "PostConstructEntity")
@@ -193,7 +205,11 @@ object SdkTestMain {
 
       val fetchdef = new LinkedHashMap[String, Object]()
       fetchdef.put("url", ctx.spec.url); fetchdef.put("method", ctx.spec.method); fetchdef.put("headers", ctx.spec.headers)
-      if (ctx.spec.body != null) fetchdef.put("body", ctx.spec.body)
+      // Serialised, as makeFetchDef serialises a structured body.
+      if (ctx.spec.body != null) fetchdef.put("body",
+        if (Struct.isnode(ctx.spec.body)) Struct.jsonify(ctx.spec.body, java.util.Map.of("indent", 0)) else ctx.spec.body)
+      if (ctx.ctrl.signal != null) fetchdef.put("signal", ctx.ctrl.signal)
+      ctx.out.put("fetchdef", fetchdef)
 
       var response: Object = null
       var fetchErr: RuntimeException = null
@@ -229,8 +245,12 @@ object SdkTestMain {
     }
   }
 
-  def fhMake(server: FetcherFn, features: FhFeature*): FhHarness = {
-    val client = VoxgigSolardemoSDK.testSDK()
+  def fhMake(server: FetcherFn, features: FhFeature*): FhHarness = fhMakeWith(null, server, features: _*)
+
+  // fhMakeWith is fhMake over a client built with the given SDK options, so a
+  // test can reach the SDK's real clean with a registered secret.
+  def fhMakeWith(sdkopts: JMap[String, Object], server: FetcherFn, features: FhFeature*): FhHarness = {
+    val client = VoxgigSolardemoSDK.testSDK(null, SdkTestSupport.atPath(sdkopts))
     client.features = new ArrayList[Feature]()
 
     val utility = client.getUtility()
@@ -313,6 +333,104 @@ object SdkTestMain {
     { val clk = new FhClock(); val f = new NetsimFeature()
       val h = fhMake(null, fhF(f, om("latency" -> om("min" -> I(100), "max" -> I(300)), "seed" -> I(7), "sleep" -> f0(clk.sleepFn))))
       h.op(fhOp("load")); check("netsim.ranged", clk.t >= 100 && clk.t < 300, "expected latency in [100,300), got " + clk.t) }
+  }
+
+  // Faults inside a body, through netsim: a body of ten bytes in two chunks
+  // of five, read whole once the faults are spent. The test feature's net
+  // block runs the same bodyFaults; the binary suite drives it offline.
+  private def testNetsimBody(): Unit = {
+    def chunked(status: Int, withBody: Boolean): FetcherFn = (_, _, _) => {
+      val in = new java.io.InputStream {
+        private val data = "abcdefghij".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+        private var at = 0
+        override def read(): Int = { val one = new Array[Byte](1); if (read(one, 0, 1) < 0) -1 else one(0) & 0xff }
+        override def read(buf: Array[Byte], off: Int, len: Int): Int = {
+          if (at >= data.length) return -1
+          val n = Math.min(len, Math.min(5 - at % 5, data.length - at))
+          System.arraycopy(data, at, buf, off, n)
+          at += n
+          n
+        }
+      }
+      val res = new LinkedHashMap[String, Object]()
+      res.put("status", I(status)); res.put("statusText", "OK"); res.put("headers", new LinkedHashMap[String, Object]())
+      if (withBody) { res.put("body", in); res.put("stream", in) }
+      res
+    }
+    def read(res: Object): (String, String) = {
+      val body = Helpers.toMapAny(res).get("body").asInstanceOf[java.io.InputStream]
+      val out = new java.io.ByteArrayOutputStream()
+      val buf = new Array[Byte](64)
+      try {
+        var n = body.read(buf)
+        while (0 <= n) { out.write(buf, 0, n); n = body.read(buf) }
+        (out.toString("ISO-8859-1"), null)
+      }
+      catch { case e: SdkError => (out.toString("ISO-8859-1"), e.code) }
+    }
+    def fetch(h: FhHarness, transfer: Boolean): Object = {
+      val fd = new LinkedHashMap[String, Object]()
+      fd.put("method", "GET"); fd.put("headers", new LinkedHashMap[String, Object]())
+      if (transfer) fd.put("transfer", om("direction" -> "read", "slot" -> "f"))
+      h.utility.fetcher(h.rootctx, "http://api.test/f", fd)
+    }
+    def netsim(server: FetcherFn, body: JMap[String, Object], extra: (String, Object)*): FhHarness =
+      fhMake(server, fhF(new NetsimFeature(), om((Seq("body" -> body) ++ extra)*)))
+
+    { val h = netsim(chunked(200, true), om("cut" -> om("after" -> I(4), "times" -> I(1))))
+      eq("netsim.body.cut.plain", "(abcdefghij,null)", String.valueOf(read(fetch(h, false))))
+      eq("netsim.body.cut", "(abcd,netsim_cut)", String.valueOf(read(fetch(h, true))))
+      eq("netsim.body.cut.next", "(abcdefghij,null)", String.valueOf(read(fetch(h, true)))) }
+    { val h = netsim(chunked(200, true), om("corrupt" -> om("at" -> I(6), "times" -> I(2))))
+      val flipped = "abcdef" + ('g' ^ 0xff).toChar + "hij"
+      eq("netsim.body.corrupt1", "(" + flipped + ",null)", String.valueOf(read(fetch(h, true))))
+      eq("netsim.body.corrupt2", "(" + flipped + ",null)", String.valueOf(read(fetch(h, true))))
+      eq("netsim.body.corrupt3", "(abcdefghij,null)", String.valueOf(read(fetch(h, true)))) }
+    { val slept = new ArrayList[Integer]()
+      val sleep: IntConsumer = ms => slept.add(Integer.valueOf(ms))
+      val h = netsim(chunked(200, true), om("stall" -> om("after" -> I(3), "ms" -> I(250))), "sleep" -> sleep)
+      eq("netsim.body.stall", "(abcdefghij,null)", String.valueOf(read(fetch(h, true))))
+      eq("netsim.body.stall.slept", "[250]", String.valueOf(slept)) }
+    { var n = 0
+      val server: FetcherFn = (c, u, d) => { n += 1; (if (1 == n) chunked(404, true) else chunked(200, 2 < n))(c, u, d) }
+      val h = netsim(server, om("cut" -> om("after" -> I(1))))
+      eq("netsim.body.404", "(abcdefghij,null)", String.valueOf(read(fetch(h, true))))
+      check("netsim.body.nobody", Helpers.toMapAny(fetch(h, true)).get("body") == null, "a body appeared")
+      eq("netsim.body.unspent", "(a,netsim_cut)", String.valueOf(read(fetch(h, true)))) }
+    { val f = SCALAPACKAGE.utility.Transfer.bodyFaults(om("cut" -> om("after" -> I(2), "times" -> I(-1))), _ => ())
+      val h = fhMake(null)
+      eq("netsim.body.times.default", "(ab,netsim_cut)", String.valueOf(read(f(h.rootctx, chunked(200, true)(null, null, null),
+        om("transfer" -> om("direction" -> "read"))))))
+      eq("netsim.body.times.spent", "(abcdefghij,null)", String.valueOf(read(f(h.rootctx, chunked(200, true)(null, null, null),
+        om("transfer" -> om("direction" -> "read")))))) }
+  }
+
+  // A signal done soon after the call starts ends each wait at once, and the
+  // call fails as request_aborted.
+  private def testCancel(): Unit = {
+    def cancelling(): JMap[String, Object] = {
+      val signal = new java.util.concurrent.CompletableFuture[Object]()
+      java.util.concurrent.CompletableFuture.delayedExecutor(50, java.util.concurrent.TimeUnit.MILLISECONDS)
+        .execute(() => signal.cancel(true))
+      om("signal" -> signal)
+    }
+    def aborted(name: String, h: FhHarness, within: Long): Unit = {
+      val started = System.nanoTime()
+      val r = h.op(fhOp("load").withCtrl(cancelling()))
+      val took = (System.nanoTime() - started) / 1000000L
+      eq(name + ".code", "request_aborted", fhErrCode(r.err))
+      check(name + ".prompt", took < within, "settled after " + took + " ms")
+    }
+    { val rec = new FhRecorder(); rec.reply = (n, fd) => fhResponse(503, null, null)
+      aborted("cancel.retry", fhMake((c, u, fd) => rec.fetch(c, u, fd), fhF(new RetryFeature(),
+        om("retries" -> I(3), "minDelay" -> I(20000), "maxDelay" -> I(20000), "jitter" -> B(false)))), 5000)
+      eqI("cancel.retry.calls", 1, rec.calls.size()) }
+    aborted("cancel.netsim", fhMake(null, fhF(new NetsimFeature(), om("latency" -> I(20000)))), 5000)
+    { val h = fhMake(null, fhF(new RatelimitFeature(), om("rate" -> java.lang.Double.valueOf(0.05), "burst" -> I(1))))
+      check("cancel.ratelimit.first", h.op(fhOp("load")).ok, "the first call has a token")
+      aborted("cancel.ratelimit", h, 5000) }
+    { val rec = new FhRecorder(); rec.reply = (n, fd) => { Thread.sleep(3000); fhResponse(200, null, null) }
+      aborted("cancel.timeout", fhMake((c, u, fd) => rec.fetch(c, u, fd), fhF(new TimeoutFeature(), om("ms" -> I(20000)))), 2000) }
   }
 
   private def testRetry(): Unit = {
@@ -428,6 +546,34 @@ object SdkTestMain {
         (sent.get(1).get("headers") eq b.ctx.response.headers),
         "the cache handed on a copy it had read")
       eqI("cache.notJson.bypass", 2, f.bypass) }
+    { val rec = new FhRecorder()
+      val h = fhMake((c, u, fd) => rec.fetch(c, u, fd), fhF(new CacheFeature(), om("ttl" -> I(10000))))
+      h.op(fhOp("load").withPath("/w/1").withHeaders(om("x-tenant" -> "tenant-a")))
+      h.op(fhOp("load").withPath("/w/1").withHeaders(om("X-Tenant" -> "tenant-b")))
+      eqI("cache.tenantHeader", 2, rec.calls.size())
+      h.op(fhOp("load").withPath("/w/1").withHeaders(om("x-tenant" -> "tenant-b")))
+      eqI("cache.sameHeaders", 2, rec.calls.size()) }
+    { val rec = new FhRecorder(); val f = new CacheFeature()
+      val h = fhMake((c, u, fd) => rec.fetch(c, u, fd), fhF(f, om("ttl" -> I(10000))))
+      val paths = Seq("/w/1", "/w", "/w/1/part", "/other/1", "/w/2")
+      paths.foreach(p => h.op(fhOp("load").withPath(p)))
+      h.op(fhOp("update").withMethod("PUT").withPath("/w/1"))
+      paths.foreach(p => h.op(fhOp("load").withPath(p)))
+      eqI("cache.writeDrops", 9, rec.calls.size()); eqI("cache.writeKeepsOther", 2, f.hit) }
+    for (control <- Seq("no-store", "private", "No-Cache", "max-age=60, private")) {
+      val rec = new FhRecorder()
+      rec.reply = (n, fd) => fhResponse(200, om("ok" -> B(true)), om("Cache-Control" -> control))
+      val h = fhMake((c, u, fd) => rec.fetch(c, u, fd), fhF(new CacheFeature(), om("ttl" -> I(10000))))
+      h.op(fhOp("load").withPath("/w")); h.op(fhOp("load").withPath("/w"))
+      eqI("cache.unstored " + control, 2, rec.calls.size())
+    }
+    { val clk = new FhClock(); val rec = new FhRecorder()
+      rec.reply = (n, fd) => fhResponse(200, om("ok" -> B(true)), om("cache-control" -> "max-age=1"))
+      val h = fhMake((c, u, fd) => rec.fetch(c, u, fd), fhF(new CacheFeature(), om("ttl" -> I(10000), "now" -> f0(clk.nowFn))))
+      h.op(fhOp("load").withPath("/w")); clk.advance(500); h.op(fhOp("load").withPath("/w"))
+      eqI("cache.insideMaxAge", 1, rec.calls.size())
+      clk.advance(600); h.op(fhOp("load").withPath("/w"))
+      eqI("cache.maxAge", 2, rec.calls.size()) }
   }
 
   private def testIdempotency(): Unit = {
@@ -468,6 +614,144 @@ object SdkTestMain {
       check("rbac.inactive", h.op(fhOp("load")).ok, "inactive rbac must not deny") }
   }
 
+  // A custom action is `$action` in the request argument, and its keys name
+  // it: `<entity>.<op>:<action>`, most specific first.
+  private def testActionKeys(): Unit = {
+    def audio(): JMap[String, Object] = om("$action" -> "audio", "id" -> "e1")
+    def record(): JMap[String, Object] = om("id" -> "e1")
+    def load(): FhOpSpec = fhOp("load").withEntity("episode")
+    { val rec = new FhRecorder(); val f = new RbacFeature()
+      val h = fhMake((c, u, fd) => rec.fetch(c, u, fd), fhF(f, om(
+        "rules" -> om("episode.load" -> "read", "episode.load:audio" -> "audio"), "permissions" -> jl("read"))))
+      val plain = h.op(load().withReqmatch(record()))
+      check("actionKeys.rbac.record", plain.ok, "expected the record granted: " + plain.err)
+      val r = h.op(load().withReqmatch(audio()))
+      eq("actionKeys.rbac.action", "rbac_denied", fhErrCode(r.err))
+      check("actionKeys.rbac.message", r.err != null && r.err.getMessage.contains("operation \"load:audio\""),
+        "expected the action named: " + r.err)
+      eqI("actionKeys.rbac.calls", 1, rec.calls.size())
+      eq("actionKeys.rbac.last", "audio", f.last.get("action")) }
+    { val h = fhMake(null, fhF(new RbacFeature(), om(
+        "rules" -> om("episode.load" -> "read", "episode.load:audio" -> "audio"), "permissions" -> jl("audio"))))
+      eq("actionKeys.rbac.granted.record", "rbac_denied", fhErrCode(h.op(load().withReqmatch(record())).err))
+      val r = h.op(load().withReqmatch(audio()))
+      check("actionKeys.rbac.granted.action", r.ok, "expected the action granted: " + r.err) }
+    { val h = fhMake(null, fhF(new RbacFeature(), om("rules" -> om("episode.load" -> "read"), "permissions" -> jl())))
+      eq("actionKeys.rbac.fallback", "rbac_denied", fhErrCode(h.op(load().withReqmatch(audio())).err)) }
+    { val h = fhMake(null, fhF(new RbacFeature(), om("rules" -> om("episode.create:upload" -> "write"), "permissions" -> jl())))
+      eq("actionKeys.rbac.reqdata", "rbac_denied",
+        fhErrCode(h.op(fhOp("create").withEntity("episode").withReqdata(om("$action" -> "upload"))).err))
+      val r = h.op(fhOp("create").withEntity("episode").withReqmatch(om("$action" -> "upload")))
+      check("actionKeys.rbac.reqmatchIgnored", r.ok, "expected reqmatch ignored on a data op: " + r.err) }
+    { val f = new MetricsFeature()
+      val h = fhMake(null, fhF(f, null))
+      h.op(load().withReqmatch(record())); h.op(load().withReqmatch(audio())); h.op(load().withReqmatch(audio()))
+      eqI("actionKeys.metrics.total", 3, f.total.count)
+      eqI("actionKeys.metrics.record", 1, f.ops.get("episode.load").count)
+      eqI("actionKeys.metrics.action", 2, f.ops.get("episode.load:audio").count) }
+    { val f = new AuditFeature()
+      val h = fhMake(null, fhF(f, null))
+      h.op(load().withReqmatch(record())); h.op(load().withReqmatch(audio()))
+      check("actionKeys.audit.plain", !f.records.get(0).containsKey("action"), "a plain record has no action")
+      eq("actionKeys.audit.plain.op", "load", f.records.get(0).get("op"))
+      eq("actionKeys.audit.action", "audio", f.records.get(1).get("action"))
+      eq("actionKeys.audit.action.op", "load", f.records.get(1).get("op")) }
+    { val sunk = new ArrayList[CostRecord](); val f = new CostFeature()
+      val sink: Consumer[CostRecord] = (r) => sunk.add(r)
+      val h = fhMake(null, fhF(f, om("rates" -> om("episode.load" -> I(1), "episode.load:audio" -> I(5)), "sink" -> sink)))
+      h.op(load().withReqmatch(record())); h.op(load().withReqmatch(audio()))
+      check("actionKeys.cost.total", 6.0 == f.total.amount, "total " + f.total.amount)
+      eqI("actionKeys.cost.record.calls", 1, f.ops.get("episode.load").calls)
+      check("actionKeys.cost.record.amount", 1.0 == f.ops.get("episode.load").amount, "amount " + f.ops.get("episode.load").amount)
+      eqI("actionKeys.cost.action.calls", 1, f.ops.get("episode.load:audio").calls)
+      check("actionKeys.cost.action.amount", 5.0 == f.ops.get("episode.load:audio").amount, "amount " + f.ops.get("episode.load:audio").amount)
+      check("actionKeys.cost.sink.plain", sunk.get(0).action == null, "a plain record has no action")
+      eq("actionKeys.cost.sink.action", "audio", sunk.get(1).action)
+      eq("actionKeys.cost.last", "audio", f.last.action) }
+    { val f = new CostFeature()
+      val h = fhMake(null, fhF(f, om("rates" -> om("episode.load" -> I(2), "*" -> I(9)))))
+      h.op(load().withReqmatch(audio()))
+      eqI("actionKeys.cost.fallback.calls", 1, f.ops.get("episode.load:audio").calls)
+      check("actionKeys.cost.fallback.amount", 2.0 == f.ops.get("episode.load:audio").amount, "amount " + f.ops.get("episode.load:audio").amount) }
+  }
+
+  // The caller's action can carry a registered secret; what a consumer reads
+  // is cleaned, while a rule or rate still names the raw action.
+  private def testActionKeysClean(): Unit = {
+    val secret = "SECRETACTION9"
+    def withSecret(): JMap[String, Object] = om("$action" -> secret, "id" -> "e1")
+    def audio(): JMap[String, Object] = om("$action" -> "audio", "id" -> "e1")
+    def load(): FhOpSpec = fhOp("load").withEntity("episode")
+    def registered(h: FhHarness): FhHarness = { h.utility.cleanAdd(h.rootctx, secret); h }
+    def noSecret(name: String, keys: java.util.Set[String]): Unit = {
+      val it = keys.iterator()
+      while (it.hasNext) { val k = it.next(); check(name, !k.contains(secret), "names the secret: " + k) }
+    }
+    { val f = new RbacFeature()
+      val h = registered(fhMake(null, fhF(f, om(
+        "rules" -> om(("episode.load:" + secret) -> "audio"), "permissions" -> jl()))))
+      eq("actionKeysClean.rbac.rule", "rbac_denied", fhErrCode(h.op(load().withReqmatch(withSecret())).err))
+      check("actionKeysClean.rbac.last", !String.valueOf(f.last.get("action")).contains(secret),
+        "the recorded action is the secret: " + f.last.get("action"))
+      eq("actionKeysClean.rbac.mask", "[redacted]", f.last.get("action")) }
+    { val f = new MetricsFeature()
+      val h = registered(fhMake(null, fhF(f, null)))
+      h.op(load().withReqmatch(withSecret())); h.op(load().withReqmatch(audio()))
+      noSecret("actionKeysClean.metrics.keys", f.ops.keySet())
+      check("actionKeysClean.metrics.mask", f.ops.get("episode.load:[redacted]") != null, "keys " + f.ops.keySet())
+      check("actionKeysClean.metrics.plain", f.ops.get("episode.load:audio") != null, "keys " + f.ops.keySet()) }
+    { val f = new CostFeature()
+      val h = registered(fhMake(null, fhF(f, om(
+        "rates" -> om(("episode.load:" + secret) -> I(7), "episode.load" -> I(1))))))
+      h.op(load().withReqmatch(withSecret())); h.op(load().withReqmatch(audio()))
+      noSecret("actionKeysClean.cost.keys", f.ops.keySet())
+      val masked = f.ops.get("episode.load:[redacted]")
+      check("actionKeysClean.cost.rate", masked != null && 7.0 == masked.amount, "keys " + f.ops.keySet())
+      val plain = f.ops.get("episode.load:audio")
+      check("actionKeysClean.cost.plain", plain != null && 1.0 == plain.amount, "keys " + f.ops.keySet()) }
+    { val rbac = new RbacFeature(); val metrics = new MetricsFeature(); val cost = new CostFeature()
+      val h = fhMakeWith(om("clean" -> om("keys" -> jl("action"))), null,
+        fhF(rbac, om("rules" -> om("episode.load:audio" -> "audio"), "permissions" -> jl("audio"))),
+        fhF(metrics, null),
+        fhF(cost, om("rates" -> om("episode.load:audio" -> I(5)))))
+      val r = h.op(load().withReqmatch(audio()))
+      check("actionKeysClean.sensitive.rule", r.ok, "expected the raw action's rule to grant: " + r.err)
+      eq("actionKeysClean.sensitive.rbac", "[redacted]", rbac.last.get("action"))
+      check("actionKeysClean.sensitive.metrics", metrics.ops.get("episode.load:[redacted]") != null, "keys " + metrics.ops.keySet())
+      val c = cost.ops.get("episode.load:[redacted]")
+      check("actionKeysClean.sensitive.cost", c != null && 5.0 == c.amount, "keys " + cost.ops.keySet()) }
+  }
+
+  private def testAllowAction(): Unit = {
+    val plain = om("method" -> "GET", "parts" -> jl("episode", "{id}"), "select" -> om("exist" -> jl("id")))
+    val audio = om("method" -> "GET", "parts" -> jl("episode", "{id}", "audio"),
+      "select" -> om("exist" -> jl("id"), "$action" -> "audio"))
+    def point(allow: String, reqmatch: JMap[String, Object]): Object = {
+      val client = VoxgigSolardemoSDK.testSDK()
+      val utility = client.getUtility()
+      val ctxmap = new LinkedHashMap[String, Object]()
+      ctxmap.put("opname", "load"); ctxmap.put("client", client); ctxmap.put("utility", utility)
+      val ctx = utility.makeContext(ctxmap, client.getRootCtx())
+      ctx.op = new Operation(om("name" -> "load", "entity" -> "episode", "input" -> "match", "points" -> jl(plain, audio)))
+      ctx.optable = null
+      ctx.options = SdkTestSupport.atPath(om("allow" -> om("op" -> jl(allow))))
+      ctx.reqmatch = reqmatch
+      ctx.matchData = new LinkedHashMap[String, Object]()
+      try utility.makePoint(ctx)
+      catch { case e: SdkError => e.code }
+    }
+    val action = om("$action" -> "audio", "id" -> "e1")
+    val record = om("id" -> "e1")
+    check("allowAction.action", audio eq point("episode.load:audio", action), "expected the audio point")
+    eq("allowAction.record", "point_op_allow", point("episode.load:audio", record))
+    check("allowAction.anyCase", audio eq point("Episode.Load:AUDIO", action), "expected the audio point")
+    eq("allowAction.other", "point_op_allow", point("episode.load:video", action))
+    check("allowAction.entityOp", audio eq point("episode.load", action), "expected the audio point")
+    check("allowAction.op", audio eq point("load", action), "expected the audio point")
+    check("allowAction.op.record", plain eq point("load", record), "expected the plain point")
+    eq("allowAction.list", "point_op_allow", point("list", record))
+  }
+
   private def testMetrics(): Unit = {
     { val f = new MetricsFeature()
       val h = fhMake(null, fhF(new NetsimFeature(), om("failTimes" -> I(1), "failStatus" -> I(500))), fhF(f, null))
@@ -480,6 +764,32 @@ object SdkTestMain {
     { val f = new MetricsFeature()
       val h = fhMake(null, fhF(f, om("active" -> B(false))))
       h.op(fhOp("load")); eqI("metrics.inactive", 0, f.total.count) }
+  }
+
+  // clean masks a value by the name of its field, and an operation or an actor
+  // is no field: a name holding a sensitive word reaches the sink in full.
+  private def testSensitiveNames(): Unit = {
+    { val seen = new ArrayList[JMap[String, Object]](); val f = new MetricsFeature()
+      val sink: Consumer[JMap[String, Object]] = (m) => seen.add(m)
+      val h = fhMake(null, fhF(f, om("sink" -> sink)))
+      h.op(fhOp("list").withEntity("api_key_scope")); h.op(fhOp("load").withEntity("token"))
+      eqI("sensitiveNames.metrics.calls", 2, seen.size())
+      val ops = seen.get(1).get("ops").asInstanceOf[JMap[String, Object]]
+      def count(m: Object): Object = if (m == null) null else m.asInstanceOf[JMap[String, Object]].get("count")
+      eq("sensitiveNames.metrics.apiKeyScope", I(1), count(ops.get("api_key_scope.list")))
+      eq("sensitiveNames.metrics.token", I(1), count(ops.get("token.load")))
+      eq("sensitiveNames.metrics.total", I(2), count(seen.get(1).get("total"))) }
+    { val sunk = new ArrayList[CostRecord](); val f = new CostFeature()
+      val sink: Consumer[CostRecord] = (r) => sunk.add(r)
+      val h = fhMake(null, fhF(f, om("unit" -> I(1), "sink" -> sink)))
+      h.op(fhOp("list").withEntity("api_key_scope").withCtrl(om("actor" -> "token-bot")))
+      eq("sensitiveNames.cost.entity", "api_key_scope", sunk.get(0).entity)
+      eq("sensitiveNames.cost.actor", "token-bot", sunk.get(0).actor)
+      val op = f.ops.get("api_key_scope.list")
+      check("sensitiveNames.cost.op", op != null && 1 == op.calls && 1.0 == op.amount, "ops " + f.ops.keySet())
+      val actor = f.actors.get("token-bot")
+      check("sensitiveNames.cost.actorBucket", actor != null && 1 == actor.calls && 1.0 == actor.amount,
+        "actors " + f.actors.keySet()) }
   }
 
   private def testTelemetry(): Unit = {
@@ -520,6 +830,43 @@ object SdkTestMain {
     { val f = new DebugFeature()
       val h = fhMake(null, fhF(f, om("active" -> B(false))))
       h.op(fhOp("load")); eqI("debug.inactive", 0, f.entries.size()) }
+    { val off = new DebugFeature()
+      fhMake(null, fhF(off, null)).op(fhOp("load"))
+      eq("debug.trace.off", B(false), B(off.entries.get(0).containsKey("trace")))
+      val f = new DebugFeature()
+      val h = fhMake(null, fhF(f, om("trace" -> B(true))))
+      val o = fhOp("create").withReqdata(om("name" -> "w1")).withQuery(om("q" -> "x"))
+        .withHeaders(om("authorization" -> "Bearer secret", "x-plain" -> "kept"))
+      o.body = om("name" -> "w1")
+      h.op(o)
+      val trace = Helpers.toMapAny(f.entries.get(0).get("trace"))
+      val context = Helpers.toMapAny(trace.get("context"))
+      val spec = Helpers.toMapAny(trace.get("spec"))
+      val fetchdef = Helpers.toMapAny(trace.get("fetchdef"))
+      eq("debug.trace.context.op", "create", context.get("op"))
+      eq("debug.trace.context.reqdata", jl("name"), context.get("reqdata"))
+      eq("debug.trace.spec.method", "POST", spec.get("method"))
+      eq("debug.trace.spec.query", om("q" -> "x"), spec.get("query"))
+      eq("debug.trace.spec.body", om("name" -> "w1"), spec.get("body"))
+      eq("debug.trace.spec.auth", "[redacted]", Helpers.toMapAny(spec.get("headers")).get("authorization"))
+      eq("debug.trace.fetchdef.method", "POST", fetchdef.get("method"))
+      eq("debug.trace.fetchdef.url", B(true), B(String.valueOf(fetchdef.get("url")).contains("q=x")))
+      eq("debug.trace.fetchdef.headers", "kept", Helpers.toMapAny(fetchdef.get("headers")).get("x-plain")) }
+    { val field = "CANARY-PW-j4k8m2n6p0"
+      val seen = new ArrayList[JMap[String, Object]](); val f = new DebugFeature()
+      val oe: Consumer[JMap[String, Object]] = (m) => seen.add(m)
+      val rec = new FhRecorder()
+      val h = fhMake((c, u, fd) => rec.fetch(c, u, fd), fhF(f, om("trace" -> B(true), "onEntry" -> oe)))
+      val o = fhOp("create").withReqdata(om("name" -> "w1", "password" -> field))
+      o.body = om("name" -> "w1", "password" -> field)
+      h.op(o)
+      val sent = rec.fetchdef(0).get("body") match { case s: String => s; case _ => "" }
+      check("debug.trace.body.sent", sent.contains(field), "expected the transport to be handed the field, got " + sent)
+      check("debug.trace.body.buffer", !String.valueOf(f.entries).contains(field), "the field left the buffer: " + f.entries)
+      check("debug.trace.body.onEntry", !String.valueOf(seen).contains(field), "the field left through onEntry: " + seen)
+      val fetchdef = Helpers.toMapAny(Helpers.toMapAny(f.entries.get(0).get("trace")).get("fetchdef"))
+      eq("debug.trace.body.size", I(sent.length), fetchdef.get("bodySize"))
+      check("debug.trace.body.absent", !fetchdef.containsKey("body"), "expected no body, got " + fetchdef) }
   }
 
   private def testAudit(): Unit = {
@@ -539,6 +886,28 @@ object SdkTestMain {
     { val f = new AuditFeature()
       val h = fhMake(null, fhF(f, om("active" -> B(false))))
       h.op(fhOp("load")); eqI("audit.inactive", 0, f.records.size()) }
+  }
+
+  private def testCorrelation(): Unit = {
+    { val telemetry = new TelemetryFeature(); val debug = new DebugFeature(); val audit = new AuditFeature()
+      val h = fhMake(null, fhF(telemetry, null), fhF(debug, null), fhF(audit, null))
+      h.op(fhOp("load")); h.op(fhOp("list"))
+      def ids(recs: JList[JMap[String, Object]]): JList[Object] = {
+        val out = new ArrayList[Object]()
+        val it = recs.iterator()
+        while (it.hasNext) out.add(it.next().get("correlationId"))
+        out
+      }
+      val calls = ids(audit.records)
+      eqI("correlation.calls", 2, calls.size())
+      val it = calls.iterator()
+      while (it.hasNext) {
+        val id = it.next()
+        check("correlation.id", id.isInstanceOf[String] && "" != id, "expected a context id, got " + calls)
+      }
+      check("correlation.distinct", 2 == calls.size() && !jeq(calls.get(0), calls.get(1)), "expected a different id per call, got " + calls)
+      eq("correlation.spans", calls, ids(telemetry.spans))
+      eq("correlation.debug", calls, ids(debug.entries)) }
   }
 
   private def testClienttrack(): Unit = {
@@ -581,6 +950,36 @@ object SdkTestMain {
     { val rec = new FhRecorder()
       val h = fhMake((c, u, fd) => rec.fetch(c, u, fd), fhF(new PagingFeature(), om("active" -> B(false))))
       h.op(fhOp("list").withPath("/w")); check("paging.inactive", !rec.url(0).contains("page="), "url=" + rec.url(0)) }
+
+    // The documented hasMore loop, one request per page.
+    def walk(name: String, reply: Int => JMap[String, Object], want: Seq[String],
+        options: JMap[String, Object] = null): JMap[String, Object] = {
+      val rec = new FhRecorder()
+      rec.reply = (n, fd) => reply(n.intValue)
+      val h = fhMake((c, u, fd) => rec.fetch(c, u, fd), fhF(new PagingFeature(), options))
+      val paging = om()
+      val ctrl = om("paging" -> paging)
+      h.op(fhOp("list").withPath("/w").withCtrl(ctrl))
+      while (B(true) == paging.get("hasMore") && rec.calls.size < 4) h.op(fhOp("list").withPath("/w").withCtrl(ctrl))
+      val urls = (0 until rec.calls.size).map(rec.url)
+      check(name, urls == want, "urls=" + urls.mkString(" | "))
+      eq(name + ".end", B(false), paging.get("hasMore"))
+      paging
+    }
+    walk("paging.bodyNextCursor", n => fhResponse(200, if (n <= 2) om("next" -> Seq("c3", "c6")(n - 1)) else om(), null),
+      Seq("http://api.test/w?page=1", "http://api.test/w?cursor=c3", "http://api.test/w?cursor=c6"))
+    walk("paging.bodyNextUrl", n => fhResponse(200,
+      if (n <= 2) om("next" -> Seq("http://api.test/v2/w?cursor=c%2F3&limit=3", "/v2/w?cursor=c6")(n - 1)) else om(), null),
+      Seq("http://api.test/w?page=1", "http://api.test/v2/w?cursor=c%2F3&limit=3", "http://api.test/v2/w?cursor=c6"))
+    walk("paging.linkNextUrl", n => fhResponse(200, jl(),
+      if (n <= 2) om("link" -> Seq("<http://api.test/w?after=b3>; rel=\"next\"", "</w?after=b6>; rel=\"next\"")(n - 1)) else null),
+      Seq("http://api.test/w?page=1", "http://api.test/w?after=b3", "http://api.test/w?after=b6"))
+    val foreign = walk("paging.foreignLink", n => fhResponse(200, jl(),
+      om("link" -> "<https://elsewhere.test/w?after=b3>; rel=\"next\"")),
+      Seq("http://api.test/w?page=1"))
+    eq("paging.foreignLink.kept", "https://elsewhere.test/w?after=b3", foreign.get("foreign"))
+    walk("paging.cursorMode", n => fhResponse(200, if (n == 1) om("next" -> "/c3") else om(), null),
+      Seq("http://api.test/w?page=1", "http://api.test/w?cursor=%2Fc3"), om("next" -> "cursor"))
   }
 
   private def testStreaming(): Unit = {
@@ -603,6 +1002,17 @@ object SdkTestMain {
     { val f = new StreamingFeature()
       val h = fhMake(null, fhF(f, om("active" -> B(false))))
       val r = h.op(fhOp("list").withPath("/w")); check("streaming.inactive.nostream", !r.result.streaming, "inactive must not attach"); eqI("streaming.inactive.opened", 0, f.opened) }
+    { val rec = new FhRecorder(); val f = new StreamingFeature()
+      rec.reply = (n, fd) => fhResponse(503, jl(), null)
+      val h = fhMake((c, u, fd) => rec.fetch(c, u, fd), fhF(f, null))
+      val r = h.op(fhOp("list").withPath("/w"))
+      check("streaming.failed.nostream", !r.result.streaming && r.result.stream == null, "a failed result must keep no stream")
+      eqI("streaming.failed.opened", 0, f.opened) }
+    { val rec = new FhRecorder()
+      rec.reply = (n, fd) => fhResponse(200, jl(), null)
+      val h = fhMake((c, u, fd) => rec.fetch(c, u, fd), fhF(new StreamingFeature(), null))
+      val r = h.op(fhOp("list").withPath("/w"))
+      check("streaming.empty", r.result.stream != null && !r.result.stream.get().hasNext, "an empty list streams nothing") }
   }
 
   private def testProxy(): Unit = {
@@ -618,6 +1028,16 @@ object SdkTestMain {
     { val rec = new FhRecorder()
       val h = fhMake((c, u, fd) => rec.fetch(c, u, fd), fhF(new ProxyFeature(), om("active" -> B(false), "url" -> "http://proxy:8080")))
       h.op(fhOp("load")); check("proxy.inactive", rec.fetchdef(0).get("proxy") == null, "inactive must not route") }
+  }
+
+  private def testMockOffersNoText(): Unit = {
+    val clients = Seq(
+      VoxgigSolardemoSDK.testSDK(),
+      VoxgigSolardemoSDK.testSDK(om("net" -> om("fail" -> om("times" -> I(1), "status" -> I(503)))), null))
+    clients.foreach { client =>
+      val res = client.direct(om("path" -> "/ping"))
+      check("netsim.mockOffersNoText", !res.containsKey("text"), "a test-mode result has no text: " + res)
+    }
   }
 
   private def testComposition(): Unit = {
@@ -676,6 +1096,69 @@ object SdkTestMain {
     check("transformResponse.noValue.resdata", ctx.result.resdata == null, "resdata " + ctx.result.resdata)
   }
 
+  // ---- the explain record --------------------------------------------------
+
+  private def testExplainBodySize(): Unit = {
+    val field = "CANARY-PW-j4k8m2n6p0"
+    val client = VoxgigSolardemoSDK.testSDK()
+    val utility = client.getUtility()
+    var sent: Object = null
+    utility.fetcher = (_, _, fd) => { sent = fd.get("body"); fhResponse(200, null, null) }
+    val ctxmap = new LinkedHashMap[String, Object]()
+    ctxmap.put("opname", "load"); ctxmap.put("client", client); ctxmap.put("utility", utility)
+    ctxmap.put("ctrl", om("explain" -> om()))
+    val ctx = utility.makeContext(ctxmap, client.getRootCtx())
+    val spec = new Spec(om("base" -> "http://h", "path" -> "a", "method" -> "POST",
+      "headers" -> om(), "step" -> "s"))
+    spec.body = om("password" -> field, "title" -> "t")
+    ctx.spec = spec
+    utility.makeRequest(ctx)
+    val explain = ctx.ctrl.explain
+    explain.put("spec", spec)
+    ctx.result = new Result(om("ok" -> java.lang.Boolean.TRUE))
+    utility.done(ctx)
+    val body = sent match { case s: String => s; case _ => "" }
+    check("explain.body.sent", body.contains(field), "expected the transport to be handed the field, got " + sent)
+    check("explain.body.record", !String.valueOf(explain).contains(field), "the explain record carries the field: " + explain)
+    val fetchdef = Helpers.toMapAny(explain.get("fetchdef"))
+    eq("explain.body.size", I(body.length), fetchdef.get("bodySize"))
+    check("explain.body.absent", !fetchdef.containsKey("body"), "expected no body, got " + fetchdef)
+    eq("explain.body.method", "POST", fetchdef.get("method"))
+  }
+
+  private def testFetchDefCompactBody(): Unit = {
+    val client = VoxgigSolardemoSDK.testSDK()
+    val utility = client.getUtility()
+    val ctxmap = new LinkedHashMap[String, Object]()
+    ctxmap.put("opname", "create"); ctxmap.put("client", client); ctxmap.put("utility", utility)
+    val ctx = utility.makeContext(ctxmap, client.getRootCtx())
+    ctx.spec = new Spec(om("base" -> "http://h", "path" -> "a", "method" -> "POST",
+      "headers" -> om(), "step" -> "s"))
+    ctx.spec.body = om("thing" -> om("items" -> jl(I(1), B(true), om("box" -> "a  b"))))
+    eq("fetchdef.body.compact", "{\"thing\":{\"items\":[1,true,{\"box\":\"a  b\"}]}}",
+      utility.makeFetchDef(ctx).get("body"))
+
+    // A string or bytes on a point that declares no JSON body go as given.
+    for (body <- Seq[Object]("{\n  \"box\": 1\n}", "{\n  }".getBytes("UTF-8"))) {
+      ctx.spec.body = body
+      check("fetchdef.body.given", body eq utility.makeFetchDef(ctx).get("body"), "expected the body as given")
+    }
+  }
+
+  private def testFetchDefNumberDigits(): Unit = {
+    val client = VoxgigSolardemoSDK.testSDK()
+    val utility = client.getUtility()
+    val ctxmap = new LinkedHashMap[String, Object]()
+    ctxmap.put("opname", "create"); ctxmap.put("client", client); ctxmap.put("utility", utility)
+    val ctx = utility.makeContext(ctxmap, client.getRootCtx())
+    ctx.spec = new Spec(om("base" -> "http://h", "path" -> "a", "method" -> "POST",
+      "headers" -> om(), "step" -> "s"))
+    ctx.spec.body = om("n" -> jl(java.lang.Double.valueOf(1234567.89),
+      java.lang.Double.valueOf(0.1234567890123456), java.lang.Long.valueOf(9007199254740993L)))
+    eq("fetchdef.body.digits", "{\"n\":[1234567.89,0.1234567890123456,9007199254740993]}",
+      utility.makeFetchDef(ctx).get("body"))
+  }
+
   // ---- end-to-end entity CRUD through the mock transport -------------------
 
   private def testEntityCrud(): Unit = {
@@ -692,17 +1175,21 @@ object SdkTestMain {
     val client = VoxgigSolardemoSDK.testSDK()
     val utility = client.getUtility()
 
+    // The config declares each feature named here: makeOptions refuses any other.
+    // The order makeOptions resolves is in the table it leaves on the context.
+    var resolved: Context = null
     def resolve(feature: Object): JMap[String, Object] = {
-      val options = om("feature" -> feature)
-      val cfg = om("options" -> new LinkedHashMap[String, Object]())
+      val options = SdkTestSupport.atPath(om("feature" -> feature))
+      val cfg = om("options" -> new LinkedHashMap[String, Object](),
+        "feature" -> om("cache" -> om(), "metrics" -> om(), "retry" -> om(), "test" -> om()))
       val ctxmap = new LinkedHashMap[String, Object]()
       ctxmap.put("client", client); ctxmap.put("utility", utility)
       ctxmap.put("options", options); ctxmap.put("config", cfg)
-      val ctx = utility.makeContext(ctxmap, client.getRootCtx())
-      utility.makeOptions(ctx)
+      resolved = utility.makeContext(ctxmap, client.getRootCtx())
+      SdkTestSupport.atHome(utility.makeOptions(resolved))
     }
     def order(opts: JMap[String, Object]): String = {
-      Struct.getpath(opts, java.util.List.of("__derived__", "featureorder")) match {
+      OptionUtility.option(resolved, OptionUtility.DERIVED.featureorder) match {
         case l: JList[_] =>
           val sb = new StringBuilder(); var i = 0
           val li = l.asInstanceOf[JList[Object]]
@@ -769,7 +1256,8 @@ object SdkTestMain {
     try {
       val opts = new LinkedHashMap[String, Object]()
       opts.put("base", base)
-      val client = new VoxgigSolardemoSDK(opts)
+      opts.put("auth", om("active" -> B(false)))
+      val client = new VoxgigSolardemoSDK(SdkTestSupport.atPath(opts))
       val utility = client.getUtility()
       val cm = new LinkedHashMap[String, Object]()
       cm.put("opname", "load")
@@ -814,7 +1302,8 @@ object SdkTestMain {
     try {
       val opts = new LinkedHashMap[String, Object]()
       opts.put("base", base)
-      val client = new VoxgigSolardemoSDK(opts)
+      opts.put("auth", om("active" -> B(false)))
+      val client = new VoxgigSolardemoSDK(SdkTestSupport.atPath(opts))
       val utility = client.getUtility()
       val cm = new LinkedHashMap[String, Object]()
       cm.put("opname", "load")
@@ -876,11 +1365,13 @@ object SdkTestMain {
       server
     }
 
-    // Sent by a live client that holds the secret as its apikey, which is
-    // how a caller's reaches the registry.
+    // Sent by a live client that holds the secret as a caller's is registered:
+    // as its credential, and as a value to clean where this SDK binds none.
     def send(cleanactive: Boolean, method: String, path: String, body: String): JMap[String, Object] = {
-      val client = new VoxgigSolardemoSDK(om("base" -> apibase, "apikey" -> REDIRECT_SECRET,
-        "clean" -> om("active" -> B(cleanactive))))
+      val opts = SdkTestSupport.credential(REDIRECT_SECRET, REDIRECT_SECRET)
+      opts.putAll(om("base" -> apibase, "auth" -> om("active" -> B(false)),
+        "clean" -> om("active" -> B(cleanactive), "values" -> jl(REDIRECT_SECRET))))
+      val client = new VoxgigSolardemoSDK(SdkTestSupport.atPath(opts))
       val utility = client.getUtility()
       val ctx = utility.makeContext(om("opname" -> "load"), client.getRootCtx())
       val headers = om(
@@ -1024,14 +1515,16 @@ object SdkTestMain {
 
   // Nothing listens on port 9: a request the guard let through fails there.
   // A JVM cannot set its own environment, so the probe runs in a child JVM.
+  // It gets this JVM's heap ceiling, which a larger test heap raises.
   private def testGetOnlyGuard(): Unit = {
     val out =
       if ("TRUE" == System.getenv("VOXGIG_GETONLY_GUARD")) SdkGetOnlyProbe.probe()
       else {
         val pb = new ProcessBuilder(ProcessHandle.current().info().command().orElse("java"),
+          s"-Xmx${Runtime.getRuntime.maxMemory / 1048576}m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1",
           "-cp", System.getProperty("java.class.path"), "SdkGetOnlyProbe")
         pb.environment().put("VOXGIG_GETONLY_GUARD", "TRUE")
-        pb.redirectErrorStream(true)
+        pb.redirectError(ProcessBuilder.Redirect.INHERIT)
         val proc = pb.start()
         val text = new String(proc.getInputStream.readAllBytes(), "UTF-8")
         eqI("getonly.exit", 0, proc.waitFor())
@@ -1043,13 +1536,152 @@ object SdkTestMain {
     check("getonly.query", !out.contains("GUARDKEY01"), out)
   }
 
+  // ---- listed records ------------------------------------------------------
+
+  // The first entity the client makes, whatever this API names it.
+  private def plAnEntity(client: VoxgigSolardemoSDK): Entity =
+    classOf[VoxgigSolardemoSDK].getMethods.sortBy(_.getName).iterator
+      .filter { accessor =>
+        val args = accessor.getParameterTypes
+        !java.lang.reflect.Modifier.isStatic(accessor.getModifiers) && 1 == args.length &&
+          classOf[JMap[?, ?]] == args(0) && classOf[Entity].isAssignableFrom(accessor.getReturnType)
+      }
+      .map(_.invoke(client, null.asInstanceOf[Object]))
+      .collectFirst { case e: Entity => e }
+      .orNull
+
+  // A hook that records each name it fires, in front of the utility's own.
+  private def plRecording(utility: Utility): JList[String] = {
+    val fired = new ArrayList[String]()
+    val hook = utility.featureHook
+    utility.featureHook = (ctx: Context, name: String) => { fired.add(name); hook(ctx, name) }
+    fired
+  }
+
+  // These records as a list operation's result, shaped by makeResult.
+  private def plListed(client: VoxgigSolardemoSDK, ent: Entity, records: JList[Object]): JList[Object] = {
+    val utility = client.getRootCtx().utility
+    val ctx = utility.makeContext(om("opname" -> "list", "entity" -> ent), client.getRootCtx())
+    ctx.spec = new Spec(om("step" -> "s"))
+    ctx.result = new Result(om("resdata" -> records))
+    utility.makeResult(ctx).resdata match {
+      case l: JList[_] => l.asInstanceOf[JList[Object]]
+      case _ => new ArrayList[Object]()
+    }
+  }
+
+  // Whether an entity holds this utility, read off the entity.
+  private def plHolds(ent: Object, utility: Utility): Boolean = {
+    var c: Class[?] = ent.getClass
+    while (c != null) {
+      try {
+        val held = c.getDeclaredField("utility")
+        held.setAccessible(true)
+        return utility eq held.get(ent)
+      } catch { case _: NoSuchFieldException => c = c.getSuperclass }
+    }
+    throw new AssertionError(ent.getClass.getName + " holds no utility")
+  }
+
+  private def plItem(i: Int): JMap[String, Object] = om("id" -> ("item" + i))
+
+  private def testListedRecord(): Unit = {
+    val client = VoxgigSolardemoSDK.testSDK()
+    val ent = plAnEntity(client)
+    if (null == ent) { println("listedRecord: skipped, this SDK has no entity"); return }
+    val utility = client.getRootCtx().utility
+    val fired = plRecording(utility)
+    val listed = plListed(client, ent, jl(plItem(0), plItem(1), plItem(2)))
+    val counts = Seq("PostConstructEntity", "SetData", "GetData").map(n => fired.stream().filter(n == _).count())
+    check("listedRecord.hooks", Seq(3L, 3L, 3L) == counts,
+      "PostConstructEntity, SetData and GetData fired " + counts.mkString(", ") + " times for 3 records")
+    eqI("listedRecord.size", 3, listed.size())
+    var i = 0
+    while (i < listed.size()) {
+      check("listedRecord.utility." + i, plHolds(listed.get(i), utility),
+        "listed record " + i + " holds a utility of its own, not the client's")
+      eq("listedRecord.data." + i, Struct.jsonify(plItem(i)),
+        Struct.jsonify(listed.get(i).asInstanceOf[Entity].data()))
+      i += 1
+    }
+  }
+
+  private def testUtilityMemberSetLater(): Unit = {
+    val client = VoxgigSolardemoSDK.testSDK()
+    val ent = plAnEntity(client)
+    if (null == ent) { println("utilityMemberSetLater: skipped, this SDK has no entity"); return }
+    val fired = plRecording(client.getRootCtx().utility)
+    ent.data(plItem(0))
+    check("utilityMemberSetLater", "SetData,GetData" == String.join(",", fired),
+      "expected SetData and GetData through the client's hook, got " + fired)
+  }
+
+  // Counted against a base lacking one of the two, in rounds that alternate,
+  // so that only what differs between the bases is compared, however far
+  // the JIT has compiled the context.
+  private def testContextTakesBase(): Unit = {
+    val counter = java.lang.management.ManagementFactory.getThreadMXBean() match {
+      case c: com.sun.management.ThreadMXBean if c.isThreadAllocatedMemoryEnabled() => c
+      case _ => null
+    }
+    if (null == counter) { println("contextTakesBase: skipped, this JVM counts no allocation per thread"); return }
+    val client = VoxgigSolardemoSDK.testSDK()
+    val ent = plAnEntity(client)
+    if (null == ent) { println("contextTakesBase: skipped, this SDK has no entity"); return }
+    val utility = client.getRootCtx().utility
+    val ctxmap = om("entity" -> ent)
+    def made(base: Context): Long = {
+      val before = counter.getCurrentThreadAllocatedBytes()
+      var i = 0
+      while (i < 100) { utility.makeContext(ctxmap, base); i += 1 }
+      counter.getCurrentThreadAllocatedBytes() - before
+    }
+    val base = utility.makeContext(new LinkedHashMap[String, Object](), client.getRootCtx())
+    val noctrl = utility.makeContext(new LinkedHashMap[String, Object](), client.getRootCtx())
+    noctrl.ctrl = null
+    val nometa = utility.makeContext(new LinkedHashMap[String, Object](), client.getRootCtx())
+    nometa.meta = null
+    var taken = Long.MaxValue
+    var ctrl = Long.MaxValue
+    var meta = Long.MaxValue
+    var round = 0
+    while (round < 5) {
+      taken = math.min(taken, made(base))
+      ctrl = math.min(ctrl, made(noctrl))
+      meta = math.min(meta, made(nometa))
+      round += 1
+    }
+    check("contextTakesBase", taken < ctrl && taken < meta, "a context taking its base's control and meta allocated " +
+      taken + " bytes, one making its control " + ctrl + ", one making its meta " + meta)
+  }
+
+  // A buffer limit that is not a whole number of bytes is no limit: a stream
+  // given as a raw body is read within the default.
+  private def testStreamBodyFractionalMaxBuffer(): Unit = {
+    val client = new VoxgigSolardemoSDK(SdkTestSupport.atPath(om("base" -> "http://127.0.0.1:9",
+      "auth" -> om("active" -> B(false)), "limit" -> om("buffer" -> java.lang.Double.valueOf(2.5)))))
+    val utility = client.getUtility()
+    val ctx = utility.makeContext(om("opname" -> "create"), client.getRootCtx())
+    ctx.op = new Operation(om("input" -> "data"))
+    ctx.point = om("body" -> om("kind" -> "raw"))
+    ctx.reqdata = om("$body" -> new java.io.ByteArrayInputStream("0123456789".getBytes("UTF-8")))
+    val body = try utility.prepareBody(ctx) catch { case e: SdkError => e.msg }
+    check("streamBodyFractionalMaxBuffer", body match {
+      case bytes: Array[Byte] => "0123456789" == new String(bytes, "UTF-8")
+      case _ => false
+    }, "expected the stream read whole, got " + body)
+  }
+
   def main(args: Array[String]): Unit = {
     val suites: Seq[(String, () => Unit)] = Seq(
-      "netsim" -> testNetsim, "retry" -> testRetry, "timeout" -> testTimeout,
+      "netsim" -> testNetsim, "netsimBody" -> testNetsimBody, "retry" -> testRetry, "timeout" -> testTimeout, "cancel" -> testCancel,
       "ratelimit" -> testRatelimit, "cache" -> testCache, "idempotency" -> testIdempotency,
-      "rbac" -> testRbac, "metrics" -> testMetrics, "telemetry" -> testTelemetry,
-      "debug" -> testDebug, "audit" -> testAudit, "clienttrack" -> testClienttrack,
+      "rbac" -> testRbac, "actionKeys" -> testActionKeys, "actionKeysClean" -> testActionKeysClean, "allowAction" -> testAllowAction,
+      "metrics" -> testMetrics, "sensitiveNames" -> testSensitiveNames, "telemetry" -> testTelemetry,
+      "debug" -> testDebug, "audit" -> testAudit, "correlation" -> testCorrelation,
+      "clienttrack" -> testClienttrack,
       "paging" -> testPaging, "streaming" -> testStreaming, "proxy" -> testProxy,
+      "mockOffersNoText" -> testMockOffersNoText,
       "composition" -> testComposition, "featureAdd" -> testFeatureAdd,
       "featureOrder" -> testFeatureOrder, "entityCrud" -> testEntityCrud,
       "entityStream" -> testEntityStream, "getOnlyGuard" -> testGetOnlyGuard,
@@ -1058,12 +1690,20 @@ object SdkTestMain {
       "redirectBody" -> testRedirectBody, "redirectMethods" -> testRedirectMethods,
       "redirectLimit" -> testRedirectLimit,
       "redirectWithoutAContext" -> testRedirectWithoutAContext,
-      "transformResponseNoValue" -> testTransformResponseNoValue)
+      "transformResponseNoValue" -> testTransformResponseNoValue,
+      "explainBodySize" -> testExplainBodySize, "fetchDefCompactBody" -> testFetchDefCompactBody,
+      "fetchDefNumberDigits" -> testFetchDefNumberDigits,
+      "listedRecord" -> testListedRecord, "utilityMemberSetLater" -> testUtilityMemberSetLater,
+      "contextTakesBase" -> testContextTakesBase, "streamBodyFractionalMaxBuffer" -> testStreamBodyFractionalMaxBuffer)
 
     suites.foreach { case (name, fn) =>
       try fn()
       catch { case e: Throwable => fail(name, "SUITE THREW: " + e) }
     }
+    // Every client reads one config, so a suite that wrote into it changed
+    // what each client after it read.
+    check("sharedConfig", Config.sharedConfig().equals(Config.makeConfig()),
+      "a suite changed the config every client shares")
 
     val it = failures.iterator()
     while (it.hasNext) println("FAIL " + it.next())
@@ -1078,7 +1718,8 @@ object SdkGetOnlyProbe {
   def probe(): String = {
     val opts = new LinkedHashMap[String, Object]()
     opts.put("base", "http://127.0.0.1:9")
-    val client = new VoxgigSolardemoSDK(opts)
+    opts.put("auth", SdkTestSupport.om("active" -> java.lang.Boolean.FALSE))
+    val client = new VoxgigSolardemoSDK(SdkTestSupport.atPath(opts))
     val utility = client.getUtility()
     val cm = new LinkedHashMap[String, Object]()
     cm.put("opname", "create")

@@ -1,8 +1,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
-use crate::core::control::Control;
+use crate::core::control::{Control, Transfer};
 use crate::core::error::VoxgigSolardemoError;
 use crate::core::helpers::{get_bool, get_str, getp, getpath, jo, rand_int, to_map};
 use crate::core::operation::Operation;
@@ -12,10 +12,40 @@ use crate::core::sdk::VoxgigSolardemoSDK;
 use crate::core::spec::Spec;
 use crate::core::types::{Entity, OutVal};
 use crate::core::utility_type::Utility;
+use crate::utility::binary::{BodyPlan, Lifted, Sources};
 use crate::utility::voxgigstruct as vs;
 use crate::utility::voxgigstruct::Value;
 
 pub type OpMap = Rc<RefCell<HashMap<String, Rc<Operation>>>>;
+
+/// How a context holds its client. The client holds its own root context, so
+/// that context holds it weakly (`Owner`); a context made from it holds the
+/// client for as long as the context lives (`Held`).
+#[derive(Clone, Default)]
+pub enum ClientRef {
+    #[default]
+    None,
+    Held(Rc<VoxgigSolardemoSDK>),
+    Owner(Weak<VoxgigSolardemoSDK>),
+}
+
+impl ClientRef {
+    pub fn get(&self) -> Option<Rc<VoxgigSolardemoSDK>> {
+        match self {
+            ClientRef::None => None,
+            ClientRef::Held(client) => Some(client.clone()),
+            ClientRef::Owner(client) => client.upgrade(),
+        }
+    }
+
+    // A freed owner stays as it is, so the derived context can say so.
+    fn derive(&self) -> ClientRef {
+        match self.get() {
+            Some(client) => ClientRef::Held(client),
+            None => self.clone(),
+        }
+    }
+}
 
 /// Construction spec for a Context (go passes an untyped ctxmap; rust uses
 /// this typed builder with `..Default::default()` at call sites).
@@ -23,6 +53,8 @@ pub type OpMap = Rc<RefCell<HashMap<String, Rc<Operation>>>>;
 pub struct CtxSpec {
     pub opname: Option<String>,
     pub client: Option<Rc<VoxgigSolardemoSDK>>,
+    /// The client that owns this context, held weakly.
+    pub owner: Option<Weak<VoxgigSolardemoSDK>>,
     pub utility: Option<Rc<Utility>>,
     /// ctrl as a caller-supplied Value map ({throw, explain, actor, paging}).
     pub ctrl: Option<Value>,
@@ -32,6 +64,7 @@ pub struct CtxSpec {
     pub config: Option<Value>,
     pub entopts: Option<Value>,
     pub options: Option<Value>,
+    pub cleancfg: Option<Value>,
     pub entity: Option<Rc<dyn Entity>>,
     pub shared: Option<Value>,
     pub opmap: Option<OpMap>,
@@ -43,6 +76,10 @@ pub struct CtxSpec {
     pub spec: Option<Rc<RefCell<Spec>>>,
     pub result: Option<Rc<RefCell<SdkResult>>>,
     pub response: Option<Rc<RefCell<Response>>>,
+    /// The sources the call passes beside its data, by field name.
+    pub sources: Option<Sources>,
+    /// The transfer record of a binary handle's call.
+    pub transfer: Option<Rc<RefCell<Transfer>>>,
 }
 
 pub struct Context {
@@ -50,13 +87,19 @@ pub struct Context {
     pub out: RefCell<HashMap<String, OutVal>>,
     pub ctrl: RefCell<Rc<RefCell<Control>>>,
     pub meta: RefCell<Value>,
-    pub client: RefCell<Option<Rc<VoxgigSolardemoSDK>>>,
+    pub client: RefCell<ClientRef>,
     pub utility: RefCell<Option<Rc<Utility>>>,
     pub op: RefCell<Rc<Operation>>,
     pub point: RefCell<Value>,
     pub config: RefCell<Value>,
     pub entopts: RefCell<Value>,
-    pub options: RefCell<Value>,
+    // The validated options, which options() copies out. A context built by
+    // hand takes its own in CtxSpec.
+    pub(crate) options: RefCell<Value>,
+    // Each option read once by make_options, shared by every context of the client.
+    pub(crate) optable: RefCell<Option<Rc<Vec<Value>>>>,
+    /// The clean registry, beside the options rather than in them.
+    pub cleancfg: RefCell<Value>,
     pub opmap: RefCell<OpMap>,
     pub response: RefCell<Option<Rc<RefCell<Response>>>>,
     pub result: RefCell<Option<Rc<RefCell<SdkResult>>>>,
@@ -65,8 +108,17 @@ pub struct Context {
     pub reqdata: RefCell<Value>,
     pub mtch: RefCell<Value>,
     pub reqmatch: RefCell<Value>,
-    pub entity: RefCell<Option<Rc<dyn Entity>>>,
+    pub entity: RefCell<Option<Weak<dyn Entity>>>,
     pub shared: RefCell<Value>,
+    // The sources the call passed, until the lift takes them.
+    pub passed: RefCell<Sources>,
+    // The values of the point's binary fields, lifted out of reqdata.
+    pub sources: RefCell<Option<Vec<(String, Lifted)>>>,
+    // A body that streams from its sources, which spec.body describes.
+    pub plan: RefCell<Option<Rc<BodyPlan>>>,
+    // A response body a transport hands over unread, as the transport
+    // contract's `stream`: the closed value union cannot carry a reader.
+    pub stream_in: RefCell<Option<Box<dyn std::io::Read>>>,
 }
 
 impl Context {
@@ -74,9 +126,11 @@ impl Context {
         let id = format!("C{}", rand_int(90000000) + 10000000);
 
         // Client
-        let client = ctxspec
-            .client
-            .or_else(|| basectx.and_then(|b| b.client.borrow().clone()));
+        let client = match (ctxspec.client, ctxspec.owner) {
+            (Some(client), _) => ClientRef::Held(client),
+            (None, Some(owner)) => ClientRef::Owner(owner),
+            (None, None) => basectx.map(|b| b.client.borrow().derive()).unwrap_or_default(),
+        };
 
         // Utility
         let utility = ctxspec
@@ -97,6 +151,22 @@ impl Context {
             }
             if let Value::Map(_) = getp(cm, "paging") {
                 c.paging = getp(cm, "paging");
+            }
+            let transfer = getp(cm, "transfer");
+            if let Value::Map(_) = transfer {
+                c.transfer = Some(Rc::new(RefCell::new(Transfer::new(
+                    &get_str(&transfer, "slot").unwrap_or_default(),
+                    &get_str(&transfer, "direction").unwrap_or_default(),
+                ))));
+            }
+            if let Value::Func(_) = getp(cm, "signal") {
+                c.signal = getp(cm, "signal");
+            }
+            if let Some(a) = get_str(cm, "accept") {
+                c.accept = Some(a);
+            }
+            if let Value::Map(_) = getp(cm, "headers") {
+                c.headers = getp(cm, "headers");
             }
             Rc::new(RefCell::new(c))
         } else if let Some(co) = ctxspec.ctrl_obj {
@@ -135,8 +205,14 @@ impl Context {
             .options
             .or_else(|| basectx.map(|b| b.options.borrow().clone()))
             .unwrap_or(Value::Noval);
+        let optable = basectx.and_then(|b| b.optable.borrow().clone());
+        let cleancfg = ctxspec
+            .cleancfg
+            .or_else(|| basectx.map(|b| b.cleancfg.borrow().clone()))
+            .unwrap_or(Value::Noval);
         let entity = ctxspec
             .entity
+            .map(|e| Rc::downgrade(&e))
             .or_else(|| basectx.and_then(|b| b.entity.borrow().clone()));
         let shared = ctxspec
             .shared
@@ -212,6 +288,8 @@ impl Context {
             config: RefCell::new(config),
             entopts: RefCell::new(entopts),
             options: RefCell::new(options),
+            optable: RefCell::new(optable),
+            cleancfg: RefCell::new(cleancfg),
             opmap: RefCell::new(opmap),
             response: RefCell::new(response),
             result: RefCell::new(result),
@@ -222,7 +300,15 @@ impl Context {
             reqmatch: RefCell::new(reqmatch),
             entity: RefCell::new(entity),
             shared: RefCell::new(shared),
+            passed: RefCell::new(ctxspec.sources.unwrap_or_default()),
+            sources: RefCell::new(None),
+            plan: RefCell::new(None),
+            stream_in: RefCell::new(None),
         });
+
+        if let Some(transfer) = ctxspec.transfer {
+            ctx.ctrl.borrow().borrow_mut().transfer = Some(transfer);
+        }
 
         // Resolve operation.
         let opname = ctxspec.opname.unwrap_or_default();
@@ -233,12 +319,7 @@ impl Context {
     }
 
     fn resolve_op(&self, opname: &str) -> Rc<Operation> {
-        let entname = self
-            .entity
-            .borrow()
-            .as_ref()
-            .map(|e| e.get_name())
-            .unwrap_or_default();
+        let entname = self.entity().map(|e| e.get_name()).unwrap_or_default();
         let cache_key = format!("{}:{}", entname, opname);
 
         if let Some(op) = self.opmap.borrow().borrow().get(&cache_key) {
@@ -321,11 +402,46 @@ impl Context {
     }
 
     /// The context utility (set on every pipeline context).
+    // The transfer record, the same object as ctrl.transfer.
+    pub fn transfer(&self) -> Option<Rc<RefCell<Transfer>>> {
+        self.ctrl.borrow().borrow().transfer.clone()
+    }
+
     pub fn util(&self) -> Rc<Utility> {
         self.utility
             .borrow()
             .clone()
             .expect("context utility not set")
+    }
+
+    // The entity owns its context, so the context holds it weakly.
+    pub fn entity(&self) -> Option<Rc<dyn Entity>> {
+        self.entity.borrow().as_ref().and_then(Weak::upgrade)
+    }
+
+    pub fn client(&self) -> Option<Rc<VoxgigSolardemoSDK>> {
+        self.client.borrow().get()
+    }
+
+    /// The validated options, as a hook sees them: a copy, so a write into it
+    /// reaches no request.
+    pub fn options(&self) -> Value {
+        vs::clone(&self.options.borrow())
+    }
+
+    // The client, or the error a request through this context ends with.
+    pub fn live_client(&self, url: &str) -> Result<Rc<VoxgigSolardemoSDK>, VoxgigSolardemoError> {
+        match (&*self.client.borrow(), self.client()) {
+            (_, Some(client)) => Ok(client),
+            (ClientRef::Owner(_), None) => Err(self.make_error(
+                "client_freed",
+                &format!(
+                    "Client freed: the VoxgigSolardemoSDK client of this context has been dropped (URL was: \"{}\")",
+                    url
+                ),
+            )),
+            _ => Err(self.make_error("fetch_no_client", "Expected context client.")),
+        }
     }
 
     // --- ctx.out staging helpers -----------------------------------------

@@ -10,6 +10,8 @@ require_once __DIR__ . '/core/Helpers.php';
 
 // Load utility registration
 require_once __DIR__ . '/utility/Register.php';
+require_once __DIR__ . '/utility/Option.php';
+require_once __DIR__ . '/utility/Binary.php';
 
 // Load config and features
 require_once __DIR__ . '/config.php';
@@ -26,16 +28,24 @@ class ProjectNameSDK implements \JsonSerializable
 {
     public string $mode;
     public array $features;
-    public ?array $options;
+
+    // The options as construction validated them, read-only. The client reads
+    // each one once, at construction, from a map of its own, so build another
+    // client for other options.
+    public readonly array $options;
 
     private $_utility;
+
+    // The active binary feature, set by its init; null without it.
+    public mixed $_binary = null;
+    private ?ProjectNameBinaryMaker $_binaryMaker = null;
     private $_rootctx;
+    private array $_options = [];
 
     public function __construct(array $options = [])
     {
         $this->mode = "live";
         $this->features = [];
-        $this->options = null;
 
         $utility = new ProjectNameUtility();
         $this->_utility = $utility;
@@ -50,75 +60,79 @@ class ProjectNameSDK implements \JsonSerializable
             "shared" => [],
         ], null);
 
-        $this->options = ($utility->make_options)($this->_rootctx);
+        $this->_options = ($utility->make_options)($this->_rootctx);
+        $this->options = $this->_options;
+        $rootctx = $this->_rootctx;
 
-        if (Struct::getpath($this->options, "feature.test.active") === true) {
+        if (true === ProjectNameOption::featureOption($rootctx, "test", "active")) {
             $this->mode = "test";
         }
 
-        $this->_rootctx->options = $this->options;
-
-        // Feature INSTANCES supplied at construction (the station adopt
-        // path) are read from the RAW construction options - extend is
-        // consumed exactly once, here; make_options strips it from the
-        // processed map so options_map() stays clean data.
-        $extend_val = is_array($options["extend"] ?? null) ? $options["extend"] : [];
+        $this->_rootctx->options = $this->_options;
 
         // Add features in the resolved order (make_options puts an explicit
         // list order first, else defaults to test-first). Ordering matters: the
         // `test` feature installs the base mock transport and the features
         // whose model declares `transport: 'wrap'` wrap whatever is
         // current, so `test` must be added before them to sit at the base.
-        $feature_opts = ProjectNameHelpers::to_map(Struct::getprop($this->options, "feature"));
-        if ($feature_opts) {
-            $featureorder = Struct::getpath($this->options, "__derived__.featureorder");
-            if (is_array($featureorder)) {
-                foreach ($featureorder as $fname) {
-                    $fopts = ProjectNameHelpers::to_map($feature_opts[$fname] ?? null);
-                    if ($fopts && isset($fopts["active"]) && $fopts["active"] === true) {
-                        // An active name with no generated feature class is
-                        // legal when an extend-supplied instance carries that
-                        // name (station's adopt path): the instance is added
-                        // below, positioned by its own __after__ entry, so
-                        // skip it here rather than add a BaseFeature stray
-                        // that would silently shift feature positions.
-                        if (!ProjectNameFeatures::has_feature($fname)) {
-                            foreach ($extend_val as $ef) {
-                                if (is_object($ef) && method_exists($ef, 'get_name')
-                                    && $fname === $ef->get_name()) {
-                                    continue 2;
-                                }
-                            }
+        $extend = ProjectNameOption::option($rootctx, ProjectNameOption::entry("extend"));
+        $extend_val = is_array($extend) ? $extend : [];
+
+        $featureorder = ProjectNameOption::option($rootctx, ProjectNameOption::derived("featureorder"));
+        $placed = [];
+        foreach (is_array($featureorder) ? $featureorder : [] as $fname) {
+            if (true === ProjectNameOption::featureOption($rootctx, (string)$fname, "active")) {
+                // An active name with no generated feature class is legal when
+                // an extend-supplied instance carries that name (station's
+                // adopt path): the instance takes the slot the order gives it.
+                if (!ProjectNameFeatures::has_feature($fname)) {
+                    foreach ($extend_val as $ef) {
+                        if (is_object($ef) && method_exists($ef, 'get_name')
+                            && $fname === $ef->get_name()) {
+                            $placed[] = $ef;
+                            ($utility->feature_add)($this->_rootctx, $ef);
+                            continue 2;
                         }
-                        ($utility->feature_add)($this->_rootctx, ProjectNameFeatures::make_feature($fname));
                     }
                 }
+                ($utility->feature_add)($this->_rootctx, ProjectNameFeatures::make_feature($fname));
             }
         }
 
-        // Add extension features.
+        // An extend feature is active by its option, else by its own flag.
         foreach ($extend_val as $f) {
-            if (is_object($f) && method_exists($f, 'get_name')) {
+            if (!is_object($f) || !method_exists($f, 'get_name') || in_array($f, $placed, true)) {
+                continue;
+            }
+            $fa = ProjectNameOption::featureOption($rootctx, $f->get_name(), "active");
+            $own = method_exists($f, 'get_active') ? $f->get_active() : ($f->active ?? null);
+            if (true === $fa || (null === $fa && true === $own)) {
                 ($utility->feature_add)($this->_rootctx, $f);
             }
         }
 
-        // Initialize features.
-        foreach ($this->features as $f) {
+        // A signer wraps the base transport wherever it sits in the order: it
+        // inits after the last base feature and before every wrapping one.
+        $role = fn ($f) => method_exists($f, 'get_name')
+            ? Struct::getpath($config, ['feature', $f->get_name(), 'transport']) : null;
+        $signers = array_values(array_filter($this->features, fn ($f) => 'sign' === $role($f)));
+        $rest = array_values(array_filter($this->features, fn ($f) => 'sign' !== $role($f)));
+        $at = 0;
+        foreach ($rest as $i => $f) {
+            if ('base' === $role($f)) {
+                $at = $i + 1;
+            }
+        }
+        array_splice($rest, $at, 0, $signers);
+        foreach ($rest as $f) {
             ($utility->feature_init)($this->_rootctx, $f);
         }
 
         ($utility->feature_hook)($this->_rootctx, "PostConstruct");
     }
 
-    public function options_map(): array
-    {
-        $out = Struct::clone($this->options);
-        return is_array($out) ? $out : [];
-    }
-
     // The options hold the credential, so the default print and json form
-    // name the client and nothing more; options_map() is the way to read
+    // name the client and nothing more; $client->options is the way to read
     // them back.
     public function jsonSerialize(): array
     {
@@ -140,6 +154,12 @@ class ProjectNameSDK implements \JsonSerializable
         return $this->_rootctx;
     }
 
+    // Builds the file sources a binary field or a raw body takes.
+    public function binary(): ProjectNameBinaryMaker
+    {
+        return $this->_binaryMaker ??= new ProjectNameBinaryMaker($this);
+    }
+
     public function prepare(array $fetchargs = []): mixed
     {
         $utility = $this->_utility;
@@ -152,26 +172,28 @@ class ProjectNameSDK implements \JsonSerializable
             "ctrl" => $ctrl,
         ], $this->_rootctx);
 
-        $opts = $this->options;
         $path = Struct::getprop($fetchargs, "path") ?? "";
         $path = is_string($path) ? $path : "";
         $method_val = Struct::getprop($fetchargs, "method") ?? "GET";
         $method_val = strtoupper(is_string($method_val) && '' !== $method_val ? $method_val : "GET");
-        $allow_method = Struct::getpath($opts, "allow.method");
-        if (!ProjectNamePrepareMethod::allowed($allow_method, $method_val)) {
+        if (!ProjectNameOption::allows(
+            ProjectNameOption::option($ctx, ProjectNameOption::derived("allowmethod")), $method_val)) {
+            $allow_method = ProjectNameOption::option($ctx, ProjectNameOption::entry("allow.method"));
             return ($utility->make_error)($ctx, $ctx->make_error("spec_method_allow",
-                "Method \"" . $method_val . "\" not allowed by SDK option allow.method value: \"" .
-                (is_string($allow_method) ? $allow_method : "") . "\""));
+                "Method \"" . $method_val . "\" not allowed by SDK option " .
+                ProjectNameOption::path("allow.method") . " value: \"" .
+                ProjectNameOption::listed($allow_method) . "\""));
         }
-        $params = ProjectNameHelpers::to_map(Struct::getprop($fetchargs, "params")) ?? [];
+        $params = ProjectNameParam::directParams($ctx, $path,
+            ProjectNameHelpers::to_map(Struct::getprop($fetchargs, "params")));
         $query = ProjectNameHelpers::to_map(Struct::getprop($fetchargs, "query")) ?? [];
         $headers = ($utility->prepare_headers)($ctx);
 
-        $base = Struct::getprop($opts, "base") ?? "";
+        $base = ProjectNameOption::option($ctx, ProjectNameOption::entry("base")) ?? "";
         $base = is_string($base) ? $base : "";
-        $prefix = Struct::getprop($opts, "prefix") ?? "";
+        $prefix = ProjectNameOption::option($ctx, ProjectNameOption::entry("path.prefix")) ?? "";
         $prefix = is_string($prefix) ? $prefix : "";
-        $suffix = Struct::getprop($opts, "suffix") ?? "";
+        $suffix = ProjectNameOption::option($ctx, ProjectNameOption::entry("path.suffix")) ?? "";
         $suffix = is_string($suffix) ? $suffix : "";
 
         $ctx->spec = new ProjectNameSpec([
@@ -231,17 +253,19 @@ class ProjectNameSDK implements \JsonSerializable
     // Is this raw-access op permitted by the SDK's allow.op option?
     private function op_allowed(string $op): bool
     {
-        return ProjectNamePrepareMethod::allowed(Struct::getpath($this->options, "allow.op"), $op);
+        return ProjectNameOption::allows(
+            ProjectNameOption::option($this->_rootctx, ProjectNameOption::derived("allowop")), $op);
     }
 
     private function op_denied(string $op): array
     {
-        $allow_op = Struct::getpath($this->options, "allow.op");
+        $allow_op = ProjectNameOption::option($this->_rootctx, ProjectNameOption::entry("allow.op"));
         return [
             "ok" => false,
             "err" => new ProjectNameError($op . "_allow",
                 "ProjectNameSDK: " . $op . ": operation not allowed by" .
-                " SDK option allow.op value: \"" . (string)$allow_op . "\""),
+                " SDK option " . ProjectNameOption::path("allow.op") . " value: \"" .
+                ProjectNameOption::listed($allow_op) . "\""),
         ];
     }
 
@@ -324,6 +348,12 @@ class ProjectNameSDK implements \JsonSerializable
                 "headers" => Struct::getprop($fetched, "headers"),
                 "data" => $json_data,
             ];
+            // Bytes are not text: decoding them would invent characters.
+            $text = $no_body ? "" : Struct::getprop($fetched, "body");
+            if (is_string($text) && !ProjectNameMedia::isBinaryResponse(null,
+                ProjectNameMedia::headerValue($headers, "content-type"))) {
+                $out["text"] = $text;
+            }
             if (null !== $body_err) {
                 $out["err"] = ($utility->clean)($ctx, $body_err);
             }
@@ -392,22 +422,49 @@ class ProjectNameSDK implements \JsonSerializable
 
     public static function test(?array $testopts = null, ?array $sdkopts = null): self
     {
-        $sdkopts = $sdkopts ?? [];
-        $sdkopts = Struct::clone($sdkopts);
+        $sdkopts = self::copy($sdkopts ?? []);
         $sdkopts = is_array($sdkopts) ? $sdkopts : [];
 
-        $testopts = $testopts ?? [];
-        $testopts = Struct::clone($testopts);
+        $testopts = self::copy($testopts ?? []);
         $testopts = is_array($testopts) ? $testopts : [];
         $testopts["active"] = true;
 
-        if (!isset($sdkopts["feature"])) {
-            $sdkopts["feature"] = [];
+        self::place($sdkopts, ProjectNameOption::path("feature") . ".test", []);
+        foreach ($testopts as $key => $val) {
+            self::place($sdkopts, ProjectNameOption::featurePath("test", (string)$key), $val);
         }
-        $sdkopts["feature"]["test"] = $testopts;
 
         $sdk = new ProjectNameSDK($sdkopts);
         $sdk->mode = "test";
         return $sdk;
+    }
+
+    // Copies maps and lists and keeps any other object, as ts's struct clone
+    // does: php's Struct::clone makes a map of an object, so a feature given
+    // in extend would be lost.
+    private static function copy(mixed $val): mixed
+    {
+        if (is_array($val)) {
+            return array_map([self::class, 'copy'], $val);
+        }
+        if ($val instanceof \stdClass) {
+            return (object)array_map([self::class, 'copy'], get_object_vars($val));
+        }
+        return $val;
+    }
+
+    // Sets a value at a path, making the maps on the way.
+    private static function place(array &$node, string $path, mixed $value): void
+    {
+        $keys = explode(".", $path);
+        $last = array_pop($keys);
+        $at = &$node;
+        foreach ($keys as $key) {
+            if (!is_array($at[$key] ?? null)) {
+                $at[$key] = [];
+            }
+            $at = &$at[$key];
+        }
+        $at[$last] = $value;
     }
 }

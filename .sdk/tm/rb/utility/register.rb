@@ -30,6 +30,7 @@ require_relative 'result_body'
 require_relative 'result_headers'
 require_relative 'transform_request'
 require_relative 'transform_response'
+require_relative 'codec/index'
 
 VoxgigSolardemoUtility.registrar = ->(u) {
   u.clean = VoxgigSolardemoUtilities::Clean
@@ -66,4 +67,7 @@ VoxgigSolardemoUtility.registrar = ->(u) {
   u.result_headers = VoxgigSolardemoUtilities::ResultHeaders
   u.transform_request = VoxgigSolardemoUtilities::TransformRequest
   u.transform_response = VoxgigSolardemoUtilities::TransformResponse
+  # The body codecs this SDK was generated with; see codec/index.
+  u.codec = VoxgigSolardemoUtilities::CODEC
+  u.multipart_boundary = VoxgigSolardemoUtilities::CODEC["multipart_boundary"]
 }

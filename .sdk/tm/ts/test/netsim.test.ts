@@ -19,16 +19,24 @@ describe('netsim', () => {
     equal(res.ok, false, 'offline network must fail the call')
   })
 
-  test('failStatus simulation surfaces the error status', async () => {
-    const sdk = VoxgigSolardemoSDK.test({ net: { failTimes: 1, failStatus: 503 } })
+  test('a simulated failure surfaces its status', async () => {
+    const sdk = VoxgigSolardemoSDK.test({ net: { fail: { times: 1, status: 503 } } })
     const res: any = await sdk.direct({ path: '/ping' })
     equal(res.ok, false)
     equal(res.status, 503, 'simulated failure status is surfaced')
   })
 
+  test('the mock offers no text', async () => {
+    const plain: any = await VoxgigSolardemoSDK.test().direct({ path: '/ping' })
+    equal(plain.text, undefined, 'a test-mode result has no text')
+    const failed: any = await VoxgigSolardemoSDK.test({ net: { fail: { times: 1, status: 503 } } })
+      .direct({ path: '/ping' })
+    equal(failed.text, undefined, 'a simulated failure has no text')
+  })
+
   test('latency simulation delays the request', async () => {
     const delay = 60
-    const sdk = VoxgigSolardemoSDK.test({ net: { latency: delay } })
+    const sdk = VoxgigSolardemoSDK.test({ net: { latency: { min: delay, max: delay } } })
     const start = Date.now()
     await sdk.direct({ path: '/ping' })
     const elapsed = Date.now() - start

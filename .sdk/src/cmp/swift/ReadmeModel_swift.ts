@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, isAuthActive, fact, clientOptions, entityOps, entityPath, introOps } from '@voxgig/sdkgen'
+import { cmp, each, Content, isAuthActive, fact, optionDocs, entityOps, entityPath, introOps } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -33,14 +33,13 @@ const ReadmeModel = cmp(function ReadmeModel(props: any) {
     .filter((o) => opUnion.has(o)).map((o) => opRowDefs[o] + '\n').join('')
   const listResult = opUnion.has('list') ? ', and `list` a `Value` list of entities,\none per record' : ''
 
-  const OPTION_KIND: Record<string, string> = { string: 'String', map: 'VMap', list: 'VList' }
-  const optionRows = clientOptions(model)
-    .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+  const optionRows = optionDocs(model)
+    .map((o: any) => '| `' + o.name + '` | ' + o.typeCell + ' | ' + o.desc + ' |\n').join('')
 
   Content(`### ${SDK}
 
 \`\`\`swift
-let client = ${SDK}(options)
+let client = try ${SDK}(options)
 \`\`\`
 
 Creates a new SDK client. \`options\` is a \`VMap\` of \`Value\`.
@@ -51,7 +50,7 @@ ${optionRows}
 ### testSDK
 
 \`\`\`swift
-let client = ${SDK}.testSDK(testopts, sdkopts)
+let client = try ${SDK}.testSDK(testopts, sdkopts)
 \`\`\`
 
 Creates a test-mode client with mock transport. Both arguments may be \`nil\`.
@@ -60,7 +59,7 @@ Creates a test-mode client with mock transport. Both arguments may be \`nil\`.
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| \`optionsMap\` | \`() -> VMap\` | Deep copy of current SDK options. |
+| \`options\` | \`() -> VMap\` | Deep copy of current SDK options. |
 | \`getUtility\` | \`() -> Utility\` | Copy of the SDK utility object. |
 | \`prepare\` | \`(fetchargs) throws -> VMap\` | Build an HTTP request definition without sending. Throws on error. |
 | \`direct\` | \`(fetchargs) -> VMap\` | Build and send an HTTP request. Returns a result map (branch on \`ok\`). |
@@ -98,7 +97,10 @@ branch on via \`result.entries["ok"]\`:
 | \`status\` | \`Int\` | HTTP status code. |
 | \`headers\` | \`VMap\` | Response headers. |
 | \`data\` | \`Value\` | Parsed JSON response body. |
+| \`text\` | \`String\` | Response body as received, before parsing. |
 
+\`text\` is empty when the response has no body, and absent when the body is
+bytes rather than text or the client is in test mode.
 On error, \`ok\` is \`false\` and \`err\` contains the error value.
 
 `)

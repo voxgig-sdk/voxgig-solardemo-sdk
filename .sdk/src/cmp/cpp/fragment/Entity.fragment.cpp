@@ -8,10 +8,11 @@
 #include <memory>
 
 #include "../core/types.hpp"
+// #BinaryImport
 
 namespace sdk {
 
-class EntyClass : public EntityBase {
+class EntyClass : public EntyBases {
 public:
   EntyClass(SdkClient* client, Value entopts = Value::undef())
       : EntityBase("entityname", client, entopts) {}
@@ -37,6 +38,10 @@ public:
   // #PatchOp
 
   // #RemoveOp
+
+  // #BinarySlot
+
+  // #SessionDriver
 };
 
 } // namespace sdk

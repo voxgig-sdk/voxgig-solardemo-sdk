@@ -1,10 +1,11 @@
 import {
   cmp, each,
   File, Content, Folder,
-  jsKey, jsProp,
   npmTrustScript,
   pointSegments,
 } from '@voxgig/sdkgen'
+
+import { jsKey, jsProp } from './Language_seneca-provider'
 
 
 
@@ -75,6 +76,39 @@ export function saveRefuses(e: any): boolean {
 
 export function saveRefusedOp(e: any): string {
   return (e.actiononly || []).includes('create') ? 'create' : 'update'
+}
+
+
+// A literal holding `value` at an option's path: `{ a: { b: value } }`.
+function optionLiteral(path: string, value: string): string {
+  return path.split('.').reduceRight((inner, key) => `{ ${jsKey(key)}: ${inner} }`, value)
+}
+
+
+// `{ a: { b } }` for an option at `a.b`: the value named by its last key.
+function optionShorthand(path: string): string {
+  const keys = path.split('.')
+  return keys.slice(0, -1).reduceRight((inner, key) => `{ ${jsKey(key)}: ${inner} }`,
+    `{ ${keys[keys.length - 1]} }`)
+}
+
+
+// Sets `value` at an option's path in `map`, copying each map on the way so
+// that the caller's own options are left as they were.
+export function placeOption(map: string, path: string, value: string): string {
+  const keys = path.split('.')
+  const reads = keys.map((_key, i) => keys.slice(1, i + 1).reduce((read, key) =>
+    read + '?.' + jsProp('', key).replace(/^\./, ''), jsProp(map, keys[0])))
+  const at = (i: number): string => keys.length - 1 === i ? value :
+    `{ ...${reads[i]}, ${jsKey(keys[i + 1])}: ${at(i + 1)} }`
+  return `${reads[0]} = ${at(0)}`
+}
+
+
+// The plugin's `sdk` option with `value` at the client's base URL option;
+// empty where the model retires that option.
+function sdkBase(provider: any, value: string): string {
+  return null == provider.option.base ? '{}' : optionLiteral(provider.option.base, value)
 }
 
 
@@ -165,8 +199,11 @@ function credentialWire(provider: any): string {
   if (!provider.authActive) {
     return ''
   }
-  if (provider.authBasic) {
+  if ('basic' === provider.authKind) {
     return `\`${provider.authName}: Basic <base64 of apikey:secret>\``
+  }
+  if ('hmac' === provider.authKind) {
+    return `a signature in the \`${provider.authSign}\` header`
   }
   const prefix = '' === provider.authPrefix ? '' : provider.authPrefix + ' '
   if ('header' === provider.authIn) {
@@ -176,6 +213,39 @@ function credentialWire(provider: any): string {
     return `the \`${provider.authName}\` query parameter`
   }
   return `the \`${provider.authName}\` ${provider.authIn}`
+}
+
+
+// Whether the plugin reads the keymap: the API authenticates, and the SDK
+// takes the credential its primary scheme binds.
+function credentialRead(provider: any): boolean {
+  return provider.authActive && null != provider.credential.key
+}
+
+
+// HTTP Basic sends an unset password as an empty one.
+function emptyPassword(provider: any): string {
+  return 'basic' === provider.authKind && null != provider.credential.secret ?
+    ' Without `secret`, the password is sent empty.' : ''
+}
+
+
+// The options the SDK takes the keymap's keys as, and what it sends.
+function credentialUse(provider: any): string {
+  const { key, secret } = provider.credential
+  const hands = `The plugin hands the SDK the \`apikey\` key as its \`${key}\` option` +
+    (null == secret ? '' : ` and the \`secret\` key as its \`${secret}\` option`)
+  return 'hmac' === provider.authKind ?
+    `${hands}, which the SDK signs each request with, sending ${credentialWire(provider)}.` :
+    `${hands}, which the SDK sends as ${credentialWire(provider)}.`
+}
+
+
+// Why the plugin reads no keymap.
+function noCredential(provider: any): string {
+  return provider.authActive ?
+    `The \`${provider.sdkClass}\` constructor takes no credential option` :
+    `The ${provider.api} definition declares no authentication`
 }
 
 
@@ -1186,7 +1256,7 @@ function noServer() {
 
 
 function liveOpts() {
-  return { sdk: { base: LIVE_BASE } }
+  return { sdk: ${sdkBase(provider, 'LIVE_BASE')} }
 }
 
 
@@ -1273,7 +1343,7 @@ async function makeSeneca() {
         },
       },
     })
-    .use('..', { sdk: { base: BASE } })
+    .use('..', { sdk: ${sdkBase(provider, 'BASE')} })
     .ready()
 }
 `
@@ -1811,8 +1881,8 @@ const seneca = Seneca()
       },
     },
   })
-  .use('${provider.pkgName}'${'' === provider.specBase ?
-      `, { sdk: { base: 'https://${provider.lower}.example.com' } }` : ''})
+  .use('${provider.pkgName}'${'' === provider.specBase && null != provider.option.base ?
+      `, { sdk: ${sdkBase(provider, `'https://${provider.lower}.example.com'`)} }` : ''})
 
 await seneca.ready()
 
@@ -1855,7 +1925,8 @@ npm install seneca seneca-entity seneca-promisify @seneca/provider @seneca/env
 
 | Option | Type | Description |
 | --- | --- | --- |
-| \`sdk\` | object | Passed straight to the \`${provider.sdkClass}\` constructor. Most usefully \`base\`, to point at a server. |
+| \`sdk\` | object | Passed straight to the \`${provider.sdkClass}\` constructor.${null == provider.option.base ? '' :
+      ` Most usefully \`${provider.option.base}\`, to point at a server.`} |
 | \`test\` | boolean | Run the SDK in offline test mode (in-memory mock transport). |
 | \`testopts\` | object | Seed and options for the mock, used only when \`test\` is true. |
 
@@ -2025,7 +2096,7 @@ seeds the mock store. See \`test/seed.js\` for the shape.
       Content(`### Running against a server
 
 \`\`\`js
-.use('${provider.pkgName}', { sdk: { base: '${provider.liveBase}' } })
+.use('${provider.pkgName}', { sdk: ${sdkBase(provider, `'${provider.liveBase}'`)} })
 \`\`\`
 
 The companion test server is distributed in the SDK's source repository
@@ -2415,7 +2486,7 @@ ${seedLiteral}  },
 `)
     Content(live ?
       `    .use('${provider.pkgName}', {
-      sdk: { base: '${provider.liveBase}' },
+      sdk: ${sdkBase(provider, `'${provider.liveBase}'`)},
     })
 ` :
       `    .use('${provider.pkgName}', {
@@ -2450,8 +2521,9 @@ You should see:
 \`\`\`
 
 Two details of that configuration are worth a moment. The \`apikey\` is
-declared even though nothing here asks for credentials — ${provider.authActive ?
-      'an empty\nvalue simply means no credential is sent' :
+declared even though nothing here asks for credentials — ${credentialRead(provider) ?
+      'an empty\nvalue simply means no credential is sent' : provider.authActive ?
+      'the SDK takes\nno credential option, so the value is never read' :
       'this API declares\nno authentication, so the value is never read'}. Every Seneca
 provider is configured the same way, so an application that later moves
 to an authenticated service changes one value rather than its shape.
@@ -2693,7 +2765,7 @@ needed, rather than letting a half-built URL come back as a puzzling
 `)
     }
 
-    if (offline) {
+    if (offline && null != provider.option.base) {
       Content(`## Talking to a real server
 
 The script you have just written never touched the network. To point it
@@ -2702,7 +2774,7 @@ at a running ${provider.api} server instead, replace the \`test\` and
 
 \`\`\`js
     .use('${provider.pkgName}', {
-      sdk: { base: '${hasServer ? provider.liveBase : 'https://api.example.com'}' },
+      sdk: ${sdkBase(provider, `'${hasServer ? provider.liveBase : 'https://api.example.com'}'`)},
     })
 \`\`\`
 
@@ -3146,29 +3218,32 @@ every entity this way.`)
   }
 
 
-  sec('Point at a different server', `The \`sdk\` option is passed straight to the \`${provider.sdkClass}\`
-constructor, so \`base\` chooses the host:
+  const base = provider.option.base
+  if (null != base) {
+    sec('Point at a different server', `The \`sdk\` option is passed straight to the \`${provider.sdkClass}\`
+constructor, so \`${base}\` chooses the host:
 
 \`\`\`js
 .use('${provider.pkgName}', {
-  sdk: { base: 'https://${provider.lower}.example.com' },
+  sdk: ${sdkBase(provider, `'https://${provider.lower}.example.com'`)},
 })
 \`\`\`
 
 ${'' === specBase ?
-    `The API definition declares no server, so there is no default worth
-relying on: set \`base\` explicitly, or run against the mock instead (see
+      `The API definition declares no server, so there is no default worth
+relying on: set \`${base}\` explicitly, or run against the mock instead (see
 [${OFFLINE_TITLE}](${anchor(OFFLINE_TITLE)})).` :
-    specBase === liveBase ?
-      `The SDK's own default is \`${liveBase}\`, which is where the
+      specBase === liveBase ?
+        `The SDK's own default is \`${liveBase}\`, which is where the
 companion test server listens, so local development usually needs no
-\`base\` at all.` :
-      `The SDK's own default is \`${specBase}\`, the server the API definition
-declares, so \`base\` is needed only to reach another one.`}`)
+\`${base}\` at all.` :
+        `The SDK's own default is \`${specBase}\`, the server the API definition
+declares, so \`${base}\` is needed only to reach another one.`}`)
+  }
 
 
-  if (!provider.authActive) {
-    sec('Send an API key', `The ${provider.api} definition declares no authentication, so this plugin
+  if (!credentialRead(provider)) {
+    sec('Send an API key', `${noCredential(provider)}, so this plugin
 reads no key and adds no credential to any request. The \`apikey\` entry in
 the provider configuration is the convention's shape, and stays empty:
 
@@ -3182,16 +3257,16 @@ the provider configuration is the convention's shape, and stays empty:
       },
     },
   })
-\`\`\`
+\`\`\`${null == provider.option.headers ? '' : `
 
 To send a header the definition does not describe, supply it through
 \`sdk\`; it goes on every request as given:
 
 \`\`\`js
 .use('${provider.pkgName}', {
-  sdk: { headers: { 'x-api-key': process.env.${provider.ENV}_APIKEY } },
+  sdk: ${optionLiteral(provider.option.headers, `{ 'x-api-key': process.env.${provider.ENV}_APIKEY }`)},
 })
-\`\`\``)
+\`\`\``}`)
   }
   else {
     sec('Send an API key', `Credentials are not a plugin option: they come through the provider
@@ -3201,14 +3276,14 @@ provider's name:
 
 \`\`\`js
   .use('env', {
-    var: { $${provider.ENV}_APIKEY: String${provider.authBasic ?
+    var: { $${provider.ENV}_APIKEY: String${null != provider.credential.secret ?
         `, $${provider.ENV}_SECRET: String` : ''} },
   })
   .use('provider', {
     provider: {
       ${provider.lower}: {
         keys: {
-          apikey: { value: '$${provider.ENV}_APIKEY' },${provider.authBasic ? `
+          apikey: { value: '$${provider.ENV}_APIKEY' },${null != provider.credential.secret ? `
           secret: { value: '$${provider.ENV}_SECRET' },` : ''}
         },
       },
@@ -3216,23 +3291,21 @@ provider's name:
   })
 \`\`\`
 
-Every request then carries ${credentialWire(provider)}.${provider.authBasic ? `
-HTTP Basic needs the pair: with either \`apikey\` or \`secret\` missing, no
-credential is sent.` : ''} An absent
-or empty key sends no credential at all, so an API that needs none
+${credentialUse(provider)}${emptyPassword(provider)} An absent
+or empty \`apikey\` sends no credential at all, so an API that needs none
 is configured in exactly the same shape with an empty value — which is
 why it is worth writing even when there is nothing to send. An
 application that later moves to an authenticated service then changes one
-value rather than its structure.
+value rather than its structure.${null == provider.option.headers ? '' : `
 
 For a different scheme, set the header yourself. Headers supplied through
 \`sdk\` win over the one the key would have set:
 
 \`\`\`js
 .use('${provider.pkgName}', {
-  sdk: { headers: { 'x-api-key': process.env.${provider.ENV}_APIKEY } },
+  sdk: ${optionLiteral(provider.option.headers, `{ 'x-api-key': process.env.${provider.ENV}_APIKEY }`)},
 })
-\`\`\``)
+\`\`\``}`)
   }
 
 
@@ -3635,7 +3708,7 @@ Seneca({ legacy: false })
 `)
 
     if (live) {
-      Content(`  .use('${provider.pkgName}', { sdk: { base: '${provider.liveBase}' } })
+      Content(`  .use('${provider.pkgName}', { sdk: ${sdkBase(provider, `'${provider.liveBase}'`)} })
 \`\`\`
 `)
     }
@@ -3644,11 +3717,20 @@ Seneca({ legacy: false })
 \`\`\`
 
 The SDK's default base URL is \`${provider.specBase}\`, the server the
-${provider.api} definition declares. Pass \`sdk: { base }\` to reach another.
+${provider.api} definition declares.${null == provider.option.base ? '' :
+        ` Pass \`sdk: ${optionShorthand(provider.option.base)}\` to reach another.`}
+`)
+    }
+    else if (null == provider.option.base) {
+      Content(`  .use('${provider.pkgName}')
+\`\`\`
+
+The ${provider.api} definition declares no server, and the SDK takes no base
+URL option.
 `)
     }
     else {
-      Content(`  .use('${provider.pkgName}', { sdk: { base: BASE } })
+      Content(`  .use('${provider.pkgName}', { sdk: ${sdkBase(provider, 'BASE')} })
 \`\`\`
 
 The ${provider.api} definition declares no server, so there is no default
@@ -3656,6 +3738,21 @@ base URL: \`BASE\` is the URL of the API you are talking to, and it must be
 supplied through the \`sdk\` option.
 `)
     }
+
+    const opt = provider.option
+    const ends = [opt.prefix, opt.suffix].filter((path: any) => null != path)
+    const sdkRows = [
+      null == opt.base ? '' : `| \`${opt.base}\` | Base URL for API requests. ${'' !== provider.specBase ?
+        `The SDK's own default is \`${provider.specBase}\`, the server the API definition declares.` :
+        'There is no default: this API declares no server, so it must be set.'} |`,
+      0 === ends.length ? '' : `| ${ends.map((path: string) => '`' + path + '`').join(' / ')} | ${1 < ends.length ?
+        'URL fragments placed around the path.' :
+        `A URL fragment placed ${null == opt.prefix ? 'after' : 'before'} the path.`} |`,
+      null == opt.headers ? '' : `| \`${opt.headers}\` | Headers sent on every request. These win over the \`authorization\` header the provider adds from a configured key. |`,
+      null == opt.fetch ? '' : opt.fetch.includes('.') ?
+        `| \`${opt.fetch.replace(/\.[^.]*$/, '')}\` | System overrides, e.g. a custom \`${opt.fetch.replace(/^.*\./, '')}\`. |` :
+        `| \`${opt.fetch}\` | A custom \`fetch\`. |`,
+    ].filter((row: string) => '' !== row)
 
     Content(`
 The SDK client is constructed during plugin startup and is not available
@@ -3665,22 +3762,18 @@ until \`seneca.ready()\` resolves.
 
 | Option | Type | Default | Effect |
 | ------ | ---- | ------- | ------ |
-| \`sdk\` | object | \`{}\` | Passed straight to the \`${provider.sdkClass}\` constructor. Most usefully \`base\`. |
+| \`sdk\` | object | \`{}\` | Passed straight to the \`${provider.sdkClass}\` constructor.${null == provider.option.base ? '' :
+      ` Most usefully \`${provider.option.base}\`.`} |
 | \`test\` | boolean | \`false\` | Run the SDK against its in-memory mock transport instead of HTTP. |
 | \`testopts\` | object | \`{}\` | Test-feature options, used only when \`test\` is true. \`{entity: {...}}\` seeds the mock. |
 
 ### \`sdk\`
 
-Any option the \`${provider.sdkClass}\` constructor accepts:
+Any option the \`${provider.sdkClass}\` constructor accepts${0 === sdkRows.length ? '.' : `:
 
 | Key | Effect |
 | --- | ------ |
-| \`base\` | Base URL for API requests. ${'' !== provider.specBase ?
-      `The SDK's own default is \`${provider.specBase}\`, the server the API definition declares.` :
-      'There is no default: this API declares no server, so it must be set.'} |
-| \`prefix\` / \`suffix\` | URL fragments placed around the path. |
-| \`headers\` | Headers sent on every request. These win over the \`authorization\` header the provider adds from a configured key. |
-| \`system\` | System overrides, e.g. a custom \`fetch\`. |
+${sdkRows.join('\n')}`}
 
 ### \`test\` and \`testopts\`
 
@@ -4125,25 +4218,24 @@ it is absent, \`null\` or the empty string.
 
     Content(`
 ## Authentication keys
-${!provider.authActive ? `
-The ${provider.api} definition declares no authentication. The plugin reads
+${!credentialRead(provider) ? `
+${noCredential(provider)}. The plugin reads
 no key and adds no credential to any request: \`sys:provider,get:keymap\` is
 never posted. An \`apikey\` configured under this provider's name is
 accepted, for uniformity with other providers, and ignored.
 ` : `
-The plugin follows the provider convention: if an \`apikey\` key is
-configured and non-empty, it is sent as ${credentialWire(provider)} on every
-request.${provider.authBasic ? ` HTTP Basic needs a second key, \`secret\`; with
-either missing, no credential is sent.` : ''} If the provider is not
-registered, or the key is absent or empty, no credential is added and
-startup proceeds with a warning in the log.
+The plugin follows the provider convention, and reads the \`apikey\` key${null != provider.credential.secret ?
+      ' and the\n`secret` key' : ''} configured under this provider's name.
+${credentialUse(provider)}${emptyPassword(provider)} If the provider is not
+registered, or the \`apikey\` key is absent or empty, no credential is added
+and startup proceeds with a warning in the log.
 
 \`\`\`js
   .use('provider', {
     provider: {
       ${provider.lower}: {
         keys: {
-          apikey: { value: '$${provider.ENV}_APIKEY' },${provider.authBasic ? `
+          apikey: { value: '$${provider.ENV}_APIKEY' },${null != provider.credential.secret ? `
           secret: { value: '$${provider.ENV}_SECRET' },` : ''}
         },
       },
@@ -4151,10 +4243,10 @@ startup proceeds with a warning in the log.
   })
 \`\`\`
 
-The key is read once, during \`seneca.prepare()\`, by posting
-\`sys:provider,get:keymap,provider:${provider.lower}\`. A header supplied
-through the \`sdk.headers\` option takes precedence over the one the key
-would set.
+${null == provider.credential.secret ? 'The key is' : 'The keys are'} read once, during \`seneca.prepare()\`, by posting
+\`sys:provider,get:keymap,provider:${provider.lower}\`.${null == provider.option.headers ? '' : ` A header supplied
+through the \`sdk.${provider.option.headers}\` option takes precedence over the one the key
+would set.`}
 `}
 ## Environment variables
 
@@ -4164,7 +4256,8 @@ surrounding convention and tooling resolve:
 | Variable | Read by | Purpose |
 | -------- | ------- | ------- |
 | \`$${provider.ENV}_APIKEY\` | \`@seneca/env\` | Supplies the \`apikey\` value when the key is declared as \`'$${provider.ENV}_APIKEY'\`, as above. |
-`)
+${credentialRead(provider) && null != provider.credential.secret ? `| \`$${provider.ENV}_SECRET\` | \`@seneca/env\` | Supplies the \`secret\` value when the key is declared as \`'$${provider.ENV}_SECRET'\`, as above. |
+` : ''}`)
     if (live) {
       Content(`| \`$${provider.ENV}_TEST_BASE\` | The test suite and the manual scripts | Base URL for the live tests. Defaults to \`${provider.liveBase}\`. |
 `)
@@ -4558,11 +4651,16 @@ by hand. Nothing about the mapping is waiting to be written.
 `)
     }
 
-    Content(provider.authActive ? `## Credentials, whether or not the API needs them
+    Content(credentialRead(provider) ? `## Credentials, whether or not the API needs them
 
 At startup the plugin asks \`@seneca/provider\` for the keymap of
-\`${provider.lower}\` and sends the \`apikey\` as ${credentialWire(provider)}
-when one is configured.
+\`${provider.lower}\`. ${credentialUse(provider)} Each key is handed over
+only when it is configured.
+` : provider.authActive ? `## Credentials, which the SDK does not take
+
+${noCredential(provider)}, so the plugin plumbs no credential: it does not
+ask \`@seneca/provider\` for a keymap at startup, and adds nothing to a
+request.
 ` : `## Credentials, for an API that declares none
 
 The ${provider.api} definition declares no authentication, so the plugin
@@ -4608,13 +4706,13 @@ rather than as a surprise in production.
 
     if ('' === provider.liveBase) {
       Content(`${'' === provider.specBase ?
-        `The API definition declares no server, so this plugin has no default host: the
-base URL arrives through the \`sdk.base\` option, supplied by whoever configures
-the plugin for a particular deployment. The tests therefore run entirely
+        `The API definition declares no server, so this plugin has no default host${null == provider.option.base ? '.' : `: the
+base URL arrives through the \`sdk.${provider.option.base}\` option, supplied by whoever configures
+the plugin for a particular deployment.`} The tests therefore run entirely
 against the SDK's mock transport, which is the one host that is always
 available.` :
         `The SDK's default host is \`${provider.specBase}\`, the server the API
-definition declares, and the \`sdk.base\` option points the plugin at another.
+definition declares${null == provider.option.base ? '' : `, and the \`sdk.${provider.option.base}\` option points the plugin at another`}.
 Nothing declares a test server, so the tests run entirely against the SDK's
 mock transport, which is the one host that is always available.`}
 

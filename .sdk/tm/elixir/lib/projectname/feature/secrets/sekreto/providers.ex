@@ -1,5 +1,5 @@
-# VENDORED: @voxgig/sekreto sdk-20261125-1959-0 (elixir/src/providers.ex)
-# Source: https://github.com/voxgig/sekreto @ ee837130bf444ca46a5a46181bdd6743e118898c  [tag: sdk-20261125-1959-0]
+# VENDORED: @voxgig/sekreto sdk-20261216-1154-0 (elixir/src/providers.ex)
+# Source: https://github.com/voxgig/sekreto @ 42ade41e66683dafdc0527339b9e89ae98f60c16  [tag: sdk-20261216-1154-0]
 # License: MIT (c) voxgig - see repository LICENSE. Do not edit: resync from upstream.
 # What a provider is, how a provider kind becomes a voxgig/plugin
 # definition - and the four BUILT-IN kinds.
@@ -152,7 +152,10 @@ defmodule Sekreto.ProviderSpec do
             # minivault: PBKDF2 rounds, used only when a key is created.
             iterations: nil,
             # minivault: make the vault file if it is not there.
-            create: false
+            create: false,
+            # Set by `Sekreto.new` from its own `refuse:`, for every request
+            # a plugin sends.
+            refuse: nil
 end
 
 # Printed without its credentials. See the AuthSpec implementation: the

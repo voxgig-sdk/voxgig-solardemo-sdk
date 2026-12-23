@@ -10,6 +10,7 @@ import {
   isConfigData,
   targetFeatures,
   templateSafe,
+  JSON_LANG,
 } from '@voxgig/sdkgen'
 
 
@@ -22,7 +23,10 @@ import {
 
 import {
   formatZigValue,
+  zigVarName,
 } from './utility_zig'
+
+import { LANG } from './Language_zig'
 
 
 // core/config.zig: make_config() builds the embedded API model as a Value;
@@ -38,7 +42,7 @@ const Config = cmp(async function Config(props: any) {
   const feature = targetFeatures(model, target)
 
   const { def: config, json } = configDefinition(model, target.name)
-  const configJson = templateSafe('json', json)
+  const configJson = templateSafe(JSON_LANG, json)
   const asData = isConfigData(configJson, configReprSetting(model))
 
   File({ name: 'config.' + target.ext }, () => {
@@ -104,7 +108,7 @@ const Value = h.Value;
 const Feature = types.Feature;
 
 pub fn make_config() Value {
-    return ${templateSafe('zig', formatZigValue(config, 1))};
+    return ${templateSafe(LANG, formatZigValue(config, 1))};
 }
 
 // SHARED CONFIG (sdkgen rung L2).
@@ -184,6 +188,11 @@ const FeaturePlugins = cmp(async function FeaturePlugins(props: any) {
       return
     }
 
+    if ('binary' === feat.name) {
+      BinaryPlugins({ target, declared })
+      return
+    }
+
     const defs: Record<string, string> = {}
 
     each(declared, (plugin: any) => {
@@ -242,6 +251,43 @@ pub const SELECTED = [_]sekreto.Definition{};
 `)
           }
         })
+      })
+    })
+  })
+})
+
+
+// feature/binary/plugins.zig: the binary feature's plugin table, one import
+// per ACTIVE plugin, so a trimmed plugin's folder is never named.
+const BinaryPlugins = cmp(function BinaryPlugins(props: any) {
+  const { target, declared } = props
+  const active: Record<string, string> = {}
+  each(declared, (plugin: any) => {
+    if (true !== plugin.active) return
+    for (const one of Object.values(plugin.def?.zig || {})) {
+      active[plugin.key$] = String(one).replace(/^feature\/binary\//, '')
+    }
+  })
+  const slot = (name: string) => null == active[name] ? 'null' : zigVarName(name) + '.plugin()'
+
+  Folder({ name: 'feature' }, () => {
+    Folder({ name: 'binary' }, () => {
+      File({ name: 'plugins.' + target.ext }, () => {
+        Content(`// The binary feature's active plugins (generated - see Config_zig).
+
+const binary = @import("../binary.zig");
+${Object.keys(active).sort().map((n) => 'const ' + zigVarName(n) + ' = @import("' + active[n] + '");\n').join('')}
+pub fn plugins() binary.Plugins {
+    return .{
+        .stream = ${slot('stream')},
+        .fs = ${slot('fs')},
+        .digest = ${slot('digest')},
+        .@"resume" = ${slot('resume')},
+        .session_tus = ${slot('session-tus')},
+        .session_rufh = ${slot('session-rufh')},
+    };
+}
+`)
       })
     })
   })

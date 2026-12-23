@@ -12,6 +12,10 @@ class EntyClass(client0: SdkClient, entopts0: JMap[String, Object]) extends Enti
     new EntyClass(this.client, opts)
   }
 
+// #BinarySlot
+
+// #SessionDriver
+
 // #LoadOp
 
 // #ListOp
@@ -24,3 +28,5 @@ class EntyClass(client0: SdkClient, entopts0: JMap[String, Object]) extends Enti
 
 // #RemoveOp
 }
+
+// #BinaryTable

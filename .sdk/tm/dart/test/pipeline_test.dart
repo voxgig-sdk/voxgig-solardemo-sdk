@@ -5,9 +5,32 @@
 // success-path op never reaches. All utilities are reached through
 // `stdutil`, so this suite is API-agnostic. Port of ts test/pipeline.test.ts.
 
-import 'dart:io' show ContentType, HttpServer, InternetAddress;
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io'
+    show
+        ContentType,
+        HttpException,
+        HttpRequest,
+        HttpServer,
+        InternetAddress,
+        Platform,
+        Process,
+        ServerSocket,
+        Socket;
 
 import 'harness.dart';
+import 'utility.dart'
+    show
+        atHome,
+        atPath,
+        credential,
+        extendedClient,
+        homeOf,
+        live,
+        pathOf,
+        resolveTestPath,
+        slotIds;
 
 import '../lib/VoxgigSolardemoSDK.dart';
 import '../lib/VoxgigSolardemoError.dart';
@@ -15,13 +38,20 @@ import '../lib/Operation.dart';
 import '../lib/Point.dart';
 import '../lib/Response.dart';
 import '../lib/Result.dart';
+import '../lib/Schema.dart' show OPTSPEC;
 import '../lib/Spec.dart';
 import '../lib/feature/base/BaseFeature.dart';
+import '../lib/utility/CleanUtility.dart' show CLEAN_DEFAULTS, makeCleanConfig;
 import '../lib/utility/ErrUtility.dart';
-import '../lib/utility/FetcherUtility.dart' show defaultUserAgent, httpFetch;
+import '../lib/utility/FetcherUtility.dart'
+    show defaultUserAgent, httpFetch, proxyRoute;
+import '../lib/utility/OptionUtility.dart'
+    show DERIVED, OPTION, option;
+import '../lib/utility/ParamUtility.dart' show directParams;
 import '../lib/utility/Utility.dart';
 import '../lib/utility/voxgig_struct.dart' as vs;
 import '../lib/feature/test/TestFeature.dart';
+import '../lib/utility/FetcherUtility.dart' show FetchSignal;
 
 // Transport-shaped response with a re-readable body + lowercased headers.
 Map<String, dynamic> resp(int status, [dynamic data, Map<String, dynamic>? headers]) {
@@ -47,7 +77,7 @@ dynamic base([Map<String, dynamic>? over]) {
         ctx.op = v is Operation || null == v ? v : Operation(v);
         break;
       case 'options':
-        ctx.options = v;
+        ctx.options = atPath(v);
         break;
       case 'spec':
         ctx.spec = v is Map ? Spec(v) : v;
@@ -73,6 +103,11 @@ dynamic base([Map<String, dynamic>? over]) {
       case 'client':
         ctx.client = v;
         break;
+      case 'config':
+        ctx.config = v is Map && v['options'] is Map
+            ? {...v, 'options': atPath(v['options'])}
+            : v;
+        break;
     }
   });
   return ctx;
@@ -83,6 +118,67 @@ Utility utilWith(dynamic fetcher) {
   final u = Utility();
   u.fetcher = fetcher;
   return u;
+}
+
+// A server that reads each request and never answers it, or answers with
+// `head` alone and lets the rest of the body never come. It records each
+// request line, skipping a chunked body, and counts the connections the
+// client has closed.
+class _Silent {
+  final ServerSocket server;
+  final List<Socket> _socks = [];
+  final List<String> requests = [];
+  int accepted = 0;
+  int closed = 0;
+  _Silent(this.server);
+
+  String get url => 'http://127.0.0.1:${server.port}';
+
+  Future<bool> heard(int count, Duration within) async {
+    final end = DateTime.now().add(within);
+    while (requests.length < count && DateTime.now().isBefore(end)) {
+      await Future.delayed(Duration(milliseconds: 20));
+    }
+    return requests.length >= count;
+  }
+
+  Future<bool> allClosed(Duration within) async {
+    final end = DateTime.now().add(within);
+    while (closed < accepted && DateTime.now().isBefore(end)) {
+      await Future.delayed(Duration(milliseconds: 20));
+    }
+    return closed == accepted;
+  }
+
+  Future<void> stop() async {
+    for (final sock in _socks) {
+      sock.destroy();
+    }
+    await server.close();
+  }
+
+  static Future<_Silent> start([String? head]) async {
+    final silent = _Silent(await ServerSocket.bind(InternetAddress.loopbackIPv4, 0));
+    silent.server.listen((Socket sock) {
+      silent._socks.add(sock);
+      silent.accepted++;
+      var buf = '';
+      sock.listen((data) {
+        buf += latin1.decode(data);
+        while (buf.contains('\r\n\r\n')) {
+          final line = buf.substring(0, buf.indexOf('\r\n'));
+          buf = buf.substring(buf.indexOf('\r\n\r\n') + 4);
+          if (RegExp(r'^[A-Z]+ \S+ HTTP/1\.1$').hasMatch(line)) {
+            silent.requests.add(line);
+            if (null != head) {
+              sock.add(latin1.encode(head));
+            }
+          }
+        }
+      }, onError: (_e) {}, onDone: () => silent.closed++);
+    });
+    return silent;
+  }
 }
 
 // Entity fake for the list-wrapping test.
@@ -96,10 +192,35 @@ class _FakeEnt {
   }
 }
 
+// A config that declares auth, as one generated for an API with a scheme
+// does (prepareAuth tests).
+const Object _NOWRONG = Object();
+
+// A value the spec at a leaf refuses, else _NOWRONG.
+dynamic _wrongType(dynamic spec) {
+  final text = spec is List ? spec.join(' ') : spec.toString();
+  if (text.contains(r'`$NUMBER`') || text.contains(r'`$INTEGER`')) {
+    return 'not a number';
+  }
+  if (text.contains(r'`$FUNCTION`')) {
+    return 'not a function';
+  }
+  if (text.contains(r'`$BOOLEAN`')) {
+    return 'not a boolean';
+  }
+  if (text.contains(r'`$STRING`')) {
+    return 12;
+  }
+  return _NOWRONG;
+}
+
+// A cookie credential as prepareAuth writes the key `K`: `<name>=K`.
+final _COOKIE_PAIR = RegExp(r'^[^=;]+=K$');
+
 // Client fake exposing only options() (prepareAuth tests).
 class _OptClient {
   final dynamic opts;
-  _OptClient(this.opts);
+  _OptClient(dynamic opts) : opts = atPath(opts);
   dynamic options() => opts;
 }
 
@@ -107,6 +228,329 @@ class _OptClient {
 class _FeatClient {
   List features = [];
 }
+
+// Client fake the test feature switches into test mode.
+class _ModeClient {
+  String mode = 'live';
+}
+
+// A local server answering each request with a small JSON body. `ports`
+// holds the client port of every request, one port per connection.
+class _Local {
+  final HttpServer server;
+  final List<int> ports = [];
+  final List<String> paths = [];
+  _Local(this.server);
+
+  String get url => 'http://127.0.0.1:${server.port}';
+
+  static Future<_Local> start([Future<void> Function(HttpRequest)? slow]) async {
+    final local = _Local(await HttpServer.bind(InternetAddress.loopbackIPv4, 0));
+    local.server.listen((req) async {
+      local.ports.add(req.connectionInfo!.remotePort);
+      local.paths.add(req.uri.path);
+      try {
+        if (null != slow) {
+          await slow(req);
+        }
+        req.response.headers.contentType = ContentType.json;
+        req.response.write('{"path": "${req.uri.path}"}');
+        await req.response.close();
+      } catch (_e) {
+        // The client cut the request off.
+      }
+    });
+    return local;
+  }
+}
+
+// A local server answering each path `moves` names with that status and, when
+// one is given, that Location, and any other path with a small JSON body.
+// `seen` holds each request's method, path, headers and body.
+class _Moves {
+  final HttpServer server;
+  final Map<String, List<dynamic>> moves = {};
+  final List<Map<String, dynamic>> seen = [];
+  _Moves(this.server);
+
+  String get url => 'http://127.0.0.1:${server.port}';
+
+  List<String> get paths => [for (final req in seen) req['path'] as String];
+
+  Future<void> stop() => server.close(force: true);
+
+  static Future<_Moves> start() async {
+    final moved = _Moves(await HttpServer.bind(InternetAddress.loopbackIPv4, 0));
+    moved.server.listen((req) async {
+      final headers = <String, String>{};
+      req.headers.forEach((name, values) => headers[name] = values.join(', '));
+      final body = await utf8.decoder.bind(req).join();
+      moved.seen.add(<String, dynamic>{
+        'method': req.method,
+        'path': req.uri.path,
+        'headers': headers,
+        'body': body,
+      });
+      final move = moved.moves[req.uri.path];
+      if (null != move) {
+        req.response.statusCode = move[0];
+        if (null != move[1]) {
+          req.response.headers.set('location', move[1]);
+        }
+        if (2 < move.length) {
+          req.response.add(move[2] as List<int>);
+        }
+      } else {
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({'path': req.uri.path}));
+      }
+      await req.response.close();
+    });
+    return moved;
+  }
+}
+
+// The secret a redirect test's client registers, as its apikey option.
+const _secret = 'K3Y-REDIRECT-0001';
+
+// Each credential a redirect test sends: by name, by the clean keys, and an
+// innocuous name holding the registered secret.
+const _credentials = [
+  'x-api-key',
+  'private-token',
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+  'x-note',
+];
+
+Map<String, dynamic> _credentialed() => <String, dynamic>{
+      'x-api-key': _secret,
+      'private-token': 'PRIVATE-TOKEN-0002',
+      'authorization': 'Bearer AUTH-0003',
+      'cookie': 'session=COOKIE-0004',
+      'proxy-authorization': 'Basic UFJPWFktMDAwNQ==',
+      'x-note': 'holds $_secret within',
+      'x-trace': 'trace-0006',
+    };
+
+// A raw HTTP server that answers the first request on each connection and
+// lets `next` decide what a later one on the same connection gets: null
+// drops the connection without an answer, as a server does that closes an
+// idle connection just as a request arrives.
+class _Raw {
+  final ServerSocket server;
+  final List<Socket> _socks = [];
+  final List<String> requests = [];
+  int accepted = 0;
+  final Completer<void> firstClosed = Completer();
+  _Raw(this.server);
+
+  String get url => 'http://127.0.0.1:${server.port}';
+
+  Future<void> stop() async {
+    for (final sock in _socks) {
+      sock.destroy();
+    }
+    await server.close();
+  }
+
+  static Future<_Raw> start({bool dropFirst = false}) async {
+    final raw = _Raw(await ServerSocket.bind(InternetAddress.loopbackIPv4, 0));
+    raw.server.listen((Socket sock) {
+      raw._socks.add(sock);
+      raw.accepted++;
+      var seen = 0;
+      var buf = '';
+      sock.listen((data) {
+        buf += latin1.decode(data);
+        while (buf.contains('\r\n\r\n')) {
+          final head = buf.substring(0, buf.indexOf('\r\n\r\n'));
+          buf = buf.substring(buf.indexOf('\r\n\r\n') + 4);
+          raw.requests.add(head.split('\r\n').first);
+          seen++;
+          if (1 < seen || dropFirst) {
+            sock.destroy();
+            return;
+          }
+          sock.add(latin1.encode('HTTP/1.1 200 OK\r\n'
+              'content-type: application/json\r\n'
+              'content-length: 11\r\n\r\n{"ok":true}'));
+        }
+      }, onError: (_e) {}, onDone: () {
+        sock.destroy();
+        if (!raw.firstClosed.isCompleted) {
+          raw.firstClosed.complete();
+        }
+      });
+    });
+    return raw;
+  }
+}
+
+// A forward proxy on a raw socket. It records the request line and the
+// Proxy-Authorization of each request, answers a plain request itself, and
+// joins a CONNECT to the loopback port it names.
+class _Proxy {
+  final ServerSocket server;
+  final List<Socket> _socks = [];
+  final List<String> requests = [];
+  final List<String?> auths = [];
+  _Proxy(this.server);
+
+  String get address => '127.0.0.1:${server.port}';
+
+  Future<void> stop() async {
+    for (final sock in _socks) {
+      sock.destroy();
+    }
+    await server.close();
+  }
+
+  static Future<_Proxy> start() async {
+    final proxy = _Proxy(await ServerSocket.bind(InternetAddress.loopbackIPv4, 0));
+    proxy.server.listen((Socket sock) {
+      proxy._socks.add(sock);
+      Socket? tunnel;
+      var buf = '';
+      sock.listen((data) {
+        if (null != tunnel) {
+          tunnel!.add(data);
+          return;
+        }
+        buf += latin1.decode(data);
+        final end = buf.indexOf('\r\n\r\n');
+        if (end < 0) {
+          return;
+        }
+        final head = buf.substring(0, end).split('\r\n');
+        final fields = <String, String>{};
+        for (final line in head.skip(1)) {
+          final colon = line.indexOf(':');
+          fields[line.substring(0, colon).trim().toLowerCase()] =
+              line.substring(colon + 1).trim();
+        }
+        final length = int.tryParse(fields['content-length'] ?? '') ?? 0;
+        if (buf.length < end + 4 + length) {
+          return;
+        }
+        buf = buf.substring(end + 4 + length);
+        proxy.requests.add(head.first);
+        proxy.auths.add(fields['proxy-authorization']);
+        final target = head.first.split(' ');
+        if ('CONNECT' == target[0]) {
+          final at = target[1].lastIndexOf(':');
+          if ('127.0.0.1' != target[1].substring(0, at)) {
+            sock.add(latin1.encode('HTTP/1.1 403 Forbidden\r\n\r\n'));
+            sock.destroy();
+            return;
+          }
+          Socket.connect(InternetAddress.loopbackIPv4,
+                  int.parse(target[1].substring(at + 1)))
+              .then((joined) {
+            proxy._socks.add(joined);
+            tunnel = joined;
+            joined.listen(sock.add, onError: (_e) {}, onDone: sock.destroy);
+            sock.add(latin1.encode('HTTP/1.1 200 Connection established\r\n\r\n'));
+          });
+          return;
+        }
+        sock.add(latin1.encode('HTTP/1.1 200 OK\r\n'
+            'content-type: application/json\r\n'
+            'content-length: 15\r\n\r\n{"via":"proxy"}'));
+      }, onError: (_e) {}, onDone: () {
+        tunnel?.destroy();
+        sock.destroy();
+      });
+    });
+    return proxy;
+  }
+}
+
+VoxgigSolardemoSDK _proxied(String base, Map<String, dynamic> proxy) =>
+    VoxgigSolardemoSDK(live(<String, dynamic>{
+      'base': base,
+      'auth': {'active': false},
+      'feature': {
+        'proxy': {'active': true, ...proxy}
+      }
+    }));
+
+// A local server whose paths answer: /json a JSON body, /page a page,
+// /missing a JSON 404 and /blank nothing.
+Future<HttpServer> _answers() async {
+  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  server.listen((req) {
+    final path = req.uri.path;
+    if ('/page' == path) {
+      req.response.headers.contentType = ContentType.html;
+      req.response.write('<p>a page</p>');
+    } else if ('/blank' != path) {
+      req.response.statusCode = '/missing' == path ? 404 : 200;
+      req.response.headers.contentType = ContentType.json;
+      req.response.write('{"id": "t01", "n": [1, 2.5]}');
+    }
+    req.response.close();
+  });
+  return server;
+}
+
+// The SDK's own transport, called as an entity operation calls it.
+Future<dynamic> _fetchAsEntity(VoxgigSolardemoSDK client, String url) {
+  final ctx = client.utility().makeContext(
+      <String, dynamic>{'entity': _FakeEnt([])}, client.rootctx);
+  return client.utility().fetcher(ctx, url, <String, dynamic>{'method': 'GET'});
+}
+
+// The same, as a read with no entity, such as direct(), calls it.
+Future<dynamic> _fetchAsReader(VoxgigSolardemoSDK client, String url) {
+  final ctx = client.utility().makeContext(<String, dynamic>{}, client.rootctx);
+  return client.utility().fetcher(ctx, url, <String, dynamic>{'method': 'GET'});
+}
+
+// The same, with the fetch definition given.
+Future<dynamic> _fetchWith(
+    VoxgigSolardemoSDK client, String url, Map<String, dynamic> fetchdef) {
+  final ctx = client.utility().makeContext(<String, dynamic>{}, client.rootctx);
+  return client.utility().fetcher(ctx, url, fetchdef);
+}
+
+// An entity operation's result step over its fetch, as its caller sees it.
+Future<Map<String, dynamic>> _opShown(VoxgigSolardemoSDK client, String url) async {
+  final ctx = base({
+    'spec': {'step': 's'},
+    'response': await _fetchAsEntity(client, url),
+    'result': {'ok': false},
+  });
+  await stdutil.makeResponse(ctx);
+  return {
+    'ok': ctx.result.ok,
+    'body': ctx.result.body,
+    'err': null == ctx.result.err ? null : ctx.result.err.toString(),
+    'text': ctx.response.body,
+  };
+}
+
+// A direct() result, less the date a server stamps on each response.
+Map<String, dynamic> _directShown(dynamic res) => {
+      'ok': res['ok'],
+      'status': res['status'],
+      'headers': Map<String, dynamic>.from(res['headers'] as Map)
+        ..remove('date'),
+      'data': res['data'],
+      'text': res.containsKey('text') ? res['text'] : '(no text key)',
+      'err': null == res['err'] ? null : res['err'].toString(),
+    };
+
+// A keyless live client, as every model allows one with auth off.
+VoxgigSolardemoSDK _live(String url, [Map<String, dynamic>? over]) =>
+    VoxgigSolardemoSDK(live(<String, dynamic>{'base': url, 'auth': {'active': false}, ...?over}));
+
+Map<String, dynamic> _cached() => {
+      'feature': {
+        'cache': {'active': true, 'ttl': 60000}
+      }
+    };
 
 BaseFeature _feat(String name, [Map<String, dynamic>? opts]) {
   final f = BaseFeature();
@@ -118,8 +562,8 @@ BaseFeature _feat(String name, [Map<String, dynamic>? opts]) {
 }
 
 const allow = {
-  'op': 'load,list,create,update,remove',
-  'method': 'GET,PUT,POST,PATCH,DELETE'
+  'op': ['load', 'list', 'create', 'update', 'remove'],
+  'method': ['GET', 'PUT', 'POST', 'PATCH', 'DELETE']
 };
 
 void tests() {
@@ -128,7 +572,9 @@ void tests() {
       final ctx = base({
         'op': {'name': 'nope', 'points': []},
         'options': {
-          'allow': {'op': 'load'}
+          'allow': {
+            'op': ['load']
+          }
         }
       });
       equal('point_op_allow', errcode(stdutil.makePoint(ctx)));
@@ -149,23 +595,108 @@ void tests() {
           errcode(stdutil.makePoint(base({
             'op': op,
             'options': {
-              'allow': {'op': 'reload,unload'}
+              'allow': {
+                'op': ['reload', 'unload']
+              }
             }
           }))));
       final ctx = base({
         'op': op,
         'options': {
-          'allow': {'op': 'list,\n LOAD'}
+          'allow': {
+            'op': ['list', ' LOAD']
+          }
         }
       });
       equal(true, identical(stdutil.makePoint(ctx), ctx.op.points[0]));
+    });
+
+    test('an allow list entry may name an action: <entity>.<op>:<action>',
+        (t) {
+      final plain = {
+        'method': 'GET',
+        'parts': ['episode', '{id}'],
+        'select': {
+          'exist': ['id']
+        }
+      };
+      final audio = {
+        'method': 'GET',
+        'parts': ['episode', '{id}', 'audio'],
+        'select': {
+          'exist': ['id'],
+          r'$action': 'audio'
+        }
+      };
+      // The index of the point reached, else the refusal's code.
+      dynamic point(List<String> allowop, Map<String, dynamic> reqmatch,
+          [String entity = 'episode', dynamic ent]) {
+        final ctx = base({
+          'op': {
+            'name': 'load',
+            'entity': entity,
+            'input': 'match',
+            'points': [plain, audio]
+          },
+          'options': {
+            'allow': {'op': allowop}
+          },
+          if (null != ent) 'entity': ent,
+        });
+        ctx.reqmatch = reqmatch;
+        ctx.match = <String, dynamic>{};
+        final r = stdutil.makePoint(ctx);
+        return iserr(r)
+            ? errcode(r)
+            : ctx.op.points.indexWhere((p) => identical(p, r));
+      }
+
+      final audiocall = <String, dynamic>{r'$action': 'audio', 'id': 'e1'};
+      final plaincall = <String, dynamic>{'id': 'e1'};
+
+      equal(1, point(['episode.load:audio'], audiocall));
+      equal('point_op_allow', point(['episode.load:audio'], plaincall));
+      equal('point_op_allow', point(['episode.load:video'], audiocall));
+
+      equal(1, point(['episode.load'], audiocall));
+      equal(0, point(['EPISODE.LOAD'], plaincall));
+      equal('point_op_allow', point(['planet.load'], plaincall));
+      equal(0, point(['episode.load'], plaincall, '', {'name': 'episode'}));
+
+      equal(0, point(['load'], plaincall));
+      equal('point_op_allow', point(['list', 'remove'], plaincall));
+
+      equal(1, point(['*'], audiocall));
+      equal('point_op_allow', point(['episode.*', '*.load'], plaincall));
+
+      final ctx = base({
+        'op': {
+          'name': 'load',
+          'entity': 'episode',
+          'input': 'match',
+          'points': [plain, audio]
+        },
+        'options': {
+          'allow': {
+            'op': ['episode.load:video']
+          }
+        }
+      });
+      ctx.reqmatch = audiocall;
+      equal(
+          'Operation "load:audio" not allowed by SDK option ' +
+              pathOf('allow.op') +
+              ' value: "episode.load:video"',
+          errmsg(stdutil.makePoint(ctx)));
     });
 
     test('an allow list names whole methods', (t) {
       final ctx = base({
         'op': {'name': 'update', 'points': []},
         'options': {
-          'allow': {'method': 'GET,PUT'},
+          'allow': {
+            'method': ['GET', 'PUT']
+          },
           'base': 'http://x'
         }
       });
@@ -243,6 +774,208 @@ void tests() {
       equal('ok', pointCode(['purge', 'archive'], 'archive'));
     });
 
+    // The index of the point makePoint picks among `points`, after `fill`
+    // sets the call's argument and the entity's state on the context.
+    int pickPoint(String opname, List<Map<String, dynamic>> points,
+        void Function(dynamic ctx) fill) {
+      final ctx = base({
+        'op': {
+          'name': opname,
+          'input': 'create' == opname ? 'data' : 'match',
+          'points': points
+        },
+        'options': {'allow': allow}
+      });
+      ctx.match = <String, dynamic>{};
+      ctx.reqmatch = <String, dynamic>{};
+      ctx.data = <String, dynamic>{};
+      ctx.reqdata = <String, dynamic>{};
+      fill(ctx);
+      final r = stdutil.makePoint(ctx);
+      return ctx.op.points.indexWhere((p) => identical(p, r));
+    }
+
+    Map<String, dynamic> pt(List<String> parts,
+            {List<String> params = const [],
+            List<String> exist = const [],
+            Map<String, dynamic>? alias,
+            Map<String, String> orig = const {},
+            String? action}) =>
+        {
+          'method': 'GET',
+          'parts': parts,
+          'args': {
+            'params': [
+              for (final n in params)
+                {'name': n, if (orig.containsKey(n)) 'orig': orig[n]}
+            ]
+          },
+          'select': {'exist': exist, if (null != action) r'$action': action},
+          if (null != alias) 'alias': alias,
+        };
+
+    dynamic withParams(dynamic c, Map<String, dynamic> params) =>
+        c.options = atPath(<String, dynamic>{'allow': allow, 'params': params});
+
+    // The error makePoint answers for `points`, after `fill`.
+    dynamic pointErr(List<Map<String, dynamic>> points,
+        void Function(dynamic ctx) fill) {
+      final ctx = base({
+        'op': {'name': 'load', 'input': 'match', 'points': points},
+        'options': {'allow': allow}
+      });
+      ctx.match = <String, dynamic>{};
+      ctx.data = <String, dynamic>{};
+      ctx.reqdata = <String, dynamic>{};
+      fill(ctx);
+      return stdutil.makePoint(ctx);
+    }
+
+    // A path parameter satisfies a point wherever param() finds its value.
+    test('makePoint: a create reaches the route its match fills', (t) {
+      final points = [
+        pt(['pet', '{id}'], params: ['id'], exist: ['id']),
+        pt(['pet'])
+      ];
+      equal(0, pickPoint('create', points, (c) => c.match = {'id': 101}));
+      equal(0, pickPoint('create', points, (c) => c.reqmatch = {'id': 101}));
+      equal(0, pickPoint('create', points, (c) => c.reqdata = {'id': 101}));
+      equal(1, pickPoint('create', points, (c) {}));
+    });
+
+    test('makePoint: a create reaches the route a params default fills', (t) {
+      final points = [
+        pt(['pet', '{id}'],
+            params: ['id'], exist: ['id'], orig: {'id': 'petId'}),
+        pt(['pet'])
+      ];
+      equal(0, pickPoint('create', points, (c) => withParams(c, {'id': 101})));
+      equal(0,
+          pickPoint('create', points, (c) => withParams(c, {'petId': 101})));
+      equal(1, pickPoint('create', points, (c) => withParams(c, {'other': 1})));
+    });
+
+    // A route whose placeholder the call cannot fill went out with a literal
+    // `{id}` in it.
+    final byid = pt(['public', 'database', '{database_id}', 'permission', '{id}'],
+        exist: ['api_key', 'database_id', 'id']);
+    final permanent = pt(
+        ['public', 'database', '{database_id}', 'permission', 'permanent', '{msisdn}'],
+        exist: ['api_key', 'database_id', 'msisdn']);
+
+    test('makePoint: the fallback takes a route the call can fill', (t) {
+      equal(
+          1,
+          pickPoint('load', [byid, permanent],
+              (c) => c.reqmatch = {'database_id': 1, 'msisdn': 'm'}));
+      equal(
+          0,
+          pickPoint('load', [byid, permanent],
+              (c) => c.reqmatch = {'database_id': 1, 'id': 'i'}));
+    });
+
+    test('makePoint: a call that can fill no route is refused, naming what is missing',
+        (t) {
+      final err = pointErr(
+          [byid, permanent], (c) => c.reqmatch = {'database_id': 1});
+      equal('point_no_match', errcode(err));
+      equal(
+          'Operation "load" has no endpoint whose path parameters are all given (missing: id).',
+          errmsg(err));
+    });
+
+    // The action names a declared endpoint, so the refusal is the field it
+    // lacks; point_action_invalid is for an action no endpoint declares.
+    test('makePoint: an unbuildable action is refused, naming what is missing',
+        (t) {
+      final plain = pt(['planet', '{id}'], exist: ['not_a_real_key']);
+      final action = pt(['planet', '{id}', 'terraform'],
+          exist: ['not_a_real_key'], action: 'terraform');
+      final short = pt(['terraform'],
+          exist: ['not_a_real_key'], action: 'terraform');
+      final nested = pt(['systems', '{system_id}', 'planets', '{id}'],
+          exist: ['not_a_real_key']);
+      for (final points in [
+        [plain, action],
+        [nested, short]
+      ]) {
+        final err = pointErr(
+            points, (c) => c.reqmatch = {'id': 'x', r'$action': 'terraform'});
+        equal('point_no_match', errcode(err));
+        equal(
+            'Operation "load" action "terraform" has no endpoint whose required fields are all given (missing: not_a_real_key).',
+            errmsg(err));
+      }
+    });
+
+    // Only a path parameter widens: a record's other fields never steer a list.
+    test('makePoint: a key that is not a path parameter is read as before',
+        (t) {
+      final points = [
+        pt(['planet', 'search'], exist: ['q']),
+        pt(['planet'])
+      ];
+      equal(1, pickPoint('load', points, (c) => c.data = {'q': 'held'}));
+      equal(0, pickPoint('load', points, (c) => c.reqmatch = {'q': 'asked'}));
+    });
+
+    // A header every call sends must not shadow the route the call names.
+    test('makePoint: the route the call names most closely wins', (t) {
+      final points = [
+        pt(['v2', 'users'], exist: ['lw_client']),
+        pt(['v2', 'seats', '{seat_id}', 'users'],
+            params: ['seat_id'], exist: ['seat_id']),
+        pt(['v2', 'user_groups', '{user_group_id}', 'users'],
+            params: ['user_group_id'], exist: ['user_group_id']),
+      ];
+      equal(
+          1,
+          pickPoint('load', points,
+              (c) => c.reqmatch = {'seat_id': 'p1', 'lw_client': 'h1', 'page': 'v1'}));
+      equal(
+          2,
+          pickPoint('load', points,
+              (c) => c.reqmatch = {'user_group_id': 'g1', 'lw_client': 'h1'}));
+      equal(0, pickPoint('load', points, (c) => c.reqmatch = {'lw_client': 'h1'}));
+    });
+
+    test('makePoint: a path parameter named under its alias counts', (t) {
+      final points = [
+        pt(['planet']),
+        pt(['planet', '{id}'],
+            params: ['id'], exist: ['id'], alias: {'id': 'planet_id'}),
+      ];
+      equal(1, pickPoint('load', points, (c) => c.reqmatch = {'planet_id': 'p1'}));
+    });
+
+    test('makePoint: of points named equally, the first wins', (t) {
+      final one = pt(['a', '{id}'], params: ['id'], exist: ['id']);
+      final two = pt(['b', '{id}'], params: ['id'], exist: ['id']);
+      equal(0, pickPoint('load', [one, two], (c) => c.reqmatch = {'id': 'x'}));
+      equal(0, pickPoint('load', [two, one], (c) => c.reqmatch = {'id': 'x'}));
+    });
+
+    // What the entity holds satisfies a point but does not draw the call to it.
+    test('makePoint: entity state does not outrank the call', (t) {
+      final points = [
+        pt(['planet'], exist: ['x']),
+        pt(['system', '{id}', 'planet'], params: ['id'], exist: ['id', 'x']),
+      ];
+      equal(
+          0,
+          pickPoint('load', points, (c) {
+            c.reqmatch = {'x': 1};
+            c.match = {'id': 's1'};
+          }));
+      equal(
+          0,
+          pickPoint('load', points, (c) {
+            c.reqmatch = {'x': 1};
+            withParams(c, {'id': 's2'});
+          }));
+      equal(1, pickPoint('load', points, (c) => c.reqmatch = {'x': 1, 'id': 's3'}));
+    });
+
     test('makePoint short-circuits a feature-supplied point', (t) {
       final preset = {'method': 'GET'};
       final ctx = base({
@@ -262,9 +995,11 @@ void tests() {
 
   describe('pipeline:prepare + direct', () {
     test('prepare sends a method allow.method names, in upper case', (t) async {
-      final sdk = VoxgigSolardemoSDK.test({}, {
-        'allow': {'method': 'PUT,\n get'}
-      });
+      final sdk = VoxgigSolardemoSDK.test({}, atPath({
+        'allow': {
+          'method': ['PUT', ' get']
+        }
+      }));
       final fetchdef = await sdk.prepare({'path': '/a', 'method': 'get'});
       equal('GET', fetchdef['method']);
       equal('spec_method_allow',
@@ -275,116 +1010,217 @@ void tests() {
 
     test('prepare refuses every method under an empty allow.method',
         (t) async {
-      final sdk = VoxgigSolardemoSDK.test({}, {
-        'allow': {'method': ''}
-      });
+      final sdk = VoxgigSolardemoSDK.test({}, atPath({
+        'allow': {'method': []}
+      }));
       equal('spec_method_allow',
           errcode(await sdk.prepare({'path': '/a', 'method': 'get'})));
     });
 
-    test('a null allow, allow.op or allow.method takes the default',
-        (t) async {
-      for (final allow in <dynamic>[
-        {'method': null},
-        {'op': null},
-        null
-      ]) {
-        final sdk = VoxgigSolardemoSDK.test({}, {'allow': allow});
-        equal('GET,PUT,POST,PATCH,DELETE,OPTIONS',
-            vs.getpath(sdk.options(), 'allow.method'));
-        equal('create,update,patch,load,list,remove,command,direct,graphql',
-            vs.getpath(sdk.options(), 'allow.op'));
-        equal('POST',
-            (await sdk.prepare({'path': '/a', 'method': 'post'}))['method']);
-        equal('spec_method_allow',
-            errcode(await sdk.prepare({'path': '/a', 'method': 'HEAD'})));
+    // The maps holding allow.method and allow.op, where the model puts them.
+    Map<String, dynamic> allowAs(dynamic val) {
+      final opts = <String, dynamic>{};
+      for (final id in ['allow.method', 'allow.op']) {
+        final keys = pathOf(id).split('.')..removeLast();
+        if (keys.isNotEmpty) {
+          vs.setpath(opts, keys, val);
+        }
       }
+      return opts;
+    }
+
+    // A null allow takes the defaults. A null list is read as the spec reads
+    // it, an empty list, and permits nothing.
+    test('a null allow takes the default, and a null list permits nothing',
+        (t) async {
+      final methods = OPTION['allow.method']!.dflt;
+      final ops = OPTION['allow.op']!.dflt;
+      final whole = VoxgigSolardemoSDK.test({}, allowAs(null));
+      deepEqual(methods, vs.getpath(whole.options(), pathOf('allow.method')));
+      deepEqual(ops, vs.getpath(whole.options(), pathOf('allow.op')));
+      equal('POST',
+          (await whole.prepare({'path': '/a', 'method': 'post'}))['method']);
+      equal('spec_method_allow',
+          errcode(await whole.prepare({'path': '/a', 'method': 'HEAD'})));
+
+      final nomethod = VoxgigSolardemoSDK.test({}, atPath({
+        'allow': {'method': null}
+      }));
+      deepEqual([], vs.getpath(nomethod.options(), pathOf('allow.method')));
+      deepEqual(ops, vs.getpath(nomethod.options(), pathOf('allow.op')));
+      equal('spec_method_allow',
+          errcode(await nomethod.prepare({'path': '/a', 'method': 'get'})));
+
+      final noop = VoxgigSolardemoSDK.test({}, atPath({
+        'allow': {'op': null}
+      }));
+      deepEqual([], vs.getpath(noop.options(), pathOf('allow.op')));
+      final res = await noop.direct({'path': '/a'});
+      equal(false, res['ok']);
+      ok(res['err'].toString().endsWith('direct: operation not allowed by SDK option ' +
+          pathOf('allow.op') + ' value: ""'), '${res['err']}');
     });
 
     test('a list the allow option omits takes the default', (t) async {
-      final sdk = VoxgigSolardemoSDK.test({}, {'allow': {}});
-      equal('GET,PUT,POST,PATCH,DELETE,OPTIONS',
-          vs.getpath(sdk.options(), 'allow.method'));
-      equal('create,update,patch,load,list,remove,command,direct,graphql',
-          vs.getpath(sdk.options(), 'allow.op'));
+      final methods = OPTION['allow.method']!.dflt;
+      final ops = OPTION['allow.op']!.dflt;
+      final sdk = VoxgigSolardemoSDK.test({}, allowAs(<String, dynamic>{}));
+      deepEqual(methods, vs.getpath(sdk.options(), pathOf('allow.method')));
+      deepEqual(ops, vs.getpath(sdk.options(), pathOf('allow.op')));
       equal('spec_method_allow',
           errcode(await sdk.prepare({'path': '/a', 'method': 'HEAD'})));
 
       // The caller's allow replaces a config allow that is null or not a map.
+      final at = pathOf('allow.op').split('.');
       dynamic over(dynamic cfgallow, dynamic allow) =>
           stdutil.makeOptions(stdutil.makeContext({
             'utility': stdutil,
-            'options': {'allow': allow},
+            'options': live({'allow': allow}),
             'config': {
-              'options': {'allow': cfgallow}
+              'options': at.reversed.skip(1).fold(cfgallow,
+                  (inner, key) => <String, dynamic>{key: inner})
             },
           }));
       for (final cfgallow in <dynamic>['x', null]) {
-        final opts = over(cfgallow, {'op': 'load'});
-        equal('GET,PUT,POST,PATCH,DELETE,OPTIONS',
-            vs.getpath(opts, 'allow.method'));
-        equal('load', vs.getpath(opts, 'allow.op'));
+        final opts = over(cfgallow, {
+          'op': ['load']
+        });
+        deepEqual(methods, vs.getpath(opts, pathOf('allow.method')));
+        deepEqual(['load'], vs.getpath(opts, pathOf('allow.op')));
       }
-      equal('create,update,patch,load,list,remove,command,direct,graphql',
-          vs.getpath(over('x', {'method': 'GET'}), 'allow.op'));
+      deepEqual(
+          ops,
+          vs.getpath(
+              over('x', {
+                'method': ['GET']
+              }),
+              pathOf('allow.op')));
     });
 
     test('one options map builds two clients, each over its own model', (t) {
       Map<String, dynamic> literal() => {
             'base': 'http://api.test',
-            'allow': <String, dynamic>{'op': 'create,load,list'},
-            'headers': <String, dynamic>{'x-caller': 'c1'},
-            'entity': <String, dynamic>{
-              'widget': <String, dynamic>{'note': 'c1'}
+            'auth': <String, dynamic>{'active': false},
+            'allow': <String, dynamic>{
+              'op': ['create', 'load', 'list']
             },
+            'headers': <String, dynamic>{'x-caller': 'c1'},
+            'params': <String, dynamic>{'widget_id': 'c1'},
           };
       // The constructor reads the generated config, so a client over the
       // model narrowed to GET is the makeOptions it runs, given that model.
+      final cfgopts = vs.clone(config.options);
+      vs.setpath(cfgopts, pathOf('allow.method'), ['GET']);
       dynamic getOnly(dynamic options) =>
           stdutil.makeOptions(stdutil.makeContext({
             'utility': stdutil,
             'options': options,
-            'config': {
-              ...config.toMap(),
-              'options': {
-                ...config.options,
-                'allow': {'method': 'GET'}
-              },
-            },
+            'config': {...config.toMap(), 'options': cfgopts},
           }));
       final model = vs.clone(config.options);
-      final shared = literal();
+      final shared = live(literal());
       VoxgigSolardemoSDK(shared);
-      deepEqual(literal(), shared, 'the first client changed the options map');
+      deepEqual(live(literal()), shared,
+          'the first client changed the options map');
       deepEqual(model, config.options, 'the first client changed the model');
       final second = getOnly(shared);
-      deepEqual(getOnly(literal()), second, 'the second client');
-      equal('GET', vs.getpath(second, 'allow.method'));
+      deepEqual(getOnly(live(literal())), second, 'the second client');
+      deepEqual(['GET'], vs.getpath(second, pathOf('allow.method')));
     });
 
     test('direct is refused by a list that names only indirect', (t) async {
-      final sdk = VoxgigSolardemoSDK.test({}, {
-        'allow': {'op': 'indirect,reload'}
-      });
+      final sdk = VoxgigSolardemoSDK.test({}, atPath({
+        'allow': {
+          'op': ['indirect', 'reload']
+        }
+      }));
       final res = await sdk.direct({'path': '/a'});
       equal(false, res['ok']);
-      ok(res['err'].toString().contains('not allowed by SDK option allow.op'));
+      ok(
+          res['err'].toString().endsWith('not allowed by SDK option ' +
+              pathOf('allow.op') + ' value: "indirect,reload"'),
+          '${res['err']}');
     });
 
     test('direct answers a method allow.method refuses with a result map',
         (t) async {
-      final sdk = VoxgigSolardemoSDK.test({}, {
-        'allow': {'method': 'GET'}
-      });
+      final sdk = VoxgigSolardemoSDK.test({}, atPath({
+        'allow': {
+          'method': ['GET']
+        }
+      }));
       final res = await sdk.direct({'path': '/a', 'method': 'POST'});
       equal(false, res['ok']);
       equal('spec_method_allow', errcode(res['err']));
     });
 
+    test('the params option fills a direct path placeholder the call does not',
+        (t) async {
+      final sdk = VoxgigSolardemoSDK.test({}, atPath({
+        'base': 'http://api.test',
+        'params': {'zz_id': 'z1'}
+      }));
+      final filled = await sdk.prepare({'path': '/zz/{zz_id}/item'});
+      ok(filled['url'].toString().contains('/zz/z1/item'), '${filled['url']}');
+      final given = await sdk.prepare({
+        'path': '/zz/{zz_id}/item',
+        'params': {'zz_id': 'z2'}
+      });
+      ok(given['url'].toString().contains('/zz/z2/item'), '${given['url']}');
+      equal('url_param_missing',
+          errcode(await sdk.prepare({'path': '/zz/{zz_other}/item'})));
+    });
+
+    test('a direct placeholder takes the params option under a model name for it',
+        (t) {
+      final ctx = base({
+        'config': {
+          'entity': {
+            'pet': {
+              'op': {
+                'load': {
+                  'points': [
+                    {
+                      'args': {
+                        'params': [
+                          {'name': 'pet_id', 'orig': 'petId'},
+                          {'name': 'id', 'orig': 'petId'},
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+      });
+      dynamic fill(Map<String, dynamic> params, [dynamic given]) {
+        ctx.options = atPath(<String, dynamic>{'params': params});
+        return directParams(ctx, '/pet/{petId}', given);
+      }
+
+      deepEqual({'petId': 'p1'}, fill({'pet_id': 'p2', 'id': 'p1'}));
+      deepEqual({'petId': 'p2'}, fill({'pet_id': 'p2'}));
+      deepEqual({'petId': 'p3'}, fill({'petId': 'p3'}));
+      deepEqual({'petId': 'mine'}, fill({'id': 'p1'}, {'petId': 'mine'}));
+      deepEqual(<String, dynamic>{}, fill({'other': 'p4'}));
+    });
+
     test('direct reports a body the transport marks as not JSON', (t) async {
-      final sdk = VoxgigSolardemoSDK({
+      // The value is a credential where the SDK takes one, else a value to clean.
+      final keys = credential('NONJSON-SECRET-7f2c');
+      final sdk = VoxgigSolardemoSDK(live({
+        for (final name in config.credential)
+          homeOf('$name'): 'NONJSON-SECRET-7f2c',
         'base': 'http://nonjson.test',
-        'apikey': 'NONJSON-SECRET-7f2c',
+        ...(keys.isEmpty
+            ? {
+                'clean': {
+                  'values': ['NONJSON-SECRET-7f2c']
+                }
+              }
+            : keys),
         'headers': {'user-agent': 'Probe/1.0'},
         'system': {
           'fetch': (dynamic url, dynamic fetchdef) => {
@@ -396,7 +1232,7 @@ void tests() {
                 'unreadable': true,
               }
         }
-      });
+      }));
       final res = await sdk.direct({'path': '/a'});
       equal(false, res['ok']);
       equal('response_content_type', errcode(res['err']));
@@ -491,6 +1327,49 @@ void tests() {
       equal('request_status', failed.code);
       ok(failed.message.contains('request: 503: ERR (HTTP 503, '
           'content-type text/html, user-agent Probe/1.0, body: <p>down</p>)'));
+    });
+
+    test('an answer of bytes is named by its type, and its body is never quoted',
+        (t) async {
+      // The first bytes of a PNG, which are not UTF-8.
+      final png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        req.response.headers.contentType = ContentType('image', 'png');
+        req.response.add(png);
+        await req.response.close();
+      });
+      final url = 'http://127.0.0.1:${server.port}';
+      try {
+        final ctx = base({
+          'spec': {'step': 's'},
+          'response': await _fetchAsEntity(_live(url), url + '/image'),
+          'result': {'ok': false},
+        });
+        await stdutil.makeResponse(ctx);
+        final err = ctx.result.err;
+        equal('response_content_type', err.code);
+        ok(err.message.contains('expected JSON, got image/png'), err.message);
+        ok(!err.message.contains('body:'), err.message);
+      } finally {
+        await server.close(force: true);
+      }
+
+      // A response the model marks as bytes, whatever type it declares.
+      final r = resp(502, null, <String, dynamic>{'content-type': 'text/plain'});
+      r['body'] = 'GIF89a';
+      r['unreadable'] = true;
+      final marked = base({
+        'spec': {'step': 's'},
+        'response': r,
+        'result': {'ok': false},
+      });
+      marked.point = Point({
+        'response': {'binary': true}
+      });
+      await stdutil.makeResponse(marked);
+      equal('request_status', marked.result.err.code);
+      ok(!marked.result.err.message.contains('GIF89a'), marked.result.err.message);
     });
 
     test('a body-parse exception is captured on result.err', (t) async {
@@ -752,13 +1631,18 @@ void tests() {
   });
 
   describe('pipeline:feature order', () {
+    // The config declares each feature named here: makeOptions refuses any other.
     dynamic resolve(dynamic feature) {
       final ctx = stdutil.makeContext({
         'utility': stdutil,
-        'options': {'feature': feature},
-        'config': {'options': {}},
+        'options': live({'feature': feature}),
+        'config': {
+          'options': {},
+          'feature': {'cache': {}, 'metrics': {}, 'retry': {}, 'test': {}},
+        },
       });
-      return stdutil.makeOptions(ctx);
+      final o = stdutil.makeOptions(ctx);
+      return {'o': atHome(o), 'order': option(ctx, DERIVED['featureorder']).join(',')};
     }
 
     test('map form is ordered test-first (test is the base transport)', (t) {
@@ -766,18 +1650,17 @@ void tests() {
         'metrics': {'active': true},
         'test': {'active': true}
       });
-      equal('test,metrics',
-          (o['__derived__']['featureorder'] as List).join(','));
+      equal('test,metrics', o['order']);
     });
 
     test('array form preserves the explicit developer-specified order', (t) {
-      final o = resolve([
+      final resolved = resolve([
         {'name': 'metrics', 'active': true},
         {'name': 'test', 'active': true}
       ]);
-      equal('metrics,test',
-          (o['__derived__']['featureorder'] as List).join(','));
+      equal('metrics,test', resolved['order']);
       // the List is normalized to a map for merge/init, opts preserved
+      final o = resolved['o'];
       equal(true, o['feature']['metrics']['active']);
       equal(true, o['feature']['test']['active']);
     });
@@ -787,120 +1670,733 @@ void tests() {
         'retry': {'active': true},
         'cache': {'active': true}
       });
-      equal('cache,retry',
-          (o['__derived__']['featureorder'] as List).join(','));
+      equal('cache,retry', o['order']);
+    });
+  });
+
+  describe('pipeline:makeOptions and the feature options', () {
+    dynamic options(dynamic feature, Map<String, dynamic> cfgfeature) {
+      final ctx = stdutil.makeContext({
+        'utility': stdutil,
+        'options': live({'feature': feature}),
+        'config': {'options': {}, 'feature': cfgfeature},
+      });
+      final opts = stdutil.makeOptions(ctx);
+      return {'opts': opts, 'ctx': ctx};
+    }
+
+    final cfgfeature = <String, dynamic>{
+      'zzon': {
+        'options': {'active': true, 'x': 1, 'list': [1, 2]},
+        'optspec': {'sink': r'`$FUNCTION`'},
+        'strict': true,
+      },
+      'zzoff': {
+        'options': {'active': false, 'y': 1},
+        'strict': true,
+      },
+      'zzopen': {
+        'options': {'active': false},
+        'strict': false,
+      },
+    };
+
+    test('a feature starts from its model options, the caller\'s replacing them key by key',
+        (t) {
+      final o = options({
+        'zzon': {'x': 2, 'list': [3]}
+      }, cfgfeature)['opts'];
+      deepEqual({'active': true, 'x': 2, 'list': [3]}, o['feature']['zzon']);
+      equal(null, o['feature']['zzoff']);
+    });
+
+    String order(dynamic made) =>
+        option(made['ctx'], DERIVED['featureorder']).join(',');
+
+    test('a feature its model switches on is on with no caller option', (t) {
+      final made = options(null, cfgfeature);
+      deepEqual({'active': true, 'x': 1, 'list': [1, 2]},
+          made['opts']['feature']['zzon']);
+      equal('zzon', order(made));
+    });
+
+    test('a feature on by default follows the ones an array names', (t) {
+      final made = options([
+        {'name': 'zzoff', 'active': true}
+      ], cfgfeature);
+      equal('zzoff,zzon', order(made));
+    });
+
+    // The option spec names each key a generated feature takes: another under
+    // a closed feature refuses construction, naming it. A feature the SDK
+    // does not generate is open.
+    test('a key a feature does not declare refuses construction, naming it', (t) {
+      final strict = OPTION.values
+          .where((entry) =>
+              entry.active &&
+              null != entry.feature &&
+              vs.getpath(OPTSPEC, ['feature', entry.feature]) is List)
+          .map((entry) => entry.feature!)
+          .firstOrNull;
+      if (null == strict) {
+        t.skip('this SDK generates no feature with options of its own');
+        return;
+      }
+      try {
+        options({
+          strict: {'zzretires': 5}
+        }, cfgfeature);
+        fail('a misspelled option was accepted');
+      } catch (err) {
+        equal('options_invalid', errcode(err), errmsg(err));
+        ok(errmsg(err).contains('zzretires'), errmsg(err));
+      }
+      options({
+        'zzopen': {'anything': 1}
+      }, cfgfeature);
+      options({
+        'zzon': {'sink': (dynamic _x) {}}
+      }, cfgfeature);
+    });
+
+    // A wrong type at an option the model moved deeper into its feature is
+    // refused at its leaf, and the key the feature's source reads is refused
+    // where it was.
+    test('an option the model moves deeper into its feature is typed at its leaf',
+        (t) {
+      final deeper = OPTION.values
+          .where((entry) =>
+              entry.active &&
+              null != entry.feature &&
+              null != entry.key &&
+              entry.was.isNotEmpty &&
+              entry.path!.split('.').length >
+                  ('feature.' + entry.feature! + '.' + entry.key!)
+                      .split('.')
+                      .length &&
+              _wrongType(vs.getpath(OPTSPEC, entry.path)) != _NOWRONG)
+          .firstOrNull;
+      if (null == deeper) {
+        t.skip('this SDK moves no typed feature option deeper');
+        return;
+      }
+      final within = deeper.path!.substring(
+          ('feature.' + deeper.feature! + '.').length);
+      Map<String, dynamic> at(dynamic value) {
+        final opts = <String, dynamic>{};
+        vs.setpath(opts, within, value);
+        return {deeper.feature!: opts};
+      }
+
+      final parent = within.split('.')..removeLast();
+      final emptied = <String, dynamic>{};
+      vs.setpath(emptied, parent.join('.'), <String, dynamic>{});
+      options({deeper.feature!: emptied}, cfgfeature);
+      try {
+        options(at(_wrongType(vs.getpath(OPTSPEC, deeper.path))), cfgfeature);
+        fail('a moved option of the wrong type was accepted');
+      } catch (err) {
+        equal('options_invalid', errcode(err), errmsg(err));
+        ok(errmsg(err).contains(within.split('.').last), errmsg(err));
+      }
+      final was = deeper.was.first;
+      try {
+        final opts = <String, dynamic>{};
+        vs.setpath(opts, was.substring('feature.'.length), 1);
+        options(opts, cfgfeature);
+        fail('the key the source reads was accepted where it was');
+      } catch (err) {
+        equal('option_moved', errcode(err), errmsg(err));
+        ok(errmsg(err).endsWith(
+            'the $was option has moved: set ${deeper.path} instead'), errmsg(err));
+      }
+    });
+
+    test('the clean registry sits beside the options, not in them', (t) {
+      final made = options(null, cfgfeature);
+      equal(false, (made['opts'] as Map).containsKey('__derived__'));
+      equal(null, made['opts']['cleancfg']);
+      ok(made['ctx'].cleancfg is Map);
+
+      const canary = 'CANARYKEY-q1w2e3r4';
+      // The canary is a credential where the SDK takes one, else a header.
+      final keys = credential(canary);
+      final canaryAt = keys.isEmpty ? 'headers.x-api-key' : slotIds(config.schemes[0])[0];
+      final given = keys.isEmpty
+          ? {
+              'headers': {'x-api-key': canary}
+            }
+          : keys;
+      final client = VoxgigSolardemoSDK(live({
+        for (final name in config.credential)
+          homeOf('$name'): 'CREDENTIAL-$name',
+        ...given,
+      }));
+      final seen = <String>[];
+      void walk(dynamic v) {
+        if (v is Map) {
+          v.forEach((k, x) {
+            seen.add(k.toString());
+            walk(x);
+          });
+        } else if (v is List) {
+          v.forEach(walk);
+        } else if (v is String) {
+          seen.add(v);
+        }
+      }
+
+      final held = client.options();
+      walk(held);
+      equal(canary, vs.getpath(atHome(held), canaryAt));
+      equal(1, seen.where((s) => s.contains(canary)).length);
+      for (final form in [
+        base64Encode(utf8.encode(canary)),
+        Uri.encodeComponent(canary),
+      ]) {
+        ok(!seen.any((s) => s.contains(form) && s != canary),
+            'options() carries an encoded form of the credential');
+      }
+      equal('key [redacted]', client.utility().clean(client.rootctx, 'key ' + canary));
+    });
+  });
+
+  describe('pipeline:extend', () {
+    test('an extend instance takes its slot, and is installed only while active',
+        (t) {
+      if (null != OPTION['extend']?.retired) {
+        t.skip('this SDK retires the extend option');
+        return;
+      }
+      final carried = _feat('zzcarried');
+      final off = _feat('zzoff');
+      off.active = false;
+      final own = _feat('zzown');
+      final optedOut = _feat('zzoptedout');
+      final client = VoxgigSolardemoSDK.test(null, {
+        'feature': {
+          'zzcarried': {'active': true},
+          'zzoptedout': {'active': false},
+        },
+        'extend': [own, carried, off, optedOut],
+      });
+      equal('test,zzcarried,zzown',
+          client.features.map((f) => f.name).join(','));
+    });
+  });
+
+  describe('test feature: an update or patch finds its record as a load does', () {
+    final config = <String, dynamic>{
+      'entity': {
+        'moon': {
+          'id': {
+            'field': 'id',
+            'from': {'planet_id': 'planet.id'}
+          },
+          'op': {
+            for (final op in ['load', 'update', 'patch'])
+              op: {
+                'points': [
+                  {
+                    'parts': ['planet', '{planet_id}', 'moon', '{id}'],
+                    'args': {
+                      'params': [
+                        {'name': 'planet_id', 'reqd': true},
+                        {'name': 'id', 'reqd': true},
+                      ]
+                    },
+                  }
+                ]
+              }
+          },
+        }
+      }
+    };
+
+    Future<dynamic> run(String op, Map<String, dynamic> reqdata,
+        [Map<String, dynamic>? match]) async {
+      final u = Utility();
+      final f = TestFeature();
+      f.init(base({'utility': u, 'client': _ModeClient()}), {
+        'active': true,
+        'entity': {
+          'moon': {
+            'm1': {'planet_id': 'p1', 'title': 'a'},
+            'm2': {'planet_id': 'p2', 'title': 'b'},
+            'm3': {
+              'planet': {'id': 'p3'},
+              'title': 'c'
+            },
+            'm4': {'planet_id': 'p2', 'title': 'd'},
+          }
+        },
+      });
+      final ctx = base({
+        'utility': u,
+        'op': {'name': op, 'entity': 'moon'},
+        'entity': {'name': 'moon'},
+      });
+      ctx.config = config;
+      ctx.reqdata = reqdata;
+      ctx.match = match ?? {};
+      ctx.data = {};
+      final dynamic res = await Future.value(u.fetcher(ctx, 'http://x/', {}));
+      return {'status': res['status'], 'data': res['json']()};
+    }
+
+    test('a record under another parent is not found', (t) async {
+      for (final op in ['update', 'patch']) {
+        final res = await run(op, {'id': 'm1', 'planet_id': 'p2', 'title': 'x'});
+        equal(404, res['status'], op);
+      }
+    });
+
+    test('a record under its own parent is updated', (t) async {
+      final res = await run('update', {'id': 'm1', 'planet_id': 'p1', 'title': 'x'});
+      equal(200, res['status']);
+      equal('m1', res['data']['id']);
+      equal('x', res['data']['title']);
+    });
+
+    test('with no id in the call, the entity\'s held id stands in', (t) async {
+      final res =
+          await run('patch', {'planet_id': 'p2', 'title': 'y'}, {'id': 'm4'});
+      equal(200, res['status']);
+      equal('m4', res['data']['id']);
+      equal('y', res['data']['title']);
+    });
+
+    test('a part id.from locates is found where the record keeps it', (t) async {
+      final res = await run('update', {'id': 'm3', 'planet_id': 'p3', 'title': 'z'});
+      equal(200, res['status']);
+      equal('m3', res['data']['id']);
+    });
+  });
+
+  describe('test feature: a record is found by its entity\'s own id field', () {
+    final config = <String, dynamic>{
+      'entity': {
+        'star': {
+          'id': {'field': 'id'},
+          'op': {
+            'remove': {
+              'points': [
+                {
+                  'parts': ['star', '{star_id}'],
+                  'args': {
+                    'params': [
+                      {'name': 'star_id', 'reqd': true},
+                    ]
+                  },
+                }
+              ]
+            },
+          },
+        }
+      }
+    };
+
+    Future<Map<String, dynamic>> run(String op, Map<String, dynamic> seed,
+        {Map<String, dynamic>? reqmatch, Map<String, dynamic>? reqdata}) async {
+      final u = Utility();
+      final f = TestFeature();
+      f.init(base({'utility': u, 'client': _ModeClient(), 'config': config}),
+          {'active': true, 'entity': seed});
+      final ctx = base({
+        'utility': u,
+        'op': {'name': op, 'entity': 'star'},
+        'entity': {'name': 'star'},
+      });
+      ctx.config = config;
+      ctx.reqmatch = reqmatch ?? {};
+      ctx.reqdata = reqdata ?? {};
+      ctx.match = {};
+      ctx.data = {};
+      final dynamic res = await Future.value(u.fetcher(ctx, 'http://x/', {}));
+      return {'status': res['status'], 'data': res['json']()};
+    }
+
+    test('a seeded record is removed by the id its route names', (t) async {
+      final seed = <String, dynamic>{
+        'star': {
+          's1': {'title': 'a'},
+          's2': {'title': 'b'},
+        }
+      };
+      final res = await run('remove', seed, reqmatch: {'star_id': 's1'});
+      equal(200, res['status']);
+      deepEqual(['s2'], (seed['star'] as Map).keys.toList());
+    });
+
+    test('a created record carries the id its route names', (t) async {
+      final res = await run('create', {'star': <String, dynamic>{}},
+          reqdata: {'title': 'n'});
+      equal(200, res['status']);
+      ok(null != res['data']['id']);
+      equal(res['data']['id'], res['data']['star_id']);
+    });
+  });
+
+  describe('pipeline:the GET-only guard', () {
+    test('a GET-only run refuses every method but GET before it is sent',
+        (t) async {
+      final run = await Process.run(Platform.resolvedExecutable,
+          ['run', resolveTestPath('test/getonly_probe.dart')],
+          environment: {'VOXGIG_GETONLY_GUARD': 'TRUE'});
+      final line = run.stdout.toString().trim().split('\n').last;
+      final out = jsonDecode(line);
+      equal('fetch_getonly_block', out['post']['code']);
+      ok(out['post']['message'].toString()
+          .contains('[GET-ONLY GUARD] blocked POST /planet/p1'));
+      ok(!line.contains('GUARDKEY01'), 'the guard printed the query');
+      ok('fetch_getonly_block' != out['get']['code'], 'a GET was refused');
+      if (null != out['exchange']) {
+        equal('fetch_getonly_block', out['exchange']['code'],
+            'the token purchase was not refused: ' + line);
+      }
+      if (null != out['vault']) {
+        equal('fetch_getonly_block', out['vault']['code'],
+            'the vault login was not refused: ' + line);
+        ok(out['vault']['message'].toString().contains(
+            '[GET-ONLY GUARD] blocked POST /v1/auth/approle/login'));
+      } else if (null != out['exchange']) {
+        print('skip - a GET-only run refuses a vault provider\'s login '
+            '(no vault plugin group)');
+      }
+      if (config.hasFeature('secrets') && null == atHome(config.options)['auth']) {
+        print('skip - a GET-only run refuses a token purchase '
+            '(this SDK\'s config declares no auth, so it buys none)');
+      }
     });
   });
 
   describe('pipeline:prepareAuth', () {
-    // Fake client so the exact options.auth / apikey shape is controlled.
-    dynamic authCtx(dynamic options, dynamic headers) {
+    // The first scheme decides what goes out: a key or a token as it is, HTTP
+    // Basic the user and password joined and base64-encoded (RFC 7617).
+    final dynamic first = config.schemes.isEmpty ? null : config.schemes[0];
+    final basic = 'basic' == vs.getprop(first, 'kind');
+    String b64(String s) => base64Encode(utf8.encode(s));
+    String sent(String key, [String? pass]) =>
+        basic ? b64(key + ':' + (pass ?? '')) : key;
+
+    dynamic authCtx(dynamic options, dynamic spec, [dynamic cfg]) {
       return base({
         'client': _OptClient(options),
-        'spec': null == headers ? null : {'headers': headers}
+        'spec': spec,
+        'config': cfg ?? config.toMap(),
       });
     }
+
+    Map<String, dynamic> bags() =>
+        {'headers': <String, dynamic>{}, 'query': <String, dynamic>{}};
+
+    // Run prepareAuth with both containers present and see which one it
+    // writes to, and under what name. Null means this SDK places no
+    // credential at all, a public API, which the cases below then assert
+    // instead. `pair` is the `<scheme>=` lead-in of a cookie credential, which
+    // rides the header bag under the key `cookie`.
+    Map<String, String>? probe(dynamic options) {
+      final ctx = authCtx(options, bags());
+      stdutil.prepareAuth(ctx);
+      for (final where in ['headers', 'query']) {
+        final bag = 'headers' == where ? ctx.spec.headers : ctx.spec.query;
+        if (bag is! Map || bag.isEmpty) {
+          continue;
+        }
+        final name = bag.keys.first.toString();
+        final value = bag[name].toString();
+        final pair = 'cookie' == name &&
+                'headers' == where &&
+                _COOKIE_PAIR.hasMatch(value)
+            ? value.substring(0, value.length - 1)
+            : '';
+        return {'where': where, 'name': name, 'value': value, 'pair': pair};
+      }
+      return null;
+    }
+
+    final cred = probe({
+      ...credential('K'),
+      'auth': {'prefix': 'Bearer'}
+    });
+
+    // Every credential this SDK could place: each slot its scheme binds set,
+    // so something lands unless the API is public.
+    final any = probe({
+      ...credential('K', 'S'),
+      'auth': {'prefix': 'Bearer'}
+    });
+
+    dynamic placed(dynamic options, [String? seed]) {
+      final spec = bags();
+      if (null != cred && null != seed) {
+        spec[cred['where']!][cred['name']!] = cred['pair']! + seed;
+      }
+      final ctx = authCtx(options, spec);
+      stdutil.prepareAuth(ctx);
+      if (null == cred) {
+        return null;
+      }
+      final bag = 'headers' == cred['where'] ? ctx.spec.headers : ctx.spec.query;
+      return bag[cred['name']];
+    }
+
+    // A config whose primary scheme is this SDK's, placed as given; null
+    // where this SDK's primary places no credential.
+    dynamic placedAs(Map<String, dynamic> auth) => null == first ||
+            'hmac' == first['kind'] ||
+            slotIds(first).isEmpty
+        ? null
+        : {
+            'options': <String, dynamic>{},
+            'schemes': [
+              {...first, 'auth': auth}
+            ],
+          };
+
+    const unplaced = 'this SDK declares no scheme that places a credential';
 
     test('guards a missing spec', (t) {
       equal(
           'auth_no_spec',
           errcode(stdutil.prepareAuth(authCtx({
             'auth': {'prefix': ''},
-            'apikey': 'K'
+            ...credential('K')
           }, null))));
     });
 
-    test('an apikey with a prefix is space-joined', (t) {
-      final ctx = authCtx({
-        'apikey': 'K',
-        'auth': {'prefix': 'Bearer'}
-      }, {});
-      stdutil.prepareAuth(ctx);
-      equal('Bearer K', ctx.spec.headers['authorization']);
+    // Without this the cases below cannot fail for an SDK whose credential
+    // the probe misses: every one of them takes the public-API path instead.
+    test('the probe finds the credential this SDK places', (t) {
+      equal(null != cred, null != any);
+      final needs = vs.getprop(first, 'needs');
+      if (null != first &&
+          'hmac' != first['kind'] &&
+          needs is List &&
+          needs.isNotEmpty) {
+        ok(null != cred,
+            'the probe found no credential the ${first['kind']} scheme places');
+      }
     });
 
-    test('a raw apikey (empty prefix) goes in as-is', (t) {
-      final ctx = authCtx({
-        'apikey': 'K',
-        'auth': {'prefix': ''}
-      }, {});
-      stdutil.prepareAuth(ctx);
-      equal('K', ctx.spec.headers['authorization']);
+    test('the credential is placed where this API puts it', (t) {
+      if (null == cred) {
+        // A public API places nothing, and that is the whole assertion.
+        equal(
+            null,
+            placed({
+              ...credential('K'),
+              'auth': {'prefix': 'Bearer'}
+            }));
+        return;
+      }
+      ok('headers' == cred['where'] || 'query' == cred['where']);
+      if ('' != cred['pair']) {
+        // A cookie credential is a `<scheme>=<key>` pair, and the scheme name
+        // leaves no room for the option's prefix.
+        ok(_COOKIE_PAIR.hasMatch(cred['value']!), cred['value']);
+        return;
+      }
+      // A header credential is prefix-joined; a query credential is the raw
+      // key, because a query parameter has nowhere to put a scheme name.
+      equal('headers' == cred['where'] ? 'Bearer ' + sent('K') : 'K',
+          cred['value']);
     });
 
-    test('an empty apikey drops the header', (t) {
+    test('a raw credential (empty prefix) goes in as-is', (t) {
+      final raw = null == cred ? null : cred['pair']! + sent('K');
+      equal(
+          raw,
+          placed({
+            ...credential('K'),
+            'auth': {'prefix': ''}
+          }));
+    });
+
+    test('an empty credential drops it', (t) {
+      equal(
+          null,
+          placed({
+            ...credential(''),
+            'auth': {'prefix': 'Bearer'}
+          }, 'stale'));
+    });
+
+    test('auth switched off drops the credential', (t) {
+      equal(
+          null,
+          placed({
+            ...credential('K'),
+            'auth': {'active': false}
+          }, 'stale'));
+    });
+
+    test('a missing credential option drops the credential', (t) {
+      equal(
+          null,
+          placed({
+            'auth': {'prefix': 'Bearer'}
+          }, 'stale'));
+    });
+
+    // HTTP Basic joins the user with a password, which may be empty (RFC
+    // 7617): Lob documents its key as the user with a blank password.
+    test('HTTP Basic sends the user with a blank password', (t) {
+      if (!basic) {
+        return;
+      }
+      ok(null != cred,
+          "the probe found no credential this SDK's HTTP Basic scheme places");
+      if ('headers' != cred!['where'] || '' != cred['pair']) {
+        return;
+      }
+      const auth = {'prefix': 'Basic'};
+      equal('Basic ' + b64('K:S'),
+          placed({...credential('K', 'S'), 'auth': auth}));
+      equal('Basic ' + b64('K:'), placed({...credential('K'), 'auth': auth}));
+      equal('Basic ' + b64('K:'),
+          placed({...credential('K', ''), 'auth': auth}));
+      equal(null, placed({...credential('', 'S'), 'auth': auth}, 'stale'));
+    });
+
+    test('a config that declares no scheme places no credential', (t) {
       final ctx = authCtx({
-        'apikey': '',
+        ...credential('K'),
         'auth': {'prefix': 'Bearer'}
       }, {
-        'authorization': 'stale'
+        'headers': <String, dynamic>{}
+      }, {
+        'options': <String, dynamic>{}
       });
       stdutil.prepareAuth(ctx);
       equal(null, ctx.spec.headers['authorization']);
     });
 
-    test('a public API (no auth block) drops the header', (t) {
-      final ctx = authCtx({'apikey': 'K'}, {'authorization': 'stale'});
-      stdutil.prepareAuth(ctx);
-      equal(null, ctx.spec.headers['authorization']);
-    });
-
-    test('a missing apikey option drops the header', (t) {
+    test('a config that declares no scheme leaves the request\'s own header',
+        (t) {
       final ctx = authCtx({
+        ...credential('K'),
         'auth': {'prefix': 'Bearer'}
       }, {
-        'authorization': 'stale'
+        'headers': {'authorization': 'mine'}
+      }, {
+        'options': <String, dynamic>{}
       });
       stdutil.prepareAuth(ctx);
-      equal(null, ctx.spec.headers['authorization']);
+      equal('mine', ctx.spec.headers['authorization']);
     });
 
+    // A query parameter has no room for a prefix, and HTTP Basic is a header
+    // form: the credential goes in as given.
     test('a key in the query goes under its name, in no header', (t) {
-      final ctx = authCtx({
-        'apikey': 'K',
-        'auth': {'prefix': '', 'in': 'query', 'name': 'api_key'}
-      }, {});
+      final cfg = placedAs({'prefix': '', 'in': 'query', 'name': 'api_key'});
+      if (null == cfg) {
+        t.skip(unplaced);
+        return;
+      }
+      final ctx = authCtx(credential('K', 'S'), bags(), cfg);
       stdutil.prepareAuth(ctx);
       equal('K', ctx.spec.query['api_key']);
       equal(null, ctx.spec.headers['authorization']);
-    });
-
-    test('Basic under query placement sets no authorization header', (t) {
-      final ctx = authCtx({
-        'apikey': 'K',
-        'secret': 'S',
-        'auth': {
-          'prefix': 'Basic',
-          'basic': true,
-          'in': 'query',
-          'name': 'api_key'
-        }
-      }, {});
-      stdutil.prepareAuth(ctx);
-      equal(null, ctx.spec.headers['authorization']);
-      equal('K', ctx.spec.query['api_key']);
     });
 
     test('a key in a cookie replaces its own piece of the cookie header', (t) {
-      final ctx = authCtx({
-        'apikey': 'K',
-        'auth': {'prefix': '', 'in': 'cookie', 'name': 'session'}
-      }, {
-        'cookie': 'a=1; session=old'
-      });
+      final cfg = placedAs({'prefix': '', 'in': 'cookie', 'name': 'session'});
+      if (null == cfg) {
+        t.skip(unplaced);
+        return;
+      }
+      final ctx = authCtx(credential('K'), {
+        'headers': {'cookie': 'a=1; session=old'}
+      }, cfg);
       stdutil.prepareAuth(ctx);
       equal('a=1; session=K', ctx.spec.headers['cookie']);
       equal(null, ctx.spec.headers['authorization']);
     });
 
     test('a named header carries the key under its lower-cased name', (t) {
-      final ctx = authCtx({
-        'apikey': 'K',
-        'auth': {'prefix': '', 'name': 'X-Api-Key'}
-      }, {});
+      final cfg = placedAs({'prefix': '', 'name': 'X-Api-Key'});
+      if (null == cfg) {
+        t.skip(unplaced);
+        return;
+      }
+      final ctx = authCtx(credential('K'), {'headers': <String, dynamic>{}}, cfg);
       stdutil.prepareAuth(ctx);
-      equal('K', ctx.spec.headers['x-api-key']);
+      equal(sent('K'), ctx.spec.headers['x-api-key']);
       equal(null, ctx.spec.headers['authorization']);
+    });
+
+    test('a call\'s own header of the scheme\'s name, in any case, is a credential a redirect drops',
+        (t) {
+      if (null == placedAs({})) {
+        t.skip(unplaced);
+        return;
+      }
+      dynamic ownCtx(Map<String, dynamic> own, String where) {
+        final ctx = authCtx({
+          ...credential('K3Y-OPTION-0007'),
+          'auth': {'prefix': '', 'name': 'X-Renamed'}
+        }, {
+          'headers': {...own, 'x-trace': 'trace-0009'}
+        }, placedAs({'prefix': '', 'in': where, 'name': 'X-Ident'}));
+        ctx.cleancfg = makeCleanConfig(CLEAN_DEFAULTS);
+        return ctx;
+      }
+
+      for (final own in [
+        {'X-IDENT': 'OWN-IDENT-0008'},
+        {'x-ident': 'OWN-IDENT-0008'},
+        {'X-Renamed': 'OWN-IDENT-0008'},
+      ]) {
+        final ctx = ownCtx(own, 'header');
+        equal(false, stdutil.cleanSecret(ctx, 'x-other', 'OWN-IDENT-0008'), '$own before');
+        stdutil.prepareAuth(ctx);
+        equal(true, stdutil.cleanSecret(ctx, 'x-other', 'OWN-IDENT-0008'), '$own');
+        equal(false, stdutil.cleanSecret(ctx, 'x-trace', 'trace-0009'), '$own: x-trace');
+      }
+
+      final query = ownCtx({'X-Ident': 'OWN-IDENT-0008'}, 'query');
+      stdutil.prepareAuth(query);
+      equal(false, stdutil.cleanSecret(query, 'x-other', 'OWN-IDENT-0008'),
+          'a query scheme has no header of its own');
+    });
+
+    test('a header argument of the scheme\'s name goes in place of the client\'s credential',
+        (t) {
+      final cfg = placedAs({'prefix': 'Bearer'});
+      if (null == cfg) {
+        t.skip(unplaced);
+        return;
+      }
+      dynamic argCtx(dynamic val) {
+        final ctx = authCtx({
+          ...credential('K'),
+          'auth': {'prefix': 'Bearer'}
+        }, {
+          'headers': {
+            if (null != val) 'Authorization': val,
+          }
+        }, cfg);
+        ctx.point = {
+          'args': {
+            'header': [
+              {'name': 'authorization', 'orig': 'Authorization', 'kind': 'header'}
+            ]
+          }
+        };
+        ctx.reqmatch = {'authorization': val};
+        return ctx;
+      }
+
+      final own = argCtx('Basic arg');
+      stdutil.prepareAuth(own);
+      equal('Basic arg', own.spec.headers['Authorization']);
+      equal(null, own.spec.headers['authorization']);
+      equal(true, own.out['credential']['sent']);
+
+      final absent = argCtx(null);
+      stdutil.prepareAuth(absent);
+      equal('Bearer ' + sent('K'), absent.spec.headers['authorization']);
     });
   });
 
@@ -1083,6 +2579,21 @@ void tests() {
           stdutil.prepareQuery(hctx(queryPoint, {'lang': 'en', 'trace': 't1'}, {})));
     });
 
+    test('the params option gives a query argument the call does not', (t) {
+      dynamic query(Map<String, dynamic> params, Map<String, dynamic> reqmatch,
+          [Map<String, dynamic>? reqdata]) {
+        final ctx = hctx(queryPoint, reqmatch, reqdata ?? {});
+        ctx.options = atPath(<String, dynamic>{'params': params});
+        return stdutil.prepareQuery(ctx);
+      }
+
+      deepEqual({'pageSize': 25}, query({'page_size': 25}, {}));
+      deepEqual({'pageSize': 25}, query({'pageSize': 25}, {}));
+      deepEqual({'pageSize': 3}, query({'page_size': 25}, {'page_size': 3}));
+      deepEqual({'pageSize': 4}, query({'page_size': 25}, {}, {'page_size': 4}));
+      deepEqual({}, query({'id': 'i1', 'q': 'x', 'x_trace': 't1'}, {}));
+    });
+
     test('a routed argument is left out of the body', (t) {
       deepEqual({'title': 'T'},
           stdutil.transformRequest(hctx(queryPoint, {},
@@ -1106,6 +2617,46 @@ void tests() {
       }
     });
 
+    final fieldsPoint = <String, dynamic>{
+      'params': ['id'],
+      'fields': ['id', 'q', 'size', 'lang', r'$action'],
+      'args': {
+        'params': [
+          {'name': 'id'}
+        ],
+        'query': [
+          {'name': 'lang', 'orig': 'lang', 'kind': 'query'},
+        ],
+      }
+    };
+    final fieldsMatch = <String, dynamic>{
+      'id': 'i1',
+      'q': 'x',
+      'size': 2,
+      'lang': 'en',
+      'page': 1,
+      r'$action': 'search',
+    };
+
+    test('a field the body declares stays out of the query, unless a query argument shares its name', (t) {
+      deepEqual({'lang': 'en', 'page': 1},
+          stdutil.prepareQuery(hctx(fieldsPoint, fieldsMatch, {})));
+    });
+
+    test('a match op sends the fields its body declares as its body', (t) {
+      final ctx = hctx(fieldsPoint, fieldsMatch, {});
+      ctx.op = Operation({'name': 'list', 'entity': 'x', 'input': 'match'});
+      deepEqual({'q': 'x', 'size': 2}, stdutil.prepareBody(ctx));
+
+      final empty = hctx(fieldsPoint, {}, {});
+      empty.op = Operation({'name': 'list', 'entity': 'x', 'input': 'match'});
+      deepEqual({}, stdutil.prepareBody(empty));
+
+      final plain = hctx(queryPoint, fieldsMatch, {});
+      plain.op = Operation({'name': 'list', 'entity': 'x', 'input': 'match'});
+      equal(null, stdutil.prepareBody(plain));
+    });
+
     test('a raw request body is sent as given', (t) {
       final ctx = hctx(<String, dynamic>{
         'body': {'kind': 'raw', 'media': 'text/plain'},
@@ -1116,6 +2667,25 @@ void tests() {
   });
 
   describe('fetcher:httpFetch', () {
+    test('a timeout in the fetch definition bounds the whole request', (t) async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((_req) {});
+      try {
+        final started = DateTime.now();
+        dynamic failed;
+        try {
+          await httpFetch('http://127.0.0.1:${server.port}/silent',
+              {'method': 'POST', 'body': '{}', 'timeout': 300});
+        } catch (err) {
+          failed = err;
+        }
+        ok(null != failed, 'a silent server held the request past its bound');
+        ok(DateTime.now().difference(started).inMilliseconds < 5000);
+      } finally {
+        await server.close(force: true);
+      }
+    });
+
     test('marks a body that is not JSON and sends the default agent', (t) async {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       server.listen((req) {
@@ -1149,10 +2719,1122 @@ void tests() {
         final data = await httpFetch('$url/json', {'method': 'GET', 'headers': own});
         equal(false, data['unreadable']);
         equal('Probe/1.0', data['json']()['agent']);
+        equal('{"agent": "Probe/1.0"}', data['body']);
         equal(1, own.length);
       } finally {
         await server.close(force: true);
       }
+    });
+  });
+
+  describe('fetcher:a redirect', () {
+    // An older server sends its 3xx page in Latin-1.
+    test('a body that is not UTF-8 reads with replacement characters, and a redirect carrying one is followed',
+        (t) async {
+      final latin = [0x52, 0xE9, 0x73, 0x75, 0x6D, 0xE9];
+      final moves = await _Moves.start();
+      moves.moves['/latin'] = [302, '/latin/done', latin];
+      moves.moves['/gone'] = [410, null, latin];
+      moves.moves['/page'] = [200, null, latin];
+      final client = _live(moves.url);
+      try {
+        final res = await _fetchWith(client, '${moves.url}/latin',
+            {'method': 'GET', 'headers': <String, dynamic>{}});
+        equal(200, res['status'], '$res');
+        deepEqual({'path': '/latin/done'}, res['json']());
+
+        final gone = await _fetchWith(client, '${moves.url}/gone',
+            {'method': 'GET', 'headers': <String, dynamic>{}});
+        equal(410, gone['status'], '$gone');
+        equal('R\uFFFDsum\uFFFD', gone['body']);
+        equal(true, gone['unreadable']);
+
+        final page = await _fetchAsEntity(client, '${moves.url}/page');
+        equal(200, page['status'], '$page');
+        equal('R\uFFFDsum\uFFFD', page['body']);
+        equal(true, page['unreadable']);
+      } finally {
+        client.close();
+        await moves.stop();
+      }
+    });
+
+    // A Django route answers its slashless form with a relative Location.
+    test('each hop is followed, a relative Location too, and a manual fetch answers the 3xx',
+        (t) async {
+      final moves = await _Moves.start();
+      moves.moves['/redirect/r1'] = [301, '/redirect/r1/'];
+      moves.moves['/redirect/r1/'] = [308, 'done'];
+      final client = _live(moves.url);
+      try {
+        final res = await _fetchWith(client, '${moves.url}/redirect/r1',
+            {'method': 'GET', 'headers': <String, dynamic>{}});
+        equal(200, res['status'], '$res');
+        deepEqual({'path': '/redirect/r1/done'}, res['json']());
+        deepEqual(['/redirect/r1', '/redirect/r1/', '/redirect/r1/done'], moves.paths);
+
+        final manual = await _fetchWith(client, '${moves.url}/redirect/r1',
+            {'method': 'GET', 'headers': <String, dynamic>{}, 'redirect': 'manual'});
+        equal(301, manual['status']);
+        equal('/redirect/r1/', manual['headers']['location']);
+        equal(4, moves.seen.length);
+      } finally {
+        client.close();
+        await moves.stop();
+      }
+    });
+
+    test('a hop to another origin carries no credential, and one on its own origin every header',
+        (t) async {
+      final first = await _Moves.start();
+      final second = await _Moves.start();
+      final client = _live(first.url, {
+        ...credential(_secret),
+        'clean': {
+          'values': [_secret]
+        },
+      });
+      try {
+        for (final status in [301, 302, 303, 307, 308]) {
+          first.moves['/away/$status'] = [status, '${second.url}/landed/$status'];
+          first.moves['/home/$status'] = [status, '/landed/$status'];
+
+          final away = await _fetchWith(client, '${first.url}/away/$status',
+              {'method': 'GET', 'headers': _credentialed()});
+          equal(200, away['status'], '$status to another origin: $away');
+          final there = second.seen.last;
+          equal('GET /landed/$status', '${there['method']} ${there['path']}');
+          for (final name in _credentials) {
+            equal(null, there['headers'][name], '$status: $name reached another origin');
+          }
+          equal('trace-0006', there['headers']['x-trace'], '$status: x-trace');
+
+          final home = await _fetchWith(client, '${first.url}/home/$status',
+              {'method': 'GET', 'headers': _credentialed()});
+          equal(200, home['status'], '$status on its own origin: $home');
+          final here = first.seen.last;
+          equal('GET /landed/$status', '${here['method']} ${here['path']}');
+          _credentialed().forEach((name, value) =>
+              equal(value, here['headers'][name], '$status: $name on its own origin'));
+        }
+      } finally {
+        client.close();
+        await first.stop();
+        await second.stop();
+      }
+    });
+
+    test('the client\'s clean keys and values mark a credential with clean off, and the fixed names whatever the keys',
+        (t) async {
+      final first = await _Moves.start();
+      final second = await _Moves.start();
+      final client = _live(first.url, {
+        ...credential(_secret),
+        'clean': {
+          'active': false,
+          'keys': ['apikey'],
+          'values': [_secret],
+        },
+      });
+      first.moves['/away'] = [307, '${second.url}/landed'];
+      try {
+        final away = await _fetchWith(client, '${first.url}/away',
+            {'method': 'GET', 'headers': _credentialed()});
+        equal(200, away['status'], '$away');
+        final there = second.seen.single['headers'];
+        for (final name in _credentials.where((n) => 'private-token' != n)) {
+          equal(null, there[name], '$name reached another origin');
+        }
+        equal('PRIVATE-TOKEN-0002', there['private-token'], 'not a credential by these keys');
+        equal('trace-0006', there['x-trace']);
+      } finally {
+        client.close();
+        await first.stop();
+        await second.stop();
+      }
+    });
+
+    test('a request that keeps its body is not followed to another origin: the 3xx answers',
+        (t) async {
+      final first = await _Moves.start();
+      final second = await _Moves.start();
+      final client = _live(first.url);
+      final sends = {'POST 307': '/post307', 'POST 308': '/post308', 'PUT 301': '/put301'};
+      try {
+        for (final send in sends.entries) {
+          final status = int.parse(send.key.split(' ')[1]);
+          first.moves[send.value] = [status, '${second.url}/landed'];
+          final res = await _fetchWith(client, first.url + send.value, {
+            'method': send.key.split(' ')[0],
+            'headers': <String, dynamic>{'content-type': 'application/json'},
+            'body': '{"a":1}',
+          });
+          equal(status, res['status'], '${send.key}: $res');
+          equal('${second.url}/landed', res['headers']['location']);
+        }
+        deepEqual(sends.values.toList(), first.paths);
+        deepEqual([], second.seen, 'a body went to another origin');
+      } finally {
+        client.close();
+        await first.stop();
+        await second.stop();
+      }
+    });
+
+    test('a 307 or 308, and a PUT answered 301, on its own origin send the request again with its body',
+        (t) async {
+      final moves = await _Moves.start();
+      final client = _live(moves.url);
+      try {
+        for (final send in {'POST 307': '/post307', 'POST 308': '/post308', 'PUT 301': '/put301'}
+            .entries) {
+          final method = send.key.split(' ')[0];
+          moves.moves[send.value] = [int.parse(send.key.split(' ')[1]), '/landed'];
+          final res = await _fetchWith(client, moves.url + send.value, {
+            'method': method,
+            'headers': <String, dynamic>{'content-type': 'application/json'},
+            'body': '{"a":1}',
+          });
+          equal(200, res['status'], '${send.key}: $res');
+          final landed = moves.seen.last;
+          equal('$method /landed', '${landed['method']} ${landed['path']}', send.key);
+          equal('{"a":1}', landed['body'], send.key);
+          equal('application/json', landed['headers']['content-type'], send.key);
+        }
+      } finally {
+        client.close();
+        await moves.stop();
+      }
+    });
+
+    test('a POST answered 301 or 302, and a 303 to any method but GET or HEAD, go on as a GET without the body',
+        (t) async {
+      final moves = await _Moves.start();
+      final client = _live(moves.url);
+      try {
+        for (final send in {
+          'POST 301': '/post301',
+          'POST 302': '/post302',
+          'POST 303': '/post303',
+          'PUT 303': '/put303',
+          'DELETE 303': '/delete303',
+        }.entries) {
+          moves.moves[send.value] = [int.parse(send.key.split(' ')[1]), '/landed'];
+          final res = await _fetchWith(client, moves.url + send.value, {
+            'method': send.key.split(' ')[0],
+            'headers': <String, dynamic>{
+              'content-type': 'application/json',
+              'content-language': 'en',
+              'x-trace': 'trace-0006',
+            },
+            'body': '{"a":1}',
+          });
+          equal(200, res['status'], '${send.key}: $res');
+          final landed = moves.seen.last;
+          equal('GET /landed', '${landed['method']} ${landed['path']}', send.key);
+          equal('', landed['body'], send.key);
+          equal(null, landed['headers']['content-type'], send.key);
+          equal(null, landed['headers']['content-language'], send.key);
+          equal('trace-0006', landed['headers']['x-trace'], send.key);
+        }
+      } finally {
+        client.close();
+        await moves.stop();
+      }
+    });
+
+    test('past five hops, and with no Location or one that is not a URL, the 3xx answers',
+        (t) async {
+      final moves = await _Moves.start();
+      for (var hop = 0; hop < 7; hop++) {
+        moves.moves['/hop$hop'] = [302, '/hop${hop + 1}'];
+      }
+      moves.moves['/nowhere'] = [302, null];
+      moves.moves['/garbled'] = [301, 'http://[::1'];
+      final client = _live(moves.url);
+      try {
+        final far = await _fetchWith(client, '${moves.url}/hop0', {'method': 'GET'});
+        equal(302, far['status'], '$far');
+        equal('/hop6', far['headers']['location']);
+        deepEqual(['/hop0', '/hop1', '/hop2', '/hop3', '/hop4', '/hop5'], moves.paths);
+
+        final nowhere = await _fetchWith(client, '${moves.url}/nowhere', {'method': 'GET'});
+        equal(302, nowhere['status'], '$nowhere');
+        final garbled = await _fetchWith(client, '${moves.url}/garbled', {'method': 'GET'});
+        equal(301, garbled['status'], '$garbled');
+        equal(8, moves.seen.length);
+      } finally {
+        client.close();
+        await moves.stop();
+      }
+    });
+
+    test('a supplied system.fetch is the caller\'s own: it gets the definition as given, and its 3xx answers',
+        (t) async {
+      final defs = <dynamic>[];
+      Future<dynamic> fetch(dynamic _url, dynamic fetchdef) async {
+        defs.add(fetchdef);
+        return {
+          'status': 302,
+          'statusText': 'Found',
+          'headers': <String, dynamic>{'location': 'http://127.0.0.1:9/elsewhere'},
+          'body': null,
+          'json': () => null,
+        };
+      }
+
+      final client = _live('http://127.0.0.1:9', {
+        'system': {'fetch': fetch}
+      });
+      final fetchdef = <String, dynamic>{'method': 'GET', 'headers': _credentialed()};
+      final res = await _fetchWith(client, 'http://127.0.0.1:9/start', fetchdef);
+      equal(302, res['status'], '$res');
+      equal(1, defs.length);
+      ok(identical(fetchdef, defs.single), 'the definition was not the one given');
+      equal(false, fetchdef.containsKey('redirect'));
+      deepEqual(_credentialed(), fetchdef['headers']);
+    });
+
+    test('httpFetch called directly drops the credential names on a hop to another origin',
+        (t) async {
+      final first = await _Moves.start();
+      final second = await _Moves.start();
+      first.moves['/away'] = [302, '${second.url}/landed'];
+      first.moves['/home'] = [302, '/landed'];
+      Map<String, dynamic> sent() =>
+          _credentialed()..removeWhere((name, _v) => 'x-note' == name);
+      try {
+        final away = await httpFetch('${first.url}/away', {'method': 'GET', 'headers': sent()});
+        equal(200, away['status'], '$away');
+        final there = second.seen.single['headers'];
+        for (final name in sent().keys.where((n) => 'x-trace' != n)) {
+          equal(null, there[name], '$name reached another origin');
+        }
+        equal('trace-0006', there['x-trace']);
+
+        final home = await httpFetch('${first.url}/home', {'method': 'GET', 'headers': sent()});
+        equal(200, home['status'], '$home');
+        final here = first.seen.last;
+        equal('/landed', here['path']);
+        sent().forEach((name, value) =>
+            equal(value, here['headers'][name], '$name on its own origin'));
+
+        final manual = await httpFetch('${first.url}/away',
+            {'method': 'GET', 'headers': sent(), 'redirect': 'manual'});
+        equal(302, manual['status'], '$manual');
+        equal(1, second.seen.length);
+      } finally {
+        await first.stop();
+        await second.stop();
+      }
+    });
+
+    test('a timeout feature deadline covers the chain and ends the hop in flight',
+        (t) async {
+      if (!config.hasFeature('timeout')) {
+        t.skip('this SDK has no timeout feature');
+        return;
+      }
+      final silent = await _Silent.start();
+      final moves = await _Moves.start();
+      moves.moves['/start'] = [302, '${silent.url}/stall'];
+      final client = VoxgigSolardemoSDK(live(<String, dynamic>{
+        'base': moves.url,
+        'auth': {'active': false},
+        'feature': {
+          'timeout': {'active': true, 'ms': 300},
+        },
+      }));
+      try {
+        final got = await client.direct({'path': '/start'});
+        equal('timeout', errcode(got['err']), 'not a timeout: $got');
+        ok(await silent.allClosed(Duration(seconds: 2)),
+            '${silent.accepted - silent.closed} connections stayed open');
+        deepEqual(['GET /stall HTTP/1.1'], silent.requests);
+        deepEqual(['/start'], moves.paths);
+      } finally {
+        client.close(force: true);
+        await silent.stop();
+        await moves.stop();
+      }
+    });
+  });
+
+  describe('fetcher:a proxy', () {
+    test('a proxy URL is spelt as HttpClient reads it, or refused', (t) {
+      String? route(dynamic proxy) => proxyRoute({'proxy': proxy});
+      equal(null, route(null));
+      equal(null, route(''));
+      equal('PROXY 127.0.0.1:3128', route('http://127.0.0.1:3128'));
+      equal('PROXY proxy.local:8080', route('proxy.local:8080'));
+      equal('PROXY proxy.local:80', route('http://proxy.local/'));
+      equal('PROXY [::1]:8080', route('http://[::1]:8080'));
+      equal('PROXY usér:p@ss:w@proxy.local:8080',
+          route('http://us%C3%A9r:p%40ss:w@proxy.local:8080'));
+      for (final refused in [
+        'https://proxy.local:8443',
+        'socks5://proxy.local:1080',
+        'http://user@proxy.local:8080',
+        'http://user:@proxy.local:8080',
+        'http://user:p%3Bw@proxy.local:8080',
+        'http://user:%20pw@proxy.local:8080',
+      ]) {
+        try {
+          route(refused);
+          fail('$refused: no error');
+        } on HttpException catch (err) {
+          ok(err.message.startsWith('proxy: '), '$refused: $err');
+          ok(!err.message.contains('pw'), '$refused: $err');
+        }
+      }
+    });
+
+    test('a request the proxy feature routes goes through the proxy', (t) async {
+      if (!config.hasFeature('proxy')) {
+        print('skip - a proxy (this SDK has no proxy feature)');
+        return;
+      }
+      final local = await _Local.start();
+      final proxy = await _Proxy.start();
+      final client = _proxied(local.url,
+          {'url': 'http://us%C3%A9r:p%40ss:w@${proxy.address}'});
+      try {
+        final got = await client.direct({'path': '/one'});
+        deepEqual({'via': 'proxy'}, got['data'], '$got');
+        await _fetchAsEntity(client, '${local.url}/two');
+        final ctx = client.utility().makeContext(<String, dynamic>{}, client.rootctx);
+        final posted = await client.utility().fetcher(ctx, '${local.url}/three',
+            <String, dynamic>{'method': 'POST', 'body': '{"a":1}'});
+        equal(200, posted['status'], '$posted');
+
+        deepEqual([
+          'GET ${local.url}/one HTTP/1.1',
+          'GET ${local.url}/two HTTP/1.1',
+          'POST ${local.url}/three HTTP/1.1',
+        ], proxy.requests);
+        final basic = 'Basic ' + base64Encode(utf8.encode('usér:p@ss:w'));
+        deepEqual([basic, basic, basic], proxy.auths);
+        deepEqual([], local.paths, 'requests went direct');
+        equal(3, client.track['proxy']['routed']);
+      } finally {
+        client.close();
+        await proxy.stop();
+        await local.server.close(force: true);
+      }
+    });
+
+    test('an https request goes through a CONNECT tunnel to its host', (t) async {
+      if (!config.hasFeature('proxy')) {
+        print('skip - a proxy (this SDK has no proxy feature)');
+        return;
+      }
+      final proxy = await _Proxy.start();
+      final target = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final first = Completer<int>();
+      target.listen((sock) {
+        sock.listen((data) {
+          if (!first.isCompleted) {
+            first.complete(data.first);
+          }
+          sock.destroy();
+        }, onError: (_e) {});
+      });
+      final client = _proxied(
+          'https://127.0.0.1:${target.port}', {'url': 'http://user:pw@${proxy.address}'});
+      try {
+        final res = await client.direct({'path': '/one'});
+        equal(false, res['ok'], 'the target speaks no TLS: $res');
+        equal(22, await first.future.timeout(Duration(seconds: 10)),
+            'no TLS handshake record reached the target');
+        deepEqual(['CONNECT 127.0.0.1:${target.port} HTTP/1.1'], proxy.requests);
+        deepEqual(['Basic ' + base64Encode(utf8.encode('user:pw'))], proxy.auths);
+      } finally {
+        client.close(force: true);
+        await proxy.stop();
+        await target.close();
+      }
+    });
+
+    test('a host bypass names, and a proxy feature with no url, go direct',
+        (t) async {
+      if (!config.hasFeature('proxy')) {
+        print('skip - a proxy (this SDK has no proxy feature)');
+        return;
+      }
+      final local = await _Local.start();
+      final proxy = await _Proxy.start();
+      final clients = [
+        _proxied(local.url, {
+          'url': 'http://${proxy.address}',
+          'bypass': ['127.0.0.1']
+        }),
+        _proxied(local.url, {}),
+        _proxied(local.url, {'env': false}),
+      ];
+      try {
+        for (final client in clients) {
+          equal(true, (await client.direct({'path': '/one'}))['ok']);
+          equal(null, client.track['proxy'], 'a request was counted as routed');
+        }
+        deepEqual(['/one', '/one', '/one'], local.paths);
+        deepEqual([], proxy.requests);
+      } finally {
+        for (final client in clients) {
+          client.close();
+        }
+        await proxy.stop();
+        await local.server.close(force: true);
+      }
+    });
+
+    test('a proxy dart:io cannot reach fails the request, which is not sent',
+        (t) async {
+      if (!config.hasFeature('proxy')) {
+        print('skip - a proxy (this SDK has no proxy feature)');
+        return;
+      }
+      final local = await _Local.start();
+      final client = _proxied(local.url, {'url': 'https://user:pw@127.0.0.1:9'});
+      try {
+        final res = await client.direct({'path': '/one'});
+        equal(false, res['ok']);
+        ok(res['err'].toString().contains('over http only'), '${res['err']}');
+        deepEqual([], local.paths);
+      } finally {
+        client.close();
+        await local.server.close(force: true);
+      }
+    });
+
+    test('env reads the proxy, and the hosts that bypass it, from the environment',
+        (t) async {
+      if (!config.hasFeature('proxy')) {
+        print('skip - a proxy (this SDK has no proxy feature)');
+        return;
+      }
+      final local = await _Local.start();
+      final proxy = await _Proxy.start();
+      final routed = 'http://localhost:${local.server.port}';
+      try {
+        // HTTP_PROXY, not HTTPS_PROXY, which the dart tool's own https
+        // requests in the child would also take.
+        final probe = await Process.run(
+            Platform.resolvedExecutable,
+            ['run', resolveTestPath('test/proxy_probe.dart'), routed, local.url],
+            environment: {
+              'HTTPS_PROXY': '',
+              'https_proxy': '',
+              'HTTP_PROXY': 'http://user:pw@${proxy.address}',
+              'NO_PROXY': '127.0.0.1',
+            }).timeout(Duration(seconds: 120));
+        equal(0, probe.exitCode, '${probe.stdout} ${probe.stderr}');
+        final reads = LineSplitter.split(probe.stdout.toString())
+            .where((line) => line.startsWith('{'))
+            .map(jsonDecode)
+            .toList();
+        equal(2, reads.length, '${probe.stdout}');
+        deepEqual({'via': 'proxy'}, reads[0]['data']);
+        equal(1, reads[0]['proxy']['routed']);
+        ok(reads[0]['proxy']['url'].toString().endsWith('@${proxy.address}'),
+            'the routed URL is not the environment\'s: ${reads[0]}');
+        deepEqual({'path': '/env'}, reads[1]['data']);
+        equal(null, reads[1]['proxy'], 'the NO_PROXY host was counted as routed');
+
+        final mine = proxy.requests.indexOf('GET $routed/env HTTP/1.1');
+        ok(0 <= mine, 'not through the proxy: ${proxy.requests}');
+        equal('Basic ' + base64Encode(utf8.encode('user:pw')), proxy.auths[mine]);
+        ok(!proxy.requests.any((line) => line.contains(local.url)),
+            'a NO_PROXY host went through the proxy: ${proxy.requests}');
+        deepEqual(['/env'], local.paths);
+      } finally {
+        await proxy.stop();
+        await local.server.close(force: true);
+      }
+    });
+  });
+
+  describe('fetcher:connections', () {
+    test('requests from one client share a kept-alive connection', (t) async {
+      final local = await _Local.start();
+      final client = _live(local.url);
+      try {
+        for (final path in ['/one', '/two', '/three']) {
+          final res = await client.direct({'path': path});
+          equal(true, res['ok'], 'GET $path: $res');
+          equal(path, res['data']['path']);
+        }
+        equal(3, local.ports.length);
+        equal(1, local.ports.toSet().length, 'connections: ${local.ports}');
+
+        // A write is not sent again after a failure, so it has its own.
+        final made = await client.direct({'path': '/made', 'method': 'POST', 'body': {}});
+        equal(true, made['ok'], 'POST: $made');
+        equal(2, local.ports.toSet().length, 'connections: ${local.ports}');
+
+        // Each client has its own connections.
+        final other = _live(local.url);
+        equal(true, (await other.direct({'path': '/other'}))['ok']);
+        other.close();
+        equal(3, local.ports.toSet().length, 'connections: ${local.ports}');
+      } finally {
+        client.close();
+        await local.server.close(force: true);
+      }
+    });
+
+    test('a connection the server closed while idle is replaced', (t) async {
+      final local = await _Local.start();
+      local.server.idleTimeout = Duration(milliseconds: 100);
+      final client = _live(local.url);
+      try {
+        equal(true, (await client.direct({'path': '/one'}))['ok']);
+        await Future.delayed(Duration(milliseconds: 400));
+        final two = await client.direct({'path': '/two'});
+        equal(true, two['ok'], 'after the server closed: $two');
+        equal(2, local.ports.toSet().length);
+      } finally {
+        client.close();
+        await local.server.close(force: true);
+      }
+    });
+
+    test('a request the server drops on a reused connection goes again on a new one',
+        (t) async {
+      final raw = await _Raw.start();
+      final client = _live(raw.url);
+      try {
+        equal(true, (await client.direct({'path': '/one'}))['ok']);
+        final two = await client.direct({'path': '/two'});
+        equal(true, two['ok'], 'the dropped request failed: $two');
+        equal(2, raw.accepted);
+        deepEqual(['GET /one HTTP/1.1', 'GET /two HTTP/1.1', 'GET /two HTTP/1.1'],
+            raw.requests);
+      } finally {
+        client.close();
+        await raw.stop();
+      }
+    });
+
+    test('a request dropped on a new connection is not sent again', (t) async {
+      final raw = await _Raw.start(dropFirst: true);
+      final client = _live(raw.url);
+      try {
+        final one = await client.direct({'path': '/one'});
+        equal(false, one['ok']);
+        equal(1, raw.accepted);
+        deepEqual(['GET /one HTTP/1.1'], raw.requests);
+      } finally {
+        client.close();
+        await raw.stop();
+      }
+    });
+
+    test('close ends the idle connection, twice is harmless, and the client still sends',
+        (t) async {
+      final raw = await _Raw.start();
+      final client = _live(raw.url);
+      try {
+        client.close();
+        equal(true, (await client.direct({'path': '/one'}))['ok']);
+        client.close();
+        await raw.firstClosed.future.timeout(Duration(milliseconds: 800),
+            onTimeout: () => fail('close() left the idle connection open'));
+        client.close();
+        equal(true, (await client.direct({'path': '/two'}))['ok']);
+        equal(2, raw.accepted);
+      } finally {
+        client.close();
+        await raw.stop();
+      }
+    });
+
+    test('a request in flight when close is called completes; with force it ends',
+        (t) async {
+      final local = await _Local.start((req) async {
+        await Future.delayed(Duration(milliseconds: 300));
+      });
+      final client = _live(local.url);
+      try {
+        var res = client.direct({'path': '/slow'});
+        await Future.delayed(Duration(milliseconds: 100));
+        client.close();
+        equal(true, (await res)['ok'], 'close() cut off a request in flight');
+
+        // On a reused connection, which a server's close would send again.
+        equal(true, (await client.direct({'path': '/warm'}))['ok']);
+        res = client.direct({'path': '/slow'});
+        await Future.delayed(Duration(milliseconds: 100));
+        client.close(force: true);
+        equal(false, (await res)['ok'], 'close(force: true) let a request finish');
+        equal(2, local.paths.where((p) => '/slow' == p).length,
+            'a request close(force: true) cut off went again: ${local.paths}');
+
+        equal(true, (await client.direct({'path': '/after'}))['ok']);
+      } finally {
+        client.close();
+        await local.server.close(force: true);
+      }
+    });
+
+    test('a request left waiting does not hold up the next', (t) async {
+      final stalled = Completer<void>();
+      final local = await _Local.start((req) async {
+        if ('/stall' == req.uri.path) {
+          await stalled.future;
+        }
+      });
+      final client = _live(local.url);
+      try {
+        final left = client.direct({'path': '/stall'});
+        await Future.delayed(Duration(milliseconds: 100));
+        final next = await client.direct({'path': '/next'});
+        equal(true, next['ok'], 'the next request: $next');
+        equal(2, local.ports.toSet().length);
+        stalled.complete();
+        equal(true, (await left)['ok']);
+      } finally {
+        client.close();
+        await local.server.close(force: true);
+      }
+    });
+
+    test('a bound in the fetch definition still covers a body that stalls',
+        (t) async {
+      final stalled = Completer<void>();
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        try {
+          req.response.contentLength = 100;
+          req.response.add(utf8.encode('{"part":'));
+          await req.response.flush();
+          await stalled.future;
+          await req.response.close();
+        } catch (_e) {}
+      });
+      final client = _live('http://127.0.0.1:${server.port}');
+      try {
+        final started = DateTime.now();
+        dynamic failed;
+        try {
+          await client.utility().fetcher(client.rootctx,
+              'http://127.0.0.1:${server.port}/stall', {'method': 'GET', 'timeout': 300});
+        } catch (err) {
+          failed = err;
+        }
+        ok(failed is TimeoutException, 'a stalled body outlived its bound: $failed');
+        ok(DateTime.now().difference(started).inMilliseconds < 5000);
+      } finally {
+        stalled.complete();
+        client.close();
+        await server.close(force: true);
+      }
+    });
+
+    test('a timeout feature deadline leaves the client able to send', (t) async {
+      if (!config.hasFeature('timeout')) {
+        t.skip('this SDK has no timeout feature');
+        return;
+      }
+      final stalled = Completer<void>();
+      final local = await _Local.start((req) async {
+        if ('/stall' == req.uri.path) {
+          await stalled.future;
+        }
+      });
+      final client = VoxgigSolardemoSDK(live(<String, dynamic>{
+        'base': local.url,
+        'auth': {'active': false},
+        'feature': {
+          'timeout': {'active': true, 'ms': 200},
+        },
+      }));
+      try {
+        final late = await client.direct({'path': '/stall'});
+        equal(false, late['ok']);
+        equal('timeout', errcode(late['err']), 'not a timeout: $late');
+        final next = await client.direct({'path': '/next'});
+        equal(true, next['ok'], 'after a timeout: $next');
+      } finally {
+        stalled.complete();
+        client.close();
+        await local.server.close(force: true);
+      }
+    });
+
+    test('a program that never calls close exits soon after its last response',
+        (t) async {
+      final local = await _Local.start();
+      try {
+        final probe = await Process.start(Platform.resolvedExecutable,
+            ['run', resolveTestPath('test/transport_probe.dart'), local.url]);
+        final done = Stopwatch();
+        final lines = <String>[];
+        probe.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen((line) {
+          lines.add(line);
+          if (line.startsWith('done')) {
+            done.start();
+          }
+        });
+        final err = probe.stderr.transform(utf8.decoder).join();
+        final code = await probe.exitCode.timeout(Duration(seconds: 120));
+        equal(0, code, 'the probe failed: ${lines.join('\n')} ${await err}');
+        ok(done.isRunning, 'the probe printed no done line: $lines');
+        ok(done.elapsedMilliseconds < 5000,
+            'the probe ran on ${done.elapsedMilliseconds} ms after its last response');
+        equal(1, local.ports.toSet().length, 'connections: ${local.ports}');
+      } finally {
+        await local.server.close(force: true);
+      }
+    });
+  });
+
+  describe('fetcher:a request the timeout feature gives up on', () {
+    test('ends at the deadline, and is not sent again', (t) async {
+      if (!config.hasFeature('timeout')) {
+        t.skip('this SDK has no timeout feature');
+        return;
+      }
+      final silent = await _Silent.start();
+      final client = VoxgigSolardemoSDK(live(<String, dynamic>{
+        'base': silent.url,
+        'auth': {'active': false},
+        'feature': {
+          'timeout': {'active': true, 'ms': 200},
+          if (config.hasFeature('retry')) 'retry': {'active': true},
+        },
+      }));
+      try {
+        final watch = Stopwatch()..start();
+        final got = await client.direct({'path': '/get'});
+        equal('timeout', errcode(got['err']), 'not a timeout: $got');
+        final ctx = client.utility().makeContext(<String, dynamic>{}, client.rootctx);
+        final posted = await client.utility().fetcher(ctx, '${silent.url}/post',
+            <String, dynamic>{'method': 'POST', 'body': '{"a":1}'});
+        equal('timeout', errcode(posted));
+        final shut = await silent.allClosed(Duration(seconds: 2));
+        ok(shut, '${silent.accepted - silent.closed} of ${silent.accepted}'
+            ' connections stayed open ${watch.elapsedMilliseconds} ms on');
+        await Future.delayed(Duration(milliseconds: 500));
+        deepEqual(['GET /get HTTP/1.1', 'POST /post HTTP/1.1'], silent.requests);
+        equal(2, silent.accepted, 'a request was sent again');
+        equal(null, client.track['retry'], 'retried after the deadline');
+      } finally {
+        client.close(force: true);
+        await silent.stop();
+      }
+    });
+
+    test('a body that stops part way is cut off at the deadline', (t) async {
+      if (!config.hasFeature('timeout')) {
+        t.skip('this SDK has no timeout feature');
+        return;
+      }
+      final silent = await _Silent.start('HTTP/1.1 200 OK\r\n'
+          'content-type: application/json\r\n'
+          'content-length: 100\r\n\r\n{"id": "t01", ');
+      final client = VoxgigSolardemoSDK(live(<String, dynamic>{
+        'base': silent.url,
+        'auth': {'active': false},
+        'feature': {
+          'timeout': {'active': true, 'ms': 200},
+        },
+      }));
+      try {
+        final read = await client.direct({'path': '/text'});
+        equal('timeout', errcode(read['err']), 'not a timeout: $read');
+        final ctx = client.utility().makeContext(
+            <String, dynamic>{'entity': _FakeEnt([])}, client.rootctx);
+        final parsed = await client.utility().fetcher(
+            ctx, '${silent.url}/bytes', <String, dynamic>{'method': 'GET'});
+        equal('timeout', errcode(parsed));
+        ok(await silent.allClosed(Duration(seconds: 2)),
+            '${silent.accepted - silent.closed} connections stayed open');
+      } finally {
+        client.close(force: true);
+        await silent.stop();
+      }
+    });
+
+    test('a program whose server never answers exits soon after the deadline',
+        (t) async {
+      if (!config.hasFeature('timeout')) {
+        t.skip('this SDK has no timeout feature');
+        return;
+      }
+      final silent = await _Silent.start();
+      Process? probe;
+      try {
+        probe = await Process.start(Platform.resolvedExecutable,
+            ['run', resolveTestPath('test/timeout_probe.dart'), silent.url]);
+        final done = Stopwatch();
+        final ran = Completer<void>();
+        final lines = <String>[];
+        probe.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen((line) {
+          lines.add(line);
+          if (line.startsWith('done') && !ran.isCompleted) {
+            done.start();
+            ran.complete();
+          }
+        });
+        final err = StringBuffer();
+        probe.stderr.transform(utf8.decoder).listen(err.write);
+        final exited = probe.exitCode;
+        await Future.any([ran.future, exited])
+            .timeout(Duration(seconds: 120), onTimeout: () => null);
+        ok(done.isRunning, 'the probe printed no done line: $lines $err');
+        final code = await exited.timeout(Duration(seconds: 10), onTimeout: () => -1);
+        ok(-1 != code, 'the probe still ran 10 s after its deadline: $lines');
+        equal(0, code, 'the probe failed: $lines $err');
+        ok(lines.firstWhere((line) => line.startsWith('done')).contains('timeout'),
+            'not a timeout: $lines');
+        ok(done.elapsedMilliseconds < 2000,
+            'the probe ran on ${done.elapsedMilliseconds} ms after its deadline');
+      } finally {
+        probe?.kill();
+        await silent.stop();
+      }
+    });
+
+    test('a caller\'s own signal ends its request, under the timeout as well',
+        (t) async {
+      final silent = await _Silent.start();
+      final client = VoxgigSolardemoSDK(live(<String, dynamic>{
+        'base': silent.url,
+        'auth': {'active': false},
+        'feature': {
+          if (config.hasFeature('timeout'))
+            'timeout': {'active': true, 'ms': 30000},
+        },
+      }));
+      try {
+        final before = FetchSignal()..abort();
+        final refused = await httpFetch('${silent.url}/before',
+            <String, dynamic>{'signal': before}).then((r) => r, onError: (e) => e);
+        ok('$refused'.contains('request aborted'), 'sent: $refused');
+
+        final signal = FetchSignal();
+        final ctx = client.utility().makeContext(<String, dynamic>{}, client.rootctx);
+        final sent = client.utility().fetcher(ctx, '${silent.url}/during',
+            <String, dynamic>{'method': 'GET', 'signal': signal});
+        ok(await silent.heard(1, Duration(seconds: 5)), 'the request never came');
+        final watch = Stopwatch()..start();
+        signal.abort();
+        final ended = await sent.then((r) => r, onError: (e) => e)
+            .timeout(Duration(seconds: 5), onTimeout: () => 'still waiting');
+        ok('$ended'.contains('request aborted'), 'not aborted: $ended');
+        ok(await silent.allClosed(Duration(seconds: 2)),
+            'the connection stayed open ${watch.elapsedMilliseconds} ms on');
+        deepEqual(['GET /during HTTP/1.1'], silent.requests);
+        equal(1, silent.accepted);
+      } finally {
+        client.close(force: true);
+        await silent.stop();
+      }
+    });
+  });
+
+  describe('fetcher:the body text', () {
+    test('an entity operation keeps the parsed body and not its text', (t) async {
+      final server = await _answers();
+      final url = 'http://127.0.0.1:${server.port}';
+      final client = _live(url);
+      try {
+        final fetched = await _fetchAsEntity(client, '$url/json');
+        equal(null, fetched['body'], 'the text was kept beside the parsed body');
+        equal(true, fetched['parsed']);
+        equal(false, fetched['unreadable']);
+
+        final ctx = base({'response': fetched, 'result': <String, dynamic>{}});
+        await stdutil.resultBody(ctx);
+        deepEqual({'id': 't01', 'n': [1, 2.5]}, ctx.result.body);
+        equal(null, ctx.response.toJSON()['body']);
+
+        final blank = await _fetchAsEntity(client, '$url/blank');
+        equal(null, blank['body']);
+        equal(false, blank['parsed']);
+        equal(false, blank['unreadable']);
+      } finally {
+        client.close();
+        await server.close(force: true);
+      }
+    });
+
+    test('a body that is not JSON keeps its text for the error', (t) async {
+      final server = await _answers();
+      final url = 'http://127.0.0.1:${server.port}';
+      final client = _live(url);
+      try {
+        final fetched = await _fetchAsEntity(client, '$url/page');
+        equal('<p>a page</p>', fetched['body']);
+        equal(true, fetched['unreadable']);
+        equal(false, fetched['parsed']);
+
+        final ctx = base({
+          'response': fetched,
+          'result': <String, dynamic>{'status': 200, 'headers': fetched['headers']},
+        });
+        await stdutil.resultBody(ctx);
+        equal('response_content_type', errcode(ctx.result.err));
+        ok(ctx.result.err.message.contains('body: <p>a page</p>'),
+            'no preview: ${ctx.result.err.message}');
+        equal('<p>a page</p>', ctx.response.toJSON()['body']);
+      } finally {
+        client.close();
+        await server.close(force: true);
+      }
+    });
+
+    test('direct, an error status, the log feature and an extend feature keep the text',
+        (t) async {
+      const text = '{"id": "t01", "n": [1, 2.5]}';
+      final server = await _answers();
+      final url = 'http://127.0.0.1:${server.port}';
+      final clients = <VoxgigSolardemoSDK>[_live(url)];
+      try {
+        final direct = await clients[0].direct({'path': '/json'});
+        equal(text, direct['text']);
+        deepEqual({'id': 't01', 'n': [1, 2.5]}, direct['data']);
+
+        final missing = await _fetchAsEntity(clients[0], '$url/missing');
+        equal(404, missing['status']);
+        equal(text, missing['body']);
+
+        if (null == OPTION['extend']?.retired) {
+          clients.add(extendedClient(<String, dynamic>{
+            'base': url,
+            'auth': {'active': false},
+            'extend': [_feat('zzreader')],
+          }));
+          equal(text, (await _fetchAsEntity(clients.last, '$url/json'))['body'],
+              'with an extend feature');
+        } else {
+          print('skip - an extend feature keeps the text (this SDK retires the extend option)');
+        }
+
+        if (config.hasFeature('log')) {
+          clients.add(VoxgigSolardemoSDK(live(<String, dynamic>{
+            'base': url,
+            'auth': {'active': false},
+            'feature': {
+              'log': {'active': true, 'logger': (dynamic _record) {}},
+            },
+          })));
+          equal(text, (await _fetchAsEntity(clients.last, '$url/json'))['body'],
+              'with the log feature');
+        } else {
+          print('skip - the log feature keeps the text (this SDK has no log feature)');
+        }
+      } finally {
+        for (final client in clients) {
+          client.close();
+        }
+        await server.close(force: true);
+      }
+    });
+  });
+
+  describe('fetcher:the cache', () {
+    test('a JSON, a text and an empty body read the same through the cache',
+        (t) async {
+      if (!config.hasFeature('cache')) {
+        print('skip - the cache (this SDK has no cache feature)');
+        return;
+      }
+      final server = await _answers();
+      final url = 'http://127.0.0.1:${server.port}';
+      final clients = <VoxgigSolardemoSDK>[_live(url)];
+      try {
+        for (final path in ['/json', '/page', '/blank']) {
+          // dart:io declares text/plain for a body given no type, so only
+          // the JSON body is stored.
+          final stored = '/json' == path ? 1 : 0;
+          final want = {'hit': stored, 'miss': stored, 'bypass': 2 - 2 * stored};
+
+          final direct = _directShown(await clients[0].direct({'path': path}));
+          clients.add(_live(url, _cached()));
+          for (final turn in ['first', 'again']) {
+            deepEqual(direct,
+                _directShown(await clients.last.direct({'path': path})),
+                'direct $path, $turn');
+          }
+          deepEqual(want, clients.last.track['cache'], 'direct $path');
+
+          final op = await _opShown(clients[0], url + path);
+          clients.add(_live(url, _cached()));
+          for (final turn in ['first', 'again']) {
+            deepEqual(op, await _opShown(clients.last, url + path),
+                'operation $path, $turn');
+          }
+          deepEqual(want, clients.last.track['cache'], 'operation $path');
+        }
+      } finally {
+        for (final client in clients) {
+          client.close();
+        }
+        await server.close(force: true);
+      }
+    });
+
+    test('an entry kept without its text does not answer a read that shows it',
+        (t) async {
+      if (!config.hasFeature('cache')) {
+        print('skip - the cache (this SDK has no cache feature)');
+        return;
+      }
+      final local = await _Local.start();
+      final client = _live(local.url, _cached());
+      final url = '${local.url}/thing';
+      try {
+        final first = await _fetchAsEntity(client, url);
+        equal(null, first['body'], 'an operation was handed text it does not read');
+
+        final read = await _fetchAsReader(client, url);
+        equal('{"path": "/thing"}', read['body']);
+        deepEqual({'path': '/thing'}, read['json']());
+
+        final again = await _fetchAsEntity(client, url);
+        equal(null, again['body']);
+        deepEqual({'path': '/thing'}, again['json']());
+        equal(true, again['parsed']);
+
+        equal(2, local.paths.length);
+        deepEqual({'hit': 1, 'miss': 2, 'bypass': 0}, client.track['cache']);
+      } finally {
+        client.close();
+        await local.server.close(force: true);
+      }
+    });
+
+    test('a body the caller\'s fetch cannot parse passes on unstored', (t) async {
+      if (!config.hasFeature('cache')) {
+        print('skip - the cache (this SDK has no cache feature)');
+        return;
+      }
+      Future<dynamic> fetch(dynamic _url, dynamic _init) async => {
+            'status': 200,
+            'statusText': 'OK',
+            'headers': <String, dynamic>{'content-type': 'text/plain'},
+            'body': 'a note',
+            'json': () => jsonDecode('a note'),
+          };
+      const url = 'http://127.0.0.1:9/note';
+      final plain = _live('http://127.0.0.1:9', {
+        'system': {'fetch': fetch}
+      });
+      final cached = _live('http://127.0.0.1:9', {
+        'system': {'fetch': fetch},
+        ..._cached(),
+      });
+
+      final direct = _directShown(await plain.direct({'path': '/note'}));
+      final op = await _opShown(plain, url);
+      ok(op['err'].toString().contains('FormatException'), op['err'].toString());
+      for (final turn in ['first', 'again']) {
+        deepEqual(direct, _directShown(await cached.direct({'path': '/note'})),
+            'direct, $turn');
+        deepEqual(op, await _opShown(cached, url), 'operation, $turn');
+      }
+      deepEqual({'hit': 0, 'miss': 0, 'bypass': 4}, cached.track['cache']);
     });
   });
 

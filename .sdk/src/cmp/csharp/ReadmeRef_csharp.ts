@@ -1,29 +1,19 @@
 
-import { cmp, each, Content, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, featureDocs, fact, clientOptions, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, codecTier, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, featureDocs, fact, optionDocs, requiredItems } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefFiles, ReadmeRefOptions, ReadmeRefServers } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
-import { csVarName, csListMatch, csStringLiteral } from './utility_csharp'
+import { csVarName, csListMatch, csLit, csStringLiteral } from './utility_csharp'
+import { fileLang } from './fileexample_csharp'
+
+import { LANG } from './Language_csharp'
 
 
 // Type names come from the shared canonToType 'csharp' column (single source of truth).
-
-// A type-correct C# literal for a field's canonical type.
-function csLit(type: any, placeholder: string = 'example'): string {
-  const k = canonScalarKey(type)
-  if ('NULL' === k) return 'null'
-  if ('INTEGER' === k) return '1L'
-  if ('NUMBER' === k) return '1.0'
-  if ('BOOLEAN' === k) return 'true'
-  if ('ARRAY' === k) return 'new List<object?>()'
-  if ('OBJECT' === k) return 'new Dictionary<string, object?>()'
-  return csStringLiteral(placeholder)
-}
-
 
 const LIST_ALL = ' The match is optional — call `List(null)` to list all records.'
 
@@ -83,9 +73,8 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 `)
 
-    const OPTION_KIND: Record<string, string> = { string: 'string', map: 'Dictionary', list: 'List' }
-    const optionRows = clientOptions(model)
-      .map((o: any) => '| `options["' + o.name + '"]` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const listed = 0 === optionDocs(model).length ? '' :
+      ', listed under [Client options](#client-options)'
 
     Content(`\`\`\`csharp
 using ${model.const.Name}Sdk;
@@ -101,9 +90,10 @@ Create a new SDK client instance. \`options\` is a
 
 | Name | Type | Description |
 | --- | --- | --- |
-| \`options\` | \`Dictionary\` | SDK configuration options. |
-${optionRows}
+| \`options\` | \`Dictionary\` | SDK configuration options${listed}. |
 `)
+
+    ReadmeRefServers({ target })
 
 
     Content(`
@@ -133,13 +123,15 @@ var client = ${model.const.Name}SDK.TestSDK(null, null);
       Content(`#### \`${ent.Name}(entopts = null)\`
 
 Create a new \`${ent.Name}\` entity instance (returns
-\`${model.const.Name}EntityBase\`). Pass \`null\` for no initial options.
+\`${model.const.Name}EntityBase\`). Pass \`null\` for none.
+Its \`active\` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 `)
     })
 
 
-    Content(`#### \`OptionsMap() -> Dictionary\`
+    Content(`#### \`Options() -> Dictionary\`
 
 Return a deep copy of the current SDK options.
 
@@ -150,7 +142,7 @@ Return a copy of the SDK utility object.
 #### \`Direct(fetchargs = null) -> Dictionary\`
 
 Make a direct HTTP request to any API endpoint. Returns a result
-\`Dictionary<string, object?>\` with \`ok\`, \`status\`, \`headers\`, and \`data\`
+\`Dictionary<string, object?>\` with \`ok\`, \`status\`, \`headers\`, \`data\`, and \`text\`
 (or \`err\` on failure). This escape hatch never raises — branch on
 \`result["ok"]\`.
 
@@ -213,7 +205,7 @@ var ${eVar} = client.${ent.Name}();
         each(fields, (field: any) => {
           const req = field.r ? 'Yes' : 'No'
           const desc = fact(model.main[KIT], 'field')[ent.name]?.[field.n]?.desc.cell ?? ''
-          Content(`| \`${field.n}\` | \`${canonToType(field.t, 'csharp').replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
+          Content(`| \`${field.n}\` | \`${canonToType(field.t, LANG).replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
 `)
         })
 
@@ -302,7 +294,7 @@ var result = client.${ent.Name}().Create(new Dictionary<string, object?>
 {
 `)
             createItems.map((it: any) => {
-              Content(`    [${csStringLiteral(it.name)}] = ${csLit(it.type, 'example_' + it.name)},  // ${canonToType(it.type, 'csharp')}
+              Content(`    [${csStringLiteral(it.name)}] = ${csLit(it.type, 'example_' + it.name)},  // ${canonToType(it.type, LANG)}
 `)
             })
             Content(`});
@@ -331,14 +323,19 @@ ${updateLines}    // ${'patch' === opname ? 'Only the fields to change' : 'Field
 
           if ('create' === opname || 'update' === opname || 'patch' === opname) {
             const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
               values: 'a `byte[]`, a `string` or a `Stream`',
               once: 'a `Stream`',
+              source: 'a source made by `BinarySource.Bytes(data, name, type)`',
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
             })
             if ('' !== note) Content(note)
           }
         })
       }
 
+
+      ReadmeRefFiles({ target, entity: ent, lang: fileLang(model, ent, target) })
 
       // Common methods
       Content(`### Common Methods
@@ -361,6 +358,9 @@ Return the entity name.
 
 `)
     })
+
+
+    ReadmeRefOptions({ target })
 
 
     // Features section

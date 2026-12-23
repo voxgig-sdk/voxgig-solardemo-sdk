@@ -2,10 +2,20 @@
 
 local Response = require("core.response")
 local Result = require("core.result")
+local binary = require("utility.binary")
 
+---@param ctx VoxgigSolardemoContext
+---@return VoxgigSolardemoResponse?
+---@return VoxgigSolardemoError?
 local function make_request_util(ctx)
-  if ctx.out["request"] ~= nil then
-    return ctx.out["request"], nil
+  local preset = ctx.out["request"]
+  -- A PreRequest hook (binary's read and write switches) refuses the request
+  -- by placing its error here.
+  if type(preset) == "table" and preset.is_sdk_error == true then
+    return nil, preset
+  end
+  if preset ~= nil then
+    return preset, nil
   end
 
   local spec = ctx.spec
@@ -28,25 +38,56 @@ local function make_request_util(ctx)
     return response, nil
   end
 
+  -- Not the transfer record, which later holds an in-memory read's bytes.
   if ctx.ctrl.explain ~= nil then
-    ctx.ctrl.explain["fetchdef"] = fetchdef
+    local shown = {}
+    for k, v in pairs(fetchdef) do
+      if k ~= "transfer" and k ~= "reopen" then
+        shown[k] = v
+      end
+    end
+    ctx.ctrl.explain["fetchdef"] = shown
   end
+
+  -- What the transport is handed, for the hooks after this step.
+  ctx.out["fetchdef"] = fetchdef
 
   spec.step = "prerequest"
 
   local url = fetchdef["url"] or ""
-  local fetched, fetch_err = utility.fetcher(ctx, url, fetchdef)
+  local Control = require("core.control")
+  local signal = ctx.ctrl and ctx.ctrl.signal
+  local fetched, fetch_err
+  if Control.cancelled(signal) then
+    fetch_err = true
+  else
+    fetched, fetch_err = utility.fetcher(ctx, url, fetchdef)
+  end
 
-  if fetch_err ~= nil then
+  -- The transport runs to its end: a request whose signal cancelled
+  -- meanwhile is cancelled, whatever the transport returned for it.
+  if Control.cancelled(signal) then
+    response.err = ctx:make_error("request_aborted", "request aborted")
+  elseif fetch_err ~= nil then
     response.err = fetch_err
   elseif fetched == nil then
     response = Response.new({
       err = ctx:make_error("request_no_response", "response: undefined"),
     })
   elseif type(fetched) == "table" then
+    require("utility.transfer").register_location(ctx, url, fetched)
     response = Response.new(fetched)
   else
     response.err = ctx:make_error("request_invalid_response", "response: invalid type")
+  end
+
+  -- A source that failed while the transport read it says why; the
+  -- transport's own report names only itself.
+  if binary.is_plan(spec.body) then
+    if spec.body.failure ~= nil and response.err ~= nil then
+      response.err = spec.body.failure
+    end
+    spec.body:release()
   end
 
   spec.step = "postrequest"

@@ -1,6 +1,6 @@
 
-import { cmp, each, Content, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, featureDocs, fact, clientOptions, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, codecTier, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, featureDocs, fact, optionDocs, requiredItems, entityClassName, entityCollection } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefFiles, ReadmeRefOptions, ReadmeRefServers } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,6 +8,9 @@ import {
 } from '@voxgig/apidef'
 
 import { swiftVarName, swiftListMatch, swiftString } from './utility_swift'
+import { fileLang } from './fileexample_swift'
+
+import { LANG } from './Language_swift'
 
 
 // Type names come from the shared canonToType 'swift' column (single source of truth).
@@ -86,14 +89,13 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 `)
 
-    const OPTION_KIND: Record<string, string> = { string: 'String', map: 'VMap', list: 'VList' }
-    const optionRows = clientOptions(model)
-      .map((o: any) => '| `options["' + o.name + '"]` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const listed = 0 === optionDocs(model).length ? '' :
+      ', listed under [Client options](#client-options)'
 
     Content(`\`\`\`swift
 import ${MODULE}
 
-let client = ${SDK}(options)
+let client = try ${SDK}(options)
 \`\`\`
 
 Create a new SDK client instance. \`options\` is a \`VMap\` of \`Value\`.
@@ -102,9 +104,10 @@ Create a new SDK client instance. \`options\` is a \`VMap\` of \`Value\`.
 
 | Name | Type | Description |
 | --- | --- | --- |
-| \`options\` | \`VMap\` | SDK configuration options. |
-${optionRows}
+| \`options\` | \`VMap\` | SDK configuration options${listed}. |
 `)
+
+    ReadmeRefServers({ target })
 
 
     Content(`
@@ -117,7 +120,7 @@ ${optionRows}
 Create a test client with mock features active. Both arguments may be \`nil\`.
 
 \`\`\`swift
-let client = ${SDK}.testSDK(nil, nil)
+let client = try ${SDK}.testSDK(nil, nil)
 \`\`\`
 
 `)
@@ -133,14 +136,16 @@ let client = ${SDK}.testSDK(nil, nil)
     publishedEntities.map((ent: any) => {
       Content(`#### \`${ent.Name}(entopts)\`
 
-Create a new \`${ent.Name}\` entity instance. Pass \`nil\` for no initial
-options.
+Create a new \`${ent.Name}\` entity instance, typed as \`${model.const.Name}EntityBase\`; a cast to
+\`${entityClassName(ent, entityCollection(model))}\` reaches the methods only that class declares.
+Pass \`nil\` for none. Its \`active\` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 `)
     })
 
 
-    Content(`#### \`optionsMap() -> VMap\`
+    Content(`#### \`options() -> VMap\`
 
 Return a deep copy of the current SDK options.
 
@@ -151,7 +156,7 @@ Return a copy of the SDK utility object.
 #### \`direct(fetchargs) -> VMap\`
 
 Make a direct HTTP request to any API endpoint. Returns a result \`VMap\`
-with \`ok\`, \`status\`, \`headers\`, and \`data\` (or \`err\` on failure).
+with \`ok\`, \`status\`, \`headers\`, \`data\`, and \`text\` (or \`err\` on failure).
 This escape hatch never throws — branch on \`result.entries["ok"]\`.
 
 **Parameters:**
@@ -214,7 +219,7 @@ let ${eVar} = client.${accessor}()
         each(fields, (field: any) => {
           const req = field.r ? 'Yes' : 'No'
           const desc = fact(model.main[KIT], 'field')[ent.name]?.[field.n]?.desc.cell ?? ''
-          Content(`| \`${field.n}\` | \`${canonToType(field.t, 'swift').replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
+          Content(`| \`${field.n}\` | \`${canonToType(field.t, LANG).replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
 `)
         })
 
@@ -304,7 +309,7 @@ let result = try client.${accessor}().create(VMap([
 `)
             createItems.map((it: any, i: number) => {
               const comma = i < createItems.length - 1 ? ',' : ''
-              Content(`    (${swiftString(it.name)}, ${swiftLit(it.type, 'example_' + it.name)})${comma}  // ${canonToType(it.type, 'swift')}
+              Content(`    (${swiftString(it.name)}, ${swiftLit(it.type, 'example_' + it.name)})${comma}  // ${canonToType(it.type, LANG)}
 `)
             })
             Content(`]), nil)
@@ -333,12 +338,18 @@ ${updateLines}]), nil)
 
           if ('create' === opname || 'update' === opname || 'patch' === opname) {
             const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
               values: 'a `String`, or `Data` or `[UInt8]` as a `.nat` value',
+              source: 'a source made by `BinarySource.bytes(data, name: name, type: type)`, as a `.nat` value',
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
             })
             if ('' !== note) Content(note)
           }
         })
       }
+
+
+      ReadmeRefFiles({ target, entity: ent, lang: fileLang(model, ent, target) })
 
 
       // Common methods
@@ -362,6 +373,9 @@ Return the entity name.
 
 `)
     })
+
+
+    ReadmeRefOptions({ target })
 
 
     // Features section
@@ -396,7 +410,7 @@ let feature = VMap()
       })
       Content(`let options = VMap()
 options.entries["feature"] = .map(feature)
-let client = ${SDK}(options)
+let client = try ${SDK}(options)
 \`\`\`
 
 `)

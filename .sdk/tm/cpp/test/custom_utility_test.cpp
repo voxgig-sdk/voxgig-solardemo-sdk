@@ -36,7 +36,7 @@ static void basic() {
 
   auto client = VoxgigSolardemoSDK::testSDK(
       Value::undef(),
-      fhMap({{"apikey", Value("APIKEY01")}, {"utility", customUtils}}));
+      sdktest::atPath(sdktest::withCredential(fhMap({{"utility", customUtils}}), "APIKEY01")));
 
   UtilityPtr u = client->getUtility();
 

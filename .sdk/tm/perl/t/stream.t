@@ -5,7 +5,7 @@
 # stream() runs an operation through the full pipeline and returns an
 # ITERATOR coderef (call it repeatedly; undef when exhausted). With the
 # streaming feature active the result carries an incremental iterator and
-# stream() yields from it (honouring chunkSize); otherwise it falls back to
+# stream() yields from it (honouring chunk.size); otherwise it falls back to
 # yielding the materialised items, so stream() always yields. API-agnostic:
 # it discovers a top-level list entity from the config (a list op point with
 # no required params) and seeds it via the test mock.
@@ -16,8 +16,10 @@ use Test::More;
 use FindBin;
 use lib "$FindBin::Bin/../lib";
 use Scalar::Util ();
+use Cwd ();
 
 use VoxgigSolardemoSDK;
+require(Cwd::abs_path("$FindBin::Bin/runner.pm"));
 
 # True when this SDK was generated with the named feature.
 sub has_feature {
@@ -88,8 +90,8 @@ SKIP: {
     {
       my $sdk = VoxgigSolardemoSDK->test(
         { 'entity' => $seed },
-        { 'feature' => { 'streaming' => {
-          'active' => Voxgig::Struct::JTRUE() } } });
+        VoxgigSolardemoTestRunner::at_path({ 'feature' => { 'streaming' => {
+          'active' => Voxgig::Struct::JTRUE() } } }));
       my $ent = $sdk->$method(undef);
       my $seen = drain($ent->stream('list', {}, undef));
       is(scalar @$seen, 3, 'stream (streaming active) yields all items');
@@ -97,25 +99,25 @@ SKIP: {
         'stream (streaming active) yields bare records');
     }
 
-    # chunkSize groups items into arrayref batches: 3 items / 2 -> [2, 1].
+    # chunk.size groups items into arrayref batches: 3 items / 2 -> [2, 1].
     {
       my $sdk = VoxgigSolardemoSDK->test(
         { 'entity' => $seed },
-        { 'feature' => { 'streaming' => {
-          'active' => Voxgig::Struct::JTRUE(), 'chunkSize' => 2 } } });
+        VoxgigSolardemoTestRunner::at_path({ 'feature' => { 'streaming' => {
+          'active' => Voxgig::Struct::JTRUE(), 'chunk' => { 'size' => 2 } } } }));
       my $ent = $sdk->$method(undef);
       my $batches = drain($ent->stream('list', {}, undef));
-      is(scalar @$batches, 2, 'stream chunkSize groups items into 2 batches');
-      is(scalar @{ $batches->[0] }, 2, 'stream chunkSize first batch size 2');
-      is(scalar @{ $batches->[1] }, 1, 'stream chunkSize final batch size 1');
+      is(scalar @$batches, 2, 'stream chunk.size groups items into 2 batches');
+      is(scalar @{ $batches->[0] }, 2, 'stream chunk.size first batch size 2');
+      is(scalar @{ $batches->[1] }, 1, 'stream chunk.size final batch size 1');
     }
 
     # signal cancels iteration between yields.
     {
       my $sdk = VoxgigSolardemoSDK->test(
         { 'entity' => $seed },
-        { 'feature' => { 'streaming' => {
-          'active' => Voxgig::Struct::JTRUE() } } });
+        VoxgigSolardemoTestRunner::at_path({ 'feature' => { 'streaming' => {
+          'active' => Voxgig::Struct::JTRUE() } } }));
       my $ent = $sdk->$method(undef);
       my $cancel = 0;
       my $iter = $ent->stream('list', {}, { 'signal' => sub { $cancel } });

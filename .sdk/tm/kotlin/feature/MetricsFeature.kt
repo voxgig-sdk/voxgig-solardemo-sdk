@@ -1,17 +1,23 @@
 package KOTLINPACKAGE.feature
 
+import java.util.function.Consumer
+
 import KOTLINPACKAGE.core.Context
+import KOTLINPACKAGE.core.Helpers
 import KOTLINPACKAGE.core.SdkClient
+import KOTLINPACKAGE.utility.opFileKey
 
 // Statistics capture. Records per-operation counters and latency for every
-// call: totals plus a breakdown keyed by `<entity>.<op>`. The clock is
+// call: totals plus a breakdown keyed by `<entity>.<op>`, or
+// `<entity>.<op>:<action>` for a custom action. The clock is
 // injectable (`now`) for deterministic tests.
 class MetricsFeature : BaseFeature("metrics", "0.0.1", true) {
 
   private var client: SdkClient? = null
   private var options: MutableMap<String, Any?>? = null
 
-  // Aggregates (mirrors the ts client._metrics record).
+  // Aggregates (mirrors the ts client._metrics record), changed under the lock.
+  private val lock = Any()
   var total = MetricsBucket()
   var ops: MutableMap<String, MetricsBucket> = linkedMapOf()
 
@@ -21,6 +27,15 @@ class MetricsFeature : BaseFeature("metrics", "0.0.1", true) {
     var err = 0
     var totalMs = 0L
     var maxMs = 0L
+    // Bytes a file transfer moved, from the first transfer this bucket saw.
+    var bytes: MutableMap<String, Any?>? = null
+
+    fun record(): MutableMap<String, Any?> {
+      val out: MutableMap<String, Any?> =
+        linkedMapOf("count" to count, "ok" to ok, "err" to err, "totalMs" to totalMs, "maxMs" to maxMs)
+      bytes?.let { out["bytes"] = LinkedHashMap(it) }
+      return out
+    }
   }
 
   override fun init(ctx: Context, options: MutableMap<String, Any?>) {
@@ -63,18 +78,68 @@ class MetricsFeature : BaseFeature("metrics", "0.0.1", true) {
       dur = 0
     }
 
-    val entity = ctx.op.entity
-    val opname = ctx.op.name
-    val key = "$entity.$opname"
+    val key = opFileKey(ctx)
+    val moved = KOTLINPACKAGE.utility.Transfer.moved(ctx)
+    val sink = this.options?.get("sink")
 
-    var op = this.ops[key]
-    if (op == null) {
-      op = MetricsBucket()
-      this.ops[key] = op
+    val counted = synchronized(this.lock) {
+      var op = this.ops[key]
+      if (op == null) {
+        op = MetricsBucket()
+        this.ops[key] = op
+      }
+
+      bump(this.total, ok, dur)
+      bump(op, ok, dur)
+
+      if (moved != null && moved["bytes"] is Number) {
+        count(this.total, moved)
+        count(op, moved)
+      }
+
+      if (sink is Consumer<*>) Pair(this.total.record(), records()) else null
     }
 
-    bump(this.total, ok, dur)
-    bump(op, ok, dur)
+    if (counted != null) {
+      @Suppress("UNCHECKED_CAST")
+      val counters = counters(ctx, counted.first, counted.second)
+      // A failing sink never changes the operation's outcome.
+      try {
+        (sink as Consumer<MutableMap<String, Any?>>).accept(counters)
+      } catch (e: Exception) {
+      }
+    }
+  }
+
+  private fun count(bucket: MetricsBucket, moved: Map<String, Any?>) {
+    val bytes = bucket.bytes ?: linkedMapOf<String, Any?>("read" to 0L, "written" to 0L)
+    bucket.bytes = bytes
+    val way = if ("read" == moved["direction"]) "read" else "written"
+    bytes[way] = (bytes[way] as Number).toLong() + (moved["bytes"] as Number).toLong()
+  }
+
+  // records copies the counters, under the lock, for a sink to read.
+  private fun records(): Map<String, MutableMap<String, Any?>> {
+    val out = linkedMapOf<String, MutableMap<String, Any?>>()
+    for ((k, b) in this.ops) {
+      out[k] = b.record()
+    }
+    return out
+  }
+
+  // Each bucket is cleaned on its own, so a sensitive word in an operation
+  // name cannot mask the counters filed under it.
+  private fun counters(
+    ctx: Context,
+    total: MutableMap<String, Any?>,
+    records: Map<String, MutableMap<String, Any?>>,
+  ): MutableMap<String, Any?> {
+    val cleaned = { b: MutableMap<String, Any?> -> Helpers.toMapAny(ctx.utility?.clean?.invoke(ctx, b)) ?: b }
+    val ops = linkedMapOf<String, Any?>()
+    for ((k, b) in records) {
+      ops[k] = cleaned(b)
+    }
+    return linkedMapOf("total" to cleaned(total), "ops" to ops)
   }
 
   private fun bump(bucket: MetricsBucket, ok: Boolean, dur: Long) {

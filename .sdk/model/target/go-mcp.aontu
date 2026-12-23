@@ -8,10 +8,14 @@ main: kit: target: 'go-mcp': {
   ext: go
   comment: line: "//"
   module: name: 'voxgig-solardemo'
+  module: path: *'' | string
+  module: goversion: *'' | string
   base: 'node_modules/@voxgig/sdkgen/project/.sdk'
   package: '@voxgig/sdkgen'
   surface: 'mcp'
   consumes: 'go'
+  # Each option it sets for the client goes at the path its record gives.
+  provides: { option: 5 }
 
   phase: {
     entity:     { active: false }
@@ -21,7 +25,7 @@ main: kit: target: 'go-mcp': {
     test:       { active: false }
   }
 
-  # Main writes go.mod, which reaches the Go SDK by a relative replace.
+  # Main writes go.mod, which requires the Go SDK at its release tag.
   deps: {}
 
   tool: write: *false | boolean

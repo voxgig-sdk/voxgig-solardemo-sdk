@@ -18,7 +18,7 @@ static void offline_simulation_fails_request() {
 
 static void failstatus_simulation_surfaces_status() {
   auto client = VoxgigSolardemoSDK::testSDK(
-      fhMap({{"net", fhMap({{"failTimes", Value(1)}, {"failStatus", Value(503)}})}}), Value::undef());
+      fhMap({{"net", fhMap({{"fail", fhMap({{"times", Value(1)}, {"status", Value(503)}})}})}}), Value::undef());
   Value res = client->direct(fhMap({{"path", Value("/ping")}}));
   ASSERT_EQ_VAL(getp(res, "ok"), Value(false), "expected failed call");
   ASSERT_EQ(Helpers::toInt(getp(res, "status")), 503, "expected simulated 503");
@@ -26,7 +26,8 @@ static void failstatus_simulation_surfaces_status() {
 
 static void latency_simulation_delays_request() {
   int delay = 60;
-  auto client = VoxgigSolardemoSDK::testSDK(fhMap({{"net", fhMap({{"latency", Value(delay)}})}}), Value::undef());
+  auto client = VoxgigSolardemoSDK::testSDK(
+      fhMap({{"net", fhMap({{"latency", fhMap({{"min", Value(delay)}, {"max", Value(delay)}})}})}}), Value::undef());
   auto start = std::chrono::steady_clock::now();
   client->direct(fhMap({{"path", Value("/ping")}}));
   auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -39,10 +40,20 @@ static void plain_test_sdk_works_without_net() {
   ASSERT_NOTNULL(client, "expected a client");
 }
 
+static void mock_offers_no_text() {
+  Value failing = fhMap({{"net", fhMap({{"fail", fhMap({{"times", Value(1)}, {"status", Value(503)}})}})}});
+  for (const Value& testopts : {Value::undef(), failing}) {
+    auto client = VoxgigSolardemoSDK::testSDK(testopts, Value::undef());
+    Value res = client->direct(fhMap({{"path", Value("/ping")}}));
+    ASSERT_TRUE(getp(res, "text").is_undef(), "a test-mode result has no text");
+  }
+}
+
 int main() {
   T_RUN(offline_simulation_fails_request);
   T_RUN(failstatus_simulation_surfaces_status);
   T_RUN(latency_simulation_delays_request);
   T_RUN(plain_test_sdk_works_without_net);
+  T_RUN(mock_offers_no_text);
   return sdktest::summary("netsim_test");
 }

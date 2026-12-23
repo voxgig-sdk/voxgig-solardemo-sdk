@@ -1,11 +1,15 @@
 
-import { cmp, each, Content, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, phpEntityAccessor, entityOps, bodyNote, listMatchArg, matchExampleItems, litString, requestExampleItems, entityClassName, entityCollection, featureDocs, fact, clientOptions, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, codecTier, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, listMatchArg, matchExampleItems, litString, requestExampleItems, entityClassName, entityCollection, featureDocs, fact, optionDocs, requiredItems } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefFiles, ReadmeRefOptions, ReadmeRefServers } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
+
+import { fileLang } from './fileexample_php'
+
+import { LANG, phpEntityAccessor } from './Language_php'
 
 
 // A type-correct, executable PHP literal for a param: numeric/boolean/array
@@ -18,7 +22,7 @@ function phpLit(type: any, placeholder: string = 'example'): string {
   if ('INTEGER' === k || 'NUMBER' === k) return '1'
   if ('BOOLEAN' === k) return 'true'
   if ('ARRAY' === k || 'OBJECT' === k) return '[]'
-  return litString('php', placeholder)
+  return litString(LANG, placeholder)
 }
 
 
@@ -83,9 +87,8 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 `)
 
-    const OPTION_KIND: Record<string, string> = { string: 'string', map: 'array', list: 'array' }
-    const optionRows = clientOptions(model)
-      .map((o: any) => '| `$options["' + o.name + '"]` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const listed = 0 === optionDocs(model).length ? '' :
+      ', listed under [Client options](#client-options)'
 
     Content(`\`\`\`php
 require_once __DIR__ . '/${model.const.Name.toLowerCase()}_sdk.php';
@@ -99,9 +102,10 @@ Create a new SDK client instance.
 
 | Name | Type | Description |
 | --- | --- | --- |
-| \`$options\` | \`array\` | SDK configuration options. |
-${optionRows}
+| \`$options\` | \`array\` | SDK configuration options${listed}. |
 `)
+
+    ReadmeRefServers({ target })
 
 
     Content(`
@@ -130,15 +134,17 @@ $client = ${model.const.Name}SDK::test();
     publishedEntities.map((ent: any) => {
       Content(`#### \`${ent.Name}($data = null)\`
 
-Create a new \`${className(ent)}\` instance. Pass \`null\` for no initial data.
+Create a new \`${className(ent)}\` instance. Pass \`null\` for none.
+Its \`active\` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 `)
     })
 
 
-    Content(`#### \`options_map(): array\`
+    Content(`#### \`options: array\`
 
-Return a deep copy of the current SDK options.
+A readonly property: a copy of the SDK options as construction validated them.
 
 #### \`get_utility(): ${model.const.Name}Utility\`
 
@@ -148,7 +154,7 @@ Return a copy of the SDK utility object.
 
 Make a direct HTTP request to any API endpoint. This is the raw-HTTP escape
 hatch: it does **not** throw. It returns a result array
-\`["ok" => bool, "status" => int, "headers" => array, "data" => mixed]\`, or
+\`["ok" => bool, "status" => int, "headers" => array, "data" => mixed, "text" => string]\`, or
 \`["ok" => false, "err" => \\Exception]\` on failure. Branch on \`$result["ok"]\`.
 
 **Parameters:**
@@ -210,7 +216,7 @@ $${ent.name} = $client->${phpEntityAccessor(ent.Name)}();
         each(fields, (field: any) => {
           const req = field.r ? 'Yes' : 'No'
           const desc = fact(model.main[KIT], 'field')[ent.name]?.[field.n]?.desc.cell ?? ''
-          Content(`| \`${field.n}\` | \`${canonToType(field.t, 'php').replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
+          Content(`| \`${field.n}\` | \`${canonToType(field.t, LANG).replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
 `)
         })
 
@@ -276,7 +282,7 @@ ${desc}
                 (a.name === idF ? 0 : 1) - (b.name === idF ? 0 : 1))
             const arg = 0 < matchItems.length
               ? `[${matchItems.map((it: any) =>
-                `${litString('php', it.name)} => ${phpLit(it.type,
+                `${litString(LANG, it.name)} => ${phpLit(it.type,
                   it.name === idF ? ent.name + '_id' : it.name)}`).join(', ')}]`
               : ''
             Content(`\`\`\`php
@@ -287,7 +293,7 @@ $result = $client->${phpEntityAccessor(ent.Name)}()->${opname}(${arg});
           }
           else if ('list' === opname) {
             Content(`\`\`\`php
-$results = $client->${phpEntityAccessor(ent.Name)}()->list(${listMatchArg('php', ent)});
+$results = $client->${phpEntityAccessor(ent.Name)}()->list(${listMatchArg(LANG, ent)});
 \`\`\`
 
 `)
@@ -302,7 +308,7 @@ $results = $client->${phpEntityAccessor(ent.Name)}()->list(${listMatchArg('php',
 $result = $client->${phpEntityAccessor(ent.Name)}()->create([
 `)
             createItems.map((it: any) => {
-              Content(`  ${litString('php', it.name)} => null, // ${canonToType(it.type, 'php')}
+              Content(`  ${litString(LANG, it.name)} => ${phpLit(it.type, 'example_' + it.name)}, // ${canonToType(it.type, LANG)}
 `)
             })
             Content(`]);
@@ -318,7 +324,7 @@ $result = $client->${phpEntityAccessor(ent.Name)}()->create([
               .sort((a: any, b: any) =>
                 (a.name === idF ? 0 : 1) - (b.name === idF ? 0 : 1))
             const updateLines = updateItems.map((it: any) =>
-              `  ${litString('php', it.name)} => ${phpLit(it.type,
+              `  ${litString(LANG, it.name)} => ${phpLit(it.type,
                 it.name === idF ? ent.name + '_id' : it.name)},\n`).join('')
 
             Content(`\`\`\`php
@@ -332,14 +338,19 @@ ${updateLines}  // ${'patch' === opname ? 'Only the fields to change' : 'Fields 
 
           if ('create' === opname || 'update' === opname || 'patch' === opname) {
             const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
               values: 'a string or a stream resource',
               once: 'a stream resource',
+              source: "a source made by `$client->binary()->bytes($data, ['name' => $name, 'type' => $type])`",
             })
             if ('' !== note) Content(note)
           }
         })
       }
 
+
+      ReadmeRefFiles({ target, entity: ent, lang: fileLang(model, ent, target) })
 
       // Common methods
       Content(`### Common Methods
@@ -371,6 +382,9 @@ Return the entity name.
 
 `)
     })
+
+
+    ReadmeRefOptions({ target })
 
 
     // Features section

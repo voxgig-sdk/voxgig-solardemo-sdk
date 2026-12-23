@@ -6,9 +6,13 @@ import {
 } from '@voxgig/struct'
 
 import {
-  clientOptions,
+  credentialIds,
   each,
   fact,
+  optionDocs,
+  optionPairs,
+  optionPath,
+  serverVariableOption,
   targetFeatures,
 } from '@voxgig/sdkgen'
 
@@ -142,42 +146,105 @@ function leanSecrets(model: any, target: any): {
 }
 
 
-// What the lean runtime reads: no `extend` or `system`.
-const LEAN_OPTIONS = ['server', 'apikey', 'secret', 'base', 'prefix', 'suffix', 'headers', 'feature']
+// The options a README lists: none a Lean value cannot carry (a function), and
+// no TLS or buffer setting, which the transport does not read.
+function leanOptionDocs(model: any): any[] {
+  return optionDocs(model, ['extend', 'limit.buffer', 'system', 'tls', 'utility',
+    ...(0 === fact(model.main[KIT], 'server').length ? ['server'] : [])])
+}
 
-const LEAN_OPTION_KIND: Record<string, string> = { string: 'String', map: 'Value', list: 'Value' }
+const LEAN_OPTION_DESC: Record<string, string> = {
+  params: 'Defaults for the path and query parameters an operation declares, keyed by ' +
+    'the model\'s name or the API\'s: used where the call gives none. ' +
+    'A parameter no operation declares is never sent.',
+}
 
 function leanOptionRows(model: any): string {
-  return clientOptions(model).filter((o: any) => LEAN_OPTIONS.includes(o.name))
-    .map((o: any) => '| `' + o.name + '` | `' + LEAN_OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+  return leanOptionDocs(model)
+    .map((o: any) => '| `' + o.name + '` | `' + ('string' === o.type ? 'String' : 'Value') + '` | ' +
+      (LEAN_OPTION_DESC[o.id] ?? o.desc) + ' |\n').join('')
+}
+
+// What a reader learns of a dotted name in the rows; '' where no row has one.
+function leanDottedNote(model: any): string {
+  const dotted = leanOptionDocs(model).find((o: any) => o.name.includes('.'))?.name
+  return null == dotted ? '' : '\nA dotted name is a key inside a map, so `' + dotted + '` is the `' +
+    dotted.slice(dotted.lastIndexOf('.') + 1) + '` key of `' + dotted.slice(0, dotted.lastIndexOf('.')) +
+    '`.\n'
+}
+
+
+// Option pairs as a Lean options map, a block as a map of its own.
+function leanOptions(pairs: any[]): string {
+  const items = (list: any[]): string => '#[' + list.map(([key, value]: [string, any]) =>
+    '(' + leanString(key) + ', ' + (Array.isArray(value) ? '← newMap ' + items(value) : value) +
+    ')').join(', ') + ']'
+  return 0 === pairs.length ? '(← emptyMap)' : '(← newMap ' + items(pairs) + ')'
+}
+
+function leanEnv(name: string): string {
+  return `.str ((← IO.getEnv ${leanString(name)}).getD "")`
 }
 
 
 // The options an example constructs its client with: what the API needs
-// from the caller, read from the environment.
+// from the caller, read from the environment, each at its path.
 function leanClientOptions(model: any): string {
   const kit = model.main[KIT]
   const auth = fact(kit, 'auth')
-  const env = (name: string) => `.str ((← IO.getEnv ${leanString(name)}).getD "")`
-  const pairs: string[] = []
-  if (auth.apikey) pairs.push(`("apikey", ${env(fact(kit, 'env').apikey)})`)
-  if (auth.secret) pairs.push(`("secret", ${env(fact(kit, 'env').secret)})`)
+  const env = fact(kit, 'env')
+  const [credId, secretId] = credentialIds(model)
   const svars = fact(kit, 'server').filter((v: any) => v.required)
-  if (0 < svars.length) {
-    pairs.push(`("server", ← newMap #[${svars.map((v: any) =>
-      `(${leanString(v.name)}, .str ${leanString('<' + v.name + '>')})`).join(', ')}])`)
+  return leanOptions(optionPairs(model, [
+    ...(auth.apikey && null != credId ? [[credId, leanEnv(env.apikey)] as [string, any]] : []),
+    ...(auth.secret && null != secretId ? [[secretId, leanEnv(env.secret)] as [string, any]] : []),
+    ...(0 === svars.length ? [] : [[serverVariableOption(model), svars.map((v: any) =>
+      [v.name, '.str ' + leanString('<' + v.name + '>')])] as [string, any]]),
+  ]))
+}
+
+
+// Every path parameter an operation's points declare, as the generated
+// config carries them (point.args.params[].name).
+function pointParams(op: any): string[] {
+  const vals = (x: any): any[] => null == x ? [] : Array.isArray(x) ? x : Object.values(x)
+  const names: string[] = []
+  for (const pt of vals(op?.points)) {
+    if (null == pt || false === pt.a) continue
+    for (const p of vals(pt.g?.params)) {
+      if (null != p && false !== p.a && 'string' === typeof p.n && !names.includes(p.n)) {
+        names.push(p.n)
+      }
+    }
   }
-  return 0 === pairs.length ? '(← emptyMap)' : `(← newMap #[${pairs.join(', ')}])`
+  return names
+}
+
+
+// The options of a client outside test mode where the project refuses one
+// without its credential: each option the credential needs, read from the
+// environment as the quick start reads it.
+function leanCredentialOptions(model: any): string {
+  const kit = model.main[KIT]
+  const env = fact(kit, 'env')
+  const required: string[] = fact(kit, 'auth').credential
+  const [credId, secretId] = credentialIds(model)
+  return leanOptions(optionPairs(model, ([[credId, env.apikey], [secretId, env.secret]] as
+    [string, string][]).filter(([id]) => null != id && required.includes(optionPath(model, id) as string))
+    .map(([id, name]) => [id, leanEnv(name)] as [string, any])))
 }
 
 
 export {
   clean,
   leanClientOptions,
+  leanCredentialOptions,
+  leanDottedNote,
   leanOptionRows,
   leanSecrets,
   leanString,
   leanVarName,
   pkgName,
+  pointParams,
   projectPath,
 }

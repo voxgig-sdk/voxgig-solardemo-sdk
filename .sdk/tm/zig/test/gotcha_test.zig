@@ -111,9 +111,9 @@ test "gotcha8: custom utility callable survives" {
 // ---- gotcha #8 (test_sdk): set_path must keep other sdkopts keys --------
 
 test "gotcha8: test_sdk keeps root sdkopts" {
-    const sdkopts = h.jo(&.{.{ "base", h.vstr("http://example.test") }});
+    const sdkopts = fh.at_path(h.jo(&.{.{ "base", h.vstr("http://example.test") }}));
     const client = sdk.test_sdk(vnull(), sdkopts);
-    const opts = client.options_map();
+    const opts = fh.at_home(client.options());
     try testing.expect(std.mem.eql(u8, h.get_str(opts, "base") orelse "", "http://example.test"));
     try testing.expect(h.veq(h.getpath(&.{ "feature", "test", "active" }, opts), h.vbool(true)));
     try testing.expect(std.mem.eql(u8, client.mode, "test"));
@@ -127,6 +127,7 @@ test "gotcha3: zero features" {
 }
 
 test "gotcha3: many features" {
+    if (!fh.fh_present(&.{ "retry", "cache", "timeout" })) return;
     const opts = h.jo(&.{.{ "feature", h.jo(&.{
         .{ "retry", h.jo(&.{.{ "active", h.vbool(true) }}) },
         .{ "cache", h.jo(&.{.{ "active", h.vbool(true) }}) },
@@ -167,6 +168,7 @@ test "gotcha4: featureAdd before ordering" {
 // ---- gotcha #6: netsim exact error codes + seeded determinism ----------
 
 test "gotcha6: netsim offline error code" {
+    if (!fh.fh_present(&.{"netsim"})) return;
     const opts = h.jo(&.{
         .{ "feature", h.jo(&.{.{ "netsim", h.jo(&.{
             .{ "active", h.vbool(true) },
@@ -183,10 +185,11 @@ test "gotcha6: netsim offline error code" {
 }
 
 test "gotcha6: netsim conn error code" {
+    if (!fh.fh_present(&.{"netsim"})) return;
     const opts = h.jo(&.{
         .{ "feature", h.jo(&.{.{ "netsim", h.jo(&.{
             .{ "active", h.vbool(true) },
-            .{ "errorTimes", h.vnum(1) },
+            .{ "error", h.jo(&.{.{ "times", h.vnum(1) }}) },
             .{ "seed", h.vnum(1) },
         }) }}) },
         .{ "system", h.jo(&.{.{ "fetch", makeAlwaysOk() }}) },
@@ -199,6 +202,7 @@ test "gotcha6: netsim conn error code" {
 }
 
 test "gotcha6: netsim seeded latency is deterministic" {
+    if (!fh.fh_present(&.{"netsim"})) return;
     const mk = struct {
         fn build() []const i64 {
             sleep_log = .empty;

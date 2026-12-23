@@ -1,13 +1,16 @@
 
-import { cmp, each, Content, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, entityClassName, entityCollection, featureDocs, fact, clientOptions, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, codecTier, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, entityClassName, entityCollection, featureDocs, fact, optionDocs, optionPath, requiredItems, serverVariableOption } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefFiles, ReadmeRefOptions, ReadmeRefServers } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
-import { crateIdent, rustVarName, rustMethodName, rustListMatch } from './utility_rust'
+import { THREADS_TEXT, crateIdent, rustVarName, rustMethodName, rustListMatch } from './utility_rust'
+import { fileLang } from './fileexample_rust'
+
+import { LANG } from './Language_rust'
 
 
 // Type names come from the shared canonToType 'rust' column (single source of truth).
@@ -77,14 +80,12 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 `)
 
-    // A closed value union holds no feature instance, so there is no `extend`.
-    const OPTION_KIND: Record<string, string> = { string: 'string', map: 'map', list: '' }
-    const optionRows = clientOptions(model).filter((o: any) => 'extend' !== o.name)
-      .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const optionKeys = 0 === optionDocs(model, ['extend', 'utility']).length ? '' :
+      'The keys `options` takes are listed under [Client options](#client-options).\n'
     const required = fact(model.main[KIT], 'server').filter((v: any) => v.required)
       .map((v: any) => '`' + v.name + '`')
     const refusal = 0 === required.length ? '' : `
-Construction refuses \`options\` without a \`server\` value for ${required.join(' or ')}:
+Construction refuses \`options\` without a \`${optionPath(model, serverVariableOption(model))}\` value for ${required.join(' or ')}:
 \`new\` returns an \`Err\` holding a \`${model.const.Name}Error\` whose \`code\` is
 \`server_var_required\` and whose message names the variable.
 `
@@ -98,12 +99,15 @@ let client = ${model.const.Name}SDK::new(options).expect("valid client options")
 Create a new SDK client instance. \`options\` is a \`Value\` map
 (\`Value::Noval\` for none).
 ${refusal}
-**Parameters:**
+${optionKeys}`)
 
-| Key | Value type | Description |
-| --- | --- | --- |
-${optionRows}
-`)
+    ReadmeRefServers({ target })
+
+
+    Content(`
+### Threads
+
+${THREADS_TEXT}`)
 
 
     Content(`
@@ -135,14 +139,15 @@ let client = test_sdk(Value::Noval, Value::Noval);
     publishedEntities.map((ent: any) => {
       Content(`#### \`${rustMethodName(ent.name)}(entopts: Value) -> Rc<${entityClassName(ent, entityCollection(model))}>\`
 
-Create a new \`${entityClassName(ent, entityCollection(model))}\` instance. Pass \`Value::Noval\` for no
-initial options.
+Create a new \`${entityClassName(ent, entityCollection(model))}\` instance. Pass \`Value::Noval\` for none.
+Its \`active\` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 `)
     })
 
 
-    Content(`#### \`options_map() -> Value\`
+    Content(`#### \`options() -> Value\`
 
 Return a deep copy of the current SDK options.
 
@@ -153,7 +158,7 @@ Return a copy of the SDK utility object.
 #### \`direct(fetchargs: Value) -> Result<Value, ${errType}>\`
 
 Make a direct HTTP request to any API endpoint. \`Ok\` is a result \`Value::Map\`
-with \`ok\`, \`status\`, \`headers\`, and \`data\` (or \`err\` on failure). This
+with \`ok\`, \`status\`, \`headers\`, \`data\`, and \`text\` (or \`err\` on failure). This
 escape hatch resolves to \`Ok\` even on a non-2xx response — branch on
 \`getp(&result, "ok")\`.
 
@@ -213,7 +218,7 @@ let ${eVar} = client.${method}(Value::Noval);
         each(fields, (field: any) => {
           const req = field.r ? 'Yes' : 'No'
           const desc = fact(model.main[KIT], 'field')[ent.name]?.[field.n]?.desc.cell ?? ''
-          Content(`| \`${field.n}\` | \`${canonToType(field.t, 'rust').replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
+          Content(`| \`${field.n}\` | \`${canonToType(field.t, LANG).replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
 `)
         })
 
@@ -301,7 +306,7 @@ for ${eVar} in &results {
 let result = client.${method}(Value::Noval).create(jo(vec![
 `)
             createItems.map((it: any) => {
-              Content(`    (${JSON.stringify(it.name)}, ${rustLit(it.type, 'example_' + it.name)}),  // ${canonToType(it.type, 'rust')}
+              Content(`    (${JSON.stringify(it.name)}, ${rustLit(it.type, 'example_' + it.name)}),  // ${canonToType(it.type, LANG)}
 `)
             })
             Content(`]), Value::Noval).unwrap();
@@ -329,13 +334,19 @@ ${updateLines}    // ${'patch' === opname ? 'Only the fields to change' : 'Field
 
           if ('create' === opname || 'update' === opname || 'patch' === opname) {
             const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
               values: 'a string, or bytes as `bytes_value(&[u8])`',
+              source: 'a source made by `client.binary().bytes(data, name, type)`, beside the ' +
+                'data in `OpWith::sources` to the operation\'s `_with` form',
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
             })
             if ('' !== note) Content(note)
           }
         })
       }
 
+
+      ReadmeRefFiles({ target, entity: ent, lang: fileLang(model, ent, target) })
 
       // Common methods
       Content(`### Common Methods
@@ -358,6 +369,11 @@ Return the entity name.
 
 `)
     })
+
+
+    // A closed value union holds no feature instance or function, so `extend`
+    // and `utility` change nothing here.
+    ReadmeRefOptions({ target, omit: ['extend', 'utility'] })
 
 
     // Features section

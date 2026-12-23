@@ -14,6 +14,7 @@ package VoxgigSolardemoUtilities;
 
 our %REGISTRY;
 
+# (VoxgigSolardemoContext $ctx) -> (VoxgigSolardemoResult|undef, VoxgigSolardemoError|undef)
 $REGISTRY{make_result} = sub {
   my ($ctx) = @_;
   return ($ctx->{out}{result}, undef) if $ctx->{out}{result};

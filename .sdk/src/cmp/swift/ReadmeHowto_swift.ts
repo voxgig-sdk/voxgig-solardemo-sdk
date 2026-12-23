@@ -1,12 +1,17 @@
 
-import { cmp, Content, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, cdTarget, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, canonScalarKey, credentialIds, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, cdTarget, directRoute, fact, stringLiteral, optionPairs, optionPath } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
-import { swiftVarName, swiftString } from './utility_swift'
+import { swiftVarName, swiftString, swiftOptionsAfterBlocks } from './utility_swift'
+
+import { LANG } from './Language_swift'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 // A type-correct Swift `Value` literal for a field's canonical type.
@@ -25,6 +30,17 @@ function swiftLit(type: any): string {
 const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const { target, ctx$: { model } } = props
   const dx = directRoute(model)
+
+  // A required credential, read as the quick start reads it.
+  const ENVVAR = fact(model.main[KIT], 'env')
+  const required: string[] = fact(model.main[KIT], 'auth').credential
+  const fetchOptions = swiftOptionsAfterBlocks(optionPairs(model, [
+    ...credentialIds(model).slice(0, 2).map((id, at) => [id, [ENVVAR.apikey, ENVVAR.secret][at]])
+      .filter(([id]) => required.includes(optionPath(model, id) as string))
+      .map(([id, env]) => [id, '.string(ProcessInfo.processInfo.environment["' + env + '"] ?? "")'] as [string, any]),
+    ['base', '.string("http://localhost:8080")'],
+    ['system.fetch', '.nat(fetch)'],
+  ]), 'options', ['options', 'client', 'fetch'])
 
   const SDK = model.const.Name + 'SDK'
 
@@ -88,9 +104,9 @@ For endpoints not covered by entity methods:
 
 \`\`\`swift
 let result = client.direct(VMap([
-    ("path", .string("${dx.path}")),
+    ("path", .string(${lit(dx.path)})),
     ("method", .string("${dx.method}")),
-    ("params", .map([("${dx.param}", .string("example"))])),
+    ("params", .map([(${lit(dx.param)}, .string("example"))])),
 ]))
 
 if result.entries["ok"] == .bool(true) {
@@ -110,9 +126,9 @@ else {
 \`\`\`swift
 // prepare() returns the fetch definition and throws on error.
 let fetchdef = try client.prepare(VMap([
-    ("path", .string("${dx.path}")),
+    ("path", .string(${lit(dx.path)})),
     ("method", .string("${dx.method}")),
-    ("params", .map([("${dx.param}", .string("example"))])),
+    ("params", .map([(${lit(dx.param)}, .string("example"))])),
 ]))
 
 print(fetchdef.entries["url"] ?? .noval)
@@ -125,7 +141,7 @@ print(fetchdef.entries["headers"] ?? .noval)
 Create a mock client for unit testing — no server required:
 
 \`\`\`swift
-let client = ${SDK}.testSDK(nil, nil)
+let client = try ${SDK}.testSDK(nil, nil)
 
 ${testModeExample}
 \`\`\`
@@ -144,12 +160,8 @@ let fetch: SystemFetch = { url, _ in
     return .map(m)
 }
 
-let system = VMap()
-system.entries["fetch"] = .nat(fetch)
-let options = VMap()
-options.entries["base"] = .string("http://localhost:8080")
-options.entries["system"] = .map(system)
-let client = ${SDK}(options)
+${fetchOptions.join('\n')}
+let client = try ${SDK}(options)
 \`\`\`
 
 ### Run the test suite

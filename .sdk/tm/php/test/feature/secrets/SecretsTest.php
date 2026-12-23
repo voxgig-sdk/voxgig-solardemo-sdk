@@ -4,7 +4,7 @@ declare(strict_types=1);
 // Behavioural tests for the secrets feature (vendored @voxgig/sekreto) -
 // the php port of tm/ts/test/feature/secrets/Secrets.test.ts.
 //
-// The contract under test: the `apikey` OPTION keeps its exact old meaning
+// The contract under test: the credential OPTION keeps its exact old meaning
 // and always wins, because the feature places it FIRST in the provider
 // chain (a `memory` store named 'options') - explicit-beats-lookup falls
 // out of sekreto's first-hit rule rather than from special-case logic. With
@@ -23,6 +23,7 @@ declare(strict_types=1);
 // hooks - which is exactly why resolution lives at the transport seam.
 
 require_once __DIR__ . '/../../../projectname_sdk.php';
+require_once __DIR__ . '/../../Runner.php';
 
 use PHPUnit\Framework\TestCase;
 
@@ -38,20 +39,71 @@ use PHPUnit\Framework\TestCase;
 // exchange tests.
 class VoxgigSolardemoSecretsWire
 {
-    private static ?string $credheader = null;
+    private static ?string $credin = null;
+    private static ?string $credname = null;
+    private static ?array $scheme = null;
+    private static bool $schemed = false;
 
-    // The header the credential travels in: the DEFAULT client's auth.name,
-    // lower-cased as prepare_auth sends it. Read from a default client
-    // because a test's `auth: null` leaves no name to read.
-    public static function credheader(): string
+    // The scheme these clients use.
+    public static function scheme(): ?array
     {
-        if (null === self::$credheader) {
-            $client = VoxgigSolardemoSDK::test(null, null);
-            $name = $client->options_map()['auth']['name'] ?? null;
-            self::$credheader = is_string($name) && '' !== $name
-                ? strtolower($name) : 'authorization';
+        if (!self::$schemed) {
+            $pinned = VoxgigSolardemoTestRunner::keyed([]);
+            self::$scheme = null === $pinned ? null : VoxgigSolardemoTestRunner::schemeOf($pinned);
+            self::$schemed = true;
         }
-        return self::$credheader;
+        return self::$scheme;
+    }
+
+    // Where the credential travels, as the scheme places it.
+    public static function credin(): string
+    {
+        if (null === self::$credin) {
+            $in = self::scheme()['auth']['in'] ?? null;
+            self::$credin = is_string($in) && '' !== $in ? $in : 'header';
+        }
+        return self::$credin;
+    }
+
+    // The name the credential travels under: the DEFAULT client's auth.name,
+    // a header's lower-cased as prepare_auth sends it. Read from a default
+    // client because a test's auth switched off leaves no name to read.
+    public static function credname(): string
+    {
+        if (null === self::$credname) {
+            $client = VoxgigSolardemoSDK::test(null, VoxgigSolardemoTestRunner::keyed([]) ?? []);
+            $name = VoxgigSolardemoTestRunner::atHome($client->options)['auth']['name'] ?? null;
+            self::$credname = !is_string($name) || '' === $name ? 'authorization'
+                : ('header' === self::credin() ? strtolower($name) : $name);
+        }
+        return self::$credname;
+    }
+
+    // The credential a request carries where the scheme places it, null where
+    // it carries none. A second copy reads as both, joined, so a request
+    // still holding the refused one fails.
+    public static function placed(?string $url, array $headers): ?string
+    {
+        $found = [];
+        if ('query' === self::credin()) {
+            $at = strpos((string)$url, '?');
+            foreach (false === $at ? [] : explode('&', substr((string)$url, $at + 1)) as $pair) {
+                $kv = explode('=', $pair, 2);
+                if (self::credname() === rawurldecode($kv[0])) {
+                    $found[] = rawurldecode($kv[1] ?? '');
+                }
+            }
+        } elseif ('cookie' === self::credin()) {
+            foreach (explode(';', (string)($headers['cookie'] ?? '')) as $piece) {
+                $kv = explode('=', trim($piece), 2);
+                if (self::credname() === $kv[0]) {
+                    $found[] = $kv[1] ?? '';
+                }
+            }
+        } elseif (array_key_exists(self::credname(), $headers)) {
+            $found[] = (string)$headers[self::credname()];
+        }
+        return [] === $found ? null : implode(', ', $found);
     }
 
     /** @var array<int,array<string,mixed>> */
@@ -62,6 +114,10 @@ class VoxgigSolardemoSecretsWire
     public array $tokens = ['ACCESS01', 'ACCESS02', 'ACCESS03'];
     public string $tokenpath = 'auth/token';
     public string $respfield = 'access_token';
+    // expires_in on each token, when set; past `tokenok` purchases the token
+    // endpoint answers 500.
+    public ?int $expires = null;
+    public ?int $tokenok = null;
 
     private int $issued = 0;
     private int $apicalls = 0;
@@ -77,19 +133,31 @@ class VoxgigSolardemoSecretsWire
     public function record(string $fullurl, array $fetchdef): array
     {
         $headers = is_array($fetchdef['headers'] ?? null) ? $fetchdef['headers'] : [];
+        $auth = self::placed($fullurl, $headers);
         $this->calls[] = [
             'url' => $fullurl,
-            'auth' => $headers[self::credheader()] ?? null,
-            'has' => array_key_exists(self::credheader(), $headers),
+            'auth' => $auth,
+            'has' => null !== $auth,
             'values' => implode("\n", array_map(fn($v) => is_scalar($v) ? (string)$v : '', $headers)),
             'body' => $fetchdef['body'] ?? null,
             'redirect' => $fetchdef['redirect'] ?? null,
+            'ctype' => $headers['content-type'] ?? null,
+            'authz' => $headers['authorization'] ?? null,
         ];
 
         if ($this->istoken($fullurl)) {
+            if (null !== $this->tokenok && $this->tokenok <= $this->issued) {
+                return [[
+                    'status' => 500, 'statusText' => 'X', 'headers' => [],
+                    'json' => function () { return []; },
+                ], null];
+            }
             $token = $this->tokens[min($this->issued, count($this->tokens) - 1)];
             $this->issued++;
             $payload = [$this->respfield => $token];
+            if (null !== $this->expires) {
+                $payload['expires_in'] = $this->expires;
+            }
             return [[
                 'status' => 200, 'statusText' => 'OK', 'headers' => [],
                 'json' => function () use ($payload) { return $payload; },
@@ -142,9 +210,47 @@ class VoxgigSolardemoSecretsTest extends TestCase
         if ('testAuthOffPlacesNoCredentialAndBuysNoToken' === $test) {
             return;
         }
-        if (!array_key_exists('auth', VoxgigSolardemoConfig::shared_config()['options'] ?? [])) {
+        if (!array_key_exists('auth',
+            VoxgigSolardemoTestRunner::atHome(VoxgigSolardemoConfig::shared_config()['options'] ?? []))) {
             $this->markTestSkipped("this SDK's config declares no auth, so it places no credential");
         }
+        if (null === VoxgigSolardemoTestRunner::keyed([])) {
+            $this->markTestSkipped(VoxgigSolardemoTestRunner::UNKEYED);
+        }
+    }
+
+    // Where the API's scheme signs, each client is pinned to one placing a
+    // key. The options are where the generator sets them, as the clients take them.
+    private static function keyed(array $opts): array
+    {
+        $found = VoxgigSolardemoTestRunner::keyed(VoxgigSolardemoTestRunner::atPath($opts));
+        return null === $found ? $opts : VoxgigSolardemoTestRunner::atHome($found);
+    }
+
+    private const OFF = ['active' => false];
+
+    // The option the scheme reads its credential from, and the name an env
+    // provider finds it under.
+    private static function credid(): string
+    {
+        return VoxgigSolardemoTestRunner::slotIds(VoxgigSolardemoSecretsWire::scheme())[0] ?? 'apikey';
+    }
+
+    private static function credkey(): string
+    {
+        return strtoupper(str_replace('.', '_', self::credid()));
+    }
+
+    // The credential at its option, for the scheme these clients use.
+    private static function cred(?string $value, ?string $second = null): array
+    {
+        return VoxgigSolardemoTestRunner::credential($value, $second, VoxgigSolardemoSecretsWire::scheme());
+    }
+
+    private static function unset_credential(VoxgigSolardemoSDK $client): bool
+    {
+        return in_array(VoxgigSolardemoTestRunner::walk($client->options,
+            VoxgigSolardemoTestRunner::pathOf(self::credid())), [null, ''], true);
     }
 
     protected function tearDown(): void
@@ -170,14 +276,16 @@ class VoxgigSolardemoSecretsTest extends TestCase
     // -----------------------------------------------------------------
     // Support.
 
-    // The header value prepare_auth writes for a token, in the form the
-    // DEFAULT client's auth gives: under Basic the token is the key half of
-    // the encoded pair, and a prefix is space-joined.
+    // The value prepare_auth places for a token, in the form the DEFAULT
+    // client's auth gives: under Basic the token is the user half of the
+    // encoded pair, and a prefix is space-joined. The query and the cookie
+    // take the key as it is.
     private function credential(string $token, string $secret = ''): string
     {
-        $auth = VoxgigSolardemoSDK::test(null, null)->options_map()['auth'] ?? [];
+        $auth = 'header' === VoxgigSolardemoSecretsWire::credin() ? (VoxgigSolardemoTestRunner::atHome(
+            VoxgigSolardemoSDK::test(null, VoxgigSolardemoTestRunner::atPath(self::keyed([])))->options)['auth'] ?? []) : [];
         $prefix = is_string($auth['prefix'] ?? null) ? $auth['prefix'] : '';
-        $value = true === ($auth['basic'] ?? null)
+        $value = 'basic' === (VoxgigSolardemoSecretsWire::scheme()['kind'] ?? null)
             ? base64_encode($token . ':' . $secret) : $token;
         return '' === $prefix ? $value : $prefix . ' ' . $value;
     }
@@ -185,8 +293,14 @@ class VoxgigSolardemoSecretsTest extends TestCase
     private function assertCredential(mixed $header, string $token, string $secret = ''): void
     {
         $this->assertSame($this->credential($token, $secret), $header,
-            'expected the ' . VoxgigSolardemoSecretsWire::credheader() .
-            ' header to carry ' . $token);
+            'expected the ' . VoxgigSolardemoSecretsWire::credin() . ' ' .
+            VoxgigSolardemoSecretsWire::credname() . ' to carry ' . $token);
+    }
+
+    private function credentialOf(array $fetchdef): ?string
+    {
+        return VoxgigSolardemoSecretsWire::placed($fetchdef['url'] ?? null,
+            is_array($fetchdef['headers'] ?? null) ? $fetchdef['headers'] : []);
     }
 
     private function secretsFeatureOf($client): ?VoxgigSolardemoSecretsFeature
@@ -237,7 +351,7 @@ class VoxgigSolardemoSecretsTest extends TestCase
             if ($adopt) {
                 $opts['extend'] = [new VoxgigSolardemoSecretsFeature()];
             }
-            return new VoxgigSolardemoSDK($opts);
+            return VoxgigSolardemoTestRunner::extendedClient(self::keyed($opts));
         });
     }
 
@@ -337,9 +451,9 @@ class VoxgigSolardemoSecretsTest extends TestCase
 
     public function testInactiveApikeyOptionBehavesExactlyAsBefore(): void
     {
-        $client = VoxgigSolardemoSDK::test(null, ['apikey' => 'OPTKEY01']);
+        $client = VoxgigSolardemoSDK::test(null, VoxgigSolardemoTestRunner::atPath(self::keyed(self::cred('OPTKEY01'))));
         $fetchdef = $client->prepare(['path' => '/']);
-        $this->assertCredential($fetchdef['headers'][VoxgigSolardemoSecretsWire::credheader()] ?? null, 'OPTKEY01');
+        $this->assertCredential($this->credentialOf($fetchdef), 'OPTKEY01');
 
         $this->assertNull($this->secretsFeatureOf($client),
             'no activation and no extend: the feature must not be installed');
@@ -347,10 +461,9 @@ class VoxgigSolardemoSecretsTest extends TestCase
 
     public function testInactiveNoApikeyMeansNoCredentialHeader(): void
     {
-        $client = VoxgigSolardemoSDK::test(null, null);
+        $client = VoxgigSolardemoSDK::test(null, VoxgigSolardemoTestRunner::atPath(self::keyed([])));
         $fetchdef = $client->prepare(['path' => '/']);
-        $this->assertArrayNotHasKey(VoxgigSolardemoSecretsWire::credheader(),
-            $fetchdef['headers']);
+        $this->assertNull($this->credentialOf($fetchdef));
     }
 
     // -----------------------------------------------------------------
@@ -358,10 +471,9 @@ class VoxgigSolardemoSecretsTest extends TestCase
 
     public function testApikeyOptionStillWinsOverTheChain(): void
     {
-        $this->setenv('APIKEY', 'ENVKEY01');
+        $this->setenv(self::credkey(), 'ENVKEY01');
         $wire = new VoxgigSolardemoSecretsWire();
-        $client = $this->secretsClient($wire, [
-            'apikey' => 'OPTKEY01',
+        $client = $this->secretsClient($wire, self::cred('OPTKEY01') + [
             'feature' => $this->secretsOpts(),
         ]);
 
@@ -372,17 +484,17 @@ class VoxgigSolardemoSecretsTest extends TestCase
         // directed read names it like any other.
         $feature = $this->secretsFeatureOf($client);
         $this->assertNotNull($feature, 'the extend seam did not install the feature');
-        $this->assertSame('OPTKEY01', $feature->sekreto()->getfrom('options', 'apikey'));
+        $this->assertSame('OPTKEY01', $feature->sekreto()->getfrom('options', self::credid()));
     }
 
     public function testAnOmittedApikeyDefersToTheChainAtTheTransportSeam(): void
     {
-        $this->setenv('APIKEY', 'ENVKEY02');
+        $this->setenv(self::credkey(), 'ENVKEY02');
         $wire = new VoxgigSolardemoSecretsWire();
         $client = $this->secretsClient($wire, ['feature' => $this->secretsOpts()]);
 
         // Before any op, nothing has been resolved.
-        $this->assertSame('', $client->options_map()['apikey']);
+        $this->assertTrue(self::unset_credential($client));
 
         $this->driveOp($client, $wire);
 
@@ -392,7 +504,7 @@ class VoxgigSolardemoSecretsTest extends TestCase
         $this->assertSame('ENVKEY02', $this->secretsFeatureOf($client)->credential());
 
         // FEATURE STATE is the credential's only home. The options map -
-        // which `options_map()` hands to any caller, which every concurrent
+        // which `$client->options` hands to any caller, which every concurrent
         // operation reads, and which a debug or audit feature may print -
         // must be exactly as the caller left it: a vault secret has no
         // business there. (go's `cred` field, secrets_feature.go, for the
@@ -403,16 +515,15 @@ class VoxgigSolardemoSecretsTest extends TestCase
         // prepare() is unauthenticated either way, and with a broken chain
         // publication yields a request carrying neither a credential nor an
         // error.
-        $this->assertSame('', $client->options_map()['apikey'],
+        $this->assertTrue(self::unset_credential($client),
             'the chain credential must never be written into the client options');
     }
 
     public function testAResolvedKeyIsPlacedAsPrepareAuthPlacesItTheSecretKept(): void
     {
-        $this->setenv('APIKEY', 'ENVKEY04');
+        $this->setenv(self::credkey(), 'ENVKEY04');
         $wire = new VoxgigSolardemoSecretsWire();
-        $client = $this->secretsClient($wire, [
-            'secret' => 'PASS01',
+        $client = $this->secretsClient($wire, self::cred(null, 'PASS01') + [
             'feature' => $this->secretsOpts(),
         ]);
 
@@ -420,31 +531,30 @@ class VoxgigSolardemoSecretsTest extends TestCase
         $this->assertCredential($wire->api()[0]['auth'], 'ENVKEY04', 'PASS01');
     }
 
-    // The same pin where it matters most: `auth: null` is the caller saying
+    // The same pin where it matters most: auth switched off is the caller saying
     // NO credential may be sent. Nothing goes on the wire - and nothing is
     // parked in the options map either, where it would outlive the request
-    // and reach every reader of options_map().
+    // and reach every reader of $client->options.
     public function testTheChainCredentialIsNeverParkedInTheOptionsMap(): void
     {
-        $this->setenv('APIKEY', 'SHOULD_NOT_SEND');
+        $this->setenv(self::credkey(), 'SHOULD_NOT_SEND');
         $wire = new VoxgigSolardemoSecretsWire();
         $client = $this->secretsClient($wire, [
-            'auth' => null,
+            'auth' => self::OFF,
             'feature' => $this->secretsOpts(),
         ]);
 
         $this->driveOp($client, $wire);
 
         $this->assertFalse($wire->api()[0]['has'],
-            'auth null must suppress the credential, got ' .
+            'auth switched off must suppress the credential, got ' .
             var_export($wire->api()[0]['auth'], true));
-        $this->assertSame('', $client->options_map()['apikey'],
+        $this->assertTrue(self::unset_credential($client),
             'the suppressed secret was parked in the client options');
 
         // Nor may it surface through the fetchdef prepare() builds.
         $fetchdef = $client->prepare(['path' => '/']);
-        $this->assertArrayNotHasKey(VoxgigSolardemoSecretsWire::credheader(),
-            $fetchdef['headers']);
+        $this->assertNull($this->credentialOf($fetchdef));
     }
 
     public function testCustomProvidersAreAcceptedVerbatim(): void
@@ -464,7 +574,7 @@ class VoxgigSolardemoSecretsTest extends TestCase
 
         $this->driveOp($client, $wire);
         $this->assertCredential($wire->api()[0]['auth'], 'CUSTOM01');
-        $this->assertSame('apikey', $asked[0]);
+        $this->assertSame(self::credid(), $asked[0]);
     }
 
     // php cannot carry a provider CLASS INSTANCE through the option
@@ -491,7 +601,7 @@ class VoxgigSolardemoSecretsTest extends TestCase
 
     public function testAMissEverywhereLeavesTheHeaderOff(): void
     {
-        $this->clearenv('APIKEY');
+        $this->clearenv(self::credkey());
         $wire = new VoxgigSolardemoSecretsWire();
         $client = $this->secretsClient($wire, ['feature' => $this->secretsOpts()]);
 
@@ -555,7 +665,7 @@ class VoxgigSolardemoSecretsTest extends TestCase
     // not hold the secret falls through to the next one...
     public function testAMissFallsThroughToTheNextProvider(): void
     {
-        $this->setenv('APIKEY', 'ENVKEY04');
+        $this->setenv(self::credkey(), 'ENVKEY04');
         $asked = false;
         $wire = new VoxgigSolardemoSecretsWire();
         $client = $this->secretsClient($wire, [
@@ -582,7 +692,7 @@ class VoxgigSolardemoSecretsTest extends TestCase
     // differently-authenticated - request.
     public function testAnErrorFailsTheOpEvenThoughALaterProviderHasTheSecret(): void
     {
-        $this->setenv('APIKEY', 'ENVKEY05');
+        $this->setenv(self::credkey(), 'ENVKEY05');
         $wire = new VoxgigSolardemoSecretsWire();
         $client = $this->secretsClient($wire, [
             'feature' => ['secrets' => [
@@ -729,28 +839,24 @@ class VoxgigSolardemoSecretsTest extends TestCase
             'a hit must be cached under the default cache: true');
     }
 
-    public function testAuthNullSuppressesTheCredentialChainOrNoChain(): void
+    public function testAuthSwitchedOffSuppressesTheCredentialChainOrNoChain(): void
     {
-        $this->setenv('APIKEY', 'ENVKEY03');
+        $this->setenv(self::credkey(), 'ENVKEY03');
         $wire = new VoxgigSolardemoSecretsWire();
-        $client = $this->secretsClient($wire, [
-            'auth' => null,
-            'apikey' => 'OPTKEY01',
+        $client = $this->secretsClient($wire, self::cred('OPTKEY01') + [
+            'auth' => self::OFF,
             'feature' => $this->secretsOpts(),
         ]);
 
         $this->driveOp($client, $wire);
 
         $this->assertFalse($wire->api()[0]['has'],
-            'auth null must suppress the credential, got ' .
+            'auth switched off must suppress the credential, got ' .
             var_export($wire->api()[0]['auth'], true));
 
-        // The suppression survives option validation rather than being
-        // replaced by the optspec's default auth map.
-        $opts = $client->options_map();
-        $this->assertTrue(array_key_exists('auth', $opts),
-            'options.auth must stay a present null');
-        $this->assertNull($opts['auth']);
+        // The switch survives option validation.
+        $this->assertFalse(VoxgigSolardemoTestRunner::walk($client->options,
+            VoxgigSolardemoTestRunner::pathOf('auth.active')));
     }
 
     // -----------------------------------------------------------------
@@ -759,7 +865,7 @@ class VoxgigSolardemoSecretsTest extends TestCase
 
     public function testDirectCarriesTheChainCredentialAndFailsClosed(): void
     {
-        $this->setenv('APIKEY', 'DIRECTKEY01');
+        $this->setenv(self::credkey(), 'DIRECTKEY01');
         $wire = new VoxgigSolardemoSecretsWire();
         $client = $this->secretsClient($wire, ['feature' => $this->secretsOpts()]);
 
@@ -789,7 +895,7 @@ class VoxgigSolardemoSecretsTest extends TestCase
 
     public function testGraphqlCarriesTheChainCredentialAndFailsClosed(): void
     {
-        $this->setenv('APIKEY', 'GQLKEY01');
+        $this->setenv(self::credkey(), 'GQLKEY01');
         $wire = new VoxgigSolardemoSecretsWire();
         $client = $this->secretsClient($wire, ['feature' => $this->secretsOpts()]);
 
@@ -850,8 +956,7 @@ class VoxgigSolardemoSecretsTest extends TestCase
         $wire = new VoxgigSolardemoSecretsWire();
         $wire->apistatus = [401, 200];
 
-        $client = $this->secretsClient($wire, [
-            'secret' => 'PASS01',
+        $client = $this->secretsClient($wire, self::cred(null, 'PASS01') + [
             'feature' => $this->secretsOpts([
                 'name' => 'refresh_token',
                 'exchange' => ['active' => true],
@@ -866,6 +971,138 @@ class VoxgigSolardemoSecretsTest extends TestCase
         $this->assertCredential($api[1]['auth'], 'ACCESS02', 'PASS01');
     }
 
+    // Whichever scheme the client chose, and whatever it says of Basic, the
+    // re-placed token is what prepare_auth places with it as the credential.
+    public function testATokenBoughtOnARefusalIsRePlacedAsPrepareAuthPlacesItForTheSameOptions(): void
+    {
+        $this->setenv('REFRESH_TOKEN', 'REFRESH01');
+        $where = fn ($s): string => (is_array($s) && is_array($s['auth'] ?? null)
+            ? ($s['auth']['in'] ?? null) : null) ?? 'header';
+        $schemes = VoxgigSolardemoConfig::shared_config()['schemes'] ?? [];
+        $auths = [[]];
+        foreach ($schemes as $s) {
+            if ('' !== ($s['name'] ?? '') && VoxgigSolardemoSecretsWire::scheme() != $s
+                && in_array($s['kind'] ?? null, ['apikey', 'bearer', 'basic'], true)
+                && $where($s) === $where($schemes[0] ?? null)) {
+                $auths[] = ['scheme' => $s['name']];
+            }
+        }
+        foreach ($auths as $auth) {
+            $chosen = VoxgigSolardemoSecretsWire::scheme();
+            foreach ($schemes as $s) {
+                if (($auth['scheme'] ?? null) === ($s['name'] ?? null)) {
+                    $chosen = $s;
+                    break;
+                }
+            }
+            $sdkopts = VoxgigSolardemoTestRunner::credential(null, 'PASS01', $chosen)
+                + ([] === $auth ? [] : ['auth' => $auth]);
+            $wire = new VoxgigSolardemoSecretsWire();
+            $wire->apistatus = [401, 200];
+            $this->secretsClient($wire, $sdkopts + ['feature' => $this->secretsOpts([
+                'name' => 'refresh_token',
+                'exchange' => ['active' => true],
+            ])])->direct(['path' => '/thing']);
+
+            $fetchdef = VoxgigSolardemoSDK::test(null,
+                VoxgigSolardemoTestRunner::atPath(self::keyed(
+                    VoxgigSolardemoTestRunner::credential('ACCESS02', 'PASS01', $chosen) + $sdkopts)))
+                ->prepare(['path' => '/']);
+
+            $api = $wire->api();
+            $this->assertCount(2, $api, 'expected the request to be retried');
+            $this->assertSame($this->credentialOf($fetchdef),
+                $api[1]['auth'], 'auth ' . json_encode($auth) . ': the re-placed token differs from prepare_auth\'s');
+        }
+
+        print("\nsecrets: re-placed " . count($auths) . ' bought token(s) in the ' .
+            VoxgigSolardemoSecretsWire::credin() . " as prepareAuth places one\n");
+    }
+
+    // The refresh grant renews a token past its expires_in before it is sent,
+    // as the client grant does, and keeps one still in its life.
+    public function testATokenPastItsExpiresInIsRenewedBeforeItIsSent(): void
+    {
+        $this->setenv('REFRESH_TOKEN', 'REFRESH01');
+        $exchange = fn(VoxgigSolardemoSecretsWire $wire) => $this->secretsClient($wire, [
+            'feature' => $this->secretsOpts([
+                'name' => 'refresh_token',
+                'exchange' => ['active' => true],
+            ]),
+        ]);
+
+        $wire = new VoxgigSolardemoSecretsWire();
+        $wire->expires = 3600;
+        $client = $exchange($wire);
+        $client->direct(['path' => '/one']);
+        $client->direct(['path' => '/two']);
+        $this->assertCount(1, $wire->token(), 'a token still in its life was rebought');
+
+        $wire = new VoxgigSolardemoSecretsWire();
+        $wire->expires = 1;
+        $client = $exchange($wire);
+        $client->direct(['path' => '/one']);
+        $before = count($wire->token());
+        usleep(1100000);
+        $client->direct(['path' => '/two']);
+        $renewed = count($wire->token()) - $before;
+        $this->assertGreaterThan(0, $renewed, 'an expired token went out instead of a new one');
+        foreach ($wire->token() as $call) {
+            $this->assertStringContainsString('REFRESH01', (string)$call['body']);
+        }
+        $this->assertCount(2, $wire->api(), 'the renewal waited for a refusal');
+        $this->assertCredential($wire->api()[1]['auth'], 'ACCESS0' . count($wire->token()));
+        print("\nsecrets: refresh grant renewed " . $renewed . " token(s) on expiry\n");
+    }
+
+    public function testExchangeUrlIsTheTokenEndpointAndARelativeOneIsRefused(): void
+    {
+        $this->setenv('REFRESH_TOKEN', 'REFRESH01');
+        $opts = fn(VoxgigSolardemoSecretsWire $wire, array $exchange) => [
+            'base' => 'http://secrets.test/api',
+            'system' => ['fetch' => $wire->fetch()],
+            'feature' => $this->secretsOpts([
+                'name' => 'refresh_token',
+                'exchange' => array_merge(['active' => true], $exchange),
+            ]),
+        ];
+
+        $url = 'https://auth.example.com/auth/token';
+        $wire = new VoxgigSolardemoSecretsWire();
+        $client = $this->withSecrets(function (bool $adopt) use ($opts, $wire, $url) {
+            $o = $opts($wire, ['url' => $url, 'path' => 'not/here']);
+            if ($adopt) {
+                $o['extend'] = [new VoxgigSolardemoSecretsFeature()];
+            }
+            return VoxgigSolardemoTestRunner::extendedClient(self::keyed($o));
+        });
+        $client->direct(['path' => '/thing']);
+
+        $this->assertSame([$url], array_map(fn(array $c) => $c['url'], $wire->token()));
+        $this->assertCount(1, $wire->api());
+        $this->assertStringStartsWith('http://secrets.test/api/', (string)$wire->api()[0]['url']);
+        $this->assertCredential($wire->api()[0]['auth'], 'ACCESS01');
+
+        $refused = 0;
+        foreach (['auth/token', '/auth/token', 'ftp://auth.example.com/token', 'https://',
+            'auth.example.com/token', 'http://?x'] as $bad) {
+            $message = '';
+            try {
+                new VoxgigSolardemoSDK(VoxgigSolardemoTestRunner::atPath(
+                    self::keyed($opts(new VoxgigSolardemoSecretsWire(), ['url' => $bad]))));
+            } catch (\Throwable $err) {
+                // The struct port's stringify escapes a slash, as json_encode does.
+                $message = str_replace('\\/', '/', $err->getMessage());
+            }
+            $this->assertTrue(str_contains($message, 'feature.secrets') && str_contains($message, 'url:' . $bad),
+                'exchange.url ' . json_encode($bad) . ' was not refused at construction: ' . $message);
+            $refused++;
+        }
+
+        print("\nsecrets: exchange.url bought " . count($wire->token()) .
+            " token(s) at its endpoint, and construction refused " . $refused . " url(s)\n");
+    }
+
     // `auth: null` SUPPRESSES THE PURCHASE, not just the retry.
     //
     // resolve() runs before with_refresh's suppression check, so the
@@ -873,14 +1110,14 @@ class VoxgigSolardemoSecretsTest extends TestCase
     // here. Stopping the retry does not unsend it - this asserts on the
     // token endpoint, which is the half the API-header assertions cannot
     // see.
-    public function testAuthNullBuysNoTokenAtAll(): void
+    public function testAuthSwitchedOffBuysNoTokenAtAll(): void
     {
         $this->setenv('REFRESH_TOKEN', 'REFRESH01');
         $wire = new VoxgigSolardemoSecretsWire();
         $wire->apistatus = [401];
 
         $client = $this->secretsClient($wire, [
-            'auth' => null,
+            'auth' => self::OFF,
             'feature' => $this->secretsOpts([
                 'name' => 'refresh_token',
                 'exchange' => ['active' => true],
@@ -890,7 +1127,7 @@ class VoxgigSolardemoSecretsTest extends TestCase
         $this->driveOp($client, $wire);
 
         $this->assertCount(0, $wire->token(),
-            'auth null suppressed the credential but the refresh token was ' .
+            'auth off suppressed the credential but the refresh token was ' .
             'still POSTed to the exchange endpoint');
         $this->assertFalse($wire->api()[0]['has'],
             'no credential may be sent when auth is suppressed');
@@ -935,7 +1172,7 @@ class VoxgigSolardemoSecretsTest extends TestCase
             if ($adopt) {
                 $opts['extend'] = [new VoxgigSolardemoSecretsFeature()];
             }
-            return VoxgigSolardemoSDK::test(null, $opts);
+            return VoxgigSolardemoSDK::test(null, VoxgigSolardemoTestRunner::atPath(self::keyed($opts)));
         });
 
         $this->driveUntil($client, 'resolved the fake token',
@@ -957,8 +1194,7 @@ class VoxgigSolardemoSecretsTest extends TestCase
         $wire = new VoxgigSolardemoSecretsWire();
         $wire->apistatus = [401];
 
-        $client = $this->secretsClient($wire, [
-            'apikey' => 'STALE01',
+        $client = $this->secretsClient($wire, self::cred('STALE01') + [
             'feature' => $this->secretsOpts([
                 'name' => 'refresh_token',
                 'exchange' => ['active' => true],
@@ -972,6 +1208,200 @@ class VoxgigSolardemoSecretsTest extends TestCase
         $this->assertFalse($res['ok']);
         $this->assertSame(401, $res['status']);
         $this->assertCount(1, $wire->api());
+    }
+
+    // The client-credentials grant: a form body, the client's own Basic
+    // credentials, and the token renewed on a refusal or once its life is spent.
+    public function testTheClientCredentialsGrant(): void
+    {
+        $clientid = 'CLIENT01';
+        // Each half is form-encoded before the pair is joined: the colon,
+        // the slash and the space must not reach the Basic value as they are.
+        $clientsecret = 'S3CR:ET/01 x';
+        $pair = base64_encode('CLIENT01:S3CR%3AET%2F01+x');
+        $grant = 'grant_type=client_credentials';
+        $this->setenv('CLIENT_ID', $clientid);
+        $this->setenv('CLIENT_SECRET', $clientsecret);
+        $seen = ['bought' => 0, 'refusal' => 0, 'expiry' => 0, 'getonly' => 0, 'leaks' => 0];
+
+        $grantClient = function (?VoxgigSolardemoSecretsWire $wire, array $exchange = [],
+            string $base = 'http://grant.test/api', array $sdkopts = []) {
+            $opts = $sdkopts + [
+                'base' => $base,
+                'feature' => $this->secretsOpts([
+                    'exchange' => array_merge(
+                        ['active' => true, 'grant' => 'client_credentials'], $exchange),
+                ]),
+            ];
+            if (null !== $wire) {
+                $opts['system'] = ['fetch' => $wire->fetch()];
+            }
+            return $this->withSecrets(function (bool $adopt) use ($opts) {
+                if ($adopt) {
+                    $opts['extend'] = [new VoxgigSolardemoSecretsFeature()];
+                }
+                return VoxgigSolardemoTestRunner::extendedClient(self::keyed($opts));
+            });
+        };
+
+        // Every purchase was the grant: this form body, and the client's own
+        // Basic credentials.
+        $granted = function (VoxgigSolardemoSecretsWire $wire, string $body, ?string $basic = null)
+            use ($pair, &$seen) {
+            foreach ($wire->token() as $call) {
+                $this->assertSame('application/x-www-form-urlencoded', $call['ctype']);
+                $this->assertSame('Basic ' . ($basic ?? $pair), $call['authz']);
+                $this->assertSame($body, $call['body']);
+                $this->assertSame('manual', $call['redirect']);
+            }
+            $seen['bought'] += count($wire->token());
+        };
+
+        // The grant posts a form body with Basic client authentication, and
+        // the request carries the token.
+        $wire = new VoxgigSolardemoSecretsWire();
+        $grantClient($wire, [], 'http://grant.test/api', ['client' => ['scope' => 'payments:read accounts']])
+            ->direct(['path' => '/thing']);
+        $this->assertCount(1, $wire->token());
+        $granted($wire, $grant . '&scope=payments%3Aread+accounts');
+        $this->assertCount(1, $wire->api());
+        $this->assertCredential($wire->api()[0]['auth'], 'ACCESS01');
+
+        // Without a scope the body is the grant alone, and a token with a
+        // life serves the next request.
+        $wire = new VoxgigSolardemoSecretsWire();
+        $wire->expires = 3600;
+        $client = $grantClient($wire);
+        $client->direct(['path' => '/one']);
+        $client->direct(['path' => '/two']);
+        $this->assertCount(1, $wire->token(), 'a token still in its life was rebought');
+        $granted($wire, $grant);
+        $this->assertCredential($wire->api()[1]['auth'], 'ACCESS01');
+
+        // An explicit client.id and client.secret win over the chain.
+        $wire = new VoxgigSolardemoSecretsWire();
+        $client = $grantClient($wire, [], 'http://grant.test/api',
+            ['client' => ['id' => 'EXPLICITID01', 'secret' => 'EXPLICITSECRET01']]);
+        $client->direct(['path' => '/thing']);
+        $granted($wire, $grant, base64_encode('EXPLICITID01:EXPLICITSECRET01'));
+        $this->assertSame('EXPLICITID01',
+            $this->secretsFeatureOf($client)->sekreto()->getfrom('options', 'client.id'));
+
+        // A 401 buys another token with the grant and retries the request.
+        $wire = new VoxgigSolardemoSecretsWire();
+        $wire->apistatus = [401, 200];
+        $res = $grantClient($wire)->direct(['path' => '/thing']);
+        $this->assertCount(2, $wire->token(), 'expected a second purchase');
+        $granted($wire, $grant);
+        $this->assertCount(2, $wire->api(), 'expected the request to be retried');
+        $this->assertCredential($wire->api()[1]['auth'], 'ACCESS02');
+        $this->assertTrue($res['ok']);
+        $seen['refusal']++;
+
+        // A token past its expires_in is renewed before it is sent.
+        $wire = new VoxgigSolardemoSecretsWire();
+        $wire->expires = 1;
+        $client = $grantClient($wire);
+        $client->direct(['path' => '/one']);
+        $before = count($wire->token());
+        usleep(1100000);
+        $client->direct(['path' => '/two']);
+        $this->assertGreaterThan($before, count($wire->token()),
+            'an expired token went out instead of a new one');
+        $granted($wire, $grant);
+        $this->assertCount(2, $wire->api(), 'the renewal waited for a refusal');
+        $this->assertCredential($wire->api()[1]['auth'], 'ACCESS0' . count($wire->token()));
+        $seen['expiry']++;
+
+        // No client credentials anywhere is an error, not an unauthenticated call.
+        $this->clearenv('CLIENT_SECRET');
+        $wire = new VoxgigSolardemoSecretsWire();
+        $res = $grantClient($wire)->direct(['path' => '/thing']);
+        $this->assertFalse($res['ok']);
+        $this->assertStringContainsString(
+            "no client credentials: the provider chain has no 'client.secret'",
+            $res['err']->getMessage());
+        $this->assertCount(0, $wire->calls, 'a request went out without the client credentials');
+        $this->setenv('CLIENT_SECRET', $clientsecret);
+
+        // A GET-only run refuses the purchase before anything is sent. No
+        // system.fetch: a supplied one is the caller's, and is not guarded.
+        // Nothing listens on port 9, so a purchase the guard let through
+        // fails there. The guard writes to STDERR, so it runs in a child.
+        if (function_exists('proc_open')) {
+            $childopts = self::keyed(['base' => 'http://127.0.0.1:9/api', 'feature' => ['secrets' => [
+                'active' => true, 'providers' => [['kind' => 'env', 'prefix' => self::ENVPREFIX]],
+                'exchange' => ['active' => true, 'grant' => 'client_credentials']]]]);
+            $code = 'require ' . var_export(realpath(__DIR__ . '/../../../projectname_sdk.php'), true) . ';'
+                . ' require ' . var_export(realpath(__DIR__ . '/../../Runner.php'), true) . ';'
+                . ' $opts = ' . var_export($childopts, true) . ';'
+                . ' $client = VoxgigSolardemoTestRunner::extendedClient($opts);'
+                . ' $has = false; foreach ($client->features as $f) {'
+                . ' $has = $has || $f instanceof VoxgigSolardemoSecretsFeature; }'
+                . ' if (!$has) { $opts["extend"] = [new VoxgigSolardemoSecretsFeature()];'
+                . ' $client = VoxgigSolardemoTestRunner::extendedClient($opts); }'
+                . ' $res = $client->direct(["path" => "/thing"]);'
+                . ' echo $res["err"] instanceof VoxgigSolardemoError'
+                . ' ? $res["err"]->sdk_code . " " . $res["err"]->msg : "sent";';
+            $env = array_merge(getenv(), [
+                'VOXGIG_GETONLY_GUARD' => 'TRUE',
+                self::ENVPREFIX . 'CLIENT_ID' => $clientid,
+                self::ENVPREFIX . 'CLIENT_SECRET' => $clientsecret,
+            ]);
+            $proc = proc_open([PHP_BINARY, '-r', $code],
+                [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $env);
+            $out = stream_get_contents($pipes[1]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            proc_close($proc);
+            $this->assertStringStartsWith(
+                'fetch_getonly_block [GET-ONLY GUARD] blocked POST /api/auth/token', (string)$out);
+            $seen['getonly']++;
+        }
+
+        // The client credentials stay in the feature: the options and an
+        // error hold none of them. Bought, refused, and the second purchase
+        // fails: the refusal is the answer. Then the first purchase fails.
+        $wire = new VoxgigSolardemoSecretsWire();
+        $wire->apistatus = [401];
+        $wire->tokenok = 1;
+        $client = $grantClient($wire);
+        $failed = $client->direct(['path' => '/thing']);
+        $this->assertCount(2, $wire->token());
+        $this->assertFalse($failed['ok']);
+
+        $brokenwire = new VoxgigSolardemoSecretsWire();
+        $brokenwire->tokenok = 0;
+        $broken = $grantClient($brokenwire)->direct(['path' => '/thing']);
+        $this->assertFalse($broken['ok']);
+        $this->assertStringContainsString('token exchange failed: 500', $broken['err']->getMessage());
+
+        // Unescaped, or a slash in a leaked value would hide it from the search.
+        $json = fn(mixed $v): string => (string)json_encode($v,
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+        $rootctx = $client->get_root_ctx();
+        $surfaces = [
+            $json($client->options),
+            $json($failed),
+            $json($broken),
+            $broken['err']->getMessage(),
+            (string)($rootctx->utility->clean)($rootctx,
+                'id ' . $clientid . ', secret ' . $clientsecret . ', basic ' . $pair),
+        ];
+        $leaked = array_values(array_filter($surfaces, function (string $surface) use ($clientid, $clientsecret, $pair) {
+            foreach ([$clientid, $clientsecret, $pair] as $held) {
+                if (str_contains($surface, $held)) {
+                    return true;
+                }
+            }
+            return false;
+        }));
+        $seen['leaks'] += count($leaked);
+        $this->assertSame([], $leaked, 'a client credential was carried out');
+
+        print("\nsecrets: client credentials grant bought " . $seen['bought'] . ' token(s), renewed ' .
+            $seen['refusal'] . ' on a refusal and ' . $seen['expiry'] . ' on expiry, refused ' .
+            $seen['getonly'] . ' under GET-only, ' . $seen['leaks'] . " leak(s)\n");
     }
 
     // The exchange with NO system.fetch: the raw fallback transport carries
@@ -1005,16 +1435,17 @@ class VoxgigSolardemoSecretsTest extends TestCase
             $client = $this->withSecrets(function (bool $adopt) use ($port, $tricky) {
                 $opts = [
                     'base' => 'http://127.0.0.1:' . $port . '/api',
+                    'refresh' => $tricky,
                     'feature' => ['secrets' => [
                         'active' => true,
                         'name' => 'refresh_token',
-                        'exchange' => ['active' => true, 'refresh' => $tricky],
+                        'exchange' => ['active' => true],
                     ]],
                 ];
                 if ($adopt) {
                     $opts['extend'] = [new VoxgigSolardemoSecretsFeature()];
                 }
-                return new VoxgigSolardemoSDK($opts);
+                return VoxgigSolardemoTestRunner::extendedClient(self::keyed($opts));
             });
 
             // No system.fetch anywhere: the API call takes the SDK's default
@@ -1092,16 +1523,17 @@ ROUTER;
         return $this->withSecrets(function (bool $adopt) use ($base, $exchange) {
             $opts = [
                 'base' => $base,
+                'refresh' => 'REFRESH01',
                 'feature' => ['secrets' => [
                     'active' => true,
                     'name' => 'refresh_token',
-                    'exchange' => array_merge(['active' => true, 'refresh' => 'REFRESH01'], $exchange),
+                    'exchange' => array_merge(['active' => true], $exchange),
                 ]],
             ];
             if ($adopt) {
                 $opts['extend'] = [new VoxgigSolardemoSecretsFeature()];
             }
-            return new VoxgigSolardemoSDK($opts);
+            return VoxgigSolardemoTestRunner::extendedClient(self::keyed($opts));
         });
     }
 
@@ -1258,22 +1690,23 @@ ROUTER;
     }
 
     // -----------------------------------------------------------------
-    // Off by the config where it declares no auth, else by `auth: null`:
+    // Off by the config where it declares no auth, else by auth.active:
     // either way the feature places no credential, buys no token and
     // retries nothing.
 
     public function testAuthOffPlacesNoCredentialAndBuysNoToken(): void
     {
-        $declared = array_key_exists('auth', VoxgigSolardemoConfig::shared_config()['options'] ?? []);
+        $declared = array_key_exists('auth',
+            VoxgigSolardemoTestRunner::atHome(VoxgigSolardemoConfig::shared_config()['options'] ?? []));
         $by = $declared ? 'option' : 'config';
-        $off = $declared ? ['auth' => null] : [];
+        $off = $declared ? ['auth' => self::OFF] : [];
         $secrets = ['OFFKEY01', 'OFFKEY02', 'OFFREFRESH01', 'ACCESS01'];
         $carries = function (array $call) use ($secrets): bool {
             if ($call['has']) {
                 return true;
             }
             foreach ($secrets as $secret) {
-                if (str_contains((string)$call['values'], $secret)) {
+                if (str_contains($call['url'] . "\n" . $call['values'], $secret)) {
                     return true;
                 }
             }
@@ -1283,8 +1716,8 @@ ROUTER;
         $bought = 0;
 
         $scenarios = [
-            ['a key the chain resolves', ['APIKEY' => 'OFFKEY01'], [], [], [200]],
-            ['an explicit apikey', [], ['apikey' => 'OFFKEY02'], [], [200]],
+            ['a key the chain resolves', [self::credkey() => 'OFFKEY01'], [], [], [200]],
+            ['an explicit credential', [], VoxgigSolardemoTestRunner::credential('OFFKEY02'), [], [200]],
             ['a refusal', ['REFRESH_TOKEN' => 'OFFREFRESH01'], [],
                 ['name' => 'refresh_token', 'exchange' => ['active' => true]], [401]],
         ];
@@ -1315,6 +1748,51 @@ ROUTER;
 
         print("\nsecrets: auth off by " . $by . ': ' . count($sent) . ' request(s), ' .
             count(array_filter($sent, $carries)) . ' credential(s), ' . $bought . " token(s)\n");
+    }
+
+    // With the feature active the auth step leaves no mark, since the
+    // credential is placed later, at the transport: a refusal reads as the
+    // server sent it.
+    public function testWithTheFeatureActiveARefusalReadsBare(): void
+    {
+        $refused = function (VoxgigSolardemoSecretsWire $wire, array $fopts): void {
+            $client = $this->secretsClient($wire, ['feature' => $this->secretsOpts($fopts)]);
+            $before = count($wire->api());
+            $caught = null;
+            $this->driveUntil($client, 'reached the transport',
+                fn() => $before < count($wire->api()),
+                function (\Throwable $e) use (&$caught) { $caught = $e; });
+            $this->assertNotNull($caught, 'a 401 did not fail the operation');
+            $this->assertSame(1, preg_match('/request: 401: [^:]*$/', $caught->getMessage()),
+                $caught->getMessage());
+        };
+        $seen = ['resolved' => 0, 'purchased' => 0, 'none' => 0];
+
+        $this->setenv(self::credkey(), 'BAREKEY01');
+        $wire = new VoxgigSolardemoSecretsWire();
+        $wire->apistatus = [401];
+        $refused($wire, []);
+        $this->assertCredential($wire->api()[0]['auth'], 'BAREKEY01');
+        $seen['resolved']++;
+        $this->clearenv(self::credkey());
+
+        $this->setenv('REFRESH_TOKEN', 'BAREREFRESH01');
+        $wire = new VoxgigSolardemoSecretsWire();
+        $wire->apistatus = [401, 401];
+        $refused($wire, ['name' => 'refresh_token', 'exchange' => ['active' => true]]);
+        $this->assertCount(2, $wire->api(), 'the refusal was not retried with a bought token');
+        $this->assertCredential($wire->api()[1]['auth'], 'ACCESS02');
+        $seen['purchased']++;
+        $this->clearenv('REFRESH_TOKEN');
+
+        $wire = new VoxgigSolardemoSecretsWire();
+        $wire->apistatus = [401];
+        $refused($wire, []);
+        $this->assertFalse($wire->api()[0]['has'], 'nothing resolved, yet a credential went out');
+        $seen['none']++;
+
+        print("\nsecrets: 401 bare with a resolved credential: " . $seen['resolved'] .
+            ', after a purchase: ' . $seen['purchased'] . ', with none: ' . $seen['none'] . "\n");
     }
 }
 
@@ -1360,17 +1838,18 @@ if (str_ends_with($path, '/auth/token')) {
     echo '{"access_token": "RAWTOK01"}';
     return;
 }
-$auth = '';
+$seen = ['uri' => (string)($_SERVER['REQUEST_URI'] ?? '/')];
 foreach ($_SERVER as $k => $v) {
-    if ('CREDKEY' === $k) { $auth = (string)$v; }
+    if ('CREDKEY' === $k) { $seen['header'] = (string)$v; }
+    if ('HTTP_COOKIE' === $k) { $seen['cookie'] = (string)$v; }
 }
-file_put_contents($dir . '/auth.txt', $auth);
+file_put_contents($dir . '/auth.txt', json_encode($seen));
 header('content-type: application/json');
 echo '{}';
 ROUTER;
         // The server sees the credential header under its CGI name.
         $router = str_replace('CREDKEY', 'HTTP_' . strtoupper(
-            str_replace('-', '_', VoxgigSolardemoSecretsWire::credheader())), $router);
+            str_replace('-', '_', VoxgigSolardemoSecretsWire::credname())), $router);
         file_put_contents($this->dir . '/router.php', $router);
 
         // A free port: bind, read it, release it. The window between release
@@ -1502,9 +1981,19 @@ ROUTER;
         return $this->slurp('refresh.txt') ?? $this->refresh;
     }
 
+    // The credential the request carried where the scheme places it.
     public function auth(): ?string
     {
-        return $this->slurp('auth.txt') ?? $this->auth;
+        $seen = json_decode((string)($this->slurp('auth.txt') ?? $this->auth), true);
+        if (!is_array($seen)) {
+            return null;
+        }
+        $headers = array_key_exists('header', $seen)
+            ? [VoxgigSolardemoSecretsWire::credname() => $seen['header']] : [];
+        if (array_key_exists('cookie', $seen)) {
+            $headers['cookie'] = $seen['cookie'];
+        }
+        return VoxgigSolardemoSecretsWire::placed($seen['uri'] ?? null, $headers);
     }
 
     private function slurp(string $file): ?string

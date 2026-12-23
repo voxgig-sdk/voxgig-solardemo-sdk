@@ -2,6 +2,7 @@
 // client options.
 
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
 
 using Voxgig.Struct;
@@ -10,6 +11,24 @@ namespace VoxgigSolardemoSdk.Util;
 
 public static partial class SdkUtility
 {
+    // The secrets feature supplies the credential at the transport, after the
+    // construction check and the auth step.
+    internal static bool SecretsActive(Dictionary<string, object?> options) =>
+        SdkOption.SecretsActive(new Context(new Dictionary<string, object?> { ["options"] = options }, null));
+
+    // The auth options a scheme sets, by the key after `auth.` in each option's id.
+    private static readonly string[] SchemeAuthKeys = { "prefix", "name" };
+
+    // A credential is one by its record, wherever the model moves it.
+    private static readonly List<OptionEntry> SecretOptions =
+        SdkOption.ENTRIES.Where(entry => entry.Active && entry.Secret).ToList();
+
+    // The options whose type the spec cannot default: lists and integers.
+    private static readonly List<OptionEntry> TypedOptions =
+        SdkOption.ENTRIES.Where(entry => entry.Active && null != entry.Default).ToList();
+
+    private static readonly Dictionary<string, object?> CleanDefaultValues = CleanDefaults();
+
     // {name} placeholders in a templated server URL (OpenAPI server
     // variables). Compiled once: MakeOptions runs per client construction.
     private static readonly Regex ServerVarRe =
@@ -37,6 +56,48 @@ public static partial class SdkUtility
     /// underscore, so an underscore means the caller named something of their
     /// own rather than a member.
     /// </remarks>
+    // An exception the caller's own fetcher threw, which the SDK error keeps
+    // as its inner exception: the caller wrote that code, so it is not cleaned.
+    internal sealed class CallerFetchException : Exception
+    {
+        internal CallerFetchException(Exception inner) : base(inner.Message, inner) { }
+    }
+
+    private static void OwnFetcher(Utility utility, string name)
+    {
+        if ("Fetcher" != name)
+        {
+            return;
+        }
+        var fn = utility.Fetcher;
+        utility.Fetcher = (ctx, fullurl, fetchdef) =>
+        {
+            try
+            {
+                return fn(ctx, fullurl, fetchdef);
+            }
+            catch (Exception ex) when (ex is not VoxgigSolardemoError)
+            {
+                throw new CallerFetchException(ex);
+            }
+        };
+    }
+
+    // The caller's exception, wherever the chain holds it, kept only when its
+    // printed form holds nothing clean would mask: an inner exception reaches every log.
+    internal static Exception? CallerCause(Context ctx, Exception? err)
+    {
+        for (var at = err; null != at; at = at.InnerException)
+        {
+            if (at is CallerFetchException && at.InnerException is Exception inner)
+            {
+                var text = inner.ToString();
+                return text == CleanUtil(ctx, text) as string ? inner : null;
+            }
+        }
+        return null;
+    }
+
     internal static bool OverrideUtil(Utility utility, string key, object? val)
     {
         if (string.IsNullOrEmpty(key) || key.Contains('_'))
@@ -59,6 +120,7 @@ public static partial class SdkUtility
         if (field.FieldType.IsInstanceOfType(val))
         {
             field.SetValue(utility, val);
+            OwnFetcher(utility, name);
             return true;
         }
 
@@ -81,6 +143,7 @@ public static partial class SdkUtility
             if (null != converted)
             {
                 field.SetValue(utility, converted);
+                OwnFetcher(utility, name);
                 return true;
             }
         }
@@ -92,79 +155,37 @@ public static partial class SdkUtility
     {
         var options = ctx.Options ?? new Dictionary<string, object?>();
 
-        // Merge utility overrides from options onto the utility object.
-        // Read from original options before clone for safety.
-        //
-        // A key naming a real utility member REPLACES it; anything else is
-        // attached as a custom extra. Shelving everything in Custom - a map
-        // nothing reads - made `utility: { fetcher = ... }`, the documented
-        // transport seam, a silent no-op here while ts honoured it.
-        if (Helpers.ToMapAny(options.TryGetValue("utility", out var cu) ? cu : null)
-            is Dictionary<string, object?> customUtils)
-        {
-            var utility = ctx.Utility;
-            if (utility != null)
-            {
-                foreach (var kv in customUtils)
-                {
-                    if (!OverrideUtil(utility, kv.Key, kv.Value))
-                    {
-                        utility.Custom[kv.Key] = kv.Value;
-                    }
-                }
-            }
-        }
-
-        // `auth: null` is the documented way to disable auth outright, and
-        // PrepareAuth honours it before it ever reads the apikey. It cannot
-        // survive validate: depending on the struct port a stored null is
-        // either REPLACED by the optspec default - transmitting the credential
-        // the caller withheld - or REJECTED outright. Withhold the key for
-        // validate, then put the null back. Same fix as ts/js/go makeOptions.
-        //
-        // Suppliedness cannot be recovered after validate, hence here, and it
-        // must tell an ABSENT auth from a present null: TryGetValue rather
-        // than an indexer null check, which cannot distinguish them.
-        var authSuppressed = options.TryGetValue("auth", out var authval) && null == authval;
-
         var opts = StructUtils.Clone(options) as Dictionary<string, object?>
             ?? new Dictionary<string, object?>();
-
-        if (authSuppressed)
-        {
-            opts.Remove("auth");
-        }
 
         var config = ctx.Config ?? new Dictionary<string, object?>();
         var cfgopts = config.TryGetValue("options", out var co) &&
             co is Dictionary<string, object?> cm
             ? cm : new Dictionary<string, object?>();
 
-        // The secret registry exists BEFORE validation, fed from the raw
-        // input, so the constructor's own rejection of a mistyped credential
-        // is clean too.
-        var cleanlayers = new List<object?>
+        var sdkname = StructUtils.GetPath(config, StructUtils.Jt("main", "name"))
+            is string sdkn && sdkn != "" ? sdkn : "SDK";
+
+        // The registry exists BEFORE validation, so rejecting a mistyped credential
+        // is clean too. A setting of another type than its default's is refused
+        // below, and masks nothing meanwhile.
+        var cleanopts = new Dictionary<string, object?>(CleanDefaultValues);
+        foreach (var layer in new[] { cfgopts, opts })
         {
-            new Dictionary<string, object?>(),
-            StructUtils.Clone(StructUtils.GetProp(SdkSchema.Optspec, "clean")),
-            StructUtils.Clone(StructUtils.GetProp(cfgopts, "clean")) ?? new Dictionary<string, object?>(),
-        };
-        if (opts.TryGetValue("clean", out var cleanraw) && cleanraw != null)
-        {
-            cleanlayers.Add(cleanraw);
-        }
-        var cleancfg = MakeCleanConfig(StructUtils.Merge(cleanlayers));
-        var cleanctx = new Context(new Dictionary<string, object?>
-        {
-            ["options"] = new Dictionary<string, object?>
+            foreach (var kv in CleanDefaultValues)
             {
-                ["__derived__"] = new Dictionary<string, object?> { ["clean"] = cleancfg },
-            },
-        }, null);
-        CleanAddOptions(cleanctx, opts, "clean");
-        foreach (var raw in CleanSplitValues(
-                StructUtils.GetPath(cfgopts, StructUtils.Jt("clean", "values")))
-            .Concat(CleanSplitValues(StructUtils.GetPath(opts, StructUtils.Jt("clean", "values")))))
+                var val = OptionRead(layer, "clean." + kv.Key);
+                if (null != val && SdkOption.KindOf(val) == SdkOption.KindOf(kv.Value))
+                {
+                    cleanopts[kv.Key] = val;
+                }
+            }
+        }
+        var cleancfg = MakeCleanConfig(cleanopts);
+        var cleanctx = new Context(new Dictionary<string, object?> { ["cleancfg"] = cleancfg }, null);
+        CleanAddOptions(cleanctx, opts);
+        foreach (var raw in CleanValues(OptionRead(cfgopts, "clean.values"))
+            .Concat(CleanValues(OptionRead(opts, "clean.values"))))
         {
             CleanAddUtil(cleanctx, raw);
         }
@@ -175,7 +196,7 @@ public static partial class SdkUtility
         // list to a map (so merge/validate/init are unchanged) and remember the
         // explicit order; a map defaults to test-first so the `test` mock
         // transport is installed as the base of the transport wrapper chain.
-        var featureorder = new List<object?>();
+        var featureorder = new List<string>();
         if (opts.TryGetValue("feature", out var frawInit) &&
             frawInit is List<object?> flist)
         {
@@ -193,6 +214,55 @@ public static partial class SdkUtility
             }
             opts["feature"] = fmap;
         }
+        CleanAddSecrets(cleanctx, opts);
+
+        // Refused before validation: an option in a former form, at a former path,
+        // retired, or one no scheme of the SDK reads, naming what to set now.
+        var refused = SdkOption.RefusedOption(opts);
+        if (refused != null)
+        {
+            throw (VoxgigSolardemoError)CleanUtil(cleanctx, new VoxgigSolardemoError(refused.Code,
+                sdkname + ": the " + refused.At + " option " + refused.Text, ctx))!;
+        }
+
+        // Either switch puts the client in test mode; the mock transport is on
+        // unless the caller switched the feature off itself.
+        if (OptionRead(opts, "test.active") is true &&
+            null != StructUtils.GetProp(StructUtils.GetProp(config, "feature"), "test") &&
+            !SdkOption.Has(opts, SdkOption.FeaturePath("test", "active")))
+        {
+            OptionPlace(opts, SdkOption.FeaturePath("test", "active"), true);
+        }
+
+        var fdefaults = FeatureDefaults(StructUtils.GetProp(config, "feature"),
+            StructUtils.GetProp(opts, "feature"));
+        if (fdefaults != null)
+        {
+            opts["feature"] = fdefaults;
+        }
+
+        // The chosen scheme's auth options sit beneath the caller's, as the primary's do.
+        var scheme = AuthScheme(ctx, cleanctx, config, options, sdkname);
+        if (Helpers.ToMapAny(StructUtils.GetProp(scheme, "auth")) is { } authOfScheme)
+        {
+            cfgopts = OptionSchemeAuth(cfgopts, authOfScheme);
+        }
+
+        // A key naming a real utility member REPLACES it; anything else is
+        // attached as a custom extra. Shelving everything in Custom - a map
+        // nothing reads - made `utility: { fetcher = ... }`, the documented
+        // transport seam, a silent no-op here while ts honoured it.
+        if (Helpers.ToMapAny(OptionRead(opts, "utility")) is Dictionary<string, object?> customUtils &&
+            ctx.Utility is Utility utility)
+        {
+            foreach (var kv in customUtils)
+            {
+                if (!OverrideUtil(utility, kv.Key, kv.Value))
+                {
+                    utility.Custom[kv.Key] = kv.Value;
+                }
+            }
+        }
 
         // THE OPTION SPEC IS GENERATED, NOT WRITTEN HERE.
         //
@@ -209,133 +279,208 @@ public static partial class SdkUtility
 
         // Preserve system.fetch across merge/validate (delegates survive
         // Clone, but validation may reshape the system block).
-        var sysFetch = StructUtils.GetPath(opts, StructUtils.Jt("system", "fetch"));
+        var sysFetch = OptionRead(opts, "system.fetch");
 
-        var merged = StructUtils.Merge(new List<object?>
+        // CLONE the config side: `config` is a process-wide singleton
+        // (SdkConfig.SharedConfig), and the overlay keeps a map it does not
+        // replace, so without this one client's options (headers, server, ...)
+        // are written into the shared config and inherited by every client
+        // constructed afterwards.
+        opts = Overlay(StructUtils.Clone(cfgopts), opts) as Dictionary<string, object?>
+            ?? new Dictionary<string, object?>();
+        foreach (var entry in TypedOptions)
         {
-            new Dictionary<string, object?>(),
-            // CLONE the config side. `config` is a process-wide singleton
-            // (SdkConfig.SharedConfig), and Merge uses its nested maps as
-            // merge TARGETS - without this, one client's options (headers,
-            // server, ...) are written into the shared config and inherited by
-            // every client constructed afterwards.
-            StructUtils.Clone(cfgopts),
-            opts,
-        });
+            if (!SdkOption.Has(opts, entry.Path))
+            {
+                OptionPlace(opts, entry.Path, StructUtils.Clone(entry.Default));
+            }
+        }
+        CleanAddSecrets(cleanctx, opts);
+
         object? validated;
         try
         {
-            validated = StructUtils.Validate(merged, optspec);
+            validated = StructUtils.Validate(opts, GivenOptspec(optspec, opts));
         }
         catch (Exception verr)
         {
             // The struct port's message quotes the offending value, which is
-            // the credential when that is what was mistyped. Exception's
-            // message is read-only, so a changed message travels as the SDK's
-            // own error; an unchanged one is the original, rethrown.
+            // the credential when that is what was mistyped.
             var cleaned = CleanUtil(cleanctx, verr.Message) as string ?? verr.Message;
-            if (cleaned == verr.Message)
-            {
-                throw;
-            }
             throw new VoxgigSolardemoError("options_invalid", cleaned, null);
         }
         opts = validated as Dictionary<string, object?> ?? new Dictionary<string, object?>();
 
-        // Restore the suppression the optspec default would otherwise erase.
-        if (authSuppressed)
+        // No default transport is placed where ts places the runtime's fetch:
+        // the fetcher uses its own HttpClient where the option is unset.
+        if (sysFetch != null)
         {
-            opts["auth"] = null;
+            OptionPlace(opts, OptionPath("system.fetch"), sysFetch);
         }
 
-        // Resolve a templated base URL (e.g. https://{tenant_id}.hanko.io).
-        // Every placeholder must resolve to a non-empty value: from
-        // options.server (user), else the Config default. A placeholder that
-        // resolves to "" is a construction ERROR in live mode - the URL cannot
-        // work - but in test mode substitutes the deterministic value
-        // "test-<name>" so offline tests need no configuration. The SDK
-        // constructor has no error return, so a missing required variable
-        // THROWS: this is construction-time misconfiguration.
-        if (opts.TryGetValue("base", out var baseRaw) && baseRaw is string baseUrl &&
-            baseUrl.Contains('{'))
+        var authoff = OptionRead(opts, "auth.active") is false;
+
+        var testmode = OptionRead(opts, "test.active") is true || OptionRead(opts, "feature.test.active") is true;
+
+        var unset = testmode ? null : SdkOption.ENTRIES.FirstOrDefault(entry =>
+            entry.Required && SdkOption.Walk(opts, entry.Path) is null or "");
+        if (unset != null)
         {
-            var testmode =
-                StructUtils.GetPath(opts, StructUtils.Jt("test", "active")) is bool ta && ta ||
-                StructUtils.GetPath(opts, StructUtils.Jt("feature", "test", "active"))
-                    is bool fa && fa;
+            throw (VoxgigSolardemoError)CleanUtil(cleanctx, new VoxgigSolardemoError("option_required",
+                sdkname + ": the " + unset.Path + " option is required", ctx))!;
+        }
 
-            var server = opts.TryGetValue("server", out var sv) &&
-                sv is Dictionary<string, object?> svm
-                ? svm : new Dictionary<string, object?>();
+        // A server named by the caller gives the base URL, unless the caller
+        // gave one, and its variables' defaults, beneath the caller's.
+        var variables = OptionRead(opts, "server.variable");
+        if (OptionRead(options, "server.name") is string wantedName)
+        {
+            Dictionary<string, object?>? named = null;
+            var declared = new List<string>();
+            if (config.TryGetValue("servers", out var serversRaw) && serversRaw is IList serverList)
+            {
+                foreach (var entry in serverList)
+                {
+                    var entryMap = Helpers.ToMapAny(entry);
+                    if (entryMap != null && entryMap.TryGetValue("name", out var en) &&
+                        en is string entryName)
+                    {
+                        declared.Add(entryName);
+                        if (named == null && entryName == wantedName)
+                        {
+                            named = entryMap;
+                        }
+                    }
+                }
+            }
+            if (named == null)
+            {
+                throw (VoxgigSolardemoError)CleanUtil(cleanctx, new VoxgigSolardemoError("server_unknown",
+                    sdkname + ": no server is named '" + wantedName + "': the API declares " +
+                    (declared.Count == 0 ? "none" : string.Join(", ", declared)), ctx))!;
+            }
+            if (!(OptionRead(options, "base") is string gb && gb != ""))
+            {
+                OptionPlace(opts, OptionPath("base"), named.TryGetValue("url", out var url) ? url : null);
+            }
+            variables = Overlay(StructUtils.Clone(named.GetValueOrDefault("variables") ??
+                new Dictionary<string, object?>()), OptionRead(options, "server.variable"));
+            OptionPlace(opts, OptionPath("server.variable"), variables);
+        }
 
-            var sdkname = StructUtils.GetPath(config, StructUtils.Jt("main", "name"))
-                is string mn && mn != "" ? mn : "SDK";
-
-            opts["base"] = ServerVarRe.Replace(baseUrl, m =>
+        // A templated base URL takes each {name} from the server variables. An
+        // empty value cannot make a working URL, so it fails construction,
+        // except in test mode, where it becomes test-<name>.
+        if (OptionRead(opts, "base") is string baseUrl && baseUrl.Contains('{'))
+        {
+            var vars = variables as IDictionary;
+            OptionPlace(opts, OptionPath("base"), ServerVarRe.Replace(baseUrl, m =>
             {
                 var name = m.Groups[1].Value;
-                var val = server.TryGetValue(name, out var v) && v is string s ? s : "";
+                var val = vars?.Contains(name) == true && vars[name] is string s ? s : "";
                 if (val == "")
                 {
                     if (testmode)
                     {
                         return "test-" + name;
                     }
-                    throw new VoxgigSolardemoError("server_var_required",
+                    throw (VoxgigSolardemoError)CleanUtil(cleanctx, new VoxgigSolardemoError("server_var_required",
                         sdkname + ": the server variable '" + name + "' is required: " +
-                        "the API base URL is '" + baseUrl + "' - pass " +
-                        "new Dictionary<string, object?> { [\"server\"] = new " +
-                        "Dictionary<string, object?> { [\"" + name + "\"] = \"...\" } } " +
-                        "in the SDK options",
-                        ctx);
+                        "the API base URL is '" + baseUrl + "' — pass " +
+                        OptionPassed(OptionPath("server.variable"), "{ " + name + ": '...' }") +
+                        " in the SDK options", ctx))!;
                 }
                 return val;
-            });
+            }));
         }
 
-        // Restore system.fetch.
-        if (sysFetch != null)
+        // An active feature is one this SDK generates, or one an extend
+        // instance carries (station's adopt path): the constructor can add no
+        // other.
+        var generated = (Helpers.ToMapAny(StructUtils.GetProp(config, "feature"))?.Keys
+            ?? Enumerable.Empty<string>()).OrderBy(k => k, StringComparer.Ordinal).ToList();
         {
-            if (opts.TryGetValue("system", out var sys) &&
-                sys is Dictionary<string, object?> sm)
+            var known = new HashSet<string>(generated);
+            if (OptionRead(opts, "extend") is IList extendList)
             {
-                sm["fetch"] = sysFetch;
-            }
-            else
-            {
-                opts["system"] = new Dictionary<string, object?>
+                foreach (var ef in extendList)
                 {
-                    ["fetch"] = sysFetch,
-                };
-            }
-        }
-
-        // Resolve the feature add-order: an explicit list order (above) wins;
-        // otherwise order the map test-first, then the remaining names sorted,
-        // so the outcome is deterministic and `test` is always the base
-        // transport.
-        if (featureorder.Count == 0)
-        {
-            var fmap = Helpers.ToMapAny(StructUtils.GetProp(opts, "feature"))
-                ?? new Dictionary<string, object?>();
-            var names = fmap.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
-            if (names.Contains("test"))
-            {
-                featureorder.Add("test");
-                foreach (var n in names)
-                {
-                    if (n != "test")
+                    if (ef is global::VoxgigSolardemoSdk.Feature.BaseFeature bf)
                     {
-                        featureorder.Add(n);
+                        known.Add(bf.GetName());
                     }
                 }
             }
-            else
+            var featureOptions = Helpers.ToMapAny(StructUtils.GetProp(opts, "feature"))
+                ?? new Dictionary<string, object?>();
+            foreach (var fname in featureOptions.Keys.OrderBy(k => k, StringComparer.Ordinal))
             {
-                foreach (var n in names)
+                if (!known.Contains(fname) && Helpers.ToMapAny(featureOptions[fname]) is { } fo &&
+                    fo.TryGetValue("active", out var fa) && fa is bool fab && fab)
                 {
-                    featureorder.Add(n);
+                    throw (VoxgigSolardemoError)CleanUtil(cleanctx, new VoxgigSolardemoError("feature_unknown",
+                        sdkname + ": no feature is named '" + fname + "': the SDK generates " +
+                        (generated.Count == 0 ? "none" : string.Join(", ", generated)), ctx))!;
                 }
+            }
+        }
+
+        // Refused without the credential the scheme needs, unless auth is
+        // off, the client is in test mode, or the secrets feature supplies it
+        // later.
+        var missing = new List<string>();
+        if ((StructUtils.GetProp(scheme, "credential") ??
+            (config.TryGetValue("credential", out var credRaw) ? credRaw : null)) is IList credList)
+        {
+            foreach (var cred in credList)
+            {
+                if (cred is string credPath &&
+                    !(SdkOption.Walk(opts, credPath) is string cv && cv != ""))
+                {
+                    missing.Add(credPath);
+                }
+            }
+        }
+        if (missing.Count > 0 && !authoff && !testmode && !SecretsActive(opts))
+        {
+            throw (VoxgigSolardemoError)CleanUtil(cleanctx, new VoxgigSolardemoError("auth_required",
+                sdkname + ": the API requires a credential: set the " + string.Join(" and ", missing) +
+                " option" + (missing.Count > 1 ? "s" : "") + ", or, for a client that calls only " +
+                "endpoints needing no credential, set " + OptionPath("auth.active") + " to false", ctx))!;
+        }
+
+        if (scheme != null && !authoff)
+        {
+            var schemeName = StructUtils.GetProp(scheme, "name") as string;
+            OptionPlace(opts, OptionPath("auth.scheme"), schemeName);
+            if ("hmac".Equals(StructUtils.GetProp(scheme, "kind")) && !testmode &&
+                OptionRead(opts, "feature.hmac.active") is not true)
+            {
+                throw (VoxgigSolardemoError)CleanUtil(cleanctx, new VoxgigSolardemoError("hmac_inactive",
+                    sdkname + ": the auth scheme '" + schemeName + "' signs every request, and the " +
+                    "hmac feature that signs " + (generated.Contains("hmac")
+                        ? "is not active: set " + SdkOption.FeaturePath("hmac", "active") + ", or"
+                        : "is not in this SDK:") + " choose another scheme with " + OptionPath("auth.scheme"),
+                    ctx))!;
+            }
+        }
+
+        // Resolve the feature add-order: an explicit list order (above) wins, and
+        // the names it leaves out follow it test-first, then sorted, so the
+        // outcome is deterministic and `test` is the base transport of a map.
+        // A feature this SDK generates is placed too where its switch sits
+        // outside the map.
+        {
+            var listed = (Helpers.ToMapAny(StructUtils.GetProp(opts, "feature"))?.Keys
+                ?? Enumerable.Empty<string>()).ToList();
+            var names = listed.Concat(generated.Where(n => !listed.Contains(n) &&
+                    OptionRead(opts, "feature." + n + ".active") is true))
+                .Where(n => !featureorder.Contains(n))
+                .OrderBy(n => n, StringComparer.Ordinal).ToList();
+            if (names.Contains("test"))
+            {
+                names.Remove("test");
+                names.Insert(0, "test");
             }
 
             // Station special case, mirroring test's: its transport wrap must
@@ -344,37 +489,280 @@ public static partial class SdkUtility
             // test - or first, when no test entry exists. Without this the
             // sorted default would init station last and wrap OUTSIDE the
             // recording features, turning its wire-truth events into fiction.
-            var si = featureorder.IndexOf("station");
+            var si = names.IndexOf("station");
             if (si >= 0)
             {
-                featureorder.RemoveAt(si);
-                featureorder.Insert(featureorder.IndexOf("test") + 1, "station");
+                names.RemoveAt(si);
+                names.Insert(names.IndexOf("test") + 1, "station");
             }
+            featureorder.AddRange(names);
         }
 
-        opts["__derived__"] = new Dictionary<string, object?>
-        {
-            ["clean"] = cleancfg,
-            ["featureorder"] = featureorder,
-        };
+        // Beside the options, not in them: Options() hands them to callers.
+        ctx.CleanCfg = cleancfg;
 
         // Again over the merged result: the config's own defaults can carry one.
-        CleanAddOptions(cleanctx, opts, "clean", "__derived__");
+        CleanAddOptions(cleanctx, opts);
+
+        // Last, once the options are final: each is read here, once, by its path.
+        ctx.Optable = SdkOption.MakeOptionTable(opts, featureorder, testmode,
+            null == scheme || authoff ? null : StructUtils.Clone(scheme),
+            SdkOption.AllowSet(OptionRead(opts, "allow.method")), SdkOption.AllowSet(OptionRead(opts, "allow.op")));
 
         return opts;
     }
 
-    // A feature's name is not a field name: a feature called `secrets` does
-    // not make every one of its options a secret. Entity blocks (entity
-    // settings, seeded records) hold no credential, and nor do rbac's rules,
-    // keyed by entity and operation names.
-    private static void CleanAddOptions(Context cleanctx, Dictionary<string, object?> opts,
-        params string[] omit)
+    // The over values on base, which it changes: maps merge at every depth, and
+    // anything else, a list among them, replaces what is beneath it.
+    internal static object? Overlay(object? baseValue, object? over)
     {
-        var top = CleanOmit(opts, omit.Append("feature").Append("entity").ToArray());
-        if (top.ContainsKey("test"))
+        if (null == over)
         {
-            top["test"] = CleanPlain(top["test"], null);
+            return baseValue;
+        }
+        if (baseValue is not IDictionary || over is not IDictionary overMap)
+        {
+            return over;
+        }
+        var out_ = baseValue as Dictionary<string, object?>
+            ?? Helpers.ToMapAny(baseValue) ?? new Dictionary<string, object?>();
+        foreach (DictionaryEntry kv in overMap)
+        {
+            var key = Convert.ToString(kv.Key) ?? "";
+            out_[key] = null == kv.Value ? null : Overlay(out_.GetValueOrDefault(key), kv.Value);
+        }
+        return out_;
+    }
+
+    // A copy of the config's options with the primary's auth options replaced by
+    // the scheme's, each at its option's path.
+    private static Dictionary<string, object?> OptionSchemeAuth(Dictionary<string, object?> cfgopts,
+        Dictionary<string, object?> auth)
+    {
+        var out_ = StructUtils.Clone(cfgopts) as Dictionary<string, object?>
+            ?? new Dictionary<string, object?>();
+        foreach (var key in SchemeAuthKeys)
+        {
+            if (auth.TryGetValue(key, out var val) && null != val)
+            {
+                OptionPlace(out_, OptionPath("auth." + key), val);
+            }
+            else
+            {
+                OptionRemove(out_, OptionPath("auth." + key));
+            }
+        }
+        return out_;
+    }
+
+    private static string OptionPath(string id) => SdkOption.Path(id);
+
+    // An option's value at its path in a map, by its id.
+    private static object? OptionRead(object? map, string id) => SdkOption.Walk(map, OptionPath(id));
+
+    private static void CleanAddSecrets(Context cleanctx, Dictionary<string, object?> opts)
+    {
+        foreach (var entry in SecretOptions)
+        {
+            CleanAddSensitive(cleanctx, SdkOption.Walk(opts, entry.Path), true);
+        }
+    }
+
+    // A value as a caller passes it at a path, in the words of ts: `{ a: { b: value } }`.
+    private static string OptionPassed(string path, string value) =>
+        path.Split('.').Reverse().Aggregate(value, (inner, key) => "{ " + key + ": " + inner + " }");
+
+    // Sets a value at a path, making the maps on the way.
+    private static void OptionPlace(Dictionary<string, object?> map, string path, object? value)
+    {
+        var keys = path.Split('.');
+        var node = map;
+        for (var i = 0; i < keys.Length - 1; i++)
+        {
+            if (!(node.TryGetValue(keys[i], out var next) && next is Dictionary<string, object?> nm))
+            {
+                nm = new Dictionary<string, object?>();
+                node[keys[i]] = nm;
+            }
+            node = nm;
+        }
+        node[keys[^1]] = value;
+    }
+
+    private static void OptionRemove(Dictionary<string, object?> map, string path)
+    {
+        var dot = path.LastIndexOf('.');
+        if ((dot < 0 ? map : SdkOption.Walk(map, path.Substring(0, dot))) is Dictionary<string, object?> parent)
+        {
+            parent.Remove(path.Substring(dot + 1));
+        }
+    }
+
+    // The caller's scheme, else the named server's, else the default server's
+    // where the caller gave no base, else the primary.
+    private static Dictionary<string, object?>? AuthScheme(Context ctx, Context cleanctx,
+        Dictionary<string, object?> config, Dictionary<string, object?> given, string sdkname)
+    {
+        var schemes = (StructUtils.GetProp(config, "schemes") as IList)?.Cast<object?>()
+            .Select(Helpers.ToMapAny).OfType<Dictionary<string, object?>>().ToList()
+            ?? new List<Dictionary<string, object?>>();
+        if (OptionRead(given, "auth.active") is false || 0 == schemes.Count)
+        {
+            return null;
+        }
+
+        var servers = (StructUtils.GetProp(config, "servers") as IList)?.Cast<object?>()
+            .Select(Helpers.ToMapAny).OfType<Dictionary<string, object?>>().ToList()
+            ?? new List<Dictionary<string, object?>>();
+        var givenServer = OptionRead(given, "server.name");
+        Dictionary<string, object?>? server =
+            givenServer is string gs ? servers.FirstOrDefault(s => gs.Equals(StructUtils.GetProp(s, "name"))) :
+            !(OptionRead(given, "base") is string gb && "" != gb) ? servers.FirstOrDefault() : null;
+        var asked = OptionRead(given, "auth.scheme");
+        var name = asked is string a && "" != a ? a : StructUtils.GetProp(server, "scheme") as string;
+        if (string.IsNullOrEmpty(name))
+        {
+            return schemes[0];
+        }
+
+        // A declared name, else a kind exactly one scheme has.
+        var kinded = schemes.Where(s => name.Equals(StructUtils.GetProp(s, "kind"))).ToList();
+        var found = schemes.FirstOrDefault(s => name.Equals(StructUtils.GetProp(s, "name"))) ??
+            (1 == kinded.Count ? kinded[0] : null);
+        var names = schemes.Select(s => StructUtils.GetProp(s, "name") as string)
+            .Where(n => !string.IsNullOrEmpty(n)).ToList();
+        if (null == found && 1 < kinded.Count)
+        {
+            throw (VoxgigSolardemoError)CleanUtil(cleanctx, new VoxgigSolardemoError("scheme_ambiguous",
+                sdkname + ": the API declares " + kinded.Count + " '" + name + "' schemes: name one of " +
+                string.Join(", ", kinded.Select(s => StructUtils.GetProp(s, "name"))), ctx))!;
+        }
+        if (null == found)
+        {
+            throw (VoxgigSolardemoError)CleanUtil(cleanctx, new VoxgigSolardemoError("scheme_unknown",
+                sdkname + ": no auth scheme is named '" + name + "': the API declares " +
+                (0 == names.Count ? "none" : string.Join(", ", names)), ctx))!;
+        }
+
+        // PrepareAuth places a credential where the primary scheme does, and nowhere else.
+        static string Where(object? auth) =>
+            StructUtils.GetProp(auth, "in") is string w && "" != w ? w : "header";
+        var primary = Where(StructUtils.GetProp(schemes[0], "auth"));
+        if (!"hmac".Equals(StructUtils.GetProp(found, "kind")) &&
+            Where(StructUtils.GetProp(found, "auth")) != primary)
+        {
+            throw (VoxgigSolardemoError)CleanUtil(cleanctx, new VoxgigSolardemoError("scheme_placement",
+                sdkname + ": the auth scheme '" + name + "' sends its credential in the " +
+                Where(StructUtils.GetProp(found, "auth")) + ", and this client places one in the " +
+                primary, ctx))!;
+        }
+
+        return found;
+    }
+
+    // The spec less the optional entries the options leave out, one per set:
+    // validating their alternatives is the bulk of a client's construction.
+    private static readonly ConcurrentDictionary<string, Dictionary<string, object?>> GivenOptspecs = new();
+
+    private static Dictionary<string, object?> GivenOptspec(Dictionary<string, object?> optspec, object? opts)
+    {
+        var top = UnusedOptional(optspec, opts);
+        var named = UnusedOptional(StructUtils.GetProp(optspec, "feature"), StructUtils.GetProp(opts, "feature"));
+        if (top.Count == 0 && named.Count == 0)
+        {
+            return optspec;
+        }
+        var key = string.Join("\0", top) + "\u0001" + string.Join("\0", named);
+        return GivenOptspecs.GetOrAdd(key, _ =>
+        {
+            var spec = (Dictionary<string, object?>)StructUtils.Clone(optspec)!;
+            foreach (var name in top)
+            {
+                spec.Remove(name);
+            }
+            if (spec.TryGetValue("feature", out var fspec) && fspec is Dictionary<string, object?> feature)
+            {
+                foreach (var name in named)
+                {
+                    feature.Remove(name);
+                }
+            }
+            return spec;
+        });
+    }
+
+    // An absent value gives no keys. A map spec left with no named key validates
+    // as open, unless its `$CHILD` names every given key anyway.
+    private static List<string> UnusedOptional(object? spec, object? given)
+    {
+        given ??= new Dictionary<string, object?>();
+        if (spec is not Dictionary<string, object?> smap || given is not Dictionary<string, object?> gmap)
+        {
+            return new List<string>();
+        }
+        var drop = new List<string>();
+        var named = false;
+        foreach (var key in StructUtils.KeysOf(smap))
+        {
+            if (key.Contains('$'))
+            {
+                continue;
+            }
+            if (!gmap.ContainsKey(key) && OptionalEntry(smap[key]))
+            {
+                drop.Add(key);
+            }
+            else
+            {
+                named = true;
+            }
+        }
+        return named || StructUtils.HasKey(smap, "`$CHILD`") ? drop : new List<string>();
+    }
+
+    // [`$NOF`, {min: 1}, ..., `$NIL`]: an absent value passes it and stays absent.
+    private static bool OptionalEntry(object? spec)
+    {
+        var count = StructUtils.GetElem(spec, 1) as Dictionary<string, object?>;
+        var least = StructUtils.GetProp(count, "min");
+        return StructUtils.IsList(spec) && "`$NOF`".Equals(StructUtils.GetElem(spec, 0))
+            && "`$NIL`".Equals(StructUtils.GetElem(spec, -1)) && count is { Count: 1 }
+            && least is 1 or 1L or 1.0 or 1.0f;
+    }
+
+    // The model's options for a feature sit beneath the caller's.
+    private static Dictionary<string, object?>? FeatureDefaults(object? cfgfeature, object? feature)
+    {
+        if (feature != null && feature is not Dictionary<string, object?>)
+        {
+            return null;
+        }
+        var output = feature is Dictionary<string, object?> fm
+            ? new Dictionary<string, object?>(fm) : new Dictionary<string, object?>();
+        foreach (var kv in Helpers.ToMapAny(cfgfeature) ?? new Dictionary<string, object?>())
+        {
+            var dflt = Helpers.ToMapAny(StructUtils.GetProp(Helpers.ToMapAny(kv.Value), "options"));
+            output.TryGetValue(kv.Key, out var given);
+            if (dflt == null || (given == null && !true.Equals(StructUtils.GetProp(dflt, "active"))) ||
+                (given != null && given is not Dictionary<string, object?>))
+            {
+                continue;
+            }
+            output[kv.Key] = Overlay(StructUtils.Clone(dflt), given);
+        }
+        return output;
+    }
+
+    // A feature's name is not a field name: a feature called `secrets` does
+    // not make every one of its options a secret. The test feature's entity
+    // data holds no credential, and nor do rbac's rules, keyed by entity and
+    // operation names, or the clean settings, wherever the model places them.
+    private static void CleanAddOptions(Context cleanctx, Dictionary<string, object?> opts)
+    {
+        var top = CleanOmit(opts, "clean", "feature");
+        foreach (var key in CleanDefaultValues.Keys)
+        {
+            top = CleanWithout(top, OptionPath("clean." + key));
         }
         CleanAddSensitive(cleanctx, top);
         var feature = opts.GetValueOrDefault("feature");
@@ -413,6 +801,27 @@ public static partial class SdkUtility
             {
                 out_[key] = kv.Value;
             }
+        }
+        return out_;
+    }
+
+    // A copy without the value at a path, copying each map on the way.
+    private static Dictionary<string, object?> CleanWithout(Dictionary<string, object?> map, string path)
+    {
+        var dot = path.IndexOf('.');
+        var key = dot < 0 ? path : path.Substring(0, dot);
+        if (!map.TryGetValue(key, out var val) || (dot >= 0 && val is not Dictionary<string, object?>))
+        {
+            return map;
+        }
+        var out_ = new Dictionary<string, object?>(map);
+        if (dot < 0)
+        {
+            out_.Remove(key);
+        }
+        else
+        {
+            out_[key] = CleanWithout((Dictionary<string, object?>)val!, path.Substring(dot + 1));
         }
         return out_;
     }

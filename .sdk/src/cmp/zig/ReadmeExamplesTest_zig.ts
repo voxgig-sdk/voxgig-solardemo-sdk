@@ -1,5 +1,10 @@
 
-import { cmp, Content, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, directRoute, stringLiteral } from '@voxgig/sdkgen'
+
+import { LANG } from './Language_zig'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 const ReadmeExamplesTest = cmp(function ReadmeExamplesTest(props: any) {
@@ -17,18 +22,18 @@ test "readme_quickstart_surface" {
     // \`client.direct(...)\` — the documented escape hatch. It always returns a
     // result map carrying an \`ok\` flag (never an error union).
     const result = client.direct(h.jo(&.{
-        .{ "path", h.vstr("${dx.path}") },
+        .{ "path", h.vstr(${lit(dx.path)}) },
         .{ "method", h.vstr("${dx.method}") },
-        .{ "params", h.jo(&.{.{ "${dx.param}", h.vstr("example") }}) },
+        .{ "params", h.jo(&.{.{ ${lit(dx.param)}, h.vstr("example") }}) },
     }));
     try std.testing.expect(result == .object);
     try std.testing.expect(h.get_bool(result, "ok") != null);
 
     // \`client.prepare(...)\` — build a request without sending it.
     const fetchdef = client.prepare(h.jo(&.{
-        .{ "path", h.vstr("${dx.path}") },
+        .{ "path", h.vstr(${lit(dx.path)}) },
         .{ "method", h.vstr("${dx.method}") },
-        .{ "params", h.jo(&.{.{ "${dx.param}", h.vstr("example") }}) },
+        .{ "params", h.jo(&.{.{ ${lit(dx.param)}, h.vstr("example") }}) },
     })) catch h.vnull();
     _ = fetchdef;
 }

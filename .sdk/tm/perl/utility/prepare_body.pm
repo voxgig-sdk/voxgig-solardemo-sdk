@@ -5,12 +5,15 @@ use warnings;
 
 use File::Basename ();
 use Cwd ();
+use Scalar::Util ();
 
 my $__dir;
 BEGIN { $__dir = File::Basename::dirname(Cwd::abs_path(__FILE__)) }
 require(Cwd::abs_path("$__dir/../lib/Voxgig/Struct.pm"));
 require(Cwd::abs_path("$__dir/../core/helpers.pm"));
 require(Cwd::abs_path("$__dir/media.pm"));
+require(Cwd::abs_path("$__dir/binary.pm"));
+require(Cwd::abs_path("$__dir/option.pm"));
 
 package VoxgigSolardemoUtilities;
 
@@ -44,12 +47,55 @@ my $match_body = sub {
   return $body;
 };
 
+# The encoded body, with its content type replacing any the headers carry:
+# a multipart boundary is the encoder's alone to choose. An error is
+# answered as the body, for make_spec to raise.
+my $encode_body = sub {
+  my ($ctx, $kind, $data) = @_;
+  my $codec = $ctx->{utility}{codec};
+  my $encode = ref $codec eq 'HASH' ? $codec->{$kind} : undef;
+  return $ctx->make_error('body_codec_missing',
+    "This SDK was generated without a $kind encoder.") unless ref $encode eq 'CODE';
+
+  my ($encoded, $err) = $encode->($ctx, $data, $ctx->{sources} || {});
+  return $err if $err;
+
+  my $headers = $ctx->{spec} ? $ctx->{spec}{headers} : undef;
+  if (ref $headers eq 'HASH') {
+    delete $headers->{$_} for grep { 'content-type' eq lc $_ } keys %$headers;
+    $headers->{'content-type'} = $encoded->{type};
+  }
+  return $encoded->{body};
+};
+
+# (VoxgigSolardemoContext $ctx) -> Any
 $REGISTRY{prepare_body} = sub {
   my ($ctx) = @_;
   if ('data' eq $ctx->{op}{input}) {
-    return VoxgigSolardemoUtilities::raw_body($ctx->{reqdata})
-      if VoxgigSolardemoUtilities::is_raw_request($ctx->{point});
-    return $ctx->{utility}{transform_request}->($ctx);
+    my $refused = lift_sources($ctx);
+    return $refused if $refused;
+
+    if (is_raw_request($ctx->{point})) {
+      # A caller's bare stream can be read once; it is read now, within
+      # maxBuffer, so that a retry sends the same bytes. A source's stream is
+      # never buffered.
+      my $max = VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::OPTION{'limit.buffer'});
+      $max = 16777216 unless defined $max && !ref $max && Scalar::Util::looks_like_number($max);
+      my $raw = raw_body($ctx->{sources}, $max);
+      return $ctx->make_error('binary_too_large', 'A stream given as the body is read into memory '
+        . 'before it is sent, and this one is longer than '
+        . $VoxgigSolardemoOption::OPTION{'limit.buffer'}{path} . " ($max bytes): send it as "
+        . '$client->binary->stream(...), which the binary feature streams.')
+        if !defined $raw && defined VoxgigSolardemoHelpers::gp($ctx->{sources}, '$body');
+      return in_memory($raw) ? $raw->data
+        : is_source($raw) ? VoxgigSolardemoBodyPlan->new([$raw], $raw->type) : $raw;
+    }
+
+    my $body = $ctx->{utility}{transform_request}->($ctx);
+    my $kind = VoxgigSolardemoHelpers::gpath($ctx->{point}, 'body.kind');
+    return $encode_body->($ctx, $kind, $body)
+      if defined $kind && ('form' eq $kind || 'multipart' eq $kind);
+    return $body;
   }
   my $fields = $ctx->{point} ? VoxgigSolardemoHelpers::gp($ctx->{point}, 'fields') : undef;
   return undef unless Voxgig::Struct::islist($fields) && @$fields;

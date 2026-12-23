@@ -34,6 +34,7 @@ require_once __DIR__ . '/ResultBody.php';
 require_once __DIR__ . '/ResultHeaders.php';
 require_once __DIR__ . '/TransformRequest.php';
 require_once __DIR__ . '/TransformResponse.php';
+require_once __DIR__ . '/codec/Index.php';
 
 VoxgigSolardemoUtility::setRegistrar(function (VoxgigSolardemoUtility $u): void {
     $u->clean = [VoxgigSolardemoClean::class, 'call'];
@@ -70,4 +71,6 @@ VoxgigSolardemoUtility::setRegistrar(function (VoxgigSolardemoUtility $u): void 
     $u->result_headers = [VoxgigSolardemoResultHeaders::class, 'call'];
     $u->transform_request = [VoxgigSolardemoTransformRequest::class, 'call'];
     $u->transform_response = [VoxgigSolardemoTransformResponse::class, 'call'];
+    $u->codec = VoxgigSolardemoCodec::all();
+    $u->multipart_boundary = $u->codec['multipart_boundary'] ?? null;
 });

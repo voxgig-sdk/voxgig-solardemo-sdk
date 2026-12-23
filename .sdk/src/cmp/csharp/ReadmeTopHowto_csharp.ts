@@ -1,5 +1,10 @@
 
-import { cmp, Content, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, directRoute, stringLiteral } from '@voxgig/sdkgen'
+
+import { LANG } from './Language_csharp'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 const ReadmeTopHowto = cmp(function ReadmeTopHowto(props: any) {
@@ -10,9 +15,9 @@ const ReadmeTopHowto = cmp(function ReadmeTopHowto(props: any) {
 \`\`\`csharp
 var result = client.Direct(new Dictionary<string, object?>
 {
-    ["path"] = "${dx.path}",
+    ["path"] = ${lit(dx.path)},
     ["method"] = "${dx.method}",
-    ["params"] = new Dictionary<string, object?> { ["${dx.param}"] = "example" },
+    ["params"] = new Dictionary<string, object?> { [${lit(dx.param)}] = "example" },
 });
 \`\`\`
 

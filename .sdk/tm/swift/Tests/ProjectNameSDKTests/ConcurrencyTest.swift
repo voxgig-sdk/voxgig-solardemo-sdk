@@ -1,6 +1,7 @@
 // Requests in flight at once on one client. Each registers and cleans
-// secrets through the one registry the client holds. A context keeps its own
-// copy of the operation cache, so requests share no cache to race on.
+// secrets through the one registry the client holds, and updates what each
+// active feature keeps for the client. A context keeps its own copy of the
+// operation cache, so requests share no cache to race on.
 
 import Foundation
 import XCTest
@@ -49,7 +50,7 @@ final class ConcurrencyTest: XCTestCase {
   }
 
   // A live client whose transport answers at once.
-  private static func liveClient() -> VoxgigSolardemoSDK {
+  private static func liveClient() throws -> VoxgigSolardemoSDK {
     let fetcher: FetcherFunc = { _, _, _ in
       let res = VMap()
       res.entries["status"] = .int(200)
@@ -58,10 +59,11 @@ final class ConcurrencyTest: XCTestCase {
       res.entries["json"] = .nat({ () -> Value in .map(vm(("ok", .bool(true)))) } as NativeCall0)
       return .map(res)
     }
-    return VoxgigSolardemoSDK(vm(
+    return try VoxgigSolardemoSDK(SdkRunner.atPath(vm(
+      ("auth", .map(vm(("active", .bool(false))))),
       ("base", .string("http://concurrency.test/api")),
-      ("allow", .map(vm(("op", .string("direct"))))),
-      ("utility", .map(vm(("fetcher", .nat(fetcher)))))))
+      ("allow", .map(vm(("op", .list(VList([.string("direct")])))))),
+      ("utility", .map(vm(("fetcher", .nat(fetcher))))))))
   }
 
   // Runs body on width threads, released once every one is waiting; a
@@ -120,10 +122,10 @@ final class ConcurrencyTest: XCTestCase {
     return nil
   }
 
-  func testConcurrentFirstRequestsSucceed() {
+  func testConcurrentFirstRequestsSucceed() throws {
     for round in 0..<ConcurrencyTest.rounds {
       // A fresh client each round, so every request in it is a first request.
-      let client = ConcurrencyTest.liveClient()
+      let client = try ConcurrencyTest.liveClient()
       let outcome = Outcome(registering: 0)
       ConcurrencyTest.atOnce(outcome) { n in
         let res = client.direct(vm(("path", .string("p\(n)"))))
@@ -141,11 +143,11 @@ final class ConcurrencyTest: XCTestCase {
   // Secrets registered on some threads while others clean: every clean masks
   // what was registered before it, the longer secret whole, and no
   // registration is lost.
-  func testConcurrentRegistrationKeepsEverySecretMasked() {
+  func testConcurrentRegistrationKeepsEverySecretMasked() throws {
     let half = ConcurrencyTest.width / 2
     let masked = ConcurrencyTest.masked
     for round in 0..<(ConcurrencyTest.rounds / 4) {
-      let client = ConcurrencyTest.liveClient()
+      let client = try ConcurrencyTest.liveClient()
       let utility = client.getUtility()
       let root = client.getRootCtx()
       let inner = "INNER-SECRET-\(round)"
@@ -181,10 +183,10 @@ final class ConcurrencyTest: XCTestCase {
 
   // Requests on one client while secrets register on it: each request copies
   // the client's options, the registry among them.
-  func testConcurrentRequestsSurviveRegistration() {
+  func testConcurrentRequestsSurviveRegistration() throws {
     let half = ConcurrencyTest.width / 2
     for round in 0..<(ConcurrencyTest.rounds / 4) {
-      let client = ConcurrencyTest.liveClient()
+      let client = try ConcurrencyTest.liveClient()
       let utility = client.getUtility()
       let root = client.getRootCtx()
       let outcome = Outcome(registering: half)
@@ -209,6 +211,207 @@ final class ConcurrencyTest: XCTestCase {
         XCTFail("round \(round): \(raw) was registered but not masked")
         return
       }
+    }
+  }
+
+  // A feature's requests and what it keeps for the client: options set
+  // beside active, the transport's answer ("fail" with a 503, "slow" after
+  // the deadline), the property that counts each request once, and the one
+  // holding the records, or the last record's number, that number each once.
+  private struct FeatureRun {
+    var options: [(String, Value)] = []
+    var answer = ""
+    var count = ""
+    var seq = ""
+  }
+
+  private static let featureRuns: [String: FeatureRun] = [
+    "audit": FeatureRun(count: "records", seq: "records"),
+    "clienttrack": FeatureRun(count: "requests"),
+    "cost": FeatureRun(count: "total.calls", seq: "last.seq"),
+    "idempotency": FeatureRun(options: [("methods", .list(VList([.string("GET")])))], count: "issued"),
+    "log": FeatureRun(options: [("level", .string("warn"))]),
+    "metrics": FeatureRun(count: "total.count"),
+    "netsim": FeatureRun(count: "calls"),
+    "proxy": FeatureRun(options: [("url", .string("http://proxy.concurrency.test:3128"))], count: "routed"),
+    "ratelimit": FeatureRun(options: [("rate", .int(1000000))]),
+    "rbac": FeatureRun(
+      options: [("rules", .map(vm(("*", .string("read"))))), ("permissions", .list(VList([.string("read")])))],
+      count: "allowed"),
+    "retry": FeatureRun(
+      options: [("count", .int(1)), ("delay", .map(vm(("min", .int(0)), ("max", .int(0)))))],
+      answer: "fail", count: "attempts"),
+    "streaming": FeatureRun(count: "opened"),
+    "telemetry": FeatureRun(count: "spans"),
+    "timeout": FeatureRun(options: [("ms", .int(1))], answer: "slow", count: "count"),
+  ]
+
+  // Answers each request with a list of one record, or as answer says.
+  private static func featureFetch(_ answer: String) -> SystemFetch {
+    return { _, _ in
+      if answer == "slow" {
+        Thread.sleep(forTimeInterval: 0.05)
+      }
+      let failed = answer == "fail"
+      return .map(vm(
+        ("status", .int(failed ? 503 : 200)),
+        ("statusText", .string(failed ? "Service Unavailable" : "OK")),
+        ("headers", .map(vm(("content-type", .string("application/json"))))),
+        ("json", .nat({ () -> Value in .list(VList([.map(vm(("id", .string("c1"))))])) } as NativeCall0))))
+    }
+  }
+
+  // A live client with the named feature active, or with none where name is "".
+  private static func featureClient(_ name: String, _ run: FeatureRun) throws -> VoxgigSolardemoSDK {
+    let options = vm(
+      ("auth", .map(vm(("active", .bool(false))))),
+      ("base", .string("http://concurrency.test/api")),
+      ("system", .map(vm(("fetch", .nat(featureFetch(run.answer)))))))
+    if name != "" {
+      let feature = vm(("active", .bool(true)))
+      for (key, value) in run.options {
+        feature.entries[key] = value
+      }
+      options.entries["feature"] = .map(vm((name, .map(feature))))
+    }
+    return try VoxgigSolardemoSDK(SdkRunner.atPath(options))
+  }
+
+  // The first of the SDK's entities, by name, whose list succeeds on client.
+  private static func lister(_ client: VoxgigSolardemoSDK) -> ((VoxgigSolardemoSDK) -> VoxgigSolardemoEntityBase)? {
+    for name in CodecEntities.entities.keys.sorted() {
+      let make = CodecEntities.entities[name]!
+      if nil != (try? make(client).list(nil, nil)) {
+        return make
+      }
+    }
+    return nil
+  }
+
+  // The property of the client's named feature that path names, read through
+  // stored properties and optionals.
+  private static func property(_ client: VoxgigSolardemoSDK, _ name: String, _ path: String) -> Any? {
+    var at: Any? = client.features.first { $0.getName() == name }
+    for key in path.split(separator: ".") {
+      guard let here = at else {
+        return nil
+      }
+      var mirror = Mirror(reflecting: here)
+      if mirror.displayStyle == .optional {
+        guard let wrapped = mirror.children.first?.value else {
+          return nil
+        }
+        mirror = Mirror(reflecting: wrapped)
+      }
+      at = mirror.children.first { $0.label == String(key) }?.value
+    }
+    return at
+  }
+
+  // Requests at once on one client with each of the SDK's features active:
+  // what a feature keeps for the client is shared by every request, and
+  // counts each request once.
+  func testConcurrentFeaturesCountEachRequestOnce() throws {
+    guard try nil != ConcurrencyTest.lister(ConcurrencyTest.featureClient("", FeatureRun())) else {
+      throw XCTSkip("no entity of this SDK lists")
+    }
+
+    let names = (gp(SdkConfig.sharedConfig(), "feature").asMap.map { Array($0.entries.keys) } ?? [])
+      // The test feature answers in place of the transport.
+      .filter { $0 != "test" }
+      .sorted()
+
+    let rounds = ConcurrencyTest.rounds / 10
+    let total = rounds * ConcurrencyTest.width
+    var ran = 0
+    for name in names {
+      let run = ConcurrencyTest.featureRuns[name] ?? FeatureRun()
+      let client = try ConcurrencyTest.featureClient(name, run)
+      // A feature can refuse a request by its shape, as validate refuses a
+      // list missing a required parameter: list an entity it accepts.
+      guard let make = try ConcurrencyTest.lister(
+        ConcurrencyTest.featureClient(name, FeatureRun(options: run.options))) else {
+        print("features: no entity lists with \(name) active")
+        continue
+      }
+      let outcome = Outcome(registering: 0)
+      for _ in 0..<rounds {
+        ConcurrencyTest.atOnce(outcome) { _ in
+          do {
+            _ = try make(client).list(nil, nil)
+            if run.answer != "" {
+              outcome.note("a request succeeded against a \(run.answer) transport")
+            }
+          } catch {
+            if run.answer == "" {
+              outcome.note("a request failed: \(error)")
+            }
+          }
+        }
+      }
+      if let first = outcome.first {
+        XCTFail("\(name): \(first)")
+        continue
+      }
+
+      if run.count != "" {
+        let counted = ConcurrencyTest.property(client, name, run.count)
+        let got = (counted as? Int) ?? (counted as? [VMap])?.count ?? -1
+        if got != total {
+          XCTFail("\(name): \(run.count) is \(got) after \(total) requests")
+          continue
+        }
+      }
+
+      if run.seq != "" {
+        let numbered = ConcurrencyTest.property(client, name, run.seq)
+        if let records = numbered as? [VMap] {
+          let seqs = records.compactMap { $0.entries["seq"]?.asInt }
+          if Set(seqs).count != records.count {
+            XCTFail("\(name): \(records.count) records carry \(Set(seqs).count) distinct sequence numbers")
+            continue
+          }
+        } else if (numbered as? Int) != total {
+          XCTFail("\(name): \(run.seq) is \(String(describing: numbered)) after \(total) requests")
+          continue
+        }
+      }
+      ran += 1
+    }
+    print("features: ran \(ran) of \(names.count)")
+  }
+
+  // Requests at once on one test-mode client: the mock serves each from the
+  // records it holds, which a list marks as it reads them.
+  func testConcurrentTestModeRequestsSucceed() throws {
+    let seeded = { (name: String) throws -> VoxgigSolardemoSDK in
+      try VoxgigSolardemoSDK.testSDK(vm(("entity", .map(vm((name, .map(vm(("c1", .map(VMap()))))))))), nil)
+    }
+    var found: (make: (VoxgigSolardemoSDK) -> VoxgigSolardemoEntityBase, name: String)? = nil
+    for name in CodecEntities.entities.keys.sorted() {
+      let make = CodecEntities.entities[name]!
+      if 1 == (try? make(seeded(name)).list(nil, nil))?.asList?.items.count {
+        found = (make, name)
+        break
+      }
+    }
+    guard let entity = found else {
+      throw XCTSkip("no entity of this SDK lists in test mode")
+    }
+
+    let client = try seeded(entity.name)
+    let outcome = Outcome(registering: 0)
+    ConcurrencyTest.atOnce(outcome) { _ in
+      for i in 0..<ConcurrencyTest.rounds {
+        let listed = try entity.make(client).list(nil, nil)
+        if 1 != listed.asList?.items.count {
+          outcome.note("list \(i) answered \(stringify(listed))")
+          return
+        }
+      }
+    }
+    if let first = outcome.first {
+      XCTFail(first)
     }
   }
 }

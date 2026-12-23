@@ -1,11 +1,15 @@
 
-import { cmp, each, Content, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, safeVarName, exampleVarName, luaKey, entityOps, bodyNote, listMatchArg, matchExampleItems, litString, requestExampleItems, entityClassName, entityCollection, featureDocs, fact, clientOptions, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, codecTier, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, safeVarName, exampleVarName, entityOps, bodyNote, listMatchArg, matchExampleItems, litString, requestExampleItems, entityClassName, entityCollection, featureDocs, fact, optionDocs, requiredItems } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefFiles, ReadmeRefOptions, ReadmeRefServers } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
+
+import { fileLang } from './fileexample_lua'
+
+import { LANG, luaKey } from './Language_lua'
 
 
 // A type-correct, executable Lua literal for a param: numeric/boolean/table
@@ -18,7 +22,7 @@ function luaLit(type: any, placeholder: string = 'example'): string {
   if ('INTEGER' === k || 'NUMBER' === k) return '1'
   if ('BOOLEAN' === k) return 'true'
   if ('ARRAY' === k || 'OBJECT' === k) return '{}'
-  return litString('lua', placeholder)
+  return litString(LANG, placeholder)
 }
 
 // Non-identifier table keys use bracket syntax.
@@ -79,9 +83,8 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 `)
 
-    const OPTION_KIND: Record<string, string> = { string: 'string', map: 'table', list: 'table' }
-    const optionRows = clientOptions(model)
-      .map((o: any) => '| `options.' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const listed = 0 === optionDocs(model).length ? '' :
+      ', listed under [Client options](#client-options)'
 
     Content(`\`\`\`lua
 local sdk = require("${model.name}_sdk")
@@ -94,9 +97,10 @@ Create a new SDK client instance.
 
 | Name | Type | Description |
 | --- | --- | --- |
-| \`options\` | \`table\` | SDK configuration options. |
-${optionRows}
+| \`options\` | \`table\` | SDK configuration options${listed}. |
 `)
+
+    ReadmeRefServers({ target })
 
 
     Content(`
@@ -124,13 +128,15 @@ local client = sdk.test()
     publishedEntities.map((ent: any) => {
       Content(`#### \`${ent.Name}(data)\`
 
-Create a new \`${ent.Name}\` entity instance. Pass \`nil\` for no initial data.
+Create a new \`${ent.Name}\` entity instance. Pass \`nil\` for none.
+Its \`active\` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 `)
     })
 
 
-    Content(`#### \`options_map() -> table\`
+    Content(`#### \`options() -> table\`
 
 Return a deep copy of the current SDK options.
 
@@ -174,7 +180,7 @@ same parameters as \`direct()\`.
       const idF = entityIdField(ent)
       // Sanitise the local variable name — an entity whose lowercased name is
       // a Lua keyword (e.g. `end`) would otherwise emit uncompilable code.
-      const eVar = exampleVarName(ent.name, 'lua')
+      const eVar = exampleVarName(ent.name, LANG)
 
       Content(`
 ---
@@ -205,7 +211,7 @@ local ${eVar} = client:${ent.Name}(nil)
         each(fields, (field: any) => {
           const req = field.r ? 'Yes' : 'No'
           const desc = fact(model.main[KIT], 'field')[ent.name]?.[field.n]?.desc.cell ?? ''
-          Content(`| \`${field.n}\` | \`${canonToType(field.t, 'lua').replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
+          Content(`| \`${field.n}\` | \`${canonToType(field.t, LANG).replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
 `)
         })
 
@@ -280,7 +286,7 @@ local result, err = client:${ent.Name}():${opname}(${arg})
           }
           else if ('list' === opname) {
             Content(`\`\`\`lua
-local results, err = client:${ent.Name}():list(${listMatchArg('lua', ent)})
+local results, err = client:${ent.Name}():list(${listMatchArg(LANG, ent)})
 \`\`\`
 
 `)
@@ -297,7 +303,7 @@ local results, err = client:${ent.Name}():list(${listMatchArg('lua', ent)})
 local result, err = client:${ent.Name}():create({
 `)
             createItems.map((it: any) => {
-              Content(`  ${luaKey(it.name)} = --[[ ${canonToType(it.type, 'lua')} ]],
+              Content(`  ${luaKey(it.name)} = --[[ ${canonToType(it.type, LANG)} ]],
 `)
             })
             Content(`})
@@ -327,13 +333,18 @@ ${updateLines}  -- ${'patch' === opname ? 'Only the fields to change' : 'Fields 
 
           if ('create' === opname || 'update' === opname || 'patch' === opname) {
             const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
               values: 'a string',
+              source: 'a source made by `client.binary.bytes(data, { name = ..., type = ... })`',
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
             })
             if ('' !== note) Content(note)
           }
         })
       }
 
+
+      ReadmeRefFiles({ target, entity: ent, lang: fileLang(model, ent, target) })
 
       Content(`### Common Methods
 
@@ -365,6 +376,8 @@ Return the entity name.
 `)
     })
 
+
+    ReadmeRefOptions({ target })
 
     const activeFeatures = featureDocs(model, target)
     if (activeFeatures.length > 0) {

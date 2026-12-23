@@ -1,17 +1,36 @@
 
-import { cmp, Content, entityIdField, pickExampleEntity, requiredItems, javaMapOf, matchExampleItems, javaMapItems, requestExampleItems, cdTarget, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, credentialIds, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, cdTarget, directRoute, fact, stringLiteral, optionPairs, optionPath } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
-import { scalaVarName, scalaLit } from './utility_scala'
+import { scalaVarName, scalaLit, scalaOptionPuts } from './utility_scala'
+
+import { LANG, javaMapItems, javaMapOf } from './Language_scala'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const { target, ctx$: { model } } = props
   const dx = directRoute(model)
+
+  const ENVVAR = fact(model.main[KIT], 'env')
+  // A required credential, read as the quick start reads it. Map.of refuses
+  // the null an unset variable reads as, so a block holding one is a map.
+  const required: string[] = fact(model.main[KIT], 'auth').credential
+  const fetchOptions = optionPairs(model, [
+    ...credentialIds(model).slice(0, 2).map((id, at) => [id, [ENVVAR.apikey, ENVVAR.secret][at]])
+      .filter(([id]) => required.includes(optionPath(model, id) as string))
+      .map(([id, env]) => [id, `System.getenv("${env}")`] as [string, any]),
+    ['base', '"http://localhost:8080"'],
+    ['system.fetch', 'mockFetch'],
+  ])
+  const fetchPuts = scalaOptionPuts(fetchOptions, 'options', ['options', 'client', 'mockFetch'],
+    (block) => !JSON.stringify(block).includes('System.getenv('))
 
   const SDK = model.const.Name + 'SDK'
 
@@ -68,9 +87,9 @@ For endpoints not covered by entity methods:
 
 \`\`\`scala
 val result = client.direct(java.util.Map.of(
-    "path", "${dx.path}",
+    "path", ${lit(dx.path)},
     "method", "${dx.method}",
-    "params", java.util.Map.of("${dx.param}", "example")))
+    "params", java.util.Map.of(${lit(dx.param)}, "example")))
 
 if (java.lang.Boolean.TRUE == result.get("ok")) {
     println(result.get("status"))  // 200
@@ -89,9 +108,9 @@ else {
 \`\`\`scala
 // prepare() returns the fetch definition and raises on error.
 val fetchdef = client.prepare(java.util.Map.of(
-    "path", "${dx.path}",
+    "path", ${lit(dx.path)},
     "method", "${dx.method}",
-    "params", java.util.Map.of("${dx.param}", "example")))
+    "params", java.util.Map.of(${lit(dx.param)}, "example")))
 
 println(fetchdef.get("url"))
 println(fetchdef.get("method"))
@@ -124,9 +143,7 @@ val mockFetch: java.util.function.BiFunction[String, java.util.Map[String, Objec
     }
 
 val options = new java.util.LinkedHashMap[String, Object]()
-options.put("base", "http://localhost:8080")
-options.put("system", java.util.Map.of("fetch", mockFetch))
-val client = new ${SDK}(options)
+${fetchPuts}val client = new ${SDK}(options)
 \`\`\`
 
 ### Run the test suite

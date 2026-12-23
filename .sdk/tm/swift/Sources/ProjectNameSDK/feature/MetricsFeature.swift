@@ -1,5 +1,6 @@
 // Statistics capture. Records per-operation counters and latency for every
-// call: totals plus a breakdown keyed by `<entity>.<op>`. Timing starts at
+// call: totals plus a breakdown keyed by `<entity>.<op>`, or
+// `<entity>.<op>:<action>` for a custom action. Timing starts at
 // endpoint resolution (prePoint) and stops when the call returns (preDone)
 // or fails (preUnexpected); each operation is recorded exactly once (the
 // per-context start marker in ctx.out is consumed on record). The clock is
@@ -13,14 +14,42 @@ public final class MetricsBucket {
   public var err = 0
   public var totalMs: Int64 = 0
   public var maxMs: Int64 = 0
+
+  // Bytes the file transfers recorded here moved; nil until one is.
+  public var bytes: Bytes? = nil
+
+  public final class Bytes {
+    public var read: Int64 = 0
+    public var written: Int64 = 0
+    public init() {}
+  }
+
   public init() {}
+
+  func record() -> VMap {
+    let out = VMap()
+    out.entries["count"] = .int(Int64(count))
+    out.entries["ok"] = .int(Int64(ok))
+    out.entries["err"] = .int(Int64(err))
+    out.entries["totalMs"] = .int(totalMs)
+    out.entries["maxMs"] = .int(maxMs)
+    if let bytes = bytes {
+      let moved = VMap()
+      moved.entries["read"] = .int(bytes.read)
+      moved.entries["written"] = .int(bytes.written)
+      out.entries["bytes"] = .map(moved)
+    }
+    return out
+  }
 }
 
 public final class MetricsFeature: BaseFeature {
-  private var client: VoxgigSolardemoSDK?
+  private weak var client: VoxgigSolardemoSDK?
   private var options: VMap?
 
-  // Aggregates (mirrors the ts client._metrics record).
+  // Aggregates (mirrors the ts client._metrics record), changed under the
+  // lock.
+  private let lock = NSLock()
   public var total = MetricsBucket()
   public var ops: [String: MetricsBucket] = [:]
 
@@ -72,10 +101,11 @@ public final class MetricsFeature: BaseFeature {
       dur = 0
     }
 
-    let entity = ctx.op?.entity ?? "_"
-    let opname = ctx.op?.name ?? "_"
-    let key = entity + "." + opname
+    let key = opFileKey(ctx)
+    let moved = transferMoved(ctx)
+    let sink = gp(options, "sink").asNative as? (VMap) throws -> Void
 
+    lock.lock()
     let op: MetricsBucket
     if let existing = ops[key] {
       op = existing
@@ -86,6 +116,39 @@ public final class MetricsFeature: BaseFeature {
 
     bump(total, ok, dur)
     bump(op, ok, dur)
+
+    // Bytes a file transfer moved, beside the counts; never the bytes.
+    if let moved = moved, let count = moved.bytes {
+      for bucket in [total, op] {
+        let bytes = bucket.bytes ?? MetricsBucket.Bytes()
+        if moved.direction == "read" {
+          bytes.read += count
+        } else {
+          bytes.written += count
+        }
+        bucket.bytes = bytes
+      }
+    }
+
+    // The sink reads copies taken under the lock.
+    let copies = sink == nil ? nil : (total: total.record(), ops: ops.mapValues { $0.record() })
+    lock.unlock()
+
+    // A sink may throw; its failure never changes the operation's outcome.
+    if let sink = sink, let copies = copies {
+      try? sink(counters(ctx, copies.total, copies.ops))
+    }
+  }
+
+  // Each bucket is cleaned on its own, so a sensitive word in an operation
+  // name cannot mask the counters filed under it.
+  private func counters(_ ctx: Context, _ totalRecord: VMap, _ opRecords: [String: VMap]) -> VMap {
+    let opsOut = VMap()
+    for (k, record) in opRecords { opsOut.entries[k] = .map(fclean(ctx, record)) }
+    let out = VMap()
+    out.entries["total"] = .map(fclean(ctx, totalRecord))
+    out.entries["ops"] = .map(opsOut)
+    return out
   }
 
   private func bump(_ bucket: MetricsBucket, _ ok: Bool, _ dur: Int64) {

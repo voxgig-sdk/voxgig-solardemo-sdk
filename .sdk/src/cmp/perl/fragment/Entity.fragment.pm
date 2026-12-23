@@ -14,9 +14,22 @@ require(Cwd::abs_path("$__dir/../core/helpers.pm"));
 
 package EntyClass;
 
+# #BinaryImport
+
+# `active` is the one entity option; any other member of the accessor's
+# argument starts the match, so `$client->Moon({ planet_id => ... })` names the parent.
 sub new {
-  my ($class, $client, $entopts) = @_;
-  $entopts = {} unless defined $entopts;
+  my ($class, $client, $entarg) = @_;
+  my $entopts = {};
+  my $match = {};
+  for my $k (keys %{ $entarg || {} }) {
+    if ('active' eq $k) {
+      $entopts->{$k} = $entarg->{$k};
+    }
+    else {
+      $match->{$k} = $entarg->{$k};
+    }
+  }
   if (!defined $entopts->{active}) {
     $entopts->{active} = Voxgig::Struct::JTRUE();
   }
@@ -30,17 +43,20 @@ sub new {
   my $self = bless {
     _name => 'entityname',
     _client => $client,
-    _utility => $client->get_utility,
+    # The client's own utility, as every context of the client holds it.
+    _utility => $client->get_root_ctx->{utility},
     _entopts => $entopts,
     _data => {},
     _deleted => 0,
-    _match => {},
+    _match => ProjectNameHelpers::to_map(Voxgig::Struct::clone($match)) || {},
   }, $class;
 
   $self->{_entctx} = $self->{_utility}{make_context}->({
     'entity' => $self,
     'entopts' => $entopts,
   }, $client->get_root_ctx);
+  # The entity owns its context; the context's reference back does not.
+  Scalar::Util::weaken($self->{_entctx}{entity});
 
   $self->{_utility}{feature_hook}->($self->{_entctx}, 'PostConstructEntity');
 
@@ -90,6 +106,11 @@ sub deleted {
 sub data_set {
   my ($self, $args) = @_;
   if (defined $args) {
+    # A record never holds bytes or a source: they move with an operation.
+    my $stray = ProjectNameUtilities::source_in($args);
+    die $self->{_entctx}->make_error('binary_source_refused', 'A binary source was passed to '
+      . "data_set() in \"$stray\": a record never holds one. Send it with the operation that "
+      . 'declares the field, or with $entity->binary($slot)->put().') if defined $stray;
     $self->{_data} = Voxgig::Struct::clone($args);
     $self->{_utility}{feature_hook}->($self->{_entctx}, 'SetData');
   }
@@ -112,12 +133,16 @@ sub match_set {
   return;
 }
 
-# Returns the current match filter (any subset of EntityName fields).
+# Returns the current match filter (EntityName fields, and path parameters of its routes).
 sub match_get {
   my ($self) = @_;
   $self->{_utility}{feature_hook}->($self->{_entctx}, 'GetMatch');
   return Voxgig::Struct::clone($self->{_match});
 }
+
+# #BinarySlot
+
+# #SessionDriver
 
 # #LoadOp
 
@@ -136,7 +161,7 @@ sub match_get {
 # the next item (undef when exhausted), so incremental output is reachable (a
 # normal op call materialises the whole result). When the streaming feature
 # is active the result carries a `stream` coderef and this yields from it
-# (honouring chunkSize / chunkDelay); else it falls back to yielding the
+# (honouring chunk.size and chunk.delay); else it falls back to yielding the
 # materialised items so stream() always yields. An entity is yielded as its
 # record, the hashref its data_get returns.
 #
@@ -229,6 +254,7 @@ sub stream {
 sub _run_op {
   my ($self, $ctx, $post_done) = @_;
   my $utility = $self->{_utility};
+  my $predone = 0;
 
   my $out = eval {
     # #PrePoint-Hook
@@ -261,6 +287,7 @@ sub _run_op {
     $ctx->{out}{result} = $result;
     return $utility->{make_error}->($ctx, $result_err) if $result_err;
 
+    $predone = 1;
     # #PreDone-Hook
 
     $post_done->();
@@ -302,10 +329,29 @@ sub _run_op {
     }
 
     my $e = $self->_unexpected($ctx, $operr);
+    # A refusal, a failed step or a die left before PreDone.
+    $self->_late_done($ctx) unless $predone;
     die $e if defined $e;
     return undef;
   }
+  $self->_late_done($ctx) unless $predone;
   return $out;
+}
+
+# PreDone on an exit that left before it. What the hook dies with leaves
+# cleaned, in place of the error already on its way out.
+sub _late_done {
+  my ($self, $ctx) = @_;
+  my $fired = eval {
+    $self->{_utility}{feature_hook}->($ctx, 'PreDone');
+    1;
+  };
+  return if $fired;
+  my $hookerr = $@;
+  $ctx->{ctrl}{err} = $hookerr;
+  my $e = $self->_unexpected($ctx, $hookerr);
+  die $e if defined $e;
+  return;
 }
 
 # An exception the pipeline did not build still leaves through the

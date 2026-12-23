@@ -1,5 +1,5 @@
 
-import { cmp, Content, entityIdField, pickExampleEntity, elixirAccessor, entityCollection, exampleVarName, requiredItems, matchExampleItems, requestExampleItems, cdTarget, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, entityIdField, pickExampleEntity, entityCollection, exampleVarName, requiredItems, matchExampleItems, requestExampleItems, cdTarget, directRoute, entityListVar, fact, stringLiteral, credentialIds, optionPairs, optionPath } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,12 +7,27 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { elixirLit, elixirString } from './utility_elixir'
+import { elixirLit, elixirOptions, elixirString } from './utility_elixir'
+
+import { LANG, elixirAccessor } from './Language_elixir'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const { target, ctx$: { model } } = props
   const dx = directRoute(model)
+
+  const ENVVAR = fact(model.main[KIT], 'env')
+  // The options a required credential needs, read as the quick start reads them.
+  const required: string[] = fact(model.main[KIT], 'auth').credential
+  const [credId, secretId] = credentialIds(model)
+  const credential: [string, any][] = [[credId, ENVVAR.apikey], [secretId, ENVVAR.secret]]
+    .filter(([id]) => null != id && required.includes(optionPath(model, id) as string))
+    .map(([id, env]) => [id, `System.get_env("${env}")`])
+  const fetchClient = `${model.const.Name}.new(H.deep(${elixirOptions(optionPairs(model, [...credential,
+    ['base', '"http://localhost:8080"'], ['system.fetch', 'mock_fetch']]), '')}))`
 
   const Name = model.const.Name
   const entity = getModelPath(model, `main.${KIT}.entity`)
@@ -21,7 +36,7 @@ const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   // when NO entity exposes any op (a direct()-only SDK).
   const { entity: exampleEntity, primaryOp } = pickExampleEntity(entity)
   const eName = exampleEntity ? nom(exampleEntity, 'Name') : 'Entity'
-  const eVar = exampleEntity ? exampleVarName(exampleEntity.name, 'elixir') : 'entity'
+  const eVar = exampleEntity ? exampleVarName(exampleEntity.name, LANG) : 'entity'
   const eCall = exampleEntity ? elixirAccessor(exampleEntity, entityCollection(model)) : 'entity'
   const idF = exampleEntity ? entityIdField(exampleEntity) : null
   const isMatchOp = 'load' === primaryOp || 'remove' === primaryOp
@@ -46,9 +61,9 @@ const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
     ? `# Entity ops return the entity${'list' === primaryOp ? ', and list one per record' : ''} (raise on error).
 ${eVar} = ${Name}.${eCall}(sdk)
 ${'list' === primaryOp
-  ? `${eVar}s = ${Name}.Entity.${eName}.list(${eVar}, ${testArg})
-for i <- 0..(Voxgig.Struct.size(${eVar}s) - 1)//1 do
-  IO.puts(Voxgig.Struct.jsonify(${Name}.Entity.${eName}.data_get(Voxgig.Struct.getelem(${eVar}s, i))))
+  ? `${entityListVar(eVar, LANG)} = ${Name}.Entity.${eName}.list(${eVar}, ${testArg})
+for i <- 0..(Voxgig.Struct.size(${entityListVar(eVar, LANG)}) - 1)//1 do
+  IO.puts(Voxgig.Struct.jsonify(${Name}.Entity.${eName}.data_get(Voxgig.Struct.getelem(${entityListVar(eVar, LANG)}, i))))
 end`
   : `${eVar} = ${Name}.Entity.${eName}.${primaryOp}(${eVar}, ${testArg})
 IO.puts(Voxgig.Struct.jsonify(${Name}.Entity.${eName}.data_get(${eVar})))`}`
@@ -65,9 +80,9 @@ alias Voxgig.Struct, as: S
 alias ${Name}.Helpers, as: H
 
 result = ${Name}.direct(sdk, H.deep(%{
-  "path" => "${dx.path}",
+  "path" => ${lit(dx.path)},
   "method" => "${dx.method}",
-  "params" => %{"${dx.param}" => "example"}
+  "params" => %{${lit(dx.param)} => "example"}
 }))
 
 if S.getprop(result, "ok") do
@@ -87,9 +102,9 @@ alias ${Name}.Helpers, as: H
 
 # prepare/2 returns the fetch definition and raises on error.
 fetchdef = ${Name}.prepare(sdk, H.deep(%{
-  "path" => "${dx.path}",
+  "path" => ${lit(dx.path)},
   "method" => "${dx.method}",
-  "params" => %{"${dx.param}" => "example"}
+  "params" => %{${lit(dx.param)} => "example"}
 }))
 
 IO.inspect(Voxgig.Struct.getprop(fetchdef, "url"))
@@ -127,10 +142,7 @@ mock_fetch = fn _url, _fetchdef ->
   {response, nil}
 end
 
-sdk = ${Name}.new(H.deep(%{
-  "base" => "http://localhost:8080",
-  "system" => %{"fetch" => mock_fetch}
-}))
+sdk = ${fetchClient}
 \`\`\`
 
 ### Run the test suite

@@ -1,5 +1,5 @@
-// VENDORED: @voxgig/struct 0.1.3 (swift/Sources/VoxgigStruct/Minor.swift)
-// Source: https://github.com/voxgig/struct @ 358af9d51c90b589a295a70b2165dbe4629eaf8e  [tag: sdk-20261125-1959-0]
+// VENDORED: @voxgig/struct 0.3.1 (swift/Sources/VoxgigStruct/Minor.swift)
+// Source: https://github.com/voxgig/struct @ 3e976d1eb66000e7c0e33f8854a37b0acc9d53bf  [tag: sdk-20261216-1154-0]
 // License: MIT (c) voxgig - see repository LICENSE. Do not edit: resync from upstream.
 // Minor utilities — type predicates, property access, slicing,
 // formatting. Each function mirrors its canonical TS counterpart in
@@ -41,7 +41,7 @@ public func typify(_ v: Value) -> Int {
   case .string: return T_scalar | T_string
   case .list: return T_node | T_list
   case .map, .sentinel: return T_node | T_map
-  case .function, .native: return T_scalar | T_function  // PATCH (the SDK's opaque native case, pending upstream fix)
+  case .function, .native: return T_scalar | T_function
   }
 }
 
@@ -557,7 +557,7 @@ public func stringify(_ v: Value, _ maxlen: Int? = nil) -> String {
   case .double(let d): s = JSON.formatDouble(d)
   case .string(let str): s = str
   case .sentinel(let sen): s = sen.marker
-  case .function, .native: s = "<function>"  // PATCH (the SDK's opaque native case, pending upstream fix)
+  case .function, .native: s = "<function>"
   case .list, .map:
     s = emitSorted(v)
     s = String(String.UnicodeScalarView(s.unicodeScalars.filter { $0 != "\"" }))
@@ -607,7 +607,7 @@ private func emitSortedInto(_ v: Value, _ out: inout String) {
   case .double(let d): out += JSON.formatDouble(d)
   case .string(let s): out += JSON.quotedKey(s)
   case .sentinel(let s): out += "\"" + s.marker + "\""
-  case .function, .native: out += "\"<function>\""  // PATCH (the SDK's opaque native case, pending upstream fix)
+  case .function, .native: out += "\"<function>\""
   }
 }
 

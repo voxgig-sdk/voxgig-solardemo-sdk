@@ -1,6 +1,6 @@
 
-import { cmp, each, Content, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, featureDocs, fact, clientOptions, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, codecTier, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, featureDocs, fact, optionDocs, requiredItems } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefFiles, ReadmeRefOptions, ReadmeRefServers } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,6 +8,7 @@ import {
 } from '@voxgig/apidef'
 
 import { cljListMatch, cljString } from './utility_clojure'
+import { fileLang } from './fileexample_clojure'
 
 
 // A type-correct Clojure literal for a field's canonical type.
@@ -93,9 +94,8 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 `)
 
-    const OPTION_KIND: Record<string, string> = { string: 'string', map: 'map', list: 'vector' }
-    const optionRows = clientOptions(model)
-      .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const optionKeys = 0 === optionDocs(model).length ? '' :
+      'The keys `options` takes are listed under [Client options](#client-options).\n'
 
     Content(`\`\`\`clojure
 (require '[sdk.api :as api]
@@ -106,12 +106,9 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 Create a new SDK client instance. \`options\` is a \`voxgig.struct\` map.
 
-**Options:**
+${optionKeys}`)
 
-| Key | Type | Description |
-| --- | --- | --- |
-${optionRows}
-`)
+    ReadmeRefServers({ target })
 
 
     Content(`
@@ -140,13 +137,15 @@ Create a test client with mock features active. Both arguments may be \`nil\`.
     publishedEntities.map((ent: any) => {
       Content(`#### \`(api/${ent.name} client data)\`
 
-Create a new \`${ent.Name}\` entity instance. Pass \`nil\` for no initial data.
+Create a new \`${ent.Name}\` entity instance. Pass \`nil\` for none.
+Its \`active\` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 `)
     })
 
 
-    Content(`#### \`(api/options-map client) -> map\`
+    Content(`#### \`(api/options client) -> map\`
 
 Return a deep copy of the current SDK options.
 
@@ -156,7 +155,7 @@ Return a copy of the SDK utility object.
 
 #### \`(api/direct client fetchargs) -> map\`
 
-Make a direct HTTP request to any API endpoint. Returns a result \`map\` with \`ok\`, \`status\`, \`headers\`, and \`data\` (or \`err\` on failure). This escape hatch never raises — branch on \`(vs/getprop result "ok")\`.
+Make a direct HTTP request to any API endpoint. Returns a result \`map\` with \`ok\`, \`status\`, \`headers\`, \`data\`, and \`text\` (or \`err\` on failure). This escape hatch never raises — branch on \`(vs/getprop result "ok")\`.
 
 **Fetch args:**
 
@@ -337,13 +336,19 @@ ${updateLines}      ;; ${'patch' === opname ? 'Only the fields to change' : 'Fie
 
           if ('create' === opname || 'update' === opname || 'patch' === opname) {
             const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
               values: 'a byte array, a `String` or an `InputStream`',
+              source: 'a source made by `(api/binary-bytes data {:name name :type type})`',
               once: 'an `InputStream`',
             })
             if ('' !== note) Content(note)
           }
         })
       }
+
+
+      ReadmeRefFiles({ target, entity: ent, lang: fileLang(model, ent, target) })
 
 
       // Common methods
@@ -377,6 +382,9 @@ Return the entity name.
 
 `)
     })
+
+
+    ReadmeRefOptions({ target })
 
 
     // Features section

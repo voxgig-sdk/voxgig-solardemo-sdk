@@ -1,13 +1,15 @@
 # VoxgigSolardemo SDK metrics feature
 #
 # Statistics capture. Records per-operation counters and latency for every
-# call: totals plus a breakdown keyed by `<entity>.<op>`. Timing starts at
+# call: totals plus a breakdown keyed by `<entity>.<op>`, or
+# `<entity>.<op>:<action>` for a custom action. Timing starts at
 # endpoint resolution (PrePoint) and stops when the call returns (PreDone)
 # or fails (PreUnexpected). Aggregates live on `client._metrics`. The clock
 # is injectable (`now`) for deterministic tests.
 
 defmodule VoxgigSolardemo.Feature.Metrics do
   alias Voxgig.Struct, as: S
+  alias VoxgigSolardemo.Helpers, as: H
   alias VoxgigSolardemo.Feature, as: F
 
   def new do
@@ -81,34 +83,66 @@ defmodule VoxgigSolardemo.Feature.Metrics do
       dur = max(0, F.now(f) - start)
 
       metrics = S.getprop(S.getprop(f, "client"), "_metrics")
-      op = S.getprop(ctx, "op")
+      key = H.op_file_key(ctx)
+      moved = VoxgigSolardemo.Transfer.moved(ctx)
+      sink = S.getprop(F.opts(f), "sink")
 
-      key =
-        if op != nil do
-          por(S.getprop(op, "entity"), "_") <> "." <> por(S.getprop(op, "name"), "_")
-        else
-          "_"
+      # The sink is handed counters copied under the lock and cleaned outside it.
+      copied =
+        F.locked(f, fn ->
+          ops = S.getprop(metrics, "ops")
+          op_bucket = S.getprop(ops, key)
+
+          op_bucket =
+            if op_bucket == nil do
+              b = S.jm(["count", 0, "ok", 0, "err", 0, "totalMs", 0, "maxMs", 0])
+              S.setprop(ops, key, b)
+              b
+            else
+              op_bucket
+            end
+
+          bump(S.getprop(metrics, "total"), ok, dur, moved)
+          bump(op_bucket, ok, dur, moved)
+          if S.isfunc(sink), do: S.clone(metrics)
+        end)
+
+      if S.isfunc(sink) do
+        try do
+          sink.(counters(ctx, copied))
+        rescue
+          _ -> nil
+        catch
+          _, _ -> nil
         end
+      end
 
-      ops = S.getprop(metrics, "ops")
-      op_bucket = S.getprop(ops, key)
-
-      op_bucket =
-        if op_bucket == nil do
-          b = S.jm(["count", 0, "ok", 0, "err", 0, "totalMs", 0, "maxMs", 0])
-          S.setprop(ops, key, b)
-          b
-        else
-          op_bucket
-        end
-
-      bump(S.getprop(metrics, "total"), ok, dur)
-      bump(op_bucket, ok, dur)
       nil
     end
   end
 
-  defp bump(bucket, ok, dur) do
+  # Each bucket is cleaned on its own, so a sensitive word in an operation
+  # name cannot mask the counters filed under it.
+  defp counters(ctx, metrics) do
+    ops = S.getprop(metrics, "ops")
+    out = S.jm([])
+
+    Enum.each(S.keysof(ops), fn name ->
+      S.setprop(out, name, F.clean(ctx, S.getprop(ops, name)))
+    end)
+
+    S.jm(["total", F.clean(ctx, S.getprop(metrics, "total")), "ops", out])
+  end
+
+  # A bucket gains `bytes` the first time a transfer is recorded in it.
+  defp bump(bucket, ok, dur, moved) do
+    if moved != nil and is_number(moved[:bytes]) do
+      bytes = S.getprop(bucket, "bytes") || S.jm(["read", 0, "written", 0])
+      way = if moved.direction == "read", do: "read", else: "written"
+      S.setprop(bytes, way, S.getprop(bytes, way) + moved.bytes)
+      S.setprop(bucket, "bytes", bytes)
+    end
+
     S.setprop(bucket, "count", S.getprop(bucket, "count") + 1)
 
     ok_key = if ok, do: "ok", else: "err"
@@ -121,10 +155,5 @@ defmodule VoxgigSolardemo.Feature.Metrics do
     end
 
     nil
-  end
-
-  # Python `v or default`: falsy = nil, false, "".
-  defp por(v, d) do
-    if v == nil or v == false or v == "", do: d, else: v
   end
 end

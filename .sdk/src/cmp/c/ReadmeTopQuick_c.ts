@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact, entityListVar, entityItemsPhrase } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,9 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { cIdent, cVarName, cListMatch, cString } from './utility_c'
+import { cIdent, cVarName, cListMatch, cString, quickClient } from './utility_c'
+
+import { LANG } from './Language_c'
 
 
 // A type-correct C expression constructing a voxgig struct Value for a param.
@@ -37,17 +39,9 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
 
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
-  const authActive = isAuthActive(model)
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`"apikey", v_str(getenv("${envName(model)}_APIKEY"))`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`"secret", v_str(getenv("${envName(model)}_SECRET"))`] : []),
-    ...(0 === svars.length ? [] : [`"server", cmap(${svars.length}, ` +
-      svars.map((v: any) => `"${v.name}", v_str("<${v.name}>")`).join(', ') + `)`]),
-  ]
-  const ctor = 0 === ctorFields.length
-    ? `${ident}_sdk_new(NULL, &err)`
-    : `${ident}_sdk_new(cmap(${ctorFields.length},${ctorFields.map((f: string) => '\n    ' + f).join(',')}), &err)`
+  const showKey = fact(model.main[KIT], 'quick').top.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
+  const ctor = quickClient(model, ident, showKey, showSecret)
 
   Content(`\`\`\`c
 #include <stdio.h>
@@ -75,10 +69,10 @@ if (NULL == client) {
     if (opnames.includes('list')) {
       Content(`Entity* ${evar} = ${acc}(client, NULL);
 
-// List all ${eName.toLowerCase()}s (one entity per record, sets *err on failure)
-Entity** ${evar}s = ${evar}->vt->list(${evar}, ${cListMatch(exampleEntity)}, NULL, &err);
-for (size_t i = 0; ${evar}s && ${evar}s[i]; i++) {
-    printf("%s\\n", voxgig_to_json(${evar}s[i]->vt->data(${evar}s[i], NULL)));
+// List all ${entityItemsPhrase(eName)} (one entity per record, sets *err on failure)
+Entity** ${entityListVar(evar, LANG)} = ${evar}->vt->list(${evar}, ${cListMatch(exampleEntity)}, NULL, &err);
+for (size_t i = 0; ${entityListVar(evar, LANG)} && ${entityListVar(evar, LANG)}[i]; i++) {
+    printf("%s\\n", voxgig_to_json(${entityListVar(evar, LANG)}[i]->vt->data(${entityListVar(evar, LANG)}[i], NULL)));
 }
 `)
     }

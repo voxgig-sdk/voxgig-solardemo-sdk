@@ -1,4 +1,8 @@
-import { flowSteps, opReachable, invalidRequest, validateSeeds, fact } from '@voxgig/sdkgen'
+import {
+  flowSteps, opReachable, invalidRequest, validateSeeds, fact, fileContentDigest, hasLiveScenarios, routeParams,
+  routeDirectPath,
+} from '@voxgig/sdkgen'
+import { flowOwnIdParams, flowRemoveChecked } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -119,9 +123,15 @@ const TestEntity = cmp(function TestEntity(props: any) {
 
   const basicflow: ModelEntityFlow | undefined =
     getModelPath(model, `main.${KIT}.flow.Basic${nom(entity, 'Name')}Flow`)
-  if (null == basicflow || true !== basicflow.active) {
+  const fileflow: any = getModelPath(model, `main.${KIT}.flow.File${nom(entity, 'Name')}Flow`,
+    { required: false })
+  const dobasic = null != basicflow && true === basicflow.active
+  const dofile = null != fileflow && true === fileflow.active && 'file' === fileflow.kind &&
+    (null == (entity as any).session || false === (entity as any).session.active)
+  if (!dobasic && !dofile) {
     return
   }
+  const setupflow: any = dobasic ? basicflow : fileflow
 
   const N = model.const.Name
   const ENVVAR = fact(model.main[KIT], 'env')
@@ -134,26 +144,27 @@ const TestEntity = cmp(function TestEntity(props: any) {
     ? `\n    '${ENVVAR.apikey}' => '',${authSecret ? `\n    '${ENVVAR.secret}' => '',` : ''}`
     : ''
   const apikeyLiveField = authActive
-    ? `\n        'apikey' => $env->{'${ENVVAR.apikey}'},${authSecret ? `\n        'secret' => $env->{'${ENVVAR.secret}'},` : ''}`
+    ? `\n        %{ ${N}TestRunner::credential($env->{'${ENVVAR.apikey}'}${authSecret ? `, $env->{'${ENVVAR.secret}'}` : ''}) },`
     : ''
 
   // A templated server URL (OpenAPI server variables) makes a LIVE client
   // impossible to construct without values: makeOptions raises rather than
   // request a URL with a literal `{account_id}` in it. So the live suite
-  // takes them from the environment the same way it takes the apikey.
+  // takes them from the environment the same way it takes the credential.
   const svars = fact(model.main[KIT], 'server')
   const serverEnvEntry = svars
     .map((v: any) => `\n    '${ENVVAR.server[v.name]}' => ${perlStringLiteral(v.dflt)},`).join('')
   const serverLiveField = 0 === svars.length ? '' : `
-        'server' => {${svars
+        'server' => { 'variable' => {${svars
       .map((v: any) => `
           '${v.name}' => $env->{'${ENVVAR.server[v.name]}'},`).join('')}
-        },`
+        } },`
 
-  const idnames = buildIdNames(entity, basicflow)
+  const idnames = [...new Set([...buildIdNames(entity, setupflow),
+    ...(dofile ? buildIdNames(entity, fileflow) : [])])]
   const idnamesStr = idnames.map(n => `'${n}'`).join(', ')
 
-  const allSteps = Object.values(flowSteps(basicflow)) as any[]
+  const allSteps = Object.values(flowSteps(setupflow)) as any[]
   const updateData = Object.entries(Object.assign({}, ...allSteps
     .filter((s: any) => 'update' === s.o || 'patch' === s.o).map((s: any) => s.d || {})))
     .filter(([k]: any) => k !== 'id' && !k.endsWith('$'))
@@ -168,7 +179,7 @@ const TestEntity = cmp(function TestEntity(props: any) {
     (allSteps as any[]).map((s: any) => s.o).filter(Boolean)))
     .map(o => `'${o}'`).join(', ')
 
-  const genCtx: GenCtx = { model, entity, flow: basicflow, N, PROJUPPER }
+  const genCtx: GenCtx = { model, entity, flow: setupflow, N, PROJUPPER }
 
   const strict = liveStrict(model, target.name)
   // The failure tests stream and list with no match, so they need a list a
@@ -198,7 +209,10 @@ use constant LIVE_STRICT => ${strict ? 1 : 0};
   my $ent = $testsdk->${entity.Name}(undef);
   ok(defined $ent, '${entity.name}: create instance');
 }
-${hasList ? failureTests(N, entity) + validateListTest(N, entity) : ''}${validateTest(N, entity)}
+${freedTest(N, entity)}`)
+
+    if (dobasic) {
+      Content(`${hasList ? failureTests(N, entity) + validateListTest(N, entity) : ''}${validateTest(N, entity)}${routeTest(N, entity)}${directRouteTest(model, entity)}
 BASIC_FLOW: {
   my $setup = ${entity.name}_basic_setup(undef);
   my $_live = $setup->{live} ? 1 : 0;
@@ -213,6 +227,7 @@ BASIC_FLOW: {
     }
   }
 `)
+    }
 
     const flowBody = (flow: any) => {
       const steps = flowSteps(flow) as any[]
@@ -248,33 +263,39 @@ BASIC_FLOW: {
 `)
     }
 
-    for (const { getOnly, plan, runs } of liveGates(entity, basicflow)) {
-      Content(`  if ($setup->{live}${getOnly ? ` && ($ENV{${LIVE_GETONLY_ENV}} // '') eq 'TRUE'` : ''}) {
+    if (dobasic) {
+      for (const { getOnly, plan, runs } of liveGates(entity, basicflow as any)) {
+        Content(`  if ($setup->{live}${getOnly ? ` && ($ENV{${LIVE_GETONLY_ENV}} // '') eq 'TRUE'` : ''}) {
 ${liveExcludedLines(plan).map((line) => '    note(' + perlLit(line) + ');\n').join('')}`)
-      if (!runs) {
-        Content(`    note(${perlLit(liveExcludedSummary(plan))});
+        if (!runs) {
+          Content(`    note(${perlLit(liveExcludedSummary(plan))});
     pass('${entity.name}: basic flow skipped, the live run leaves no step to run');
     last BASIC_FLOW;
   }
 
 `)
-      }
-      else {
-        flowBody(plan.flow)
-        Content(`    last BASIC_FLOW;
+        }
+        else {
+          flowBody(plan.flow)
+          Content(`    last BASIC_FLOW;
   }
 
 `)
+        }
       }
-    }
 
-    flowBody(basicflow)
+      flowBody(basicflow)
 
-    Content(`}
+      Content(`}
 
 `)
+    }
 
-    // Generate setup function
+    if (dofile) {
+      Content(fileFlowTest(model, entity, fileflow, ENVVAR))
+    }
+
+    // The setup both flows share, the file flow's ids included.
     Content(`sub ${entity.name}_basic_setup {
   my ($extra) = @_;
   ${N}TestRunner::load_env_local();
@@ -290,7 +311,7 @@ ${fixtureIdentity(entity)}
   my $options = {};
   $options->{entity} = $entity_data->{existing};
 
-  my $client = ${N}SDK->test($options, $extra);
+  my $client = ${N}SDK->test($options, ${N}TestRunner::at_path($extra));
 
   # Generate idmap via transform.
   my $idmap = Voxgig::Struct::transform(
@@ -338,7 +359,7 @@ ${fixtureIdentity(entity)}
       },
       (Voxgig::Struct::ismap($extra) ? $extra : {}),
     ]);
-    $client = ${N}SDK->new(${N}Helpers::to_map($merged_opts));
+    $client = ${N}SDK->new(${N}TestRunner::at_path(${N}Helpers::to_map($merged_opts)));
   }
 
   my $live = ((($env->{'${ENVVAR.live}'}) || '') eq 'TRUE') ? 1 : 0;
@@ -358,6 +379,158 @@ done_testing();
 `)
   })
 })
+
+
+// The file flow as its own block beside the basic flow's, in the same file:
+// perl's entity test is one script per entity, so the flow is a labelled
+// block rather than a test function.
+function fileFlowTest(model: any, entity: any, flow: any, ENVVAR: any): string {
+  const N = model.const.Name
+  const Name = entity.Name
+  const steps: any[] = (flowSteps(flow) as any[]).filter((step: any) => false !== step.a)
+  const writes = steps.some((step: any) => 'create' === step.o ||
+    (step.f || []).some((file: any) => 'put' === file.dir))
+  const ops = [...new Set(steps.map((step: any) => step.o))]
+  const created = steps.some((step: any) => 'create' === step.o)
+  const recid = '$record->{' + rid(entity) + '}'
+  const content = (file: any) =>
+    `${N}TestRunner::file_content('${file.content}', ${Number(file.size)}, ${Number(file.seed)})`
+  const source = (file: any) => 'bytes' === file.content ?
+    `$client->binary->bytes(${content(file)})` : content(file)
+  const select = (file: any) => '' === (file.action ?? '') ? '' :
+    ` '$action' => ${perlLit(file.action)},`
+  const handle = (file: any) => '' === (file.action ?? '') ? 'binary()' :
+    `binary(${perlLit(file.action)})`
+  const digest = (file: any) => perlLit(fileContentDigest(file.content, file.size, file.seed))
+  const label = entity.name + ': ' + flow.name
+
+  const lines: string[] = []
+  for (const step of steps) {
+    const files: any[] = step.f || []
+    const sfx = step.i?.suffix ?? ''
+    const match = '{ ' + Object.entries(step.m || {})
+      .filter(([k]) => !k.endsWith('$'))
+      .map(([k, v]: any) => `${perlLit(k)} => ` + ('id' === k && created ? recid :
+        `($setup->{idmap}{${perlLit(v)}} // $setup->{idmap}{${perlLit(k)}})`))
+      .join(', ') + ' }'
+
+    lines.push(`
+  # ${step.o.toUpperCase()}${0 < files.length ? ': ' + files.map((f) =>
+      f.via + ' ' + (f.field ?? (f.action || '(own)')) + ' ' + f.dir).join(', ') : ''}`)
+
+    if ('create' === step.o) {
+      lines.push(`  my $create${sfx} = { %{ ${N}Helpers::to_map(${N}Helpers::gp(
+    ${N}Helpers::gpath($setup->{data}, 'new.${entity.name}'), ${perlLit(step.i?.ref ?? entity.name + '_ref01')})) || {} } };`)
+      for (const [k, v] of Object.entries(step.m || {})) {
+        if (!k.endsWith('$')) lines.push(`  $create${sfx}->{${perlLit(k)}} = $setup->{idmap}{${perlLit(v)}};`)
+      }
+      for (const file of files) {
+        const key = 'field' === file.via ? file.field : '$body'
+        lines.push(`  $create${sfx}->{${perlLit(key)}} = ${source(file)};`)
+        if ('' !== (file.action ?? '')) lines.push(`  $create${sfx}->{'$action'} = ${perlLit(file.action)};`)
+      }
+      lines.push(`  $record = $client->${Name}(undef)->create($create${sfx}, undef)->data_get;
+  ok(defined ${recid}, '${label}: create: id');
+  $moved += ${files.length};`)
+      continue
+    }
+
+    if ('remove' === step.o) {
+      lines.push(`  $at->(${match})->remove(${match}, undef);
+  pass('${label}: remove');`)
+      continue
+    }
+
+    for (const file of files) {
+      if ('put' === file.dir && 'slot' === file.via) {
+        lines.push(`  $at->(${match})->${handle(file)}->put(${source(file)});`)
+      }
+      else if ('put' === file.dir && 'text' === file.content) {
+        lines.push(`  $at->(${match})->${step.o}({ %{ ${match} },${select(file)} '$body' => ${source(file)} }, undef)
+    if $setup->{live};`)
+      }
+      else if ('put' === file.dir) {
+        const key = 'field' === file.via ? perlLit(file.field) : "'$body'"
+        lines.push(`  $at->(${match})->${step.o}({ %{ ${match} },${select(file)} ${key} => ${source(file)} }, undef);`)
+      }
+      else if ('slot' === file.via) {
+        if (null == file.size) {
+          lines.push(`  $seed->(${match}, ${perlLit(file.action ?? '')}) unless $setup->{live};`)
+        }
+        lines.push(`  my $got${sfx} = $at->(${match})->${handle(file)}->bytes;`)
+        lines.push(null == file.size ? `  ok(0 < length $got${sfx}, '${label}: content arrives');` :
+          `  ok($got${sfx} eq ${content(file)}, '${label}: the content read back');
+  is(Digest::SHA::sha256_hex($got${sfx}), ${digest(file)}, '${label}: the digest the model gives');`)
+      }
+      else {
+        const got = '$got' + sfx
+        lines.push(`  if ($setup->{live}) {
+    my ${got} = $at->(${match})->load({ %{ ${match} },${select(file)} }, undef)->data_get->{'$body'};
+    ${null == file.size ? `ok(defined ${got} && !ref ${got} && 0 < length ${got}, '${label}: text arrives');` :
+          `is(${got}, ${content(file)}, '${label}: the text read back');
+    my $raw${sfx} = ${got};
+    utf8::encode($raw${sfx}) if utf8::is_utf8($raw${sfx});
+    is(Digest::SHA::sha256_hex($raw${sfx}), ${digest(file)}, '${label}: the digest the model gives');`}
+  }`)
+      }
+      // The mock keeps no text body: a text step runs live only.
+      lines.push('text' === file.content ? '  if ($setup->{live}) { $moved++ } else { $offline++ }' :
+        '  $moved++;')
+    }
+  }
+
+  return `FILE_FLOW: {
+  my $setup = ${entity.name}_basic_setup(undef);
+  my $_live = $setup->{live} ? 1 : 0;
+  for my $_op ((${ops.map((o) => perlLit(o)).join(', ')})) {
+    my ($_should_skip, $_reason) = ${N}TestRunner::is_control_skipped(
+      'entityOp', "${entity.name}." . $_op, $_live ? 'live' : 'unit');
+    if ($_should_skip) {
+      note($_reason || 'skipped via sdk-test-control.json');
+      pass('${label}: skipped via sdk-test-control.json');
+      last FILE_FLOW;
+    }
+  }
+${writes ? `  if ($_live && ($ENV{${LIVE_GETONLY_ENV}} // '') eq 'TRUE') {
+    pass('${label}: skipped, a GET-only live run and the flow writes');
+    last FILE_FLOW;
+  }
+` : ''}${hasLiveScenarios(model) ? `  if ($_live) {
+    pass('${label}: covered by live operation scenarios');
+    last FILE_FLOW;
+  }
+` : ''}  require Digest::SHA;
+  my $client = $setup->{client};
+  my $record = {};
+  my ($moved, $offline) = (0, 0);
+
+  # Each step addresses its record afresh: a read of text replaces an entity's data.
+  my $at = sub {
+    my ($match) = @_;
+    my $ent = $client->${Name}(undef);
+    $ent->data_set({ %$record, %$match });
+    $ent->match_set($match);
+    return $ent;
+  };
+
+  # Offline, a read of content the flow did not write reads what the mock is
+  # seeded with, under the record it names, or with no id the first by key.
+  my $seed = sub {
+    my ($match, $slot) = @_;
+    my ($test) = grep { 'test' eq $_->get_name } @{ $client->{features} || [] };
+    my $existing = ${N}Helpers::gpath($setup->{data}, 'existing.${entity.name}');
+    my ($first) = sort keys %{ ref $existing eq 'HASH' ? $existing : {} };
+    my $sid = defined $match->{id} ? $match->{id} : ($first // '');
+    $test->_seed_slots({ ${perlLit(entity.name)} => { $sid => {
+      ('' eq $slot ? '$body' : $slot) => ${N}TestRunner::file_content('bytes', 64, 0) } } }) if $test;
+  };
+${lines.join('\n')}
+
+  note("file: ${flow.name} moved $moved transfer(s), $offline left to a live run");
+}
+
+`
+}
 
 
 const generateCreate: OpGen = (ctx, step, index) => {
@@ -622,9 +795,24 @@ const generateRemove: OpGen = (ctx, step, index) => {
   Content(`  $V{${matchvar}} = {
     'id' => $V{${srcdatavar}}{${rid(entity)}},
   };
-${parentMatch(step, matchvar)}  $V{${entvar}}->remove($V{${matchvar}}, undef);
+${parentMatch(step, matchvar, entity, srcdatavar)}`)
+  const checked = flowRemoveChecked(entity, step)
+  if (checked) {
+    Content(`  if (!$setup->{live}) {
+    is(${N}Helpers::to_map($V{${entvar}}->load($V{${matchvar}}, undef)->data_get)->{${rid(entity)}}, $V{${srcdatavar}}{${rid(entity)}}, '${entity.name} remove: the record loads before');
+  }
+`)
+  }
+  Content(`  $V{${entvar}}->remove($V{${matchvar}}, undef);
   pass('${entity.name} remove: completed');
 `)
+  if (checked) {
+    Content(`  if (!$setup->{live}) {
+    eval { $V{${entvar}}->load($V{${matchvar}}, undef); 1 };
+    ok(Scalar::Util::blessed($@) && $@->can('not_found') && $@->not_found, '${entity.name} remove: the removed record must not load');
+  }
+`)
+  }
 }
 
 
@@ -680,10 +868,13 @@ function unsupplied(key: string): string {
 }
 
 
-function parentMatch(step: any, matchvar: string): string {
+function parentMatch(step: any, matchvar: string, entity?: any, srcdatavar?: string): string {
+  const own = null == srcdatavar ? [] : flowOwnIdParams(entity, step)
   return Object.entries(step.m || {})
     .filter(([k]: any) => k !== 'id' && !k.endsWith('$'))
-    .map(([key, val]: any) => `  $V{${matchvar}}{'${key}'} = $setup->{idmap}{'${key}'} // $setup->{idmap}{'${val}'};
+    .map(([key, val]: any) => own.includes(key) ?
+      `  $V{${matchvar}}{'${key}'} = $V{${srcdatavar}}{'${key}'} // $V{${srcdatavar}}{${rid(entity)}};
+` : `  $V{${matchvar}}{'${key}'} = $setup->{idmap}{'${key}'} // $setup->{idmap}{'${val}'};
 `).join('')
 }
 
@@ -694,7 +885,7 @@ function parentMatch(step: any, matchvar: string): string {
 function loadMatch(entity: any, step: any, matchvar: string, srcdatavar: string): string {
   const route = flowLoadRoute(entity, step)
   if (null == route) {
-    return parentMatch(step, matchvar)
+    return parentMatch(step, matchvar, entity, null == entity.id ? undefined : srcdatavar)
   }
   if (route.offline) {
     const own = route.args.filter((arg) => null != arg.field)
@@ -768,7 +959,8 @@ function failureTests(N: string, entity: ModelEntity): string {
   }, '${entity.name}: under throw false a failed stream ends');
 
   if (${N}Config::shared_config()->{feature}{rbac}) {
-    my $denied = ${N}SDK->test(undef, { feature => { rbac => { active => 1, deny => 1 } } });
+    my $denied = ${N}SDK->test(undef,
+      ${N}TestRunner::at_path({ feature => { rbac => { active => 1, deny => 1 } } }));
     my $denyerr = eval {
       my $next = $denied->${Entity}(undef)->stream('list', undef, undef);
       1 while defined $next->();
@@ -792,7 +984,7 @@ function failureTests(N: string, entity: ModelEntity): string {
 
 {
   my $hook = ${Hook}->new;
-  my $client = ${N}SDK->new({ feature => { test => { active => 1 } }, extend => [$hook] });
+  my $client = ${N}TestRunner::extended_client({ feature => { test => { active => 1 } }, extend => [$hook] });
 
   my $err = eval { $client->${Entity}(undef)->list(undef, undef); undef } // $@;
   like("$err", qr/hook failed/, '${entity.name}: a dying hook fails the operation');
@@ -818,6 +1010,45 @@ function failureTests(N: string, entity: ModelEntity): string {
 }
 
 
+// An entity the caller lets go is freed, and so is one that ran the first of
+// list and load its route parameters reach, with each entity a list made.
+function freedTest(N: string, entity: ModelEntity): string {
+  const freed = ['list', 'load'].map((op) => ({ op, params: routeParams((entity.op as any)?.[op]) }))
+    .find(({ op, params }) => opReachable((entity.op as any)?.[op], params.map((p) => p.name)))
+  const given = null == freed || 0 === freed.params.length ? 'undef' : '{ ' + freed.params
+    .map((p) => perlStringLiteral(p.name) + ' => ' +
+      ('string' === typeof p.value ? perlStringLiteral(p.value) : String(p.value))).join(', ') + ' }'
+  const listed = 'list' === freed?.op
+
+  return `
+{
+  my $client = ${N}SDK->test({ entity => { '${entity.name}' => { f1 => { id => 'f1' }, f2 => { id => 'f2' } } } },
+    undef);
+  my $made;
+  {
+    my $ent = $client->${entity.Name}(undef);
+    $made = $ent;
+    Scalar::Util::weaken($made);
+  }
+  ok(!defined $made, '${entity.name}: an entity the caller lets go is freed');
+` + (null == freed ? '' : `
+  my ($ran${listed ? ', @items' : ''});
+  {
+    my $ent = $client->${entity.Name}(undef);
+    $ran = $ent;
+    Scalar::Util::weaken($ran);
+    ${listed ? 'my $out = ' : ''}eval { $ent->${freed.op}(${given}, undef) };${listed ? `
+    @items = ref $out eq 'ARRAY' ? @$out : ();
+    Scalar::Util::weaken($_) for @items;` : ''}
+  }
+  ok(!defined $ran, '${entity.name}: an entity that ran ${freed.op} is freed');
+` + (!listed ? '' : (0 < freed.params.length ? '' : `  ok(scalar(@items), '${entity.name}: list made an entity');
+`) + `  ok(!grep({ defined } @items), '${entity.name}: each entity list made is freed');
+`)) + `}
+`
+}
+
+
 // An invalid request fails with validate's own error, before it is sent.
 function validateTest(N: string, entity: ModelEntity): string {
   const bad = invalidRequest(entity)
@@ -832,10 +1063,60 @@ function validateTest(N: string, entity: ModelEntity): string {
 SKIP: {
   skip('feature not present in this SDK: validate', 1)
     unless ${N}Config::shared_config()->{feature}{validate};
-  my $client = ${N}SDK->test(undef, { feature => { validate => { active => 1 } } });
+  my $client = ${N}SDK->test(undef, ${N}TestRunner::at_path({ feature => { validate => { active => 1 } } }));
   my $err = eval { $client->${entity.Name}(undef)->${bad.op}({ ${args} }, undef); undef } // $@;
   is(ref $err ? $err->{code} : undef, 'validate_failed',
     '${entity.name}: an invalid request fails with validate_failed');
+}
+`
+}
+
+
+// A create's path parameters are given on the entity, in the data, or by the
+// client's params option.
+function routeTest(N: string, entity: ModelEntity): string {
+  const params = routeParams((entity.op as any)?.create)
+  if (0 === params.length) {
+    return ''
+  }
+  const given = '{ ' + params.map((p) => perlStringLiteral(p.name) + ' => ' +
+    ('string' === typeof p.value ? perlStringLiteral(p.value) : String(p.value))).join(', ') + ' }'
+  return `
+{
+  my $client = ${N}SDK->test(undef, undef);
+  my $dflt = ${N}SDK->test(undef, ${N}TestRunner::at_path({ 'params' => ${given} }));
+  for my $call ([$client->${entity.Name}(${given}), {}], [$client->${entity.Name}(undef), ${given}],
+    [$dflt->${entity.Name}(undef), {}]) {
+    my ($ent, $data) = @$call;
+    my $explain = {};
+    is($ent->create($data, { explain => $explain }), $ent,
+      '${entity.name}: create takes its route parameters from the entity, the data or the params option');
+    my $url = $explain->{fetchdef}{url} // '';
+    my @missing = grep { index($url, "$_") < 0 } values %{${given}};
+    ok(!@missing, '${entity.name}: create reaches the route its parameters fill') or diag($url);
+  }
+}
+`
+}
+
+
+// A direct() call of the create's route, written as the API names its
+// placeholders, takes them from the params option under the model's names.
+function directRouteTest(model: Model, entity: ModelEntity): string {
+  const path = routeDirectPath(model, (entity.op as any)?.create)
+  if ('' === path) {
+    return ''
+  }
+  const given = '{ ' + routeParams((entity.op as any)?.create).map((p) => perlStringLiteral(p.name) + ' => ' +
+    ('string' === typeof p.value ? perlStringLiteral(p.value) : String(p.value))).join(', ') + ' }'
+  return `
+{
+  my $given = ${given};
+  my $url = (eval { ${model.const.Name}SDK->test(undef, ${model.const.Name}TestRunner::at_path({ 'params' => $given }))
+    ->prepare({ 'path' => ${perlStringLiteral(path)}, 'method' => 'GET' }) } || {})->{url} // '';
+  my @missing = grep { index($url, "$_") < 0 } values %$given;
+  ok(!@missing, '${entity.name}: direct() takes its route parameters from the params option')
+    or diag("$url $@");
 }
 `
 }
@@ -856,7 +1137,7 @@ function validateListTest(N: string, entity: ModelEntity): string {
 SKIP: {
   skip('feature not present in this SDK: validate', ${null == seeds.invalid ? 1 : 2})
     unless ${N}Config::shared_config()->{feature}{validate};
-  my $opts = { feature => { validate => { active => 1, request => 0, response => 1 } } };
+  my $opts = ${N}TestRunner::at_path({ feature => { validate => { active => 1, request => 0, response => 1 } } });
   my $listed = eval {
     ${N}SDK->test(${seed(seeds.valid)}, $opts)->${entity.Name}(undef)->list(undef, undef)
   };

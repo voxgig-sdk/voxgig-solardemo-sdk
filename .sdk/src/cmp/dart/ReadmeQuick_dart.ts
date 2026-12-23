@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, canonKey, canonScalarKey, opRequestShape, entityIdField, entityDataIdField, entityOps, safeVarName, exampleVarName, matchArg, idLiteral, seriesList } from '@voxgig/sdkgen'
+import { cmp, each, Content, canonKey, canonScalarKey, opRequestShape, entityIdField, entityDataIdField, entityOps, safeVarName, exampleVarName, seriesList, entityListVar } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,13 +8,11 @@ import {
 } from '@voxgig/apidef'
 
 import { dartPackageName } from './Package_dart'
-import { dartClient } from './utility_dart'
+import { dartClient, dartOpArg, hasParamAncestors } from './utility_dart'
+
+import { LANG } from './Language_dart'
 
 
-function listMatchArg(ent: any): string {
-  const idF = entityIdField(ent)
-  return matchArg('ts', ent, 'list', idF, idLiteral(ent, 'list', idF))
-}
 
 
 const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
@@ -31,7 +29,7 @@ const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
   // param to demonstrate (the parent key, e.g. page_id).
   const nestedEntity = Object.values(entity).find((e: any) =>
     e.active !== false &&
-    e.relations && e.relations.ancestors && 0 < e.relations.ancestors.length &&
+    hasParamAncestors(e) &&
     entityOps(e).includes('load') &&
     opRequestShape(e, 'load').items.some((it: any) =>
       !it.optional && it.name !== entityIdField(e))
@@ -52,7 +50,7 @@ final client = ${ctor};
   if (exampleEntity) {
     const eName = nom(exampleEntity, 'Name')
     const article = /^[aeiou]/i.test(eName) ? 'an' : 'a'
-    const eVar = exampleVarName(eName.toLowerCase(), 'dart')
+    const eVar = exampleVarName(eName.toLowerCase(), LANG)
     const opnames = entityOps(exampleEntity)
     // Model-driven id keys: `idF` is the entity's id-like MATCH field name, or
     // null when it has none. `dataIdF` is the id on the RETURNED record's data
@@ -78,8 +76,8 @@ iterate it and read each record with \`.data()\`.
 
 \`\`\`dart
 try {
-  final ${eVar}s = await client.${eName}().list(${listMatchArg(exampleEntity)});
-  for (final item in ${eVar}s) {
+  final ${entityListVar(eVar, LANG)} = await client.${eName}().list(${dartOpArg(exampleEntity, 'list')});
+  for (final item in ${entityListVar(eVar, LANG)}) {
     print(item.data());
   }
 } catch (err) {
@@ -93,7 +91,7 @@ try {
     if (nestedEntity) {
       const neName = nom(nestedEntity, 'Name')
       const neArticle = /^[aeiou]/i.test(neName) ? 'an' : 'a'
-      const neVar = exampleVarName(neName.toLowerCase(), 'dart')
+      const neVar = exampleVarName(neName.toLowerCase(), LANG)
 
       // Model-driven match: every REQUIRED load-match key. Parent keys (e.g.
       // page_id) first, the entity's own id last.

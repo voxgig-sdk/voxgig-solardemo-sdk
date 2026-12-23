@@ -1,6 +1,6 @@
 
-import { cmp, each, Content, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, entityClassName, entityCollection, featureDocs, fact, clientOptions, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, codecTier, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, entityClassName, entityCollection, featureDocs, fact, optionDocs, requiredItems, optionPath, serverVariableOption } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefFiles, ReadmeRefOptions, ReadmeRefServers } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,6 +8,7 @@ import {
 } from '@voxgig/apidef'
 
 import { zigVarName, zigListMatch } from './utility_zig'
+import { fileLang } from './fileexample_zig'
 
 
 // Canonical type sentinel -> a zig type name for the field/param tables.
@@ -86,15 +87,14 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 `)
 
-    // A closed value union holds no feature instance, so there is no `extend`.
-    const OPTION_KIND: Record<string, string> = { string: 'string', map: 'map', list: '' }
-    const optionRows = clientOptions(model).filter((o: any) => 'extend' !== o.name)
-      .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const optionKeys = 0 === optionDocs(model, ['extend', 'utility']).length ? '' :
+      'The keys `options` takes are listed under [Client options](#client-options).\n'
 
     const required = fact(model.main[KIT], 'server').filter((v: any) => v.required)
       .map((v: any) => '`' + v.name + '`')
-    const refusal = 0 === required.length ? '' : `
-Construction refuses \`options\` without a \`server\` value for ${required.join(' or ')}:
+    const server = optionPath(model, serverVariableOption(model))
+    const refusal = 0 === required.length || null == server ? '' : `
+Construction refuses \`options\` without a \`${server}\` value for ${required.join(' or ')}:
 \`new\` returns \`.err\`, a \`*${model.const.Name}Error\` whose \`code\` is
 \`server_var_required\` and whose message names the variable.
 `
@@ -113,12 +113,9 @@ const client = switch (sdk.${model.const.Name}SDK.new(options)) {
 Create a new SDK client instance. \`options\` is a \`Value\` map
 (\`h.vnull()\` for none).
 ${refusal}
-**Parameters:**
+${optionKeys}`)
 
-| Key | Value type | Description |
-| --- | --- | --- |
-${optionRows}
-`)
+    ReadmeRefServers({ target })
 
 
     Content(`
@@ -148,14 +145,15 @@ const client = sdk.test_sdk(h.vnull(), h.vnull());
     publishedEntities.map((ent: any) => {
       Content(`#### \`${zigVarName(ent.name)}(entopts: Value) *${entityClassName(ent, entityCollection(model))}\`
 
-Create a new \`${entityClassName(ent, entityCollection(model))}\` instance. Pass \`h.vnull()\` for no
-initial options.
+Create a new \`${entityClassName(ent, entityCollection(model))}\` instance. Pass \`h.vnull()\` for none.
+Its \`active\` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 `)
     })
 
 
-    Content(`#### \`options_map() Value\`
+    Content(`#### \`options() Value\`
 
 Return a deep copy of the current SDK options.
 
@@ -166,7 +164,7 @@ Return a copy of the SDK utility object.
 #### \`direct(fetchargs: Value) Value\`
 
 Make a direct HTTP request to any API endpoint. Returns a result \`Value\`
-map with \`ok\`, \`status\`, \`headers\`, and \`data\` (or \`err\` on failure).
+map with \`ok\`, \`status\`, \`headers\`, \`data\`, and \`text\` (or \`err\` on failure).
 This escape hatch returns a map even on a non-2xx response — branch on
 \`h.get_bool(result, "ok")\`.
 
@@ -355,12 +353,19 @@ ${updateLines}    // ${'patch' === opname ? 'Only the fields to change' : 'Field
 
           if ('create' === opname || 'update' === opname || 'patch' === opname) {
             const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
               values: 'a string value holding the bytes',
+              source: 'a source made by `sdk.BinarySource.bytes(data, name, type)`, beside the ' +
+                'data in `OpWith.sources` to the operation\'s `_with` form',
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
             })
             if ('' !== note) Content(note)
           }
         })
       }
+
+
+      ReadmeRefFiles({ target, entity: ent, lang: fileLang(model, ent, target) })
 
 
       // Common methods
@@ -388,6 +393,11 @@ Return the entity name.
 
 `)
     })
+
+
+    // A closed value union holds no feature instance or function, so `extend`
+    // and `utility` change nothing here.
+    ReadmeRefOptions({ target, omit: ['extend', 'utility'] })
 
 
     // Features section

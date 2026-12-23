@@ -1,9 +1,12 @@
 // Statistics capture. Records per-operation counters and latency for every
-// call: totals plus a breakdown keyed by `<entity>.<op>`. Timing starts at
+// call: totals plus a breakdown keyed by `<entity>.<op>`, or
+// `<entity>.<op>:<action>` for a custom action. Timing starts at
 // endpoint resolution (PrePoint) and stops when the call returns (PreDone)
 // or fails (PreUnexpected); each operation is recorded exactly once (the
 // per-context start marker in ctx.Out is consumed on record). The clock is
 // injectable (`now`) for deterministic tests.
+
+using VoxgigSolardemoSdk.Util;
 
 using static VoxgigSolardemoSdk.Feature.FeatureOptions;
 
@@ -16,6 +19,28 @@ public class MetricsBucket
     public int Err;
     public long TotalMs;
     public long MaxMs;
+
+    // Bytes the file transfers recorded here moved; null until one is.
+    public MetricsBytes? Bytes;
+
+    public Dictionary<string, object?> Record()
+    {
+        var record = new Dictionary<string, object?>
+        {
+            ["count"] = Count, ["ok"] = Ok, ["err"] = Err, ["totalMs"] = TotalMs, ["maxMs"] = MaxMs,
+        };
+        if (Bytes != null)
+        {
+            record["bytes"] = new Dictionary<string, object?> { ["read"] = Bytes.Read, ["written"] = Bytes.Written };
+        }
+        return record;
+    }
+}
+
+public class MetricsBytes
+{
+    public long Read;
+    public long Written;
 }
 
 public class MetricsFeature : BaseFeature
@@ -23,7 +48,8 @@ public class MetricsFeature : BaseFeature
     private VoxgigSolardemoSDK? _client;
     private Dictionary<string, object?>? _options;
 
-    // Aggregates (mirrors the ts client._metrics record).
+    // Aggregates (mirrors the ts client._metrics record), changed under _lock.
+    private readonly object _lock = new();
     public MetricsBucket Total = new();
     public Dictionary<string, MetricsBucket> Ops = new();
 
@@ -83,18 +109,76 @@ public class MetricsFeature : BaseFeature
             dur = 0;
         }
 
-        var entity = ctx.Op?.Entity ?? "_";
-        var opname = ctx.Op?.Name ?? "_";
-        var key = entity + "." + opname;
+        var key = SdkUtility.OpFileKey(ctx);
+        var moved = SdkUtility.TransferMoved(ctx);
+        var sink = Opt(_options, "sink") as Action<Dictionary<string, object?>>;
 
-        if (!Ops.TryGetValue(key, out var op))
+        Dictionary<string, object?>? total = null;
+        var records = new Dictionary<string, Dictionary<string, object?>>();
+        lock (_lock)
         {
-            op = new MetricsBucket();
-            Ops[key] = op;
+            if (!Ops.TryGetValue(key, out var op))
+            {
+                op = new MetricsBucket();
+                Ops[key] = op;
+            }
+
+            Bump(Total, ok, dur);
+            Bump(op, ok, dur);
+
+            // Bytes a file transfer moved, beside the counts; never the bytes.
+            if (moved is { Bytes: long count } transfer)
+            {
+                foreach (var bucket in new[] { Total, op })
+                {
+                    bucket.Bytes ??= new MetricsBytes();
+                    if ("read" == transfer.Direction)
+                    {
+                        bucket.Bytes.Read += count;
+                    }
+                    else
+                    {
+                        bucket.Bytes.Written += count;
+                    }
+                }
+            }
+
+            // The sink reads a copy of the counters.
+            if (sink != null)
+            {
+                total = Total.Record();
+                foreach (var entry in Ops)
+                {
+                    records[entry.Key] = entry.Value.Record();
+                }
+            }
         }
 
-        Bump(Total, ok, dur);
-        Bump(op, ok, dur);
+        if (sink != null && total != null)
+        {
+            var counters = Counters(ctx, total, records);
+            // A failing sink never changes the operation's outcome.
+            try
+            {
+                sink(counters);
+            }
+            catch (System.Exception)
+            {
+            }
+        }
+    }
+
+    // Each bucket is cleaned on its own, so a sensitive word in an operation
+    // name cannot mask the counters filed under it.
+    private static Dictionary<string, object?> Counters(Context ctx, Dictionary<string, object?> total,
+        Dictionary<string, Dictionary<string, object?>> records)
+    {
+        var ops = new Dictionary<string, object?>();
+        foreach (var entry in records)
+        {
+            ops[entry.Key] = Fclean(ctx, entry.Value);
+        }
+        return new Dictionary<string, object?> { ["total"] = Fclean(ctx, total), ["ops"] = ops };
     }
 
     private static void Bump(MetricsBucket bucket, bool ok, long dur)

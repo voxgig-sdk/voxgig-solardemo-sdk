@@ -1,5 +1,5 @@
 
-import { cmp, Content, canonKey, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, entityListVar } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,6 +8,8 @@ import {
 } from '@voxgig/apidef'
 
 import { zigVarName } from './utility_zig'
+
+import { LANG } from './Language_zig'
 
 
 // A type-correct zig expression constructing a voxgig struct Value.
@@ -65,8 +67,8 @@ const client = sdk.test_sdk(h.vnull(), h.vnull());
     }
     const eVar = zigVarName(exampleEntity.name)
     const ok = 'list' === primaryOp
-      ? `.ok => |${eVar}s| {
-        for (${eVar}s) |${eVar}| {
+      ? `.ok => |${entityListVar(eVar, LANG)}| {
+        for (${entityListVar(eVar, LANG)}) |${eVar}| {
             std.debug.print("{s}\\n", .{h.stringify(${eVar}.asEntity().data(null))});
         }
     },`

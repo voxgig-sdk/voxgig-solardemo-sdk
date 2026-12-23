@@ -67,6 +67,7 @@ function render(
 // sweep does the same for a body of bytes. With clean off the canary MUST show.
 
 using System.Collections;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -78,6 +79,7 @@ using Xunit.Abstractions;
 
 using ${Name}Sdk;
 using ${Name}Sdk.Feature;
+using ${Name}Sdk.Util;
 
 namespace ${Name}Sdk.Test;
 
@@ -88,10 +90,18 @@ public class CleanTest
     private const string AuthWhere = ${JSON.stringify(auth.where)};
     private const string AuthName = ${JSON.stringify(auth.name)};
 
-    private const string CanaryApikey = "CANARY-APIKEY-k9x2m7q4p1";
+    private const string CanaryCredential = "CANARY-APIKEY-k9x2m7q4p1";
     private const string CanarySecret = "CANARY-SECRET-w3e8r5t2y6";
     private const string CanaryHeader = "CANARY-HEADER-z1x4c7v0b3";
     private const string CanaryValue = "CANARY-VALUE-n5m8b2v9c4";
+
+    // The options the client's scheme binds, its credential's first.
+    private static readonly List<string> Keys = TestRunner.SlotIds(TestRunner.SchemeOf());
+
+    // The values a sweep's client registers. Where the client takes no
+    // credential, nothing else registers the credential canary the scenarios quote.
+    private static List<object?> Values() =>
+        0 < Keys.Count ? new List<object?> { CanaryValue } : new List<object?> { CanaryValue, CanaryCredential };
 
     private const string Mask = "[redacted]";
 
@@ -108,13 +118,13 @@ public class CleanTest
     private static List<string> BuildForms()
     {
         var forms = new List<string>();
-        foreach (var v in new[] { CanaryApikey, CanarySecret, CanaryHeader, CanaryValue })
+        foreach (var v in new[] { CanaryCredential, CanarySecret, CanaryHeader, CanaryValue })
         {
             forms.Add(v);
             forms.Add(Convert.ToBase64String(Encoding.UTF8.GetBytes(v)));
             forms.Add(Uri.EscapeDataString(v));
         }
-        forms.Add(Convert.ToBase64String(Encoding.UTF8.GetBytes(CanaryApikey + ":" + CanarySecret)));
+        forms.Add(Convert.ToBase64String(Encoding.UTF8.GetBytes(CanaryCredential + ":" + CanarySecret)));
         return forms;
     }
 
@@ -375,7 +385,7 @@ public class CleanTest
             yield return Fail();
         }
 
-        private static object? Fail() => throw new Exception("stream saw " + CanaryApikey);
+        private static object? Fail() => throw new Exception("stream saw " + CanaryCredential);
     }
 
     private sealed record Scenario(string Name, Func<string, Dictionary<string, object?>, object?> Respond);
@@ -434,11 +444,27 @@ public class CleanTest
         }),
     };
 
-    // Offline, as every generated suite is: the test OPTION resolves a
-    // required server variable to test-<name>, and installs no transport.
+    // Offline, as every generated suite is: test mode resolves a required
+    // server variable to test-<name>, and with the test feature off the
+    // scenario's own transport answers.
     private static Dictionary<string, object?> Offline(Dictionary<string, object?> opts)
     {
         var copy = new Dictionary<string, object?>(opts);
+        if (Fh.HasFeature("test"))
+        {
+            var feature = opts.GetValueOrDefault("feature") is Dictionary<string, object?> given
+                ? new Dictionary<string, object?>(given) : new Dictionary<string, object?>();
+            var test = new Dictionary<string, object?> { ["active"] = false };
+            if (feature.GetValueOrDefault("test") is Dictionary<string, object?> was)
+            {
+                foreach (var kv in was)
+                {
+                    test[kv.Key] = kv.Value;
+                }
+            }
+            feature["test"] = test;
+            copy["feature"] = feature;
+        }
         copy["test"] = new Dictionary<string, object?> { ["active"] = true };
         return copy;
     }
@@ -449,7 +475,7 @@ public class CleanTest
     {
         try
         {
-            return new ${Name}SDK(Offline(opts));
+            return TestRunner.ExtendedClient(Offline(opts));
         }
         catch (Exception e)
         {
@@ -459,9 +485,20 @@ public class CleanTest
         }
     }
 
-    private static ${Name}SDK MakeSdk(Scenario scenario, List<Sink> sinks,
-        Dictionary<string, object?>? cleanopts = null, BaseFeature? extra = null,
-        Dictionary<string, object?>? auth = null)
+    // A signing scheme places no credential in the request: its signature is
+    // written on the transport's own copy, which no diagnostic reads.
+    private static readonly Lazy<bool> Signs = new(() =>
+    {
+        var sdk = Construct(TestRunner.Credential(CanaryCredential, CanarySecret));
+        var name = StructUtils.GetPath(TestRunner.AtHome(sdk.Options()), StructUtils.Jt("auth", "scheme"));
+        var schemes = StructUtils.GetProp(sdk.GetRootCtx().Config, "schemes") as System.Collections.IList;
+        return "hmac".Equals(schemes?.Cast<object?>()
+            .FirstOrDefault(s => null != name && name.Equals(StructUtils.GetProp(s, "name"))) is { } scheme
+            ? StructUtils.GetProp(scheme, "kind") : null);
+    });
+
+    // Every diagnostic feature this SDK ships, on, each with a capturing sink.
+    private static Dictionary<string, object?> Diagnostics(List<Sink> sinks)
     {
         Action<Dictionary<string, object?>> Capture(string name) =>
             rec => sinks.AddRange(FormsOf(name, rec));
@@ -480,7 +517,7 @@ public class CleanTest
         {
             feature["debug"] = new Dictionary<string, object?>
             {
-                ["active"] = true, ["onEntry"] = Capture("debug"),
+                ["active"] = true, ["trace"] = true, ["sink"] = Capture("debug"),
             };
         }
         if (Fh.HasFeature("audit"))
@@ -513,8 +550,16 @@ ${cost ? `        if (Fh.HasFeature("cost"))
         {
             feature["clienttrack"] = new Dictionary<string, object?> { ["active"] = true };
         }
+        return feature;
+    }
 
-        var clean = new Dictionary<string, object?> { ["values"] = CanaryValue };
+    private static ${Name}SDK MakeSdk(Scenario scenario, List<Sink> sinks,
+        Dictionary<string, object?>? cleanopts = null, BaseFeature? extra = null,
+        Dictionary<string, object?>? auth = null)
+    {
+        var feature = Diagnostics(sinks);
+
+        var clean = new Dictionary<string, object?> { ["values"] = Values() };
         foreach (var kv in cleanopts ?? new Dictionary<string, object?>())
         {
             clean[kv.Key] = kv.Value;
@@ -529,16 +574,12 @@ ${cost ? `        if (Fh.HasFeature("cost"))
             extend.Add(extra);
         }
 
-        var opts = new Dictionary<string, object?>
-        {
-            ["apikey"] = CanaryApikey,
-            ["secret"] = CanarySecret,
-            ["headers"] = new Dictionary<string, object?> { ["X-Custom-Token"] = CanaryHeader },
-            ["clean"] = clean,
-            ["feature"] = feature,
-            ["extend"] = extend,
-            ["utility"] = new Dictionary<string, object?> { ["fetcher"] = fetcher },
-        };
+        var opts = TestRunner.Credential(CanaryCredential, CanarySecret);
+        opts["headers"] = new Dictionary<string, object?> { ["X-Custom-Token"] = CanaryHeader };
+        opts["clean"] = clean;
+        opts["feature"] = feature;
+        opts["extend"] = extend;
+        opts["utility"] = new Dictionary<string, object?> { ["fetcher"] = fetcher };
         if (null != auth)
         {
             opts["auth"] = auth;
@@ -595,11 +636,9 @@ ${candidateLines}
     {
         var fetcher = (Context _ctx, string _url, Dictionary<string, object?> _def) =>
             (object?)Response(200, new Dictionary<string, object?> { ["id"] = "i1" });
-        var plain = Construct(new Dictionary<string, object?>
-        {
-            ["apikey"] = CanaryApikey,
-            ["utility"] = new Dictionary<string, object?> { ["fetcher"] = fetcher },
-        });
+        var opts = TestRunner.Credential(CanaryCredential);
+        opts["utility"] = new Dictionary<string, object?> { ["fetcher"] = fetcher };
+        var plain = Construct(opts);
         foreach (var candidate in Candidates)
         {
             foreach (var op in candidate.Ops)
@@ -627,7 +666,7 @@ ${candidateLines}
     // binary, with every path parameter of that point filled in.
     private static BinaryTarget? BinaryOp()
     {
-        var plain = Construct(new Dictionary<string, object?> { ["apikey"] = CanaryApikey });
+        var plain = Construct(TestRunner.Credential(CanaryCredential));
         foreach (var candidate in Candidates)
         {
             foreach (var op in candidate.Ops.OrderBy(o => o, StringComparer.Ordinal))
@@ -759,8 +798,8 @@ ${candidateLines}
         var target = UsableOp();
         if (null == target)
         {
-            // xunit 2 has no runtime skip, so the skip is a printed reason.
-            Report("clean: skipped: " + NoOp);
+            // xunit 2 has no runtime skip, so the reason is the test's own output.
+            _out.WriteLine("skipped: " + NoOp);
             return;
         }
 
@@ -792,21 +831,22 @@ ${candidateLines}
 
         // A credential mistyped as a map is rejected by validation, whose
         // message quotes the value it rejected.
-        Exception? rejected = null;
-        try
+        if (0 < Keys.Count)
         {
-            new ${Name}SDK(Offline(new Dictionary<string, object?>
+            Exception? rejected = null;
+            try
             {
-                ["apikey"] = new Dictionary<string, object?> { ["value"] = CanaryApikey },
-                ["clean"] = new Dictionary<string, object?> { ["values"] = CanaryValue },
-            }));
+                var mistyped = TestRunner.Credential(new Dictionary<string, object?> { ["value"] = CanaryCredential });
+                mistyped["clean"] = new Dictionary<string, object?> { ["values"] = new List<object?> { CanaryValue } };
+                new ${Name}SDK(TestRunner.AtPath(Offline(mistyped)));
+            }
+            catch (Exception e)
+            {
+                rejected = e;
+            }
+            Assert.True(null != rejected, "a credential mistyped as a map should be rejected");
+            sinks.AddRange(FormsOf("rejected", rejected));
         }
-        catch (Exception e)
-        {
-            rejected = e;
-        }
-        Assert.True(null != rejected, "a credential mistyped as a map should be rejected");
-        sinks.AddRange(FormsOf("rejected", rejected));
 
         // An exception a feature hook throws, quoting the request, skips MakeError.
         foreach (var unexpected in new[] { false, true })
@@ -876,6 +916,15 @@ ${candidateLines}
             new ${Name}Error("code_" + CanaryValue, "coded", null));
         sinks.AddRange(FormsOf("coded", coded));
 
+        // The clean registry holds every credential in plain form, and is no option.
+        var held = TestRunner.AtHome(Construct(TestRunner.Credential(CanaryCredential)).Options());
+        var heldtext = Render(held);
+        Assert.Equal(0 < Keys.Count ? CanaryCredential : null, 0 < Keys.Count ? SdkOption.Walk(held, Keys[0]) : null);
+        var heldat = heldtext.IndexOf(CanaryCredential, StringComparison.Ordinal);
+        var heldrest = heldat < 0 ? heldtext : heldtext.Remove(heldat, CanaryCredential.Length);
+        Assert.True(0 == Leaks(heldrest).Count,
+            "Options() carries a credential beyond the option the caller set: " + heldtext);
+
         var leaked = sinks
             .Select(s => (s.Name, Found: Leaks(s.Text)))
             .Where(s => 0 < s.Found.Count)
@@ -892,7 +941,7 @@ ${candidateLines}
         var notfound = Assert.IsType<${Name}Error>(notfoundErr);
         Assert.Equal(404, notfound.Status);
         var spec = notfound.SpecVal as Dictionary<string, object?> ?? new Dictionary<string, object?>();
-        if (!AuthSuppressed)
+        if (!AuthSuppressed && !Signs.Value)
         {
             if ("query" == AuthWhere)
             {
@@ -928,7 +977,7 @@ ${candidateLines}
         var target = UsableOp();
         if (null == target)
         {
-            Report("clean: skipped: " + NoOp);
+            _out.WriteLine("skipped: " + NoOp);
             return;
         }
 
@@ -947,66 +996,56 @@ ${candidateLines}
         var leaked = sinks.Where(s => 0 < Leaks(s.Text).Count).ToList();
         Assert.True(0 < leaked.Count, "with clean off, nothing showed the canary: the sweep is blind");
 
-        if (!AuthSuppressed)
+        if (!AuthSuppressed && !Signs.Value)
         {
             var text = Render((err as ${Name}Error)?.SpecVal);
-            Assert.True(text.Contains(CanaryApikey) ||
-                text.Contains(Convert.ToBase64String(Encoding.UTF8.GetBytes(CanaryApikey + ":" + CanarySecret))),
+            Assert.True(text.Contains(CanaryCredential) ||
+                text.Contains(Convert.ToBase64String(Encoding.UTF8.GetBytes(CanaryCredential + ":" + CanarySecret))),
                 "the raw spec should carry the credential when clean is off");
         }
     }
 
     // A feature's name is not a field name: only the sensitive names inside
-    // its settings register. An entity block, of per-entity settings or
-    // seeded records keyed by entity name and id, is not read at all, and nor
-    // are rbac's rules, keyed by entity and operation names.
+    // its settings register. Seeded records keyed by entity name and id are
+    // not read at all, and nor are rbac's rules, keyed by entity and
+    // operation names.
     [Fact]
     public void AFeatureNameDoesNotMakeItsSettingsSecret()
     {
-        var sdk = Construct(new Dictionary<string, object?>
+        var opts = TestRunner.Credential(CanaryCredential);
+        opts["feature"] = new Dictionary<string, object?>
         {
-            ["apikey"] = CanaryApikey,
-            ["feature"] = new Dictionary<string, object?>
+            ["zzsecrets"] = new Dictionary<string, object?>
             {
-                ["zzsecrets"] = new Dictionary<string, object?>
+                ["active"] = false, ["kind"] = "PLAINSETTING-q8w2e4r6",
+            },
+            ["zzfeat"] = new Dictionary<string, object?>
+            {
+                ["active"] = false, ["apitoken"] = "FEATTOKEN-z9y8x7w6",
+            },
+            ["rbac"] = new Dictionary<string, object?>
+            {
+                ["active"] = false,
+                ["rules"] = new Dictionary<string, object?> { ["zztoken.load"] = "PLAINRULE-k7j5h3g1" },
+            },
+            ["test"] = new Dictionary<string, object?>
+            {
+                ["active"] = false,
+                ["entity"] = new Dictionary<string, object?>
                 {
-                    ["active"] = false, ["kind"] = "PLAINSETTING-q8w2e4r6",
-                },
-                ["zzfeat"] = new Dictionary<string, object?>
-                {
-                    ["active"] = false, ["apitoken"] = "FEATTOKEN-z9y8x7w6",
-                },
-                ["rbac"] = new Dictionary<string, object?>
-                {
-                    ["active"] = false,
-                    ["rules"] = new Dictionary<string, object?> { ["zztoken.load"] = "PLAINRULE-k7j5h3g1" },
-                },
-                ["test"] = new Dictionary<string, object?>
-                {
-                    ["active"] = false,
-                    ["entity"] = new Dictionary<string, object?>
+                    ["zztoken"] = new Dictionary<string, object?>
                     {
-                        ["zztoken"] = new Dictionary<string, object?>
-                        {
-                            ["ZZTOKEN01"] = new Dictionary<string, object?> { ["note"] = "PLAINRECORD-t5r3e1w9" },
-                        },
+                        ["ZZTOKEN01"] = new Dictionary<string, object?> { ["note"] = "PLAINRECORD-t5r3e1w9" },
                     },
                 },
             },
-            ["entity"] = new Dictionary<string, object?>
-            {
-                ["zztoken"] = new Dictionary<string, object?>
-                {
-                    ["alias"] = new Dictionary<string, object?> { ["zzkey"] = "PLAINALIAS-m2n4b6v8" },
-                },
-            },
-        });
+        };
+        var sdk = Construct(opts);
         object? Cleaned(string s) => sdk.GetUtility().Clean(sdk.GetRootCtx(), s);
 
         Assert.Equal("kind PLAINSETTING-q8w2e4r6", Cleaned("kind PLAINSETTING-q8w2e4r6"));
         Assert.Equal("token " + Mask, Cleaned("token FEATTOKEN-z9y8x7w6"));
         Assert.Equal("record PLAINRECORD-t5r3e1w9", Cleaned("record PLAINRECORD-t5r3e1w9"));
-        Assert.Equal("alias PLAINALIAS-m2n4b6v8", Cleaned("alias PLAINALIAS-m2n4b6v8"));
         Assert.Equal("rule PLAINRULE-k7j5h3g1", Cleaned("rule PLAINRULE-k7j5h3g1"));
     }
 
@@ -1016,23 +1055,23 @@ ${candidateLines}
         var utility = Construct(new Dictionary<string, object?>()).GetUtility();
         var config = new Dictionary<string, object?>
         {
-            ["options"] = new Dictionary<string, object?>
+            ["options"] = TestRunner.AtPath(new Dictionary<string, object?>
             {
                 ["clean"] = new Dictionary<string, object?>
                 {
-                    ["keys"] = "zzsens",
-                    ["values"] = "CONFIG-SEEDED-1",
+                    ["keys"] = new List<object?> { "zzsens" },
+                    ["values"] = new List<object?> { "CONFIG-SEEDED-1" },
                 },
-            },
+            }),
         };
         var ctx = utility.MakeContext(new Dictionary<string, object?>
         {
             ["utility"] = utility,
             ["config"] = config,
-            ["options"] = new Dictionary<string, object?>
+            ["options"] = TestRunner.AtPath(new Dictionary<string, object?>
             {
-                ["clean"] = new Dictionary<string, object?> { ["values"] = "CALLER-SEEDED-2" },
-            },
+                ["clean"] = new Dictionary<string, object?> { ["values"] = new List<object?> { "CALLER-SEEDED-2" } },
+            }),
         }, null);
         ctx.Options = utility.MakeOptions(ctx);
 
@@ -1044,8 +1083,30 @@ ${candidateLines}
         }) as Dictionary<string, object?>;
         Assert.Equal(Mask, masked?.GetValueOrDefault("my_zzsens"));
         Assert.Equal("y", masked?.GetValueOrDefault("other"));
-        Assert.Equal("CONFIG-SEEDED-1",
-            StructUtils.GetPath(config, StructUtils.Jt("options", "clean", "values")));
+        Assert.Equal(new List<object?> { "CONFIG-SEEDED-1" },
+            StructUtils.GetPath(TestRunner.AtHome(config["options"] as Dictionary<string, object?>),
+                StructUtils.Jt("clean", "values")) as List<object?>);
+    }
+
+    [Fact]
+    public void ACleanSettingRegistersNothingWhereTheModelPlacesIt()
+    {
+        var utility = Construct(new Dictionary<string, object?>()).GetUtility();
+        var ctx = utility.MakeContext(new Dictionary<string, object?>
+        {
+            ["utility"] = utility,
+            ["config"] = new Dictionary<string, object?> { ["options"] = new Dictionary<string, object?>() },
+            ["options"] = TestRunner.AtPath(new Dictionary<string, object?>
+            {
+                ["clean"] = new Dictionary<string, object?> { ["keys"] = new List<object?> { "key", "pass" } },
+            }),
+        }, null);
+        ctx.Options = utility.MakeOptions(ctx);
+
+        Assert.Equal("a key pass b", utility.Clean(ctx, "a key pass b"));
+        var masked = utility.Clean(ctx, new Dictionary<string, object?> { ["pass"] = "v" })
+            as Dictionary<string, object?>;
+        Assert.Equal(Mask, masked?.GetValueOrDefault("pass"));
     }
 
     [Fact]
@@ -1055,11 +1116,12 @@ ${candidateLines}
         var ctx = utility.MakeContext(new Dictionary<string, object?>
         {
             ["utility"] = utility,
-            ["options"] = new Dictionary<string, object?> { ["apikey"] = "NOBLOCK-APIKEY-k3j5h7" },
+            ["options"] = TestRunner.AtPath(TestRunner.Credential("NOBLOCK-APIKEY-k3j5h7")),
         }, null);
         ctx.Options = utility.MakeOptions(ctx);
 
-        Assert.Equal("failed with " + Mask, utility.Clean(ctx, "failed with NOBLOCK-APIKEY-k3j5h7"));
+        Assert.Equal("failed with " + (0 < Keys.Count ? Mask : "NOBLOCK-APIKEY-k3j5h7"),
+            utility.Clean(ctx, "failed with NOBLOCK-APIKEY-k3j5h7"));
         var masked = utility.Clean(ctx, new Dictionary<string, object?>
         {
             ["x-session-token"] = "RESP-TOKEN-a1b2c3d4e5",
@@ -1073,7 +1135,7 @@ ${candidateLines}
         var upload = BinaryOp();
         if (null == upload)
         {
-            Report("clean: skipped: " + NoBinaryOp);
+            _out.WriteLine("skipped: " + NoBinaryOp);
             return;
         }
 
@@ -1139,8 +1201,12 @@ ${candidateLines}
                 carrier.Name + ": the ok scenario should explain");
             AssertSame(desc, StructUtils.GetPath(explained, StructUtils.Jt("spec", "body")),
                 carrier.Name + ": the explain record");
-            AssertSame(desc, StructUtils.GetPath(explained, StructUtils.Jt("fetchdef", "body")),
-                carrier.Name + ": the explained fetch definition");
+            // The explained fetch keeps the size of what was sent, never the body.
+            var fetched = explained.GetValueOrDefault("fetchdef") as Dictionary<string, object?>;
+            Assert.True(null != fetched && !fetched.ContainsKey("body"),
+                carrier.Name + ": the explained fetch definition keeps the body: " + Render(fetched));
+            Assert.True(Equals(ContentBytes.Length, fetched!.GetValueOrDefault("bodySize")),
+                carrier.Name + ": the explained fetch definition: " + Render(fetched));
         }
     }
 
@@ -1150,7 +1216,7 @@ ${candidateLines}
         var upload = BinaryOp();
         if (null == upload)
         {
-            Report("clean: skipped: " + NoBinaryOp);
+            _out.WriteLine("skipped: " + NoBinaryOp);
             return;
         }
 
@@ -1173,7 +1239,7 @@ ${candidateLines}
         var target = UsableOp();
         if (null == target)
         {
-            Report("clean: skipped: " + NoOp);
+            _out.WriteLine("skipped: " + NoOp);
             return;
         }
 
@@ -1216,7 +1282,7 @@ ${candidateLines}
         var target = UsableOp();
         if (null == target)
         {
-            Report("clean: skipped: " + NoOp);
+            _out.WriteLine("skipped: " + NoOp);
             return;
         }
 
@@ -1227,6 +1293,322 @@ ${candidateLines}
         Assert.True(null != err, "a response of bytes must fail the operation");
         var leaked = sinks.Where(s => 0 < ContentLeaks(s.Text, Answer).Count).ToList();
         Assert.True(0 < leaked.Count, "with clean off, nothing showed the response: the sweep is blind");
+    }
+
+    // A capability URL: another origin's presigned address, with a marker in
+    // its path and in a query value.
+    private const string CapHost = "files.example.net";
+    private const string CapPath = "CANARY-CAPPATH-r6t1y8u3i5";
+    private const string CapSig = "CANARY-CAPSIG-o2p7a4s9d3";
+    private const string Capability =
+        "https://" + CapHost + "/" + CapPath + "/object.bin?sig=" + CapSig + "&x=1";
+
+    private const string NoSlot = "no slot of this SDK moves bytes; nothing to sweep";
+
+    private static readonly List<string> CapForms = new[] { CapPath, CapSig }
+        .SelectMany(v => new[] { v, Convert.ToBase64String(Encoding.UTF8.GetBytes(v)), Uri.EscapeDataString(v) })
+        .ToList();
+
+    private static List<string> CapabilityLeaks(string text)
+    {
+        return CapForms.Where(f => text.Contains(f)).ToList();
+    }
+
+    // One transfer this SDK can make: a slot's read or a slot's write.
+    private sealed record Slot(Candidate Candidate, string Name, string Way,
+        Dictionary<string, object?> Match, string? Media);
+
+    private static List<Slot> BinarySlots()
+    {
+        var plain = Construct(TestRunner.Credential(CanaryCredential));
+        var slots = new List<Slot>();
+        foreach (var candidate in Candidates)
+        {
+            if (null == candidate.Accessor(plain).GetType().GetMethod("Binary"))
+            {
+                continue;
+            }
+            // An unnamed write is a slot only beside an unnamed read.
+            var unnamedRead = false;
+            var written = new HashSet<string>();
+            foreach (var op in new[] { "load", "update", "patch", "create" })
+            {
+                var points = StructUtils.GetPath(plain.GetRootCtx().Config,
+                    StructUtils.Jt("entity", candidate.Name, "op", op, "points")) as List<object?>;
+                foreach (var point in points ?? new List<object?>())
+                {
+                    var res = StructUtils.GetProp(point, "response");
+                    var body = StructUtils.GetProp(point, "body");
+                    var read = "load" == op && "raw".Equals(StructUtils.GetProp(res, "kind")) &&
+                        StructUtils.GetProp(res, "binary") is true;
+                    var write = "load" != op && "raw".Equals(StructUtils.GetProp(body, "kind")) &&
+                        StructUtils.GetProp(body, "binary") is true;
+                    var action = StructUtils.GetProp(StructUtils.GetProp(point, "select"), "$action") as string ?? "";
+                    unnamedRead = unnamedRead || (read && "" == action);
+                    if ((!read && !write) || (write && (("" == action && !unnamedRead) || !written.Add(action))))
+                    {
+                        continue;
+                    }
+                    slots.Add(new Slot(candidate, action, read ? "read" : "write", Needs(point),
+                        StructUtils.GetProp(read ? res : body, "media") as string));
+                }
+            }
+        }
+        return slots;
+    }
+
+    // What a call on the point must carry: its path parameters, and the
+    // fields its selector requires to exist.
+    private static Dictionary<string, object?> Needs(object? point)
+    {
+        var match = new Dictionary<string, object?>();
+        var ps = StructUtils.GetPath(point, StructUtils.Jt("args", "params")) as List<object?>;
+        foreach (var p in ps ?? new List<object?>())
+        {
+            if (StructUtils.GetProp(p, "name") is string pname)
+            {
+                match[pname] = "p1";
+            }
+        }
+        var exist = StructUtils.GetPath(point, StructUtils.Jt("select", "exist")) as List<object?>;
+        foreach (var name in (exist ?? new List<object?>()).OfType<string>())
+        {
+            match.TryAdd(name, "p1");
+        }
+        return match;
+    }
+
+    // What the other origin answers once the redirect is followed; 0 is a
+    // transport failure.
+    private sealed record Far(string Name, int Status);
+
+    private static readonly Far[] Fars = { new("ok", 200), new("denied", 403), new("transport", 0) };
+
+    // Beneath the transport's own HttpClient, scripted: the API redirects
+    // every transfer to the capability URL, and that origin answers as far
+    // does. The SDK's own send and redirect loop run above it as they do live.
+    private sealed class FarHandler : HttpMessageHandler
+    {
+        private readonly Far _far;
+        private readonly Slot _slot;
+        private readonly List<string> _hops;
+
+        public FarHandler(Far far, Slot slot, List<string> hops)
+        {
+            _far = far;
+            _slot = slot;
+            _hops = hops;
+        }
+
+        protected override HttpResponseMessage Send(HttpRequestMessage req, CancellationToken token)
+        {
+            var href = req.RequestUri!.AbsoluteUri;
+            _hops.Add(href);
+            if (!href.StartsWith("https://" + CapHost + "/"))
+            {
+                var hop = new HttpResponseMessage(HttpMethod.Get == req.Method
+                    ? System.Net.HttpStatusCode.Found : System.Net.HttpStatusCode.TemporaryRedirect)
+                {
+                    RequestMessage = req,
+                    Content = new ByteArrayContent(Array.Empty<byte>()),
+                };
+                hop.Headers.TryAddWithoutValidation("Location", Capability);
+                return hop;
+            }
+            if (0 == _far.Status)
+            {
+                throw new HttpRequestException("fetch failed (URL was: \\"" + href + "\\")");
+            }
+            var bytes = 200 == _far.Status && "read" == _slot.Way;
+            // The denied body is written unescaped: the URL appears in it as it is.
+            var text = bytes ? Content : 200 == _far.Status ? "{\\"id\\":\\"p1\\"}"
+                : "{\\"error\\":\\"signature expired\\",\\"url\\":\\"" + href + "\\"}";
+            var content = new ByteArrayContent(Encoding.UTF8.GetBytes(text));
+            content.Headers.TryAddWithoutValidation("Content-Type",
+                bytes && null != _slot.Media ? _slot.Media : "application/json");
+            content.Headers.TryAddWithoutValidation("Content-Location", href);
+            return new HttpResponseMessage((System.Net.HttpStatusCode)_far.Status)
+            {
+                RequestMessage = req,
+                Content = content,
+            };
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken token)
+        {
+            return Task.FromResult(Send(req, token));
+        }
+    }
+
+    // The transport's process-wide clients, given the scripted handler for
+    // one transfer.
+    private static Exception? WithHandler(HttpMessageHandler handler, Func<Exception?> fn)
+    {
+        var field = typeof(HttpMessageInvoker).GetField("_handler", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("clean harness: HttpClient keeps no handler field; nothing was swept");
+        var clients = new[] { "DefaultHttpClient", "TransferHttpClient" }
+            .Select(name => typeof(global::${Name}Sdk.Util.SdkUtility)
+                .GetField(name, BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null) as HttpClient
+                ?? throw new InvalidOperationException("clean harness: the transport has no " + name))
+            .ToList();
+        var was = clients.Select(c => field.GetValue(c)).ToList();
+        try
+        {
+            clients.ForEach(c => field.SetValue(c, handler));
+            return fn();
+        }
+        finally
+        {
+            for (var i = 0; i < clients.Count; i++)
+            {
+                field.SetValue(clients[i], was[i]);
+            }
+        }
+    }
+
+    // A live client, as a transfer's redirect is followed only live; the other
+    // origin is one a write may follow to when listed.
+    private static ${Name}SDK CapabilitySdk(List<Sink> sinks, bool listed,
+        Dictionary<string, object?>? cleanopts = null)
+    {
+        var feature = Diagnostics(sinks);
+        feature["binary"] = new Dictionary<string, object?>
+        {
+            ["active"] = false,
+            ["hosts"] = listed ? new List<object?> { CapHost } : new List<object?>(),
+        };
+        // Live, a signing scheme is refused without its feature.
+        if (Signs.Value)
+        {
+            feature["hmac"] = new Dictionary<string, object?> { ["active"] = true };
+        }
+        var clean = new Dictionary<string, object?> { ["values"] = Values() };
+        foreach (var kv in cleanopts ?? new Dictionary<string, object?>())
+        {
+            clean[kv.Key] = kv.Value;
+        }
+        var opts = TestRunner.Credential(CanaryCredential, CanarySecret);
+        opts["base"] = "https://api.example.test";
+        opts["feature"] = feature;
+        opts["extend"] = new List<object?> { new CaptureFeature(sinks) };
+        opts["clean"] = clean;
+        return TestRunner.ExtendedClient(opts);
+    }
+
+    private static Exception? Transfer(${Name}SDK sdk, Slot slot, Dictionary<string, object?> ctrl,
+        List<Sink> sinks)
+    {
+        var held = ctrl.GetValueOrDefault("explain");
+        var entity = slot.Candidate.Accessor(sdk);
+        object? out_ = null;
+        Exception? err = null;
+        try
+        {
+            entity.Data(new Dictionary<string, object?>(slot.Match));
+            entity.Match(new Dictionary<string, object?>(slot.Match));
+            // Reached by reflection: an SDK with no slot has no handle type.
+            var binary = entity.GetType().GetMethod("Binary")!;
+            var handle = binary.Invoke(entity, 0 == binary.GetParameters().Length ? null
+                : new object?[] { "" == slot.Name ? null : slot.Name })!;
+            out_ = "read" == slot.Way
+                ? handle.GetType().GetMethod("Bytes")!.Invoke(handle, new object?[] { null, ctrl })
+                : handle.GetType().GetMethod("Put")!.Invoke(handle, new object?[] { ContentBytes.ToArray(), null, ctrl });
+        }
+        catch (TargetInvocationException tie)
+        {
+            err = tie.InnerException ?? tie;
+        }
+        catch (Exception e)
+        {
+            err = e;
+        }
+        if (null != err) sinks.AddRange(FormsOf("error", err));
+        if (null != out_) sinks.AddRange(FormsOf("result", out_));
+        sinks.AddRange(FormsOf("match", entity.Match()));
+        if (ctrl.TryGetValue("explain", out var explain) && null != explain)
+        {
+            sinks.AddRange(FormsOf("explain", explain));
+        }
+        if (null != held && !ReferenceEquals(held, ctrl.GetValueOrDefault("explain")))
+        {
+            sinks.AddRange(FormsOf("explain:held", held));
+        }
+        sinks.AddRange(FormsOf("sdk", sdk));
+        return err;
+    }
+
+    [Fact]
+    public void NoCapabilityUrlLeavesTheSdkInAnyForm()
+    {
+        var slots = BinarySlots();
+        if (0 == slots.Count)
+        {
+            Report("clean: capability skipped, this SDK declares no binary slot");
+            Report("clean: capability swept 0 surface(s), 0 leak(s)");
+            return;
+        }
+
+        var sinks = new List<Sink>();
+        var hops = new List<string>();
+        var errors = new Dictionary<string, Exception>();
+
+        foreach (var slot in slots)
+        {
+            // A write follows to another origin only where its host is listed.
+            foreach (var listed in "write" == slot.Way ? new[] { true, false } : new[] { false })
+            {
+                foreach (var far in Fars)
+                {
+                    foreach (var variant in Variants)
+                    {
+                        var key = slot.Way + "/" + slot.Name + "/" + (listed ? "listed" : "unlisted") + "/" +
+                            far.Name + "/" + variant.Name;
+                        var err = WithHandler(new FarHandler(far, slot, hops),
+                            () => Transfer(CapabilitySdk(sinks, listed), slot, variant.Ctrl(), sinks));
+                        if (null != err) errors[key] = err;
+                    }
+                }
+            }
+        }
+
+        var leaked = sinks
+            .Select(s => (s.Name, Found: CapabilityLeaks(s.Text)))
+            .Where(s => 0 < s.Found.Count)
+            .ToList();
+
+        Report("clean: capability swept " + sinks.Count + " surface(s), " + leaked.Count + " leak(s)");
+
+        Assert.True(0 == leaked.Count, "a capability URL leaked through: " + string.Join("; ",
+            leaked.Select(l => l.Name + " [" + string.Join(", ", l.Found) + "]").Distinct()));
+
+        // The positive half: the redirect was followed, and what was refused says so.
+        Assert.True(hops.Contains(Capability), "no transfer reached the other origin: the sweep followed nothing");
+        foreach (var slot in slots.Where(s => "write" == s.Way))
+        {
+            errors.TryGetValue("write/" + slot.Name + "/unlisted/ok/throw", out var refused);
+            Assert.Equal("binary_redirect_refused", (refused as ${Name}Error)?.Code);
+        }
+    }
+
+    [Fact]
+    public void TheSweepCanSeeACapabilityUrlCleanSwitchedOffShowsIt()
+    {
+        var slots = BinarySlots();
+        if (0 == slots.Count)
+        {
+            _out.WriteLine("skipped: " + NoSlot);
+            return;
+        }
+
+        var sinks = new List<Sink>();
+        var slot = slots[0];
+        var far = Fars.First(f => "transport" == f.Name);
+        var err = WithHandler(new FarHandler(far, slot, new List<string>()),
+            () => Transfer(CapabilitySdk(sinks, true, new Dictionary<string, object?> { ["active"] = false }),
+                slot, new Dictionary<string, object?> { ["explain"] = new Dictionary<string, object?>() }, sinks));
+        Assert.True(null != err, "a transport failure at the other origin must fail the transfer");
+        var leaked = sinks.Where(s => 0 < CapabilityLeaks(s.Text).Count).ToList();
+        Assert.True(0 < leaked.Count, "with clean off, nothing showed the capability URL: the sweep is blind");
     }
 
     // A stream that fails whatever is asked of it.
@@ -1250,7 +1632,7 @@ ${candidateLines}
     [Fact]
     public void BytesAreDescribedWhereverTheySitAndAStreamIsNeverRead()
     {
-        var sdk = Construct(new Dictionary<string, object?> { ["apikey"] = CanaryApikey });
+        var sdk = Construct(TestRunner.Credential(CanaryCredential));
         var utility = sdk.GetUtility();
         var rootctx = sdk.GetRootCtx();
         var bytes = Described("bytes", ContentBytes.Length, null);

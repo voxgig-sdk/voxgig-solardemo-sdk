@@ -14,6 +14,7 @@ Utility* utility_new(void) {
   u->fetcher->fn = fetcher_util;
   u->fetcher->state = NULL;
   u->custom = voxgig_new_map();
+  u->multipart_boundary = codec_table.multipart_boundary;
   return u;
 }
 
@@ -30,6 +31,7 @@ Utility* utility_copy(Utility* src) {
     }
   }
   u->custom = custom;
+  u->multipart_boundary = src->multipart_boundary;
   return u;
 }
 
@@ -67,7 +69,7 @@ void sdk_features_replace(VoxgigSolardemoSDK* sdk, size_t i, Feature* f) {
   if (i < sdk->features_len) sdk->features[i] = f;
 }
 
-voxgig_value* sdk_options_map(VoxgigSolardemoSDK* sdk) { return voxgig_clone(sdk->options); }
+voxgig_value* sdk_options(VoxgigSolardemoSDK* sdk) { return voxgig_clone(sdk->_options); }
 
 Utility* sdk_get_utility(VoxgigSolardemoSDK* sdk) { return utility_copy(sdk->utility); }
 

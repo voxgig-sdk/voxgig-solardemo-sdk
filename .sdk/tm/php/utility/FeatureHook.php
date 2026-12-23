@@ -5,6 +5,11 @@ declare(strict_types=1);
 
 class VoxgigSolardemoFeatureHook
 {
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @param string $name
+     * @return void
+     */
     public static function call(VoxgigSolardemoContext $ctx, string $name): void
     {
         if (!$ctx->client) {

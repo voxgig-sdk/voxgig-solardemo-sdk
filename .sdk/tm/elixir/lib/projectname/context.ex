@@ -74,6 +74,19 @@ defmodule VoxgigSolardemo.Context do
         if ac != nil, do: S.setprop(ctrl, "actor", ac)
         pg = S.getprop(ctrl_raw, "paging")
         if S.ismap(pg), do: S.setprop(ctrl, "paging", pg)
+        # Set by an entity's binary handle: the slot and the direction its bytes move.
+        tr = S.getprop(ctrl_raw, "transfer")
+        if S.ismap(tr), do: S.setprop(ctrl, "transfer", tr)
+        # Called as a binary transfer moves, at most every 100 ms and once at the end.
+        pr = S.getprop(ctrl_raw, "progress")
+        if S.isfunc(pr), do: S.setprop(ctrl, "progress", pr)
+        sg = S.getprop(ctrl_raw, "signal")
+        if is_function(sg, 0), do: S.setprop(ctrl, "signal", sg)
+        acc = S.getprop(ctrl_raw, "accept")
+        if is_binary(acc), do: S.setprop(ctrl, "accept", acc)
+        # This call's own headers, over the client's: a nil removes one.
+        hd = S.getprop(ctrl_raw, "headers")
+        if S.ismap(hd), do: S.setprop(ctrl, "headers", hd)
         S.setprop(ctx, "ctrl", ctrl)
 
       basectx != nil and bp.("ctrl") != nil and gp.("opname") == nil ->
@@ -94,6 +107,10 @@ defmodule VoxgigSolardemo.Context do
     S.setprop(ctx, "config", inh_map.("config"))
     S.setprop(ctx, "entopts", inh_map.("entopts"))
     S.setprop(ctx, "options", inh_map.("options"))
+    # The options as make_options read them, each in its slot.
+    S.setprop(ctx, "optable", inh.("optable"))
+    # The clean registry, beside the options rather than in them.
+    S.setprop(ctx, "cleancfg", inh_map.("cleancfg"))
     S.setprop(ctx, "entity", inh.("entity"))
     S.setprop(ctx, "shared", inh_map.("shared"))
 
@@ -104,6 +121,9 @@ defmodule VoxgigSolardemo.Context do
     S.setprop(ctx, "reqdata", H.or_(H.to_map(gp.("reqdata")), S.jm([])))
     S.setprop(ctx, "match", H.or_(H.to_map(gp.("match")), S.jm([])))
     S.setprop(ctx, "reqmatch", H.or_(H.to_map(gp.("reqmatch")), S.jm([])))
+
+    # A binary handle's transfer: the control's own record, counted in place.
+    S.setprop(ctx, "transfer", S.getprop(S.getprop(ctx, "ctrl"), "transfer"))
 
     S.setprop(ctx, "point", inh.("point"))
     S.setprop(ctx, "spec", inh.("spec"))

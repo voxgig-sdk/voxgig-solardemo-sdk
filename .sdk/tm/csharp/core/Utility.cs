@@ -24,7 +24,7 @@ public class Utility
     public Func<Context, Dictionary<string, object?>?> MakePoint = null!;
     public Func<Context, Spec> MakeSpec = null!;
     public Func<Context, string> MakeUrl = null!;
-    public Func<Context, object?, object?> Param = null!;
+    public Func<Context, ParamDef, object?> Param = null!;
     public Func<Context, Spec> PrepareAuth = null!;
     public Func<Context, object?> PrepareBody = null!;
     public Func<Context, Dictionary<string, object?>> PrepareHeaders = null!;
@@ -41,6 +41,10 @@ public class Utility
     public Func<Context, object?> TransformResponse = null!;
     public Dictionary<string, object?> Custom = new();
 
+    // The body codecs this SDK was generated with; see utility/codec/CodecIndex.cs.
+    public Dictionary<string, object?> Codec = new();
+    public Func<Context, string>? MultipartBoundary;
+
     public Utility()
     {
         Util.SdkUtility.RegisterAll(this);
@@ -51,7 +55,7 @@ public class Utility
     }
 
     // A shallow copy sharing the same delegates but with an independent
-    // Custom map, so per-entity utility views can diverge safely.
+    // Custom map, so a caller's copy can diverge safely.
     public static Utility Copy(Utility src)
     {
         var u = new Utility(true)
@@ -90,6 +94,8 @@ public class Utility
             TransformRequest = src.TransformRequest,
             TransformResponse = src.TransformResponse,
             Custom = new Dictionary<string, object?>(src.Custom),
+            Codec = src.Codec,
+            MultipartBoundary = src.MultipartBoundary,
         };
         return u;
     }

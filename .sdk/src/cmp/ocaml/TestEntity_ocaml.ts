@@ -1,8 +1,17 @@
 
 import {
+  KIT,
+  getModelPath,
+  nom,
+} from '@voxgig/apidef'
+
+import {
   Content,
   File,
   cmp,
+  entitySlots,
+  fileContentDigest,
+  flowSteps,
   invalidRequest,
   opReachable,
 } from '@voxgig/sdkgen'
@@ -17,10 +26,14 @@ import { ocamlString, ocamlVarName } from './utility_ocaml'
 // self-contained (inline seed, no external fixture).
 const TestEntity = cmp(function TestEntity(props: any) {
   const { target, entity } = props
+  const { model } = props.ctx$
+  const fileflow = getModelPath(model, `main.${KIT}.flow.File${nom(entity, 'Name')}Flow`, { required: false })
 
   const fn = ocamlVarName(entity.name)
   const hasList = opReachable(entity.op?.list, [])
-  const hasLoad = opReachable(entity.op?.load, ['id'])
+  // A plain load on a route that answers bytes is refused before it is sent.
+  const ownBytes = entitySlots(entity).some((slot: any) => '' === slot.name && null != slot.read)
+  const hasLoad = opReachable(entity.op?.load, ['id']) && !ownBytes
   const hasId = null != entity.id
   const id = entity.name + '01'
 
@@ -105,17 +118,17 @@ let () =
       if has_streaming then begin
         (* Streaming feature active: yields from the streaming iterator. *)
         let sfeat = jo [("feature", jo [("streaming", jo [("active", Bool true)])])] in
-        let sclient = Sdk_client.test_with (jo [("entity", mk_seed ())]) sfeat in
+        let sclient = Sdk_client.test_with (jo [("entity", mk_seed ())]) (at_path sfeat) in
         let sent = Sdk_client.${fn} sclient Noval in
         check_int "stream (streaming active) count"
           (List.length (List.of_seq (sent.e_stream "list" (empty_map ()) Noval))) 3;
 
-        (* chunkSize groups items into batches: 3 items / 2 -> 2 batches. *)
+        (* chunk.size groups items into batches: 3 items / 2 -> 2 batches. *)
         let cfeat = jo [("feature", jo [("streaming",
-                          jo [("active", Bool true); ("chunkSize", Num 2.)])])] in
-        let cclient = Sdk_client.test_with (jo [("entity", mk_seed ())]) cfeat in
+                          jo [("active", Bool true); ("chunk", jo [("size", Num 2.)])])])] in
+        let cclient = Sdk_client.test_with (jo [("entity", mk_seed ())]) (at_path cfeat) in
         let cent = Sdk_client.${fn} cclient Noval in
-        check_int "stream chunkSize batch count"
+        check_int "stream chunk.size batch count"
           (List.length (List.of_seq (cent.e_stream "list" (empty_map ()) Noval))) 2
       end)
 `)
@@ -138,7 +151,7 @@ let () =
         (List.length (List.of_seq (ent2.e_stream "list" (empty_map ()) quiet))) 0;
       if Harness.has_feature "rbac" then begin
         let denied = Sdk_client.test_with Noval
-            (jo [("feature", jo [("rbac", jo [("active", Bool true); ("deny", Bool true)])])]) in
+            (at_path (jo [("feature", jo [("rbac", jo [("active", Bool true); ("deny", Bool true)])])])) in
         let dent = Sdk_client.${fn} denied Noval in
         let derr = (try ignore (List.of_seq (dent.e_stream "list" (empty_map ()) Noval)); None
                     with e -> Some e) in
@@ -181,6 +194,12 @@ let () =
 `)
     }
 
+    // A session entity's append is its driver's: it has no file flow.
+    if (fileflow && true === fileflow.active && 'file' === fileflow.kind &&
+      (null == (entity as any).session || false === (entity as any).session.active)) {
+      Content(fileFlowTest(entity, fileflow))
+    }
+
     const bad = invalidRequest(entity)
     if (null != bad) {
       const args = Object.entries(bad.args)
@@ -190,7 +209,7 @@ let () =
   test "${ocamlString(entity.name)}.validate" (fun () ->
       if Harness.has_feature "validate" then begin
         let client = Sdk_client.test_with Noval
-            (jo [("feature", jo [("validate", jo [("active", Bool true)])])]) in
+            (at_path (jo [("feature", jo [("validate", jo [("active", Bool true)])])])) in
         let ent = Sdk_client.${fn} client Noval in
         let err = (try ignore (ent.e_${bad.op} (jo [${args}]) Noval); None with e -> Some e) in
         check_str "validate refuses an invalid request"
@@ -200,6 +219,111 @@ let () =
     }
   })
 })
+
+
+// The file flow apidef writes beside the basic flow, as one named case in
+// this target's shape: its entity tests are a case per concern with no
+// shared fixture setup and no live mode, so every step runs offline against
+// the test feature's byte store and a text body is left to a live run.
+function fileFlowTest(entity: any, flow: any): string {
+  const fn = ocamlVarName(entity.name)
+  const idField = entity.id?.field || 'id'
+  const steps: any[] = (flowSteps(flow) as any[]).filter((step: any) => false !== step.a)
+  const created = steps.some((step: any) => 'create' === step.o)
+  const str = (v: any) => '"' + ocamlString(String(v)) + '"'
+  const content = (file: any) => `File_content.file_content ${str(file.content)} ${Number(file.size)} ${Number(file.seed)}`
+  const ids = new Set<string>()
+  const lines: string[] = []
+  // A step bound to nothing addresses the entity's one record, seeded as `lone`.
+  const lone = entity.name + '01'
+
+  for (const step of steps) {
+    const files: any[] = step.f || []
+    const pairs = Object.entries(step.m || {}).filter(([k]) => !k.endsWith('$'))
+    for (const [k, v] of pairs) if ('id' === k && !created) ids.add(String(v))
+    if (!created && 0 === pairs.length) ids.add(lone)
+    const match = '[' + pairs.map(([k, v]) => '(' + str(k) + ', ' +
+      ('id' === k && created ? 'getp record ' + str(idField) : 'Str ' + str(v)) + ')').join('; ') + ']'
+    const sel = (file: any) => '' === (file.action ?? '') ? '' : '; ("$action", Str ' + str(file.action) + ')'
+    const slot = (file: any) => '' === (file.action ?? '') ? 'None' : 'Some ' + str(file.action)
+    lines.push(`      (* ${step.o.toUpperCase()}${0 < files.length ? ': ' + files.map((f) =>
+      f.via + ' ' + (f.field ?? (f.action || '(own)')) + ' ' + f.dir).join(', ') : ''} *)`)
+
+    if ('create' === step.o) {
+      const sources = files.filter((f) => 'text' !== f.content).map((f) =>
+        '(' + str('field' === f.via ? f.field : '$body') + ', Sdk_binary.bytes (' + content(f) + '))').join('; ')
+      const actions = files.filter((f) => '' !== (f.action ?? '')).map((f) => '("$action", Str ' + str(f.action) + ')')
+      lines.push(`      record := (Sdk_client.${fn} client Noval).e_create ~sources:[${sources}]
+          (jo (${match} @ [${actions.join('; ')}])) Noval |> (fun e -> e.e_data_get ());
+      check "identity" (not (is_nullish (getp !record ${str(idField)})));
+      moved := !moved + ${files.length};`)
+      continue
+    }
+    if ('remove' === step.o) {
+      lines.push(`      ignore ((at ${match}).e_remove (jo ${match}) Noval);`)
+      continue
+    }
+    for (const file of files) {
+      const op = 'patch' === step.o ? 'e_patch' : 'e_update'
+      if ('text' === file.content) {
+        lines.push('      incr offline;')
+        continue
+      }
+      if ('put' === file.dir && 'slot' === file.via) {
+        lines.push(`      ignore (((at ${match}).e_binary (${slot(file)})).bh_put (Sdk_binary.bytes (${content(file)})));`)
+      }
+      else if ('put' === file.dir) {
+        const key = 'field' === file.via ? file.field : '$body'
+        lines.push(`      ignore ((at ${match}).${op} ~sources:[(${str(key)}, Sdk_binary.bytes (${content(file)}))]
+          (jo (${match}${sel(file)})) Noval);`)
+      }
+      else if ('slot' === file.via) {
+        if (null == file.size) {
+          lines.push(`      seed ${match} ${str(file.action ?? '')};`)
+        }
+        lines.push(`      let got = ((at ${match}).e_binary (${slot(file)})).bh_bytes () in`)
+        lines.push(null == file.size ? '      check "content arrives" (0 < String.length got);' :
+          `      check "content" (got = ${content(file)});
+      check_str "digest" (File_content.sha256_hex got) ${str(fileContentDigest(file.content, file.size, file.seed))};`)
+      }
+      else {
+        lines.push('      incr offline;')
+        continue
+      }
+      lines.push('      incr moved;')
+    }
+  }
+
+  const seeded = [...ids].map((id) => '(' + str(id) + ', jo [(' + str(idField) + ', Str ' + str(id) + ')])').join('; ')
+  return `
+let () =
+  test "${ocamlString(entity.name)}.file" (fun () ->
+      let client = Sdk_client.test_with (jo [("entity", jo [(${str(entity.name)}, jo [${seeded}])])]) Noval in
+      let record = ref (empty_map ()) in
+      let moved = ref 0 and offline = ref 0 in
+      (* Each step addresses its record afresh: a read of text replaces an entity's data. *)
+      let at pairs =
+        let ent = Sdk_client.${fn} client Noval in
+        let data = clone !record in
+        List.iter (fun (k, v) -> setp data k v) pairs;
+        ent.e_data_set data;
+        ent.e_match_set (jo pairs);
+        ent in
+      (* A read of content the flow did not write reads what the mock is seeded
+         with, under the record it names, or with none the entity's one record. *)
+      let seed pairs slot =
+        match (if [] = pairs then Some (Str ${str(lone)}) else List.assoc_opt "id" pairs) with
+        | Some (Str id) ->
+          Sdk_features.test_seed_slots client
+            (jo [(${str(entity.name)}, jo [(id, jo [((if slot = "" then "$body" else slot),
+                                                 Str (File_content.file_content "bytes" 64 0))])])])
+        | _ -> () in
+      ignore seed; ignore at;
+${lines.join('\n').replace(/getp record /g, 'getp !record ')}
+      print_endline ("file: ${ocamlString(flow.name)} moved " ^ string_of_int !moved ^ " transfer(s), " ^
+                     string_of_int !offline ^ " left to a live run"))
+`
+}
 
 
 function ocamlValue(v: any): string {

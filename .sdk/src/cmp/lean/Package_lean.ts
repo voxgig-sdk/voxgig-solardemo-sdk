@@ -16,8 +16,8 @@ import { leanSecrets, pkgName } from './utility_lean'
 // srcDir), matching the vendored struct project's layout. The runtime is
 // dependency-free (prelude + Std only); the HTTP transport shells to curl.
 const LIBS = [
-  'Vregex', 'VoxgigStruct', 'SdkJson', 'SdkUtility', 'SdkFeature', 'SdkFeatures', 'SdkRuntime', 'SdkConfig',
-  'SdkClient',
+  'Vregex', 'VoxgigStruct', 'SdkJson', 'SdkTypes', 'SdkSchema', 'SdkOption', 'SdkUtility', 'SdkFeature',
+  'SdkFeatures', 'SdkRuntime', 'SdkConfig', 'SdkClient',
 ]
 
 
@@ -68,6 +68,7 @@ srcDir = "src/feature/secrets"
 name = "secrets"
 srcDir = "test/feature/secrets"
 root = "TSecrets"
+moreLeancArgs = ["-O0"]
 `
 
   File({ name: 'lakefile.toml' }, () => {
@@ -77,6 +78,10 @@ version = "${packageVersion(model, target.name)}"
 defaultTargets = ["SdkClient"]
 ${ffiBlock}
 ${libBlocks}${secretsBlocks}
+# Every target from here on is test-only, and its C is compiled at -O0: it
+# runs once, for a test. The shipped libraries above keep Lake's release
+# build, since a user of the SDK gets them as built.
+
 # The corpus ENGINE: the vendored @voxgig/omni Lean port, source rather than
 # a dependency. Its own lean_lib so Lake can find the module, and
 # deliberately NOT in defaultTargets: only the test executables import it, so
@@ -86,44 +91,74 @@ ${libBlocks}${secretsBlocks}
 [[lean_lib]]
 name = "Omni"
 srcDir = "test/vendor/omni"
+moreLeancArgs = ["-O0"]
 
 # The adapter that drives omni's native API with subjects built from this
 # SDK's own utilities. Imported by the corpus suites and the smoke test.
 [[lean_lib]]
 name = "OmniResolver"
 srcDir = "test"
+moreLeancArgs = ["-O0"]
+
+# What every suite shares: options a test writes where the generator sets
+# them, placed where this SDK's model sets them.
+[[lean_lib]]
+name = "TestUtility"
+srcDir = "test"
+moreLeancArgs = ["-O0"]
 
 [[lean_exe]]
 name = "runner"
 srcDir = "test"
 root = "Runner"
+moreLeancArgs = ["-O0"]
 
 [[lean_exe]]
-name = "structcorpus"
+name = "clean"
 srcDir = "test"
-root = "StructCorpus"
-
-[[lean_exe]]
-name = "primary"
-srcDir = "test"
-root = "TPrimaryUtility"
+root = "TClean"
+moreLeancArgs = ["-O0"]
 
 [[lean_exe]]
 name = "feature"
 srcDir = "test"
 root = "TFeature"
+moreLeancArgs = ["-O0"]
 
 [[lean_exe]]
 name = "pipeline"
 srcDir = "test"
 root = "TPipeline"
+moreLeancArgs = ["-O0"]
 
-# Smoke test for the vendored engine itself: a runner that cannot FAIL a bad
-# entry would turn every corpus suite vacuously green.
 [[lean_exe]]
-name = "omnismoke"
+name = "construction"
 srcDir = "test"
-root = "OmniSmoke"
+root = "TConstruction"
+moreLeancArgs = ["-O0"]
+
+[[lean_exe]]
+name = "memory"
+srcDir = "test"
+root = "TMemory"
+moreLeancArgs = ["-O0"]
+
+# The suites that run on omni, in one executable that takes the suite's name
+# (test/Corpus.lean): an executable that imports Omni links Lean's own
+# compiler library, so it is linked once. Among them the smoke test for the
+# engine itself: a runner that cannot FAIL a bad entry would turn every
+# corpus suite vacuously green.
+[[lean_lib]]
+name = "OmniSuites"
+srcDir = "test"
+roots = ["OmniSmoke", "StructCorpus", "TPrimaryUtility"]
+moreLeancArgs = ["-O0"]
+
+[[lean_exe]]
+name = "corpus"
+srcDir = "test"
+root = "Corpus"
+moreLeancArgs = ["-O0"]
 `)
   })
 

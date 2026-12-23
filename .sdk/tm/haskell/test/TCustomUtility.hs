@@ -1,12 +1,13 @@
 -- Custom utility overrides: caller-supplied callables in options.utility land
 -- on utility.custom during option resolution.
 
+{-# LANGUAGE PatternSynonyms #-}
 module TCustomUtility (tests) where
 
 import Control.Monad (forM_, foldM)
 import Data.IORef (readIORef)
 
-import VoxgigStruct (Value (..), emptyMap, isfunc)
+import VoxgigStruct (Value (..), pattern Str, emptyMap, isfunc)
 import SdkTypes
 import SdkHelpers
 import qualified SdkClient as C
@@ -27,9 +28,10 @@ tests c = do
   runTest c "customUtility.basic" $ do
     utilOpts <- emptyMap
     forM_ utils $ \(k, tag) ->
-      setp utilOpts k (VFunc (\_ _ _ _ -> jo [("util", VStr tag)]))
-    opts <- jo [("apikey", VStr "APIKEY01"), ("utility", utilOpts)]
-    sdk <- C.testSdk VNoval opts
+      setp utilOpts k (VFunc (\_ _ _ _ -> jo [("util", Str tag)]))
+    keys <- credentialPairs Nothing (Str "APIKEY01") VNoval
+    opts <- jo (keys ++ [("utility", utilOpts)])
+    sdk <- testSdkAt VNoval opts
     let u = clUtility sdk
     custom <- readIORef (uCustom u)
     foldM (\ok (k, tag) -> do

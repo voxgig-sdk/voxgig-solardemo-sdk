@@ -6,6 +6,12 @@ local Utility = require("core.utility_type")
 local Spec = require("core.spec")
 local helpers = require("core.helpers")
 local unreadable_body = require("utility.unreadable_body")
+local media = require("utility.media")
+local optionmod = require("utility.option")
+
+local option = optionmod.option
+local OPTION = optionmod.OPTION
+local DERIVED = optionmod.DERIVED
 
 -- Load utility registration (populates Utility._registrar)
 require("utility.register")
@@ -19,12 +25,12 @@ local features_factory = require("features")
 
 local ProjectNameSDK = {}
 
--- The options and the root context both hold the credential. They live in
--- a side table rather than in the client, so a dump or an encoder walking
--- the client's fields never reaches them; `sdk.options` still reads and
--- writes through the metamethods, and options_map() is the documented way
--- to read the credential back.
-local HIDDEN = { options = true, _rootctx = true }
+-- The options and the root context both hold the credential, so they live
+-- in a side table that a dump of the client never reaches. options() copies
+-- the options construction validated on each call: the client reads its own
+-- map (`_options`) and takes no new one, so build another client for other
+-- options.
+local HIDDEN = { _options = true, _rootctx = true }
 local SLOTS = setmetatable({}, { __mode = "k" })
 
 ProjectNameSDK.__index = function(self, key)
@@ -40,6 +46,9 @@ ProjectNameSDK.__index = function(self, key)
 end
 
 ProjectNameSDK.__newindex = function(self, key, val)
+  if key == "options" then
+    error("the client's options are fixed at construction: build another client for other options", 2)
+  end
   if HIDDEN[key] then
     local slots = SLOTS[self]
     if slots == nil then
@@ -51,6 +60,11 @@ ProjectNameSDK.__newindex = function(self, key, val)
     rawset(self, key, val)
   end
 end
+
+-- Builds the file sources a binary field or a raw body takes. On the class,
+-- `bytes` alone; per client, `stream` and `path` too, which belong to the
+-- binary feature's plugins: `client.binary.bytes(data, { name = ..., type = ... })`.
+ProjectNameSDK.binary = require("utility.binary").binary
 
 -- The client's own record: what a serialiser or clean's snapshot sees in
 -- place of the client, so neither reaches the options through it.
@@ -67,6 +81,21 @@ ProjectNameSDK.__tojson = function(self)
 end
 
 
+-- Removes the value at a path, as make_options does.
+local function drop(node, path)
+  local parent, last = node, nil
+  for key in string.gmatch(path, "[^.]+") do
+    if last ~= nil then
+      parent = type(parent) == "table" and parent[last] or nil
+    end
+    last = key
+  end
+  if type(parent) == "table" then
+    parent[last] = nil
+  end
+end
+
+
 local function _make_feature(name)
   local factory = features_factory[name]
   if factory ~= nil then
@@ -80,9 +109,9 @@ ProjectNameSDK._make_feature = _make_feature
 
 function ProjectNameSDK.new(options)
   local self = setmetatable({}, ProjectNameSDK)
+  self.binary = require("utility.binary").make_binary(self)
   self.mode = "live"
   self.features = {}
-  self.options = nil
 
   local utility = Utility.new()
   self._utility = utility
@@ -97,54 +126,108 @@ function ProjectNameSDK.new(options)
     shared = {},
   }, nil)
 
-  self.options = utility.make_options(self._rootctx)
+  self._options = utility.make_options(self._rootctx)
 
-  if vs.getpath(self.options, "feature.test.active") == true then
+  local rootctx = self._rootctx
+
+  if optionmod.feature_option(rootctx, "test", "active") == true then
     self.mode = "test"
   end
 
-  self._rootctx.options = self.options
+  rootctx.options = self._options
 
   -- Add features in the resolved order (make_options puts an explicit list
   -- order first, else defaults to test-first). Ordering matters: the `test`
   -- feature installs the base mock transport and the features whose model
   -- declares `transport: 'wrap'` wrap whatever is current, so `test`
   -- must be added before them to sit at the base of the chain.
-  local feature_opts = helpers.to_map(vs.getprop(self.options, "feature"))
-  if feature_opts ~= nil then
-    local featureorder = vs.getpath(self.options, "__derived__.featureorder")
-    if type(featureorder) == "table" then
-      for _, fname in ipairs(featureorder) do
-        local fopts = helpers.to_map(feature_opts[fname])
-        if fopts ~= nil and fopts["active"] == true then
-          utility.feature_add(self._rootctx, _make_feature(fname))
+  local function active(fname)
+    return optionmod.feature_option(rootctx, fname, "active") == true
+  end
+  local extend = {}
+  local given = option(rootctx, OPTION.extend)
+  if type(given) == "table" then
+    for _, f in ipairs(given) do
+      if type(f) == "table" and type(f.get_name) == "function" then
+        table.insert(extend, f)
+      end
+    end
+  end
+  local placed = {}
+  local featureorder = option(rootctx, DERIVED.featureorder)
+  if type(featureorder) == "table" then
+    for _, fname in ipairs(featureorder) do
+      if active(fname) then
+        -- An active name with no generated class is legal when an
+        -- extend-supplied instance carries that name (station's adopt
+        -- path): the instance takes the slot the order gives its name.
+        local carried = nil
+        if features_factory[fname] == nil then
+          for _, f in ipairs(extend) do
+            if f:get_name() == fname then
+              carried = f
+              break
+            end
+          end
+        end
+        if carried ~= nil then
+          placed[carried] = true
+          utility.feature_add(rootctx, carried)
+        else
+          utility.feature_add(rootctx, _make_feature(fname))
         end
       end
     end
   end
 
-  -- Add extension features.
-  local extend = vs.getprop(self.options, "extend")
-  if type(extend) == "table" then
-    for _, f in ipairs(extend) do
-      if type(f) == "table" and type(f.get_name) == "function" then
-        utility.feature_add(self._rootctx, f)
-      end
+  -- An extend feature is active by its option, else by its own flag.
+  local function ext_active(f)
+    local fa = optionmod.feature_option(rootctx, f:get_name(), "active")
+    if fa ~= nil then
+      return fa == true
+    end
+    return f.active == true
+  end
+  for _, f in ipairs(extend) do
+    if not placed[f] and ext_active(f) then
+      utility.feature_add(rootctx, f)
     end
   end
 
   -- CONSUMED, not kept. `extend` holds feature INSTANCES, and every shipped
   -- feature's init stores `self.client = ctx.client` - so leaving the list
-  -- in self.options makes the options map CYCLIC (client.options.extend[1]
-  -- .client == client), and options_map()'s vs.clone, which has no cycle
-  -- guard, blew the stack on the first prepare_auth of any client built with
-  -- an extend feature. The instances live on self.features from here on,
-  -- which is the only place anything reads them; the SAME table is
-  -- self._rootctx.options, so the root context loses the key too.
-  self.options["extend"] = nil
+  -- in the options makes them CYCLIC (options.extend[1].client == client),
+  -- and vs.clone, which has no cycle guard, blew the stack on the first
+  -- options() of any client built with an extend feature. The instances
+  -- live on self.features from here on, which is the only place anything
+  -- reads them, so the options and their table both lose them.
+  drop(self._options, OPTION.extend.path)
+  if type(rootctx.optable) == "table" then
+    rootctx.optable[OPTION.extend.slot] = nil
+  end
+  -- The root context holds a copy of its own and takes no other map, so no
+  -- write into its options reaches the maps the option table reads.
+  rootctx.options = vs.clone(self._options)
+  rootctx:fix_options()
 
-  -- Initialize features.
+  -- A signer wraps the base transport wherever it sits in the order: it
+  -- inits after the last base feature and before every wrapping one.
+  local function role(f)
+    return vs.getpath(config, "feature." .. f.name .. ".transport")
+  end
+  local rest, signers, at = {}, {}, 0
   for _, f in ipairs(self.features) do
+    if role(f) == "sign" then
+      table.insert(signers, f)
+    else
+      table.insert(rest, f)
+      if role(f) == "base" then at = #rest end
+    end
+  end
+  for i, f in ipairs(signers) do
+    table.insert(rest, at + i, f)
+  end
+  for _, f in ipairs(rest) do
     utility.feature_init(self._rootctx, f)
   end
 
@@ -156,8 +239,9 @@ function ProjectNameSDK.new(options)
 end
 
 
-function ProjectNameSDK:options_map()
-  local out = vs.clone(self.options)
+-- What the client reads, in a copy of the caller's own.
+function ProjectNameSDK:options()
+  local out = vs.clone(self._options)
   if type(out) == "table" then
     return out
   end
@@ -187,8 +271,6 @@ function ProjectNameSDK:prepare(fetchargs)
     ctrl = ctrl,
   }, self._rootctx)
 
-  local options = self.options
-
   local path = vs.getprop(fetchargs, "path") or ""
   if type(path) ~= "string" then path = "" end
 
@@ -196,23 +278,22 @@ function ProjectNameSDK:prepare(fetchargs)
   if type(method) ~= "string" or method == "" then method = "GET" end
   method = string.upper(method)
 
-  local allow_method = vs.getpath(options, "allow.method")
-  if not helpers.allowed(allow_method, method) then
+  if not optionmod.allows(option(ctx, DERIVED.allowmethod), method) then
     return nil, ctx:make_error("spec_method_allow",
-      'Method "' .. method ..
-      '" not allowed by SDK option allow.method value: "' .. tostring(allow_method or "") .. '"')
+      'Method "' .. method .. '" not allowed by SDK option ' .. OPTION["allow.method"].path ..
+      ' value: "' .. tostring(option(ctx, OPTION["allow.method"]) or "") .. '"')
   end
 
-  local params = helpers.to_map(vs.getprop(fetchargs, "params")) or {}
+  local params = helpers.direct_params(ctx, path, helpers.to_map(vs.getprop(fetchargs, "params")))
   local query = helpers.to_map(vs.getprop(fetchargs, "query")) or {}
 
   local headers = utility.prepare_headers(ctx)
 
-  local base = vs.getprop(options, "base") or ""
+  local base = option(ctx, OPTION.base) or ""
   if type(base) ~= "string" then base = "" end
-  local prefix = vs.getprop(options, "prefix") or ""
+  local prefix = option(ctx, OPTION["path.prefix"]) or ""
   if type(prefix) ~= "string" then prefix = "" end
-  local suffix = vs.getprop(options, "suffix") or ""
+  local suffix = option(ctx, OPTION["path.suffix"]) or ""
   if type(suffix) ~= "string" then suffix = "" end
 
   ctx.spec = Spec.new({
@@ -273,17 +354,17 @@ end
 
 -- Is this raw-access op permitted by the SDK's allow.op option?
 function ProjectNameSDK:_op_allowed(op)
-  return helpers.allowed(vs.getpath(self.options, "allow.op"), op)
+  return optionmod.allows(option(self._rootctx, DERIVED.allowop), op)
 end
 
 
 function ProjectNameSDK:_op_denied(op)
-  local allow = vs.getpath(self.options, "allow.op")
+  local allow = option(self._rootctx, OPTION["allow.op"])
   if type(allow) ~= "string" then allow = "" end
   return {
     ok = false,
     err = "ProjectNameSDK: " .. op .. ": operation not allowed by" ..
-      " SDK option allow.op value: \"" .. allow .. "\"",
+      " SDK option " .. OPTION["allow.op"].path .. " value: \"" .. allow .. "\"",
   }
 end
 
@@ -362,6 +443,12 @@ function ProjectNameSDK:_raw_request(fetchargs)
       headers = headers,
       data = json_data,
     }
+    -- Bytes are not text: decoding them would invent characters.
+    local text = no_body and "" or vs.getprop(fetched, "body")
+    if type(text) == "string" and
+        not media.is_binary_response(nil, media.header_value(headers, "content-type")) then
+      out.text = text
+    end
     if body_err ~= nil then
       out.err = utility.clean(ctx, body_err)
     end
@@ -443,7 +530,11 @@ function ProjectNameSDK.test(testopts, sdkopts)
   end
   testopts["active"] = true
 
-  vs.setpath(sdkopts, "feature.test", testopts)
+  -- Each setting at its option's path, wherever the model places it.
+  vs.setpath(sdkopts, OPTION.feature.path .. ".test", {})
+  for key, val in pairs(testopts) do
+    vs.setpath(sdkopts, optionmod.feature_path("test", key), val)
+  end
 
   local sdk = ProjectNameSDK.new(sdkopts)
   sdk.mode = "test"

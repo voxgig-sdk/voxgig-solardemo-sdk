@@ -1,8 +1,14 @@
 # VoxgigSolardemo SDK utility: make_request
 require_relative '../core/response'
 require_relative '../core/result'
+require_relative 'binary'
+require_relative 'transfer'
 module VoxgigSolardemoUtilities
+  # @param ctx [VoxgigSolardemoContext]
+  # @return [Array(VoxgigSolardemoResponse, nil), Array(nil, VoxgigSolardemoError)]
   MakeRequest = ->(ctx) {
+    # A PreRequest hook refuses the operation by placing its error here.
+    return nil, ctx.out["request"] if ctx.out["request"].is_a?(VoxgigSolardemoError)
     return ctx.out["request"], nil if ctx.out["request"]
 
     spec = ctx.spec
@@ -21,21 +27,41 @@ module VoxgigSolardemoUtilities
       return response, nil
     end
 
-    ctx.ctrl.explain["fetchdef"] = fetchdef if ctx.ctrl.explain
+    # The transfer record can come to hold the bytes it read: never shown.
+    ctx.ctrl.explain["fetchdef"] = fetchdef.reject { |k, _| k == "transfer" || k == "reopen" } if ctx.ctrl.explain
+
+    # What the transport is handed, for the hooks after this step.
+    ctx.out["fetchdef"] = fetchdef
 
     spec.step = "prerequest"
     url = fetchdef["url"] || ""
-    fetched, fetch_err = utility.fetcher.call(ctx, url, fetchdef)
+    signal = ctx.ctrl&.signal
+    if VoxgigSolardemoControl.cancelled?(signal)
+      fetched, fetch_err = nil, true
+    else
+      fetched, fetch_err = utility.fetcher.call(ctx, url, fetchdef)
+    end
 
-    if fetch_err
+    # The transport runs to its end: a request whose signal cancelled
+    # meanwhile is cancelled, whatever the transport returned for it.
+    if VoxgigSolardemoControl.cancelled?(signal)
+      response.err = ctx.make_error("request_aborted", "request aborted")
+    elsif fetch_err
       response.err = fetch_err
     elsif fetched.nil?
       response = VoxgigSolardemoResponse.new({ "err" => ctx.make_error("request_no_response", "response: undefined") })
     elsif fetched.is_a?(Hash)
+      VoxgigSolardemoUtilities.register_location(ctx, url, fetched)
       response = VoxgigSolardemoResponse.new(fetched)
     else
       response.err = ctx.make_error("request_invalid_response", "response: invalid type")
     end
+
+    # A source that failed while the transport read it says why; the
+    # transport's own report names only itself.
+    failure = spec.body.is_a?(VoxgigSolardemoBodyPlan) ? spec.body.failure : nil
+    response.err = failure if !failure.nil? && !response.err.nil?
+    spec.body.release if spec.body.is_a?(VoxgigSolardemoBodyPlan)
 
     spec.step = "postrequest"
     ctx.response = response

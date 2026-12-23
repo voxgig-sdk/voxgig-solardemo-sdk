@@ -9,11 +9,13 @@ import {
   Line,
   cmp,
   configDefinition,
+  configPlaced,
   configReprSetting,
   each,
   isConfigData,
   targetFeatures,
   templateSafe,
+  JSON_LANG,
 } from '@voxgig/sdkgen'
 
 
@@ -29,6 +31,8 @@ import {
   formatLuaTable,
   luaLongString,
 } from './utility_lua'
+
+import { LANG } from './Language_lua'
 
 
 function pluginRequires(feature: any): { locals: string[], defs: Record<string, string[]> } {
@@ -74,29 +78,27 @@ const Config = cmp(async function Config(props: any) {
 
   const model: Model = ctx$.model
 
-  const entity = getModelPath(model, `main.${KIT}.entity`)
   const feature = targetFeatures(model, target)
 
   const headers = getModelPath(model, `main.${KIT}.config.headers`) || {}
 
   const { def: configDef, json } = configDefinition(model, target.name)
-  const configJson = templateSafe('json', json)
-  const asData = isConfigData(configJson, configReprSetting(model))
+  const configJson = templateSafe(JSON_LANG, json)
+  const asData = isConfigData(configJson, configReprSetting(model)) ||
+    configPlaced(model, target.name)
 
   const auth = configDef.options.auth
   const server = configDef.options.server
   const baseUrl = configDef.options.base
 
   const serverBlock = null == server ? '' :
-    '      server = {\n' +
-    Object.entries(server).map(([name, dflt]: [string, any]) => `        [${JSON.stringify(name)}] = ${JSON.stringify(dflt)},\n`).join('') +
-    '      },\n'
+    '      server = {\n        variable = {\n' +
+    Object.entries(server.variable).map(([name, dflt]: [string, any]) => `          [${JSON.stringify(name)}] = ${JSON.stringify(dflt)},\n`).join('') +
+    '        },\n      },\n'
 
   const authBlock = null != auth
     ? `      auth = {
-        prefix = "${auth.prefix}",${auth.basic ? `
-        basic = true,` : ''}${null == auth.in ? '' : `
-        ["in"] = "${auth.in}",`}${null == auth.name ? '' : `
+        prefix = "${auth.prefix}",${null == auth.name ? '' : `
         name = "${auth.name}",`}
       },\n`
     : ''
@@ -159,19 +161,10 @@ local function make_config()
     options = {
       base = "${baseUrl}",
 ${serverBlock}${authBlock}      headers = ${formatLuaTable(headers, 3)},
-      entity = {
-`)
-
-    each(entity, (entity: any) => {
-      Content(`        ["${entity.name}"] = {},
-`)
-    })
-
-    Content(`      },
     },
-    entity = ${templateSafe('lua', formatLuaTable(
+    entity = ${templateSafe(LANG, formatLuaTable(
 configDef.entity, 2))},
-  }
+${constructEntries(configDef)}  }
 end
 `)
     }
@@ -209,6 +202,8 @@ return make_config
 -- a provider kind not listed here is unknown to this SDK - the four
 -- built-in kinds (env, memory, dotenv, file) come with the core and never
 -- appear here.
+-- The binary feature reads its plugins (stream, fs, digest) from the same
+-- table.
 ${0 < plugins.locals.length ? '\n' + plugins.locals.join('\n') + '\n' : ''}
 
 local FEATURE_PLUGINS = {
@@ -252,6 +247,21 @@ end
 `)
   })
 })
+
+
+
+// The servers a caller names, the options a client is refused without, the
+// options that set its credential, and the schemes it may choose among.
+function constructEntries(configDef: any): string {
+  return (null == configDef.servers ? '' :
+    `    servers = ${templateSafe(LANG, formatLuaTable(configDef.servers, 2))},\n`) +
+    (null == configDef.credential ? '' :
+      `    credential = ${formatLuaTable(configDef.credential, 2)},\n`) +
+    (null == configDef.needs ? '' :
+      `    needs = ${formatLuaTable(configDef.needs, 2)},\n`) +
+    (null == configDef.schemes ? '' :
+      `    schemes = ${templateSafe(LANG, formatLuaTable(configDef.schemes, 2))},\n`)
+}
 
 
 export {

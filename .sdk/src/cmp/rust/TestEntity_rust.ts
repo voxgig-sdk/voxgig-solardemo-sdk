@@ -1,4 +1,5 @@
-import { flowSteps, opReachable, invalidRequest, flowLoadRoute, flowLoadReadsRecord, fact } from '@voxgig/sdkgen'
+import { flowSteps, opReachable, invalidRequest, flowLoadRoute, flowLoadReadsRecord, fact, fileContentDigest, hasLiveScenarios, entitySlots, routeParams, routeDirectPath } from '@voxgig/sdkgen'
+import { flowOwnIdParams, flowRemoveChecked } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -124,11 +125,18 @@ const TestEntity = cmp(function TestEntity(props: any) {
   const entity: ModelEntity = liveEntity(ctx$, props.entity)
   const rustcrate: string = props.rustcrate
 
-  const basicflow: ModelEntityFlow | undefined =
+  const basicflowAny: ModelEntityFlow | undefined =
     getModelPath(model, `main.${KIT}.flow.Basic${nom(entity, 'Name')}Flow`)
-  if (null == basicflow || true !== basicflow.active) {
+  const fileflow: any = getModelPath(model, `main.${KIT}.flow.File${nom(entity, 'Name')}Flow`,
+    { required: false })
+  const dobasic = null != basicflowAny && true === basicflowAny.active
+  const dofile = null != fileflow && true === fileflow.active && 'file' === fileflow.kind &&
+    (null == (entity as any).session || false === (entity as any).session.active)
+  if (!dobasic && !dofile) {
     return
   }
+  // The setup reads the basic flow where there is one, else the file flow.
+  const basicflow: ModelEntityFlow = (dobasic ? basicflowAny : fileflow) as ModelEntityFlow
 
   const ENVVAR = fact(model.main[KIT], 'env')
   const PROJUPPER = ENVVAR.prefix
@@ -139,19 +147,19 @@ const TestEntity = cmp(function TestEntity(props: any) {
     ? `\n        ("${ENVVAR.apikey}", Value::str("")),${authSecret ? `\n        ("${ENVVAR.secret}", Value::str("")),` : ''}`
     : ''
   const apikeyLiveField = authActive
-    ? `("apikey", getp(&env, "${ENVVAR.apikey}"))${authSecret ? `, ("secret", getp(&env, "${ENVVAR.secret}"))` : ''}`
+    ? `credential(getp(&env, "${ENVVAR.apikey}"), ${authSecret ? `getp(&env, "${ENVVAR.secret}")` : 'Value::Noval'}, None)`
     : ''
 
   const svars = fact(model.main[KIT], 'server')
   const serverEnvEntry = svars
     .map((v: any) => `\n        ("${ENVVAR.server[v.name]}", Value::str(${JSON.stringify(v.dflt)})),`).join('')
   const serverLiveEntry = 0 === svars.length ? '' :
-    `("server", jo(vec![${svars
-      .map((v: any) => `("${v.name}", getp(&env, "${ENVVAR.server[v.name]}"))`).join(', ')}]))`
-  const serverLiveField = '' === serverLiveEntry ? '' :
-    ('' === apikeyLiveField ? serverLiveEntry : ', ' + serverLiveEntry)
+    `jo(vec![("server", jo(vec![("variable", jo(vec![${svars
+      .map((v: any) => `("${v.name}", getp(&env, "${ENVVAR.server[v.name]}"))`).join(', ')}]))]))])`
+  const serverLiveField = '' === serverLiveEntry ? '' : ',\n                ' + serverLiveEntry
 
-  const idnames = buildIdNames(entity, basicflow)
+  const idnames = [...new Set([...buildIdNames(entity, basicflow),
+    ...(dofile ? buildIdNames(entity, fileflow) : [])])]
   const idnamesStr = idnames.map(n => `Value::str("${n}")`).join(', ')
 
   // All update data entries for alias generation.
@@ -193,24 +201,25 @@ const TestEntity = cmp(function TestEntity(props: any) {
   const method = rustMethodName(entity.name)
   const evar = rustVarName(entity.name)
 
-  File({ name: entity.name + '_entity_test.' + target.ext }, () => {
+  const stem = entity.name + '_entity_test'
+
+  File({ name: stem + '.' + target.ext }, () => {
 
     Content(`// Generated basic-flow test for the ${entity.name} entity (model-driven;
 // mirrors the go TestEntity generator).
 
 #![allow(unused_variables, unused_mut, unused_imports)]
 
-mod common;
-
 use std::rc::Rc;
 
-use common::*;
+use crate::common::*;
 
 use ${rustcrate}::core::helpers::{getp, getpath, ja, jo, now_ms, setp, to_map};
 use ${rustcrate}::utility::voxgigstruct as vs;
-use ${rustcrate}::{test_sdk, Entity, ${model.const.Name}EntityBase, ${model.const.Name}SDK, Value};
+use ${rustcrate}::{test_sdk, Entity, OpWith, ${model.const.Name}EntityBase, ${model.const.Name}SDK, Value};
 
 ${liveStrictNote(strict, '//')}
+#[allow(dead_code)]
 const LIVE_STRICT: bool = ${strict};
 
 #[test]
@@ -219,7 +228,7 @@ fn ${evar}_entity_instance() {
     let ent = testsdk.${method}(Value::Noval);
     assert_eq!(ent.get_name(), "${entity.name}");
 }
-`)
+${freedTest(entity, evar, method, rustcrate)}`)
 
     // The stream test drives the list op with no match; only emit it when a
     // bare call can reach a list route (see helpers/opShape opReachable).
@@ -244,18 +253,20 @@ fn ${evar}_entity_stream() {
         )]),
     )]);
 
-    let sdkopts = jo(vec![(
-        "feature",
-        jo(vec![("streaming", jo(vec![("active", Value::Bool(true))]))]),
-    )]);
+    if !getp(&getp(&${rustcrate}::make_config(), "feature"), "streaming").is_noval() {
+        let sdkopts = jo(vec![(
+            "feature",
+            jo(vec![("streaming", jo(vec![("active", Value::Bool(true))]))]),
+        )]);
 
-    let testsdk = test_sdk(seed.clone(), sdkopts);
-    let ent = testsdk.${method}(Value::Noval);
-    let items: Vec<Value> = ent
-        .stream("list", Value::empty_map(), Value::empty_map())
-        .expect("stream failed")
-        .collect();
-    assert_eq!(items.len(), 2, "stream should yield both seeded items");
+        let testsdk = test_sdk(seed.clone(), at_path(&sdkopts));
+        let ent = testsdk.${method}(Value::Noval);
+        let items: Vec<Value> = ent
+            .stream("list", Value::empty_map(), Value::empty_map())
+            .expect("stream failed")
+            .collect();
+        assert_eq!(items.len(), 2, "stream should yield both seeded items");
+    }
 
     // Fallback: streaming inactive still yields both materialised items.
     let plainsdk = test_sdk(seed, Value::Noval);
@@ -269,7 +280,14 @@ fn ${evar}_entity_stream() {
 `)
     }
 
+    if (dofile) {
+      Content(fileFlowTest(model, entity, fileflow, ENVVAR, method, evar, rustcrate))
+    }
+
+    if (dobasic) {
     Content(failureTests(rustcrate, entity, evar, method))
+    Content(routeTest(entity, evar, method))
+    Content(directRouteTest(model, entity, evar))
 
     Content(`
 #[test]
@@ -338,6 +356,7 @@ ${liveExcludedLines(plan).map((line) => '        println!("{}", ' + JSON.stringi
     Content(`}
 
 `)
+    }
 
     // Setup function.
     Content(`fn ${evar}_basic_setup(extra: Value) -> EntityTestSetup {
@@ -355,7 +374,7 @@ ${liveExcludedLines(plan).map((line) => '        println!("{}", ' + JSON.stringi
 ${fixtureIdentity(entity)}
     let options = jo(vec![("entity", getp(&entity_data, "existing"))]);
 
-    let client = test_sdk(options, extra.clone());
+    let client = test_sdk(options, at_path(&extra));
 
     // Generate idmap via transform, matching the TS pattern.
     let idmap = vs::transform(
@@ -420,7 +439,7 @@ ${fixtureIdentity(entity)}
             // client, it does not redirect it.
             &ja(vec![
                 live_client_options(),
-                jo(vec![${apikeyLiveField}${serverLiveField}]),
+                ${'' === apikeyLiveField ? 'Value::empty_map()' : apikeyLiveField}${serverLiveField},
                 // A NON-NODE later entry REPLACES the accumulated map in
                 // vs::merge, and the normal call passes Value::Noval - so a
                 // a bare extra discarded live_client_options() and the
@@ -433,7 +452,7 @@ ${fixtureIdentity(entity)}
             ]),
             None,
         );
-        ${model.const.Name}SDK::new(to_map(&merged)).unwrap()
+        ${model.const.Name}SDK::new(at_path(&to_map(&merged))).unwrap()
     } else {
         client
     };
@@ -451,6 +470,8 @@ ${fixtureIdentity(entity)}
 }
 `)
   })
+
+  props.stems?.push(stem)
 })
 
 
@@ -761,10 +782,203 @@ const generateRemove: OpGen = (ctx, step, index) => {
   }
   // Always match the prior-created entity by id to avoid mock-order flakes.
   Content(`    let ${matchvar} = jo(vec![("id", getp(&${srcdatavar}, ${rid(entity)}))]);
-${parentMatch(step, matchvar)}    ${entvar}
+${parentMatch(step, matchvar, entity, srcdatavar)}`)
+  const checked = flowRemoveChecked(entity, step)
+  if (checked) {
+    Content(`    if !setup.live {
+        let ${matchvar}_found = to_map(&${entvar}
+            .load(${matchvar}.clone(), Value::Noval)
+            .expect("load before remove failed")
+            .data(None));
+        assert!(live_same_id(&getp(&${matchvar}_found, ${rid(entity)}), &getp(&${srcdatavar}, ${rid(entity)})), "the record loads before remove");
+    }
+`)
+  }
+  Content(`    ${entvar}
         .remove(${matchvar}.clone(), Value::Noval)
         .expect("remove failed");
 `)
+  if (checked) {
+    Content(`    if !setup.live {
+        match ${entvar}.load(${matchvar}.clone(), Value::Noval) {
+            Err(err) => assert!(err.not_found(), "the removed record must not load: {}", err),
+            Ok(_) => panic!("the removed record must not load"),
+        }
+    }
+`)
+  }
+}
+
+
+// The entity's file flow: each step moves content the model describes by
+// size and seed, through the slot's handle, a binary field, or the raw body,
+// and a read compares with what the flow wrote. A source is a typed argument
+// beside the data, so a field or body put passes it in the call's sources.
+function fileFlowTest(model: any, entity: any, flow: any, ENVVAR: any, method: string,
+  evar: string, rustcrate: string): string {
+  const steps: any[] = (flowSteps(flow) as any[]).filter((step: any) => false !== step.a)
+  const writes = steps.some((step: any) => 'create' === step.o ||
+    (step.f || []).some((file: any) => 'put' === file.dir))
+  const ops = [...new Set(steps.map((step: any) => step.o))]
+  const created = steps.some((step: any) => 'create' === step.o)
+  const only = (() => {
+    const slots = entitySlots(entity)
+    return 1 === slots.length && '' === slots[0].name
+  })()
+  const handle = (file: any) => only ? 'binary()' : `binary(${JSON.stringify(file.action ?? '')})`
+  const bytes = (file: any) => `file_content_bytes(${Number(file.size)}, ${Number(file.seed)})`
+  const text = (file: any) => `file_content_text(${Number(file.size)}, ${Number(file.seed)})`
+  const source = (file: any) => `client.binary().bytes(${bytes(file)}, None, None)`
+  const action = (file: any, v: string) => '' === (file.action ?? '') ? '' :
+    `\n        setp(&${v}, "$action", Value::str(${JSON.stringify(file.action)}));`
+  const digest = (file: any) => JSON.stringify(fileContentDigest(file.content, file.size, file.seed))
+
+  const lines: string[] = []
+  steps.forEach((step: any, index: number) => {
+    const files: any[] = step.f || []
+    const sfx = String(index)
+    const entries = Object.entries(step.m || {}).filter(([k]) => !k.endsWith('$'))
+    const match = `m${sfx}`
+    lines.push(`
+    // ${step.o.toUpperCase()}${0 < files.length ? ': ' + files.map((f) =>
+      f.via + ' ' + (f.field ?? (f.action || '(own)')) + ' ' + f.dir).join(', ') : ''}
+    let ${match} = jo(vec![${entries.map(([k, v]) => `(${JSON.stringify(k)}, ` +
+      ('id' === k && created ? `getp(&record, ${rid(entity)})` :
+        `first(getp(&setup.idmap, ${JSON.stringify(v)}), getp(&setup.idmap, ${JSON.stringify(k)}))`) + ')').join(', ')}]);`)
+
+    if ('create' === step.o) {
+      lines.push(`    let create${sfx} = to_map(&getp(&getpath(&["new", "${entity.name}"], &setup.data), ${JSON.stringify(step.i?.ref ?? entity.name + '_ref01')}));`)
+      for (const [k, v] of entries) {
+        lines.push(`    setp(&create${sfx}, ${JSON.stringify(k)}, getp(&setup.idmap, ${JSON.stringify(v)}));`)
+      }
+      const srcs: string[] = []
+      for (const file of files) {
+        if ('text' === file.content) {
+          lines.push(`    setp(&create${sfx}, "$body", Value::str(${text(file)}));`)
+        }
+        else {
+          srcs.push(`(${JSON.stringify('field' === file.via ? file.field : '$body')}.to_string(), ${source(file)})`)
+        }
+        if ('' !== (file.action ?? '')) {
+          lines.push(`    setp(&create${sfx}, "$action", Value::str(${JSON.stringify(file.action)}));`)
+        }
+      }
+      lines.push(`    record = client.${method}(Value::Noval)
+        .create_with(create${sfx}, Value::Noval, OpWith::sources(vec![${srcs.join(', ')}]))
+        .expect("create")
+        .data(None);
+    assert!(!getp(&record, ${rid(entity)}).is_noval(), "expected the created record's identity");
+    moved += ${files.length};`)
+      return
+    }
+
+    if ('remove' === step.o) {
+      lines.push(`    at(&record, &${match}).remove(${match}.clone(), Value::Noval).expect("remove");`)
+      return
+    }
+
+    files.forEach((file: any, fi: number) => {
+      const v = `d${sfx}_${fi}`
+      const opwith = step.o + '_with'
+      if ('put' === file.dir && 'slot' === file.via) {
+        lines.push(`    at(&record, &${match}).${handle(file)}.put(${source(file)}, Value::Noval, Value::Noval).expect("put");`)
+      }
+      else if ('put' === file.dir && 'text' === file.content) {
+        lines.push(`    if setup.live {
+        let ${v} = vs::clone(&${match});${action(file, v)}
+        setp(&${v}, "$body", Value::str(${text(file)}));
+        at(&record, &${match}).${step.o}(${v}, Value::Noval).expect("${step.o}");
+    }`)
+      }
+      else if ('put' === file.dir) {
+        const key = 'field' === file.via ? JSON.stringify(file.field) : '"$body"'
+        lines.push(`    let ${v} = vs::clone(&${match});${action(file, v)}
+    at(&record, &${match}).${opwith}(${v}, Value::Noval, OpWith::sources(vec![(${key}.to_string(), ${source(file)})]))
+        .expect("${step.o}");`)
+      }
+      else if ('slot' === file.via) {
+        if (null == file.size) {
+          lines.push(`    if !setup.live {
+        seed(&${match}, ${JSON.stringify(file.action ?? '')});
+    }`)
+        }
+        lines.push(`    let got${sfx} = at(&record, &${match}).${handle(file)}.bytes(Value::Noval, Value::Noval).expect("bytes");`)
+        lines.push(null == file.size ? `    assert!(!got${sfx}.is_empty());` :
+          `    assert_eq!(got${sfx}, ${bytes(file)});
+    assert_eq!(sha256_hex(&got${sfx}), ${digest(file)});`)
+      }
+      else {
+        lines.push(`    if setup.live {
+        let ${v} = vs::clone(&${match});${action(file, v)}
+        let got${sfx} = at(&record, &${match}).load(${v}, Value::Noval).expect("load").data(None);
+        let got${sfx} = getp(&got${sfx}, "$body").as_str().map(|s| s.to_string()).unwrap_or_default();
+        ${null == file.size ? `assert!(!got${sfx}.is_empty());` :
+          `assert_eq!(got${sfx}, ${text(file)});
+        assert_eq!(sha256_hex(got${sfx}.as_bytes()), ${digest(file)});`}
+    }`)
+      }
+      // The mock keeps no text body: a text step runs live only.
+      lines.push('text' === file.content ? `    if setup.live {
+        moved += 1;
+    } else {
+        offline += 1;
+    }` : '    moved += 1;')
+    })
+  })
+
+  return `
+#[test]
+fn ${evar}_entity_file() {
+    let setup = ${evar}_basic_setup(Value::Noval);
+    let mode = if setup.live { "live" } else { "unit" };
+    for op in [${ops.map((o) => JSON.stringify(o)).join(', ')}] {
+        let (skip, reason) = is_control_skipped("entityOp", &format!("${entity.name}.{}", op), mode);
+        if skip && !setup.live {
+            eprintln!("skip: {}", reason);
+            return;
+        }
+    }
+${writes ? `    if setup.live && std::env::var(${JSON.stringify(LIVE_GETONLY_ENV)}).map(|v| v == "TRUE").unwrap_or(false) {
+        eprintln!("skip: GET-only live run: the ${flow.name} flow writes");
+        return;
+    }
+` : ''}${hasLiveScenarios(model) ? `    if setup.live {
+        eprintln!("skip: Covered by live operation scenarios");
+        return;
+    }
+` : ''}    let client = setup.client.clone();
+${created ? '    #[allow(unused_assignments)]\n' : ''}    let mut record = Value::empty_map();
+    let mut moved = 0;
+    let mut offline = 0;
+
+    // Each step addresses its record afresh: a read of text replaces an entity's data.
+    let at = |record: &Value, m: &Value| {
+        let ent = client.${method}(Value::Noval);
+        let data = vs::merge(&ja(vec![vs::clone(record), vs::clone(m)]), None);
+        ent.data(Some(&data));
+        ent.matchv(Some(m));
+        ent
+    };
+    let first = |a: Value, b: Value| if a.is_noval() { b } else { a };
+
+    // Offline, a read of content the flow did not write reads what the mock is
+    // seeded with, under the record it names, or with no id the first by key.
+    let seed = |m: &Value, slot: &str| {
+        let id = match getp(m, "id") {
+            Value::Noval | Value::Null => vs::keysof_vec(&getpath(&["existing", "${entity.name}"], &setup.data))
+                .into_iter().next().unwrap_or_default(),
+            mid => vs::stringify(&mid, None, false),
+        };
+        let key = if slot.is_empty() { "$body" } else { slot };
+        let content = Value::list(file_content_bytes(64, 0).into_iter().map(|b| Value::Num(b as f64)).collect());
+        let seeds = jo(vec![("${entity.name}", jo(vec![(id.as_str(), jo(vec![(key, content)]))]))]);
+        ${rustcrate}::core::helpers::call_vfn(&getp(&client.get_utility().custom.borrow(), "testSeedSlots"), &seeds);
+    };
+${lines.join('\n')}
+
+    println!("file: ${flow.name} moved {} transfer(s), {} left to a live run", moved, offline);
+}
+`
 }
 
 
@@ -837,10 +1051,15 @@ ${indent}}
 }
 
 
-function parentMatch(step: any, matchvar: string): string {
+function parentMatch(step: any, matchvar: string, entity?: any, srcdatavar?: string): string {
+  const own = null == srcdatavar ? [] : flowOwnIdParams(entity, step)
   return Object.entries(step.m || {})
     .filter(([k]: any) => k !== 'id' && !k.endsWith('$'))
-    .map(([key, val]: any) => `    setp(&${matchvar}, "${key}", match getp(&setup.idmap, "${key}") {
+    .map(([key, val]: any) => own.includes(key) ? `    setp(&${matchvar}, "${key}", match getp(&${srcdatavar}, "${key}") {
+        v if v.is_nullish() => getp(&${srcdatavar}, ${rid(entity)}),
+        v => v,
+    });
+` : `    setp(&${matchvar}, "${key}", match getp(&setup.idmap, "${key}") {
         v if v.is_nullish() => getp(&setup.idmap, "${val}"),
         v => v,
     });
@@ -854,7 +1073,7 @@ function parentMatch(step: any, matchvar: string): string {
 function loadMatch(entity: any, step: any, matchvar: string, srcdatavar: string): string {
   const route = flowLoadRoute(entity, step)
   if (null == route) {
-    return parentMatch(step, matchvar)
+    return parentMatch(step, matchvar, entity, null == entity.id ? undefined : srcdatavar)
   }
   if (route.offline) {
     const own = route.args.filter((arg) => null != arg.field)
@@ -893,8 +1112,9 @@ const GENERATE_OP: Record<string, OpGen> = {
 
 // A failed operation fails a stream as it fails the operation: a transport
 // failure, and a hook that rejects the call. The caller's ctrl stays its own.
-// An invalid request fails with validate's own error, before it is sent. A
-// rust hook cannot throw, so there is no throwing-hook case.
+// An invalid request fails with validate's own error, before it is sent, and
+// a sink that panics leaves that error as it is. A rust hook cannot
+// throw, so there is no throwing-hook case.
 function failureTests(rustcrate: string, entity: ModelEntity, evar: string, method: string): string {
   const feature = (name: string) =>
     `getp(&getp(&${rustcrate}::make_config(), "feature"), "${name}").is_noval()`
@@ -919,10 +1139,10 @@ fn ${evar}_entity_stream_error() {
         .is_ok());
 
     if !${feature('rbac')} {
-        let denied = test_sdk(Value::Noval, jo(vec![(
+        let denied = test_sdk(Value::Noval, at_path(&jo(vec![(
             "feature",
             jo(vec![("rbac", jo(vec![("active", Value::Bool(true)), ("deny", Value::Bool(true))]))]),
-        )]));
+        )])));
         let denyerr = denied
             .${method}(Value::Noval)
             .stream("list", Value::empty_map(), Value::empty_map())
@@ -965,21 +1185,160 @@ fn ${evar}_entity_validate() {
     if ${feature('validate')} {
         return;
     }
-    let client = test_sdk(Value::Noval, jo(vec![(
+    let called = Rc::new(std::cell::Cell::new(0));
+    let seen = called.clone();
+    let sink = ${rustcrate}::core::helpers::vfn(move |_: &Value| -> Value {
+        seen.set(seen.get() + 1);
+        panic!("sink failure")
+    });
+    let client = test_sdk(Value::Noval, at_path(&jo(vec![(
         "feature",
-        jo(vec![("validate", jo(vec![("active", Value::Bool(true))]))]),
-    )]));
+        jo(vec![("validate", jo(vec![("active", Value::Bool(true)), ("sink", sink)]))]),
+    )])));
     let err = client
         .${method}(Value::Noval)
         .${bad.op}(jo(vec![${args}]), Value::Noval)
         .err()
         .expect("an invalid request should fail");
     assert_eq!(err.code, "validate_failed");
+    assert_eq!(called.get(), 1, "the sink was not called once");
 }
 `
   }
 
   return out
+}
+
+
+// An entity the caller lets go is freed, and so is one that ran the first of
+// list and load its route parameters reach, with each entity a list made, under
+// the streaming feature where the SDK has it. An entity keeps its client, which
+// goes with the last entity.
+function freedTest(entity: ModelEntity, evar: string, method: string, rustcrate: string): string {
+  const freed = ['list', 'load'].map((op) => ({ op, params: routeParams((entity.op as any)?.[op]) }))
+    .find(({ op, params }) => opReachable((entity.op as any)?.[op], params.map((p) => p.name)))
+  const given = null == freed || 0 === freed.params.length ? 'Value::empty_map()' : 'jo(vec![' + freed.params
+    .map((p) => '(' + JSON.stringify(p.name) + ', ' + ('number' === typeof p.value ?
+      'Value::Num(' + p.value + '.0)' : 'Value::str(' + JSON.stringify(p.value) + ')') + ')').join(', ') + '])'
+
+  return `
+#[test]
+fn ${evar}_entity_freed() {
+    let seed = jo(vec![(
+        "entity",
+        jo(vec![(
+            "${entity.name}",
+            jo(vec![
+                ("f1", jo(vec![("id", Value::str("f1"))])),
+                ("f2", jo(vec![("id", Value::str("f2"))])),
+            ]),
+        )]),
+    )]);
+    let sdkopts = if getp(&getp(&${rustcrate}::make_config(), "feature"), "streaming").is_noval() {
+        Value::Noval
+    } else {
+        jo(vec![("feature", jo(vec![("streaming", jo(vec![("active", Value::Bool(true))]))]))])
+    };
+    let client = test_sdk(seed, at_path(&sdkopts));
+
+    let made = {
+        let ent = client.${method}(Value::Noval);
+        Rc::downgrade(&ent)
+    };
+    assert!(made.upgrade().is_none(), "an entity the caller let go outlived its scope");
+` + (null == freed ? '' : 'list' === freed.op ? `
+    let (ran, items) = {
+        let ent = client.${method}(Value::Noval);
+        let out = ent.list(${given}, Value::Noval).unwrap_or_default();
+        (Rc::downgrade(&ent), out.iter().map(Rc::downgrade).collect::<Vec<_>>())
+    };
+    assert!(ran.upgrade().is_none(), "an entity that ran list outlived its scope");
+${0 < freed.params.length ? '' : `    assert!(!items.is_empty(), "list made no entity");
+`}    assert!(items.iter().all(|e| e.upgrade().is_none()), "an entity list made outlived its scope");
+` : `
+    let ran = {
+        let ent = client.${method}(Value::Noval);
+        let _ = ent.${freed.op}(${given}, Value::Noval);
+        Rc::downgrade(&ent)
+    };
+    assert!(ran.upgrade().is_none(), "an entity that ran ${freed.op} outlived its scope");
+`) + `
+    let ent = client.${method}(Value::Noval);
+    let kept = Rc::downgrade(&client);
+    drop(client);
+    assert!(kept.upgrade().is_some(), "an entity let its client go");
+` + (null == freed ? '' : `    if let Err(err) = ent.${freed.op}(${given}, Value::Noval) {
+        assert!(!["client_freed", "fetch_no_client"].contains(&err.code.as_str()), "{}", err.msg);
+    }
+`) + `    drop(ent);
+    assert!(kept.upgrade().is_none(), "a client outlived its last entity");
+}
+`
+}
+
+
+// A create's path parameters are given on the entity, in the data, or by the
+// client's params option.
+function routeTest(entity: ModelEntity, evar: string, method: string): string {
+  const params = routeParams((entity.op as any)?.create)
+  if (0 === params.length) {
+    return ''
+  }
+  const given = 'jo(vec![' + params.map((p) => '(' + JSON.stringify(p.name) + ', ' +
+    ('number' === typeof p.value ? 'Value::Num(' + p.value + '.0)' : 'Value::str(' + JSON.stringify(p.value) + ')') +
+    ')').join(', ') + '])'
+  const shown = params.map((p) => JSON.stringify(String(p.value))).join(', ')
+  return `
+#[test]
+fn ${evar}_entity_create_route() {
+    let client = test_sdk(Value::Noval, Value::Noval);
+    let dflt = test_sdk(Value::Noval, at_path(&jo(vec![("params", ${given})])));
+    for (ent, data) in [(client.${method}(${given}), jo(vec![])), (client.${method}(Value::Noval), ${given}),
+        (dflt.${method}(Value::Noval), jo(vec![]))] {
+        let explain = jo(vec![]);
+        let out = ent.create(data, jo(vec![("explain", explain.clone())])).expect("create should reach its route");
+        assert!(Rc::ptr_eq(&out, &ent));
+        let url = match getp(&getp(&explain, "fetchdef"), "url") {
+            Value::Str(s) => s,
+            _ => String::new(),
+        };
+        for val in [${shown}] {
+            assert!(url.contains(val), "{} lacks {}", url, val);
+        }
+    }
+}
+`
+}
+
+
+// A direct() call of the create's route, written as the API names its
+// placeholders, takes them from the params option under the model's names.
+function directRouteTest(model: Model, entity: ModelEntity, evar: string): string {
+  const path = routeDirectPath(model, (entity.op as any)?.create)
+  if ('' === path) {
+    return ''
+  }
+  const params = routeParams((entity.op as any)?.create)
+  const given = 'jo(vec![' + params.map((p) => '(' + JSON.stringify(p.name) + ', ' +
+    ('number' === typeof p.value ? 'Value::Num(' + p.value + '.0)' : 'Value::str(' + JSON.stringify(p.value) + ')') +
+    ')').join(', ') + '])'
+  const shown = params.map((p) => JSON.stringify(String(p.value))).join(', ')
+  return `
+#[test]
+fn ${evar}_entity_direct_route() {
+    let dflt = test_sdk(Value::Noval, at_path(&jo(vec![("params", ${given})])));
+    let fetchdef = dflt
+        .prepare(jo(vec![("path", Value::str(${JSON.stringify(path)})), ("method", Value::str("GET"))]))
+        .expect("prepare should fill its route");
+    let url = match getp(&fetchdef, "url") {
+        Value::Str(s) => s,
+        _ => String::new(),
+    };
+    for val in [${shown}] {
+        assert!(url.contains(val), "{} lacks {}", url, val);
+    }
+}
+`
 }
 
 

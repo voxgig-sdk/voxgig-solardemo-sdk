@@ -287,7 +287,12 @@ final class VoxgigSolardemoOmni
         $ctx->utility = $utility;
 
         if ($ctx->options === null) {
-            $ctx->options = $client->options_map();
+            $ctx->options = $client->options;
+        }
+
+        // A context starts with no step output; a case may set some, such as the auth step's mark.
+        if (isset($clean['out']) && is_array($clean['out'])) {
+            $ctx->out = array_merge($ctx->out, $clean['out']);
         }
 
         if (isset($clean['spec']) && is_array($clean['spec'])) {
