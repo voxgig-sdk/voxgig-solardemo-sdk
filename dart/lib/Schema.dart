@@ -377,6 +377,14 @@ final Map<String, dynamic> OPTSPEC = <String, dynamic>{
           ],
           '`\$NIL`',
         ],
+        'ops': <dynamic>[
+          '`\$NOF`',
+          <String, dynamic>{
+            'min': 1,
+          },
+          '`\$LIST`',
+          '`\$NIL`',
+        ],
         'start': <dynamic>[
           '`\$NOF`',
           <String, dynamic>{
@@ -391,14 +399,6 @@ final Map<String, dynamic> OPTSPEC = <String, dynamic>{
             'min': 1,
           },
           '`\$NUMBER`',
-          '`\$NIL`',
-        ],
-        'ops': <dynamic>[
-          '`\$NOF`',
-          <String, dynamic>{
-            'min': 1,
-          },
-          '`\$LIST`',
           '`\$NIL`',
         ],
       },

@@ -227,7 +227,7 @@ the provider configuration is the convention's shape, and stays empty:
 ```js
   .use('provider', {
     provider: {
-      voxgig-solardemo: {
+      'voxgig-solardemo': {
         keys: {
           apikey: { value: '' },
         },

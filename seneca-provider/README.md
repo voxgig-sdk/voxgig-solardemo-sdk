@@ -51,7 +51,7 @@ const seneca = Seneca()
   .use('env', { var: { $VOXGIG_SOLARDEMO_APIKEY: '' } })
   .use('provider', {
     provider: {
-      voxgig-solardemo: {
+      'voxgig-solardemo': {
         keys: { apikey: { value: '$VOXGIG_SOLARDEMO_APIKEY' } },
       },
     },

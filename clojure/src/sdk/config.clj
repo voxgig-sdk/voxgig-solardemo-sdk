@@ -341,7 +341,10 @@
                       "name" "id"
                       "orig" "planet_id"
                       "reqd" true
-                      "type" "`$STRING`")))
+                      "type" "`$STRING`"))
+                  "path" (vs/jt
+                    (vs/jm
+                      "name" "id")))
                 "credential" "none"
                 "kind" "http"
                 "method" "POST"
@@ -381,7 +384,10 @@
                       "name" "id"
                       "orig" "planet_id"
                       "reqd" true
-                      "type" "`$STRING`")))
+                      "type" "`$STRING`"))
+                  "path" (vs/jt
+                    (vs/jm
+                      "name" "id")))
                 "credential" "none"
                 "kind" "http"
                 "method" "POST"
@@ -628,6 +634,8 @@
         "options" (vs/jm
           "active" false
           "next" "auto"
+          "ops" (vs/jt
+            "list")
           "param" (vs/jm
             "cursor" "cursor"
             "limit" "limit"

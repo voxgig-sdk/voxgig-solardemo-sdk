@@ -74,6 +74,9 @@ pub fn make_config() Value {
                 .{ "options", h.jo(&.{
                     .{ "active", h.vbool(false) },
                     .{ "next", h.vstr("auto") },
+                    .{ "ops", h.ja(&.{
+                        h.vstr("list"),
+                    }) },
                     .{ "variable", h.jo(&.{
                         .{ "after", h.vstr("after") },
                         .{ "first", h.vstr("first") },
@@ -701,6 +704,11 @@ pub fn make_config() Value {
                                             .{ "reqd", h.vbool(true) },
                                         }),
                                     }) },
+                                    .{ "path", h.ja(&.{
+                                        h.jo(&.{
+                                            .{ "name", h.vstr("id") },
+                                        }),
+                                    }) },
                                 }) },
                                 .{ "select", h.jo(&.{
                                     .{ "$action", h.vstr("forbid") },
@@ -755,6 +763,11 @@ pub fn make_config() Value {
                                             .{ "type", h.vstr("`$STRING`") },
                                             .{ "kind", h.vstr("param") },
                                             .{ "reqd", h.vbool(true) },
+                                        }),
+                                    }) },
+                                    .{ "path", h.ja(&.{
+                                        h.jo(&.{
+                                            .{ "name", h.vstr("id") },
                                         }),
                                     }) },
                                 }) },

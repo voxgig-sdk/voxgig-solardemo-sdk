@@ -389,6 +389,14 @@ my $OPTSPEC_JSON = <<'END_OPTSPEC_JSON';
           ],
           "`$NIL`"
         ],
+        "ops": [
+          "`$NOF`",
+          {
+            "min": 1
+          },
+          "`$LIST`",
+          "`$NIL`"
+        ],
         "start": [
           "`$NOF`",
           {
@@ -403,14 +411,6 @@ my $OPTSPEC_JSON = <<'END_OPTSPEC_JSON';
             "min": 1
           },
           "`$NUMBER`",
-          "`$NIL`"
-        ],
-        "ops": [
-          "`$NOF`",
-          {
-            "min": 1
-          },
-          "`$LIST`",
           "`$NIL`"
         ]
       },

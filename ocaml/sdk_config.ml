@@ -64,6 +64,8 @@ let make_config () : value =
         ("options", (jo [
           ("active", (Bool false));
           ("next", (Str "auto"));
+          ("ops", (ja [
+            (Str "list") ]));
           ("variable", (jo [
             ("after", (Str "after"));
             ("first", (Str "first")) ]));
@@ -532,7 +534,10 @@ let make_config () : value =
                       ("orig", (Str "planet_id"));
                       ("type", (Str "`$STRING`"));
                       ("kind", (Str "param"));
-                      ("reqd", (Bool true)) ]) ])) ]));
+                      ("reqd", (Bool true)) ]) ]));
+                  ("path", (ja [
+                    (jo [
+                      ("name", (Str "id")) ]) ])) ]));
                 ("select", (jo [
                   ("$action", (Str "forbid"));
                   ("exist", (ja [
@@ -572,7 +577,10 @@ let make_config () : value =
                       ("orig", (Str "planet_id"));
                       ("type", (Str "`$STRING`"));
                       ("kind", (Str "param"));
-                      ("reqd", (Bool true)) ]) ])) ]));
+                      ("reqd", (Bool true)) ]) ]));
+                  ("path", (ja [
+                    (jo [
+                      ("name", (Str "id")) ]) ])) ]));
                 ("select", (jo [
                   ("$action", (Str "terraform"));
                   ("exist", (ja [

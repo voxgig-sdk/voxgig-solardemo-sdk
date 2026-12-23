@@ -91,6 +91,10 @@ public static class SdkConfig
                     {
                         ["active"] = false,
                         ["next"] = "auto",
+                        ["ops"] = new List<object?>
+                        {
+                            "list",
+                        },
                         ["variable"] = new Dictionary<string, object?>
                         {
                             ["after"] = "after",
@@ -880,6 +884,13 @@ public static class SdkConfig
                                                 ["reqd"] = true,
                                             },
                                         },
+                                        ["path"] = new List<object?>
+                                        {
+                                            new Dictionary<string, object?>
+                                            {
+                                                ["name"] = "id",
+                                            },
+                                        },
                                     },
                                     ["select"] = new Dictionary<string, object?>
                                     {
@@ -950,6 +961,13 @@ public static class SdkConfig
                                                 ["type"] = "`$STRING`",
                                                 ["kind"] = "param",
                                                 ["reqd"] = true,
+                                            },
+                                        },
+                                        ["path"] = new List<object?>
+                                        {
+                                            new Dictionary<string, object?>
+                                            {
+                                                ["name"] = "id",
                                             },
                                         },
                                     },

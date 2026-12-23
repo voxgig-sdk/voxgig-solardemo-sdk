@@ -126,6 +126,9 @@ class Config {
       'options': <String, dynamic>{
         'active': false,
         'next': 'auto',
+        'ops': <dynamic>[
+          'list',
+        ],
         'variable': <String, dynamic>{
           'after': 'after',
           'first': 'first',
@@ -778,6 +781,11 @@ class Config {
                     'reqd': true,
                   },
                 ],
+                'path': <dynamic>[
+                  <String, dynamic>{
+                    'name': 'id',
+                  },
+                ],
               },
               'select': <String, dynamic>{
                 '\$action': 'forbid',
@@ -832,6 +840,11 @@ class Config {
                     'type': '`\$STRING`',
                     'kind': 'param',
                     'reqd': true,
+                  },
+                ],
+                'path': <dynamic>[
+                  <String, dynamic>{
+                    'name': 'id',
                   },
                 ],
               },

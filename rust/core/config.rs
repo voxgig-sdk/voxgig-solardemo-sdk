@@ -74,6 +74,9 @@ pub fn make_config() -> Value {
                 ("options".to_string(), Value::map_of([
                     ("active".to_string(), Value::Bool(false)),
                     ("next".to_string(), Value::str("auto")),
+                    ("ops".to_string(), Value::list(vec![
+                        Value::str("list"),
+                    ])),
                     ("variable".to_string(), Value::map_of([
                         ("after".to_string(), Value::str("after")),
                         ("first".to_string(), Value::str("first")),
@@ -701,6 +704,11 @@ pub fn make_config() -> Value {
                                             ("reqd".to_string(), Value::Bool(true)),
                                         ]),
                                     ])),
+                                    ("path".to_string(), Value::list(vec![
+                                        Value::map_of([
+                                            ("name".to_string(), Value::str("id")),
+                                        ]),
+                                    ])),
                                 ])),
                                 ("select".to_string(), Value::map_of([
                                     ("$action".to_string(), Value::str("forbid")),
@@ -755,6 +763,11 @@ pub fn make_config() -> Value {
                                             ("type".to_string(), Value::str("`$STRING`")),
                                             ("kind".to_string(), Value::str("param")),
                                             ("reqd".to_string(), Value::Bool(true)),
+                                        ]),
+                                    ])),
+                                    ("path".to_string(), Value::list(vec![
+                                        Value::map_of([
+                                            ("name".to_string(), Value::str("id")),
                                         ]),
                                     ])),
                                 ])),

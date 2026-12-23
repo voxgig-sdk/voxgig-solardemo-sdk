@@ -19,7 +19,7 @@ async function makeSeneca() {
     .use('entity')
     .use('provider', {
       provider: {
-        voxgig-solardemo: {
+        'voxgig-solardemo': {
           keys: {
             apikey: { value: '' },
           },

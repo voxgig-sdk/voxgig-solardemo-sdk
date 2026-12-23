@@ -72,6 +72,9 @@ defmodule VoxgigSolardemo.Config do
           "options" => %{
             "active" => false,
             "next" => "auto",
+            "ops" => [
+              "list"
+            ],
             "variable" => %{
               "after" => "after",
               "first" => "first"
@@ -698,6 +701,11 @@ defmodule VoxgigSolardemo.Config do
                         "kind" => "param",
                         "reqd" => true
                       }
+                    ],
+                    "path" => [
+                      %{
+                        "name" => "id"
+                      }
                     ]
                   },
                   "select" => %{
@@ -753,6 +761,11 @@ defmodule VoxgigSolardemo.Config do
                         "type" => "`$STRING`",
                         "kind" => "param",
                         "reqd" => true
+                      }
+                    ],
+                    "path" => [
+                      %{
+                        "name" => "id"
                       }
                     ]
                   },

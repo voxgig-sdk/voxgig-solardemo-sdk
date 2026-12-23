@@ -493,6 +493,16 @@ public static class SdkSchema
                             },
                             "`$NIL`",
                         },
+                        ["ops"] = new List<object?>
+                        {
+                            "`$NOF`",
+                            new Dictionary<string, object?>
+                            {
+                                ["min"] = 1,
+                            },
+                            "`$LIST`",
+                            "`$NIL`",
+                        },
                         ["start"] = new List<object?>
                         {
                             "`$NOF`",
@@ -511,16 +521,6 @@ public static class SdkSchema
                                 ["min"] = 1,
                             },
                             "`$NUMBER`",
-                            "`$NIL`",
-                        },
-                        ["ops"] = new List<object?>
-                        {
-                            "`$NOF`",
-                            new Dictionary<string, object?>
-                            {
-                                ["min"] = 1,
-                            },
-                            "`$LIST`",
                             "`$NIL`",
                         },
                     },

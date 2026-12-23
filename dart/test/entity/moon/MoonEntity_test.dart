@@ -117,8 +117,20 @@ test('PreDone and PreUnexpected fire once on every exit', (t) async {
 
       // REMOVE
       final moon_ref01_match_rm0 = <String, dynamic>{'id': moon_ref01_data['id']};
-      moon_ref01_match_rm0['planet_id'] = setup['idmap']['planet_id'] ?? setup['idmap']['planet01'];
+      moon_ref01_match_rm0['planet_id'] = moon_ref01_data['planet_id'] ?? setup['idmap']['planet_id'] ?? setup['idmap']['planet01'];
+      if (!live) {
+        equal((await moon_ref01_ent.load(moon_ref01_match_rm0)).data()['id'], moon_ref01_data['id']);
+      }
       await moon_ref01_ent.remove(moon_ref01_match_rm0);
+      if (!live) {
+        dynamic gone;
+        try {
+          await moon_ref01_ent.load(moon_ref01_match_rm0);
+        } catch (err) {
+          gone = err;
+        }
+        ok(true == gone?.notFound, 'the record is still there after remove');
+      }
 
 
       // LIST

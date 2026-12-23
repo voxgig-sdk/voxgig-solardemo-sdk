@@ -379,6 +379,14 @@ const OPTSPEC = {
           ],
           "`$NIL`"
         ],
+        "ops": [
+          "`$NOF`",
+          {
+            "min": 1
+          },
+          "`$LIST`",
+          "`$NIL`"
+        ],
         "start": [
           "`$NOF`",
           {
@@ -393,14 +401,6 @@ const OPTSPEC = {
             "min": 1
           },
           "`$NUMBER`",
-          "`$NIL`"
-        ],
-        "ops": [
-          "`$NOF`",
-          {
-            "min": 1
-          },
-          "`$LIST`",
           "`$NIL`"
         ]
       },

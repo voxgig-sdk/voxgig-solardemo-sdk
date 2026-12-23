@@ -393,6 +393,14 @@ public enum SdkSchema {
           ],
           "`$NIL`"
         ],
+        "ops": [
+          "`$NOF`",
+          {
+            "min": 1
+          },
+          "`$LIST`",
+          "`$NIL`"
+        ],
         "start": [
           "`$NOF`",
           {
@@ -407,14 +415,6 @@ public enum SdkSchema {
             "min": 1
           },
           "`$NUMBER`",
-          "`$NIL`"
-        ],
-        "ops": [
-          "`$NOF`",
-          {
-            "min": 1
-          },
-          "`$LIST`",
           "`$NIL`"
         ]
       },

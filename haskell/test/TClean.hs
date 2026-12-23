@@ -1,5 +1,5 @@
 -- Generated secret-redaction sweep. Every credential slot holds a canary,
--- every diagnostic feature this SDK carries captures into a sink, a real
+-- every diagnostic feature this SDK generates captures into a sink, a real
 -- operation runs through every outcome, and every string that leaves the SDK
 -- is searched for the canaries and their encoded forms. The second action
 -- switches clean off and requires the canary to show, so a sweep that cannot
@@ -25,8 +25,8 @@ import SdkHelpers
 import SdkRuntime (base64Encode, escurlS, contextToValue, utf8Bytes)
 import qualified SdkClient as C
 import qualified SdkFeatures as F
-import Harness (hasFeature)
 import Testutil
+import qualified TClean.Ops1
 
 -- Generated: the credential's wire placement is fixed when the SDK is built.
 authSuppressed :: Bool
@@ -181,7 +181,7 @@ makeSdk sc sinks cleanopts extras = do
   let capture name = vfunc1 (\rec -> do pushValue sinks name rec; pure VNoval)
   feature <- emptyMap
   let addFeature fname extra = do
-        present <- hasFeature fname
+        present <- generates fname
         when present $ do fo <- jo (("active", VBool True) : extra); setp feature fname fo
   addFeature "log" [("logger", capture "log")]
   addFeature "debug" [("sink", capture "debug")]
@@ -246,39 +246,9 @@ type Target = (Candidate, [(String, Value)])
 -- Every entity operation this SDK offers, list and load first.
 candidates :: [Candidate]
 candidates =
-  [ Candidate "_.none" [] (\_ _ _ -> ioError (userError "no candidate"))
+  Candidate "_.none" [] (\_ _ _ -> ioError (userError "no candidate"))
       (\_ _ _ -> ioError (userError "no candidate"))
-  , Candidate "moon.list" ["planet_id"]
-      (\sdk m ctrl -> do ent <- C.moon sdk VNoval; es <- eList ent m ctrl; pure (vint (length es)))
-      (\sdk m co -> do ent <- C.moon sdk VNoval; eStream ent "list" m co)
-  , Candidate "moon.load" ["id", "planet_id"]
-      (\sdk m ctrl -> do ent <- C.moon sdk VNoval; en <- eLoad ent m ctrl; eDataGet en)
-      (\sdk m co -> do ent <- C.moon sdk VNoval; eStream ent "load" m co)
-  , Candidate "moon.create" ["planet_id"]
-      (\sdk m ctrl -> do ent <- C.moon sdk VNoval; en <- eCreate ent m ctrl; eDataGet en)
-      (\sdk m co -> do ent <- C.moon sdk VNoval; eStream ent "create" m co)
-  , Candidate "moon.remove" ["id", "planet_id"]
-      (\sdk m ctrl -> do ent <- C.moon sdk VNoval; en <- eRemove ent m ctrl; eDataGet en)
-      (\sdk m co -> do ent <- C.moon sdk VNoval; eStream ent "remove" m co)
-  , Candidate "moon.update" ["id", "planet_id"]
-      (\sdk m ctrl -> do ent <- C.moon sdk VNoval; en <- eUpdate ent m ctrl; eDataGet en)
-      (\sdk m co -> do ent <- C.moon sdk VNoval; eStream ent "update" m co)
-  , Candidate "planet.list" []
-      (\sdk m ctrl -> do ent <- C.planet sdk VNoval; es <- eList ent m ctrl; pure (vint (length es)))
-      (\sdk m co -> do ent <- C.planet sdk VNoval; eStream ent "list" m co)
-  , Candidate "planet.load" ["id"]
-      (\sdk m ctrl -> do ent <- C.planet sdk VNoval; en <- eLoad ent m ctrl; eDataGet en)
-      (\sdk m co -> do ent <- C.planet sdk VNoval; eStream ent "load" m co)
-  , Candidate "planet.create" ["id"]
-      (\sdk m ctrl -> do ent <- C.planet sdk VNoval; en <- eCreate ent m ctrl; eDataGet en)
-      (\sdk m co -> do ent <- C.planet sdk VNoval; eStream ent "create" m co)
-  , Candidate "planet.remove" ["id"]
-      (\sdk m ctrl -> do ent <- C.planet sdk VNoval; en <- eRemove ent m ctrl; eDataGet en)
-      (\sdk m co -> do ent <- C.planet sdk VNoval; eStream ent "remove" m co)
-  , Candidate "planet.update" ["id"]
-      (\sdk m ctrl -> do ent <- C.planet sdk VNoval; en <- eUpdate ent m ctrl; eDataGet en)
-      (\sdk m co -> do ent <- C.planet sdk VNoval; eStream ent "update" m co)
-  ]
+    : [Candidate n ps run str | (n, ps, run, str) <- concat [TClean.Ops1.ops]]
 
 -- The first operation that completes against a plain 200: with no
 -- arguments, else with every path parameter its points declare filled in.

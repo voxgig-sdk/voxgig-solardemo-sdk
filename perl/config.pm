@@ -82,6 +82,9 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
       "options": {
         "active": false,
         "next": "auto",
+        "ops": [
+          "list"
+        ],
         "variable": {
           "after": "after",
           "first": "first"
@@ -708,6 +711,11 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
                     "kind": "param",
                     "reqd": true
                   }
+                ],
+                "path": [
+                  {
+                    "name": "id"
+                  }
                 ]
               },
               "select": {
@@ -763,6 +771,11 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
                     "type": "`$STRING`",
                     "kind": "param",
                     "reqd": true
+                  }
+                ],
+                "path": [
+                  {
+                    "name": "id"
                   }
                 ]
               },

@@ -153,7 +153,19 @@ test('PreDone and PreUnexpected fire once on every exit', (t) async {
 
       // REMOVE
       final planet_ref01_match_rm0 = <String, dynamic>{'id': planet_ref01_data['id']};
+      if (!live) {
+        equal((await planet_ref01_ent.load(planet_ref01_match_rm0)).data()['id'], planet_ref01_data['id']);
+      }
       await planet_ref01_ent.remove(planet_ref01_match_rm0);
+      if (!live) {
+        dynamic gone;
+        try {
+          await planet_ref01_ent.load(planet_ref01_match_rm0);
+        } catch (err) {
+          gone = err;
+        }
+        ok(true == gone?.notFound, 'the record is still there after remove');
+      }
 
 
       // LIST
