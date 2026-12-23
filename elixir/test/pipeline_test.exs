@@ -26,12 +26,21 @@ defmodule VoxgigSolardemo.PipelineTest do
 
   alias Voxgig.Struct, as: S
   alias VoxgigSolardemo.Helpers, as: H
-  alias VoxgigSolardemo.{Utility, Context, Spec, Result, Response}
+  alias VoxgigSolardemo.{Utility, Context, Spec, Result, Response, Omni}
+  alias VoxgigSolardemo.Option, as: O
 
   defp client, do: VoxgigSolardemo.test()
 
   defp make_ctx(client, opname \\ "load") do
     Context.new(S.jm(["opname", opname, "ctrl", S.jm([])]), VoxgigSolardemo.get_root_ctx(client))
+  end
+
+  # A context with options of its own, read as make_options would read them:
+  # at this SDK's paths, and without the client's table.
+  defp own(ctx, options) do
+    S.setprop(ctx, "options", Omni.at_path(options))
+    S.setprop(ctx, "optable", nil)
+    ctx
   end
 
   # Transport-shaped response node with a re-readable body + lowercase headers.
@@ -67,37 +76,34 @@ defmodule VoxgigSolardemo.PipelineTest do
 
   # === feature order ===
 
-  # make_options resolves the feature add-order into __derived__.featureorder:
-  # a map defaults test-first (so the test mock is the base transport), an
-  # explicit array preserves the developer order, and a map without test is
-  # deterministic (names sorted).
+  # make_options resolves the feature add-order into the table's featureorder
+  # slot: a map defaults test-first (so the test mock is the base transport),
+  # an explicit array preserves the developer order, and a map without test is
+  # deterministic (names sorted). The config declares each feature named here:
+  # make_options refuses any other.
   defp resolve_order(feature) do
     ctx = Context.new(S.jm(["opname", "load", "ctrl", S.jm([])]), VoxgigSolardemo.get_root_ctx(client()))
-    S.setprop(ctx, "options", S.jm(["feature", feature]))
-    S.setprop(ctx, "config", S.jm(["options", S.jm([])]))
-    Utility.make_options(ctx)
-  end
-
-  defp order_list(opts) do
-    fo = S.getpath(opts, "__derived__.featureorder")
-    if S.islist(fo), do: Enum.map(0..(S.size(fo) - 1), fn i -> S.getelem(fo, i) end), else: []
+    S.setprop(ctx, "options", Omni.at_path(S.jm(["feature", feature])))
+    generated = S.jm(["cache", S.jm([]), "metrics", S.jm([]), "retry", S.jm([]), "test", S.jm([])])
+    S.setprop(ctx, "config", S.jm(["options", S.jm([]), "feature", generated]))
+    {Omni.at_home(Utility.make_options(ctx)), H.or_(O.option(ctx, O.derived("featureorder")), [])}
   end
 
   test "feature order: map form is ordered test-first" do
-    o = resolve_order(S.jm(["metrics", S.jm(["active", true]), "test", S.jm(["active", true])]))
-    assert order_list(o) == ["test", "metrics"]
+    {_o, order} = resolve_order(S.jm(["metrics", S.jm(["active", true]), "test", S.jm(["active", true])]))
+    assert order == ["test", "metrics"]
   end
 
   test "feature order: array form preserves the explicit developer order" do
-    o = resolve_order(S.jt([S.jm(["name", "metrics", "active", true]), S.jm(["name", "test", "active", true])]))
-    assert order_list(o) == ["metrics", "test"]
+    {o, order} = resolve_order(S.jt([S.jm(["name", "metrics", "active", true]), S.jm(["name", "test", "active", true])]))
+    assert order == ["metrics", "test"]
     assert S.getpath(o, "feature.metrics.active") == true
     assert S.getpath(o, "feature.test.active") == true
   end
 
   test "feature order: map form with no test orders names deterministically" do
-    o = resolve_order(S.jm(["retry", S.jm(["active", true]), "cache", S.jm(["active", true])]))
-    assert order_list(o) == ["cache", "retry"]
+    {_o, order} = resolve_order(S.jm(["retry", S.jm(["active", true]), "cache", S.jm(["active", true])]))
+    assert order == ["cache", "retry"]
   end
 
   # === make_point ===
@@ -106,6 +112,39 @@ defmodule VoxgigSolardemo.PipelineTest do
     ctx = make_ctx(client(), "nope")
     {_out, err} = Utility.make_point(ctx)
     assert err.code == "point_op_allow"
+  end
+
+  test "make_point: an allow list entry may name an action: <entity>.<op>:<action>" do
+    plain = H.deep(%{"method" => "GET", "parts" => ["episode", "{id}"], "select" => %{"exist" => ["id"]}})
+
+    audio =
+      H.deep(%{"method" => "GET", "parts" => ["episode", "{id}", "audio"],
+        "select" => %{"exist" => ["id"], "$action" => "audio"}})
+
+    point = fn allow, reqmatch ->
+      ctx = make_ctx(client())
+      op = S.getprop(ctx, "op")
+      S.setprop(op, "name", "load")
+      S.setprop(op, "entity", "episode")
+      S.setprop(op, "input", "match")
+      S.setprop(op, "points", S.jt([plain, audio]))
+      own(ctx, S.jm(["allow", S.jm(["op", S.jt([allow])])]))
+      S.setprop(ctx, "reqmatch", H.deep(reqmatch))
+      S.setprop(ctx, "match", S.jm([]))
+      {out, err} = Utility.make_point(ctx)
+      if err != nil, do: err.code, else: out
+    end
+
+    a = %{"$action" => "audio", "id" => "e1"}
+    r = %{"id" => "e1"}
+    assert point.("episode.load:audio", a) == audio
+    assert point.("episode.load:audio", r) == "point_op_allow"
+    assert point.("Episode.Load:AUDIO", a) == audio
+    assert point.("episode.load:video", a) == "point_op_allow"
+    assert point.("episode.load", a) == audio
+    assert point.("load", a) == audio
+    assert point.("load", r) == plain
+    assert point.("list", r) == "point_op_allow"
   end
 
   test "make_point rejects an operation with no endpoints" do
@@ -338,7 +377,7 @@ defmodule VoxgigSolardemo.PipelineTest do
 
     spawn(fn -> serve.(serve, 4) end)
     base = "http://127.0.0.1:#{port}"
-    ctx = make_ctx(VoxgigSolardemo.new(S.jm(["base", base])), "load")
+    ctx = make_ctx(VoxgigSolardemo.new(Omni.at_path(S.jm(["base", base, "auth", Omni.auth_off()]))), "load")
     fetchdef = fn extra -> S.jm(["method", "GET", "headers", S.jm([])] ++ extra) end
 
     try do
@@ -467,9 +506,16 @@ defmodule VoxgigSolardemo.PipelineTest do
     S.jm(["method", method, "headers", headers] ++ extra)
   end
 
+  # The secret is registered as a caller's is: the client's credential, or a
+  # clean value where the client takes none.
   defp redirect_ctx(base, clean) do
-    options = S.jm(["base", base, "apikey", @redirect_secret, "clean", S.jm(["active", clean])])
-    make_ctx(VoxgigSolardemo.new(options), "load")
+    values = if nil == Omni.credential_id(), do: ["values", S.jt([@redirect_secret])], else: []
+
+    options =
+      Omni.bound(S.jm(["base", base, "auth", Omni.auth_off(), "clean", S.jm(["active", clean] ++ values)]),
+        key: @redirect_secret
+      )
+    make_ctx(VoxgigSolardemo.new(Omni.at_path(options)), "load")
   end
 
   for clean <- [true, false] do
@@ -516,7 +562,7 @@ defmodule VoxgigSolardemo.PipelineTest do
   test "fetcher keeps a response that is not valid UTF-8 as text" do
     bytes = <<"RIFF", 0, 255, 254, "wav", 195>>
     base = "http://127.0.0.1:#{origin(:api, fn _path -> {200, nil, bytes} end)}"
-    ctx = make_ctx(VoxgigSolardemo.new(S.jm(["base", base])), "load")
+    ctx = make_ctx(VoxgigSolardemo.new(Omni.at_path(S.jm(["base", base, "auth", Omni.auth_off()]))), "load")
     {res, err} = Utility.fetcher(ctx, base <> "/file", S.jm(["method", "GET", "headers", S.jm([])]))
     assert err == nil
     assert S.getprop(res, "unreadable") == true
@@ -525,7 +571,7 @@ defmodule VoxgigSolardemo.PipelineTest do
 
   # Nothing listens on port 9: a request the guard let through fails there.
   test "fetcher refuses a non-GET under the GET-only guard" do
-    c = VoxgigSolardemo.new(S.jm(["base", "http://127.0.0.1:9"]))
+    c = VoxgigSolardemo.new(Omni.at_path(S.jm(["base", "http://127.0.0.1:9", "auth", Omni.auth_off()])))
     ctx = make_ctx(c, "create")
     url = "http://127.0.0.1:9/planet/p1?apikey=GUARDKEY01"
     fetchdef = fn method -> S.jm(["method", method, "headers", S.jm([])]) end
@@ -592,6 +638,34 @@ defmodule VoxgigSolardemo.PipelineTest do
     assert S.getprop(S.getprop(S.getprop(ctx, "ctrl"), "explain"), "fetchdef") != nil
   end
 
+  test "done keeps the body size in the cleaned explain record, never a sensitive field" do
+    field = "CANARY-PW-j4k8m2n6p0"
+    seen = S.jm([])
+
+    c =
+      util_override(client(), "fetcher", fn _c, _u, f ->
+        S.setprop(seen, "body", S.getprop(f, "body"))
+        {S.jm(["status", 200, "statusText", "OK", "headers", S.jm([]), "json", fn -> nil end, "body", "b"]), nil}
+      end)
+
+    ctx = make_ctx(c)
+    explain = S.jm([])
+    S.setprop(S.getprop(ctx, "ctrl"), "explain", explain)
+    spec = spec_of(%{"method" => "POST", "base" => "http://h", "path" => "a", "body" => %{"password" => field, "title" => "t"}})
+    S.setprop(ctx, "spec", spec)
+    Utility.make_request(ctx)
+    S.setprop(explain, "spec", spec)
+    S.setprop(ctx, "result", Result.new(H.deep(%{"ok" => true})))
+    Utility.done(ctx)
+    sent = S.getprop(seen, "body")
+    assert is_binary(sent) and String.contains?(sent, field)
+    refute String.contains?(S.jsonify(explain), field)
+    fetchdef = S.getprop(explain, "fetchdef")
+    assert S.getprop(fetchdef, "bodySize") == byte_size(sent)
+    assert S.getprop(fetchdef, "body") == nil
+    assert S.getprop(fetchdef, "method") == "POST"
+  end
+
   test "make_request a fetchdef error surfaces as a response error" do
     c = util_override(client(), "make_fetch_def", fn _ctx -> {nil, VoxgigSolardemo.Error.new("fetchdef_boom", "boom")} end)
     ctx = make_ctx(c)
@@ -630,6 +704,31 @@ defmodule VoxgigSolardemo.PipelineTest do
     assert is_binary(S.getprop(fetchdef, "body"))
     assert String.contains?(S.getprop(fetchdef, "url"), "http://h")
     assert S.getprop(ctx, "result") != nil
+  end
+
+  test "make_fetch_def sends a JSON body without indentation" do
+    ctx = make_ctx(client(), "create")
+    body = %{"thing" => %{"items" => [1, true, %{"box" => "a  b"}]}}
+    S.setprop(ctx, "spec", spec_of(%{"method" => "POST", "base" => "http://h", "path" => "a", "body" => body}))
+    {fetchdef, err} = Utility.make_fetch_def(ctx)
+    assert err == nil
+    assert S.getprop(fetchdef, "body") == ~s({"thing":{"items":[1,true,{"box":"a  b"}]}})
+
+    # A string on a point that declares no JSON body goes as given.
+    given = ~s({\n  "box": 1\n})
+    S.setprop(S.getprop(ctx, "spec"), "body", given)
+    {fetchdef, err} = Utility.make_fetch_def(ctx)
+    assert err == nil
+    assert S.getprop(fetchdef, "body") == given
+  end
+
+  test "make_fetch_def sends every digit of a number in a JSON body" do
+    ctx = make_ctx(client(), "create")
+    body = %{"n" => [1234567.89, 0.1234567890123456, 9007199254740993]}
+    S.setprop(ctx, "spec", spec_of(%{"method" => "POST", "base" => "http://h", "path" => "a", "body" => body}))
+    {fetchdef, err} = Utility.make_fetch_def(ctx)
+    assert err == nil
+    assert S.getprop(fetchdef, "body") == ~s({"n":[1234567.89,0.1234567890123456,9007199254740993]})
   end
 
   # === make_error + done ===
@@ -737,13 +836,19 @@ defmodule VoxgigSolardemo.PipelineTest do
   # decides the container and the name, so the cases read them from a probe
   # run instead of assuming the authorization header. `pair` is the
   # `<scheme>=` lead-in of a cookie credential, which rides the header bag
-  # under "cookie". `basic` is false so an HTTP Basic SDK places the key as is.
+  # under "cookie". The config is the client's, whose schemes bind the credential.
   defp auth_ctx(c, options, spec) do
-    fakeclient = S.jm(["options", H.deep(options)])
+    fakeclient = S.jm(["_options", Omni.at_path(H.deep(options))])
 
     ctx =
       Context.new(
-        S.jm(["opname", "load", "client", fakeclient, "utility", VoxgigSolardemo.get_utility(c), "ctrl", S.jm([])]),
+        S.jm([
+          "opname", "load",
+          "client", fakeclient,
+          "utility", VoxgigSolardemo.get_utility(c),
+          "config", VoxgigSolardemo.Config.shared_config(),
+          "ctrl", S.jm([])
+        ]),
         nil
       )
 
@@ -751,7 +856,13 @@ defmodule VoxgigSolardemo.PipelineTest do
     ctx
   end
 
-  defp auth_opts(prefix), do: %{"prefix" => prefix, "basic" => false}
+  defp auth_opts(prefix), do: H.deep(%{"auth" => %{"prefix" => prefix}})
+
+  # The options with the credential at the option the scheme binds, and a
+  # Basic password or a signing secret beside it.
+  defp credential(options, key, pass \\ nil) do
+    Omni.bound(options, if(pass == nil, do: [key: key], else: [key: key, pass: pass]))
+  end
 
   defp auth_bags, do: Spec.new(H.deep(%{"headers" => %{}, "query" => %{}, "step" => "s"}))
 
@@ -782,7 +893,18 @@ defmodule VoxgigSolardemo.PipelineTest do
     end)
   end
 
-  defp auth_cred, do: auth_probe(%{"apikey" => "K", "auth" => auth_opts("Bearer")})
+  defp auth_cred, do: auth_probe(credential(auth_opts("Bearer"), "K"))
+
+  # The first scheme decides what goes out: a key or a token as it is, HTTP
+  # Basic the user and password joined and base64-encoded (RFC 7617).
+  defp primary_kind do
+    found = S.getprop(VoxgigSolardemo.Config.shared_config(), "schemes")
+    if S.islist(found) and S.size(found) > 0, do: S.getprop(S.getelem(found, 0), "kind")
+  end
+
+  defp basic?, do: primary_kind() == "basic"
+
+  defp sent(key), do: if(basic?(), do: Base.encode64(key <> ":"), else: key)
 
   # Runs prepare_auth over fresh bags, seeding the credential's slot first
   # when there is a seed, and returns what is left there.
@@ -800,50 +922,120 @@ defmodule VoxgigSolardemo.PipelineTest do
   end
 
   test "prepare_auth guards a missing spec" do
-    ctx = auth_ctx(client(), %{"auth" => %{"prefix" => ""}, "apikey" => "K"}, nil)
+    ctx = auth_ctx(client(), credential(auth_opts(""), "K"), nil)
     {_o, err} = Utility.prepare_auth(ctx)
     assert err.code == "auth_no_spec"
   end
 
-  # Without this every case below could pass on the public-API path.
+  # Without this every case below could pass on the public-API path. Every
+  # credential the scheme takes, a Basic password included, so something
+  # lands unless the API is public.
   test "prepare_auth the probe finds the credential this sdk places" do
-    any = auth_probe(%{"apikey" => "K", "secret" => "S", "auth" => %{"prefix" => "Bearer", "basic" => true}})
+    any = auth_probe(credential(auth_opts("Bearer"), "K", "S"))
     assert (auth_cred() == nil) == (any == nil), "the probe missed a credential this SDK places"
+    # A primary scheme that places a credential leaves no public-API path.
+    if primary_kind() in ["apikey", "bearer", "basic"],
+      do: assert(auth_cred() != nil, "the probe found no credential of the primary scheme")
   end
 
-  test "prepare_auth places the apikey where this api puts it" do
+  test "prepare_auth places the credential where this api puts it" do
     case auth_cred() do
       nil ->
-        assert auth_placed(%{"apikey" => "K", "auth" => auth_opts("Bearer")}, nil) == nil
+        assert auth_placed(credential(auth_opts("Bearer"), "K"), nil) == nil
 
       %{pair: pair, value: value} when pair != "" ->
         assert cookie_pair?(value), "expected a cookie pair, got #{inspect(value)}"
 
       # A query parameter has nowhere to put a scheme name.
       %{where: where, value: value} ->
-        assert value == if(where == "query", do: "K", else: "Bearer K")
+        assert value == if(where == "query", do: "K", else: "Bearer " <> sent("K"))
     end
   end
 
-  test "prepare_auth a raw apikey goes in as is" do
-    placed = auth_placed(%{"apikey" => "K", "auth" => auth_opts("")}, nil)
+  test "prepare_auth a raw credential goes in as is" do
+    placed = auth_placed(credential(auth_opts(""), "K"), nil)
 
     case auth_cred() do
       nil -> assert placed == nil
-      cred -> assert placed == cred.pair <> "K"
+      cred -> assert placed == cred.pair <> sent("K")
     end
   end
 
-  test "prepare_auth an empty apikey drops the credential" do
-    assert auth_placed(%{"apikey" => "", "auth" => auth_opts("Bearer")}, "stale") == nil
+  test "prepare_auth an empty credential drops it" do
+    assert auth_placed(credential(auth_opts("Bearer"), ""), "stale") == nil
   end
 
-  test "prepare_auth a public api drops the credential" do
-    assert auth_placed(%{"apikey" => "K"}, "stale") == nil
+  test "prepare_auth auth switched off drops the credential" do
+    assert auth_placed(credential(H.deep(%{"auth" => %{"active" => false}}), "K"), "stale") == nil
   end
 
-  test "prepare_auth a missing apikey option drops the credential" do
-    assert auth_placed(%{"auth" => auth_opts("Bearer")}, "stale") == nil
+  test "prepare_auth a missing credential option drops the credential" do
+    assert auth_placed(auth_opts("Bearer"), "stale") == nil
+  end
+
+  # HTTP Basic joins the user with a password, which may be empty (RFC 7617).
+  test "prepare_auth HTTP Basic sends the user with a blank password" do
+    case auth_cred() do
+      %{where: "headers", pair: ""} ->
+        if basic?() do
+          basic = H.deep(%{"auth" => %{"prefix" => "Basic"}})
+          placed = fn key, pass, seed -> auth_placed(credential(basic, key, pass), seed) end
+          assert placed.("K", "S", nil) == "Basic " <> Base.encode64("K:S")
+          assert placed.("K", nil, nil) == "Basic " <> Base.encode64("K:")
+          assert placed.("K", "", nil) == "Basic " <> Base.encode64("K:")
+          assert placed.("", "S", "stale") == nil
+        end
+
+      _ ->
+        refute basic?(), "a Basic SDK's probe found no credential in the header"
+    end
+  end
+
+  # Each scheme a client can choose reads its credential from the options its
+  # slots bind: a key or a token as it is, a Basic user and password encoded
+  # as a pair. A signing scheme places nothing here: the hmac feature signs,
+  # and a scheme placing it elsewhere than the primary cannot be chosen.
+  test "prepare_auth each scheme sends what its slots bind" do
+    found = S.getprop(VoxgigSolardemo.Config.shared_config(), "schemes")
+    schemes = if S.islist(found), do: for(i <- 0..(S.size(found) - 1)//1, do: S.getelem(found, i)), else: []
+    where = fn auth -> H.str_or(if(S.ismap(auth), do: S.getprop(auth, "in")), "header") end
+    primary = if schemes == [], do: "header", else: where.(S.getprop(hd(schemes), "auth"))
+
+    checked =
+      schemes
+      |> Enum.filter(&("hmac" != S.getprop(&1, "kind") and where.(S.getprop(&1, "auth")) == primary))
+      |> Enum.map(fn scheme ->
+        kind = S.getprop(scheme, "kind")
+        auth = S.getprop(scheme, "auth")
+        opts = credential(S.jm(["auth", S.jm(["scheme", S.getprop(scheme, "name")])]), "BOUND01", "PASS01")
+        ctx = make_ctx(VoxgigSolardemo.test(nil, Omni.at_path(opts)), "load")
+        spec = auth_bags()
+        S.setprop(ctx, "spec", spec)
+        Utility.prepare_auth(ctx)
+
+        raw = if kind == "basic", do: Base.encode64("BOUND01:PASS01"), else: "BOUND01"
+        text = fn key -> H.str_or(if(S.ismap(auth), do: S.getprop(auth, key)), "") end
+
+        want =
+          case where.(auth) do
+            "query" -> raw
+            "cookie" -> text.("name") <> "=" <> raw
+            _ -> if text.("prefix") == "", do: raw, else: text.("prefix") <> " " <> raw
+          end
+
+        first = fn bag ->
+          case S.keysof(bag) do
+            [key | _] -> S.getprop(bag, key)
+            _ -> nil
+          end
+        end
+
+        got = first.(S.getprop(spec, "headers")) || first.(S.getprop(spec, "query"))
+        assert got == want, "the #{kind} scheme '#{S.getprop(scheme, "name")}' placed #{inspect(got)}"
+        kind
+      end)
+
+    IO.puts("prepare_auth: #{length(checked)} scheme(s) send what their slots bind")
   end
 
   # === result helpers ===

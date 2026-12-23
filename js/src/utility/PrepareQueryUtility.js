@@ -1,6 +1,12 @@
 
-const { callArgs } = require('./ParamUtility')
+const { callArgs, paramDefault } = require('./ParamUtility')
 
+/** @typedef {InstanceType<typeof import('../types').Context>} Context */
+
+/**
+ * @param {Context} ctx
+ * @returns {Record<string, any>}
+ */
 function prepareQuery(ctx) {
   const utility = ctx.utility
   const struct = utility.struct
@@ -16,11 +22,12 @@ function prepareQuery(ctx) {
   // A path parameter travels in the path. The generated config lists them as
   // args.params, which prepareParams reads; params is the older list of names.
   const inpath = params.concat(
-    ((point.args && point.args.params) || []).map((p) => p && p.name))
+    ((point.args && point.args.params) || []).map((/** @type {any} */ p) => p && p.name))
 
   // A query parameter travels under the name the definition gives it, its
   // orig, which the model may have renamed for the caller.
   const wire = Object.create(null)
+  /** @type {string[]} */
   const declared = []
   for (const q of ((point.args && point.args.query) || [])) {
     if (q && 'string' === typeof q.name) {
@@ -35,10 +42,11 @@ function prepareQuery(ctx) {
   // body declares in the body, unless a query parameter shares its name.
   const elsewhere = ((point.args && point.args.header) || [])
     .concat((point.args && point.args.cookie) || [])
-    .map((a) => a && a.name)
+    .map((/** @type {any} */ a) => a && a.name)
     .concat(Array.isArray(point.fields) ? point.fields : [])
-    .filter((name) => !declared.includes(name))
+    .filter((/** @type {string} */ name) => !declared.includes(name))
 
+  /** @type {Record<string, any>} */
   const out = {}
   for (let [key, val] of items(reqmatch)) {
     if (null != val && '$action' !== key && !inpath.includes(key) && !elsewhere.includes(key)) {
@@ -46,10 +54,18 @@ function prepareQuery(ctx) {
     }
   }
 
-  // A create or update passes its query arguments in its data.
+  // A create or update passes its query arguments in its data, and the
+  // client's params option gives one the call does not.
   for (const arg of callArgs(ctx, 'query')) {
-    if (null != arg.val && !inpath.includes(arg.name)) {
-      out[arg.wire] = arg.val
+    if (inpath.includes(arg.name)) {
+      continue
+    }
+    let val = arg.val
+    if (null == val && null == struct.getprop(out, arg.wire)) {
+      val = paramDefault(ctx, arg.name, arg.wire)
+    }
+    if (null != val) {
+      out[arg.wire] = val
     }
   }
 

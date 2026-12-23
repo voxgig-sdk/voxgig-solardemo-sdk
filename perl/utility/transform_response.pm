@@ -15,6 +15,7 @@ package VoxgigSolardemoUtilities;
 
 our %REGISTRY;
 
+# (VoxgigSolardemoContext $ctx) -> Any
 $REGISTRY{transform_response} = sub {
   my ($ctx) = @_;
   my $spec = $ctx->{spec};

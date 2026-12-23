@@ -82,7 +82,7 @@ default) spawns a fresh process per client.
 ### Call the `voxgig-solardemo_list` tool
 
 Args: `entity` (required), `query` (optional: filter map; moon needs one naming the parent, and for the others omit it for the first page).
-Returns the first page of records as JSON:
+Returns the first page of records under `items` as JSON:
 
 ```jsonc
 { "entity": "moon", "query": { "planet_id": "example" } }
@@ -112,14 +112,29 @@ make build       # native binary for this machine
 make build-all   # linux/darwin/windows x amd64/arm64, under dist/<os>-<arch>/
 ```
 
+### Install with go install
+
+Once this module's release tag is on its repository, Go builds and installs the
+binary without a clone:
+
+```sh
+go install github.com/voxgig-sdk/voxgig-solardemo-sdk/go-mcp@latest   # -> $(go env GOPATH)/bin/go-mcp
+```
+
+The binary takes the module's last path element as its name, `go-mcp`.
+
 ## Reference
 
 ### Tools
 
 | Tool | Args | Returns | MCP hints |
 |------|------|---------|-----------|
-| `voxgig-solardemo_list` | `entity`, `query` (optional map) | The first page of records as JSON | read-only |
+| `voxgig-solardemo_list` | `entity`, `query` (optional map) | The first page of records under `items` as JSON | read-only |
 | `voxgig-solardemo_load` | `entity`, `query` (required map) | The record as JSON | read-only |
+
+A list tool returns an object, `{ "items": [...] }`, as MCP requires a tool's
+`structuredContent` to be a JSON object; every other tool returns the record
+itself. The same JSON is the result's text content.
 
 On error, a tool returns an MCP error result (`isError: true`) whose text is the
 failure message (e.g. unknown entity, or an API error).
@@ -181,7 +196,16 @@ curl -sN -X POST http://localhost:18080 \
 one tool per operation the SDK's entities have. Each dispatches on the
 `entity` argument to the matching entity in the sibling Go SDK at `../go`,
 calls its operation, unwraps the `Entity` wrappers to plain data, and returns
-it as pretty-printed JSON.
+it as pretty-printed JSON, a list under `items`.
+
+### How the SDK is resolved
+
+`go.mod` requires `github.com/voxgig-sdk/voxgig-solardemo-sdk/go` at `v0.1.0`, the SDK's own release
+tag, with no `replace`, so `go install` and the Go module proxy can resolve it.
+`make build` first writes a `go.work`, which git ignores, that replaces the SDK
+with the sibling Go SDK at `../go`, so a local build reads the SDK
+checkout instead of the release. The release tag of this module is cut
+only once the SDK's own `v0.1.0` tag is on the repository.
 
 ### Why two transports
 

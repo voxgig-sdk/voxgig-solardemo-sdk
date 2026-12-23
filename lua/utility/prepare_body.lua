@@ -2,6 +2,8 @@
 
 local vs = require("utility.struct.struct")
 local media = require("utility.media")
+local binary = require("utility.binary")
+local optionmod = require("utility.option")
 
 -- A list, load or remove routed to a method with a body sends the match
 -- fields that body declares, never a path parameter, and never a header,
@@ -37,14 +39,76 @@ local function match_body(ctx, fields)
   return body
 end
 
+-- The encoded body, with its content type replacing any the headers carry:
+-- a multipart boundary is the encoder's alone to choose.
+local function encode_body(ctx, kind, data)
+  local codec = ctx.utility.codec
+  local encode = type(codec) == "table" and codec[kind] or nil
+  if type(encode) ~= "function" then
+    return nil, ctx:make_error("body_codec_missing",
+      "This SDK was generated without a " .. kind .. " encoder.")
+  end
+
+  local encoded, err = encode(ctx, data, ctx.sources or {})
+  if err ~= nil then
+    return nil, err
+  end
+
+  local headers = ctx.spec ~= nil and ctx.spec.headers or nil
+  if type(headers) == "table" then
+    local drop = {}
+    for key in pairs(headers) do
+      if type(key) == "string" and string.lower(key) == "content-type" then
+        drop[#drop + 1] = key
+      end
+    end
+    for _, key in ipairs(drop) do
+      headers[key] = nil
+    end
+    headers["content-type"] = encoded.type
+  end
+  return encoded.body, nil
+end
+
+-- Answers the body, or nil and an error for make_spec to raise.
+---@param ctx VoxgigSolardemoContext
+---@return any
 local function prepare_body_util(ctx)
   local op = ctx.op
 
   if op.input == "data" then
+    local refused = binary.lift_sources(ctx)
+    if refused ~= nil then
+      return nil, refused
+    end
+
     if media.is_raw_request(ctx.point) then
-      return media.raw_body(ctx.reqdata)
+      -- A caller's bare stream can be read once; it is read now, within
+      -- maxBuffer, so that a retry sends the same bytes. A source's stream is
+      -- never buffered.
+      local buffer = optionmod.OPTION["limit.buffer"]
+      local max = optionmod.option(ctx, buffer)
+      max = type(max) == "number" and max or 16777216
+      local raw = media.raw_body(ctx.sources, max)
+      if raw == nil and type(ctx.sources) == "table" and ctx.sources[media.RAW_BODY] ~= nil then
+        return nil, ctx:make_error("binary_too_large", "A stream given as the body is read into " ..
+          "memory before it is sent, and this one is longer than " .. buffer.path .. " (" ..
+          string.format("%d", max) .. " bytes): send it as client.binary.stream(...), which " ..
+          "the binary feature streams.")
+      end
+      if binary.in_memory(raw) then
+        return raw.data
+      end
+      if binary.is_source(raw) then
+        return binary.plan({ raw }, raw.type)
+      end
+      return raw
     end
     local body = ctx.utility.transform_request(ctx)
+    local kind = vs.getpath(ctx.point, "body.kind")
+    if kind == "form" or kind == "multipart" then
+      return encode_body(ctx, kind, body)
+    end
     return body
   end
 

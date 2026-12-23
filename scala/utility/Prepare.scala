@@ -36,26 +36,11 @@ object PrepareMethod {
 object PrepareParams {
   def prepareParams(ctx: Context): JMap[String, Object] = {
     val utility = ctx.utility
-    val point = ctx.point
-
-    var params: JList[Object] = null
-    val argsMap = Helpers.toMapAny(Struct.getprop(point, "args"))
-    if (argsMap != null) {
-      Struct.getprop(argsMap, "params") match { case l: JList[_] => params = l.asInstanceOf[JList[Object]]; case _ => }
-    }
-    if (params == null) params = new ArrayList[Object]()
 
     val out = new LinkedHashMap[String, Object]()
-    val it = params.iterator()
-    while (it.hasNext) {
-      val pd = it.next()
+    for (pd <- ParamDef.list(ctx.point)) {
       val v = utility.param(ctx, pd)
-      if (v != null) {
-        val pdm = Helpers.toMapAny(pd)
-        if (pdm != null) {
-          Struct.getprop(pdm, "name") match { case name: String if name != "" => out.put(name, v); case _ => }
-        }
-      }
+      if (v != null && pd.name != null && pd.name != "") out.put(pd.name, v)
     }
     out
   }
@@ -123,9 +108,11 @@ object PrepareQuery {
       if (v != null && "$action" != key && !containsStr(params, key)) out.put(wire.getOrDefault(key, key), v)
     }
 
-    // A create or update passes its query arguments in its data.
-    for ((name, orig, v) <- Param.callArgs(ctx, "query") if v != null && !containsStr(params, name)) {
-      out.put(orig, v)
+    // A create or update passes its query arguments in its data, and the
+    // client's params option gives one the call does not.
+    for ((name, orig, passed) <- Param.callArgs(ctx, "query") if !containsStr(params, name)) {
+      val v = if (passed == null && out.get(orig) == null) Param.paramDefault(ctx, name, orig) else passed
+      if (v != null) out.put(orig, v)
     }
     out
   }
@@ -141,11 +128,23 @@ object PrepareQuery {
 
 object PrepareHeaders {
   def prepareHeaders(ctx: Context): JMap[String, Object] = {
-    val options = ctx.client.optionsMap()
-    val headers = Struct.getprop(options, "headers")
-    val cloned = if (headers == null) null else Helpers.toMapAny(Struct.clone(headers))
-    val out: JMap[String, Object] = Media.headers(ctx.point,
-      if (cloned != null) cloned else new LinkedHashMap[String, Object]())
+    val own = Helpers.toMapAny(Struct.clone(OptionUtility.option(ctx, OptionUtility.OPTION.get("headers")))) match {
+      case null => new LinkedHashMap[String, Object]()
+      case m => m
+    }
+
+    // A call's own headers replace the client's of the same name, whatever its case.
+    val call = if (ctx.ctrl == null) null else ctx.ctrl.headers
+    if (call != null) {
+      Clean.cleanAddSensitive(ctx, java.util.Collections.singletonMap("headers", call))
+      call.forEach((name, value) => {
+        val lower = String.valueOf(name).toLowerCase(java.util.Locale.ROOT)
+        own.keySet().removeIf(k => k != null && k.toLowerCase(java.util.Locale.ROOT) == lower)
+        if (value != null) own.put(name, value)
+      })
+    }
+
+    val out: JMap[String, Object] = Media.headers(ctx.point, own)
 
     // A header argument replaces a default of the same name, whatever its case.
     for ((_, wire, v) <- Param.callArgs(ctx, "header") if v != null) {
@@ -222,13 +221,41 @@ object PrepareHeaders {
 object PrepareBody {
   def prepareBody(ctx: Context): Object =
     if ("data" == ctx.op.input) {
-      if (Media.isRawRequest(ctx.point)) Media.rawBody(ctx.reqdata)
-      else ctx.utility.transformRequest(ctx)
+      Binary.liftSources(ctx)
+      if (Media.isRawRequest(ctx.point)) Media.rawBody(ctx, ctx.sources)
+      else {
+        val body = ctx.utility.transformRequest(ctx)
+        Struct.getprop(Struct.getprop(ctx.point, "body"), "kind") match {
+          case kind: String if "form" == kind || "multipart" == kind => encodeBody(ctx, kind, body)
+          case _ => body
+        }
+      }
     }
     else Struct.getprop(ctx.point, "fields") match {
       case fields: JList[_] if !fields.isEmpty => matchBody(ctx, fields)
       case _ => null
     }
+
+  // The encoded body, with its content type replacing any the headers carry:
+  // a multipart boundary is the encoder's alone to choose.
+  private def encodeBody(ctx: Context, kind: String, data: Object): Object = {
+    val encode = if (ctx.utility.codec == null) null else ctx.utility.codec.get(kind)
+    val encoded = encode match {
+      case f: Function3[_, _, _, _] =>
+        f.asInstanceOf[BodyEncoder](ctx, data,
+          if (ctx.sources == null) new LinkedHashMap[String, Object]() else ctx.sources)
+      case _ =>
+        throw ctx.makeError("body_codec_missing", "This SDK was generated without a " + kind + " encoder.")
+    }
+
+    val headers = if (ctx.spec == null) null else ctx.spec.headers
+    if (headers != null) {
+      headers.keySet().removeIf(k => k != null && "content-type" == k.toLowerCase(java.util.Locale.ROOT))
+      headers.put("content-type", encoded.mediaType)
+    }
+
+    encoded.body
+  }
 
   // A list, load or remove routed to a method with a body sends the match
   // fields that body declares, never a path parameter, and never a header,

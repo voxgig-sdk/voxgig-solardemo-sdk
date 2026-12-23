@@ -80,12 +80,13 @@ class Config {
           'x-api-key',
           'idempotency-key',
         ],
+        'trace': false,
       },
       'optspec': <String, dynamic>{
         'now': '`\$FUNCTION`',
         'onEntry': '`\$FUNCTION`',
       },
-      'strict': false,
+      'strict': true,
       'transport': 'none',
     },
     'idempotency': <String, dynamic>{
@@ -107,7 +108,7 @@ class Config {
       'optspec': <String, dynamic>{
         'keygen': '`\$FUNCTION`',
       },
-      'strict': false,
+      'strict': true,
       'transport': 'none',
     },
     'metrics': <String, dynamic>{
@@ -116,47 +117,50 @@ class Config {
       },
       'optspec': <String, dynamic>{
         'now': '`\$FUNCTION`',
+        'sink': '`\$FUNCTION`',
       },
-      'strict': false,
+      'strict': true,
       'transport': 'none',
     },
     'paging': <String, dynamic>{
       'options': <String, dynamic>{
         'active': false,
-        'afterVar': 'after',
-        'cursorParam': 'cursor',
-        'firstVar': 'first',
-        'limitParam': 'limit',
-        'pageParam': 'page',
-        'startPage': 1,
+        'next': 'auto',
+        'variable': <String, dynamic>{
+          'after': 'after',
+          'first': 'first',
+        },
+        'param': <String, dynamic>{
+          'cursor': 'cursor',
+          'limit': 'limit',
+          'page': 'page',
+        },
+        'start': 1,
       },
       'optspec': <String, dynamic>{
         'limit': '`\$NUMBER`',
         'ops': '`\$LIST`',
       },
-      'strict': false,
+      'strict': true,
       'transport': 'none',
     },
     'ratelimit': <String, dynamic>{
       'options': <String, dynamic>{
         'active': false,
-        'burst': 5,
         'rate': 5,
       },
       'optspec': <String, dynamic>{
+        'burst': '`\$NUMBER`',
         'now': '`\$FUNCTION`',
         'sleep': '`\$FUNCTION`',
       },
-      'strict': false,
+      'strict': true,
       'transport': 'wrap',
     },
     'retry': <String, dynamic>{
       'options': <String, dynamic>{
         'active': false,
         'factor': 2,
-        'maxDelay': 2000,
-        'minDelay': 50,
-        'retries': 2,
         'statuses': <dynamic>[
           408,
           425,
@@ -166,12 +170,17 @@ class Config {
           503,
           504,
         ],
+        'delay': <String, dynamic>{
+          'max': 2000,
+          'min': 50,
+        },
+        'count': 2,
       },
       'optspec': <String, dynamic>{
         'jitter': '`\$BOOLEAN`',
         'sleep': '`\$FUNCTION`',
       },
-      'strict': false,
+      'strict': true,
       'transport': 'wrap',
     },
     'secrets': <String, dynamic>{
@@ -180,22 +189,41 @@ class Config {
         'cache': true,
         'exchange': <String, dynamic>{
           'active': false,
+          'grant': 'refresh_token',
           'method': 'POST',
           'path': 'auth/token',
           'redirect': 'refuse',
-          'refresh': '',
           'request': 'refresh_token',
           'response': 'access_token',
           'retries': 1,
           'statuses': <dynamic>[
             401,
           ],
+          'url': '',
         },
-        'name': 'apikey',
+        'name': '',
         'providers': <dynamic>[],
       },
-      'optspec': <String, dynamic>{},
-      'strict': false,
+      'optspec': <String, dynamic>{
+        'exchange': <String, dynamic>{
+          'url': <dynamic>[
+            '`\$NOF`',
+            <String, dynamic>{
+              'min': 1,
+            },
+            <dynamic>[
+              '`\$EXACT`',
+              '',
+            ],
+            <dynamic>[
+              '`\$LIKE`',
+              '^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]',
+            ],
+            '`\$NIL`',
+          ],
+        },
+      },
+      'strict': true,
       'transport': 'wrap',
     },
     'test': <String, dynamic>{
@@ -203,10 +231,22 @@ class Config {
         'active': false,
       },
       'optspec': <String, dynamic>{
+        'binary': '`\$MAP`',
         'entity': '`\$MAP`',
-        'net': '`\$MAP`',
+        'net': <String, dynamic>{
+          'body': '`\$MAP`',
+          'errorTimes': '`\$NUMBER`',
+          'failStatus': '`\$NUMBER`',
+          'failTimes': '`\$NUMBER`',
+          'latency': <String, dynamic>{
+            'max': '`\$NUMBER`',
+            'min': '`\$NUMBER`',
+          },
+          'offline': '`\$BOOLEAN`',
+          'sleep': '`\$FUNCTION`',
+        },
       },
-      'strict': false,
+      'strict': true,
       'transport': 'base',
     },
     'timeout': <String, dynamic>{
@@ -219,7 +259,7 @@ class Config {
         'now': '`\$FUNCTION`',
         'setTimer': '`\$FUNCTION`',
       },
-      'strict': false,
+      'strict': true,
       'transport': 'wrap',
     },
 
@@ -235,11 +275,24 @@ class Config {
     'headers': <String, dynamic>{
       'content-type': 'application/json',
     },
-    'entity': <String, dynamic>{
-      'moon': <String, dynamic>{},
-      'planet': <String, dynamic>{},
-    },
   };
+
+  // The options a client is refused without.
+  final List<dynamic> credential = <dynamic>[];
+
+  // The options that set the credential.
+  final List<dynamic> needs = <dynamic>[];
+
+  // The servers a caller names, each with its URL and variables.
+  final List<dynamic> servers = <dynamic>[
+    <String, dynamic>{
+      'name': '0',
+      'url': 'http://localhost:8901',
+    },
+  ];
+
+  // The security schemes a client can choose, the primary first.
+  final List<dynamic> schemes = <dynamic>[];
 
   final Map<String, dynamic> entity = <String, dynamic>{
     'moon': <String, dynamic>{
@@ -331,6 +384,7 @@ class Config {
                   'planet_id',
                 ],
               },
+              'credential': 'none',
               'response': <String, dynamic>{
                 'kind': 'json',
                 'media': 'application/json',
@@ -387,6 +441,7 @@ class Config {
                   'planet_id',
                 ],
               },
+              'credential': 'none',
               'response': <String, dynamic>{
                 'kind': 'json',
                 'media': 'application/json',
@@ -459,6 +514,7 @@ class Config {
                   'planet_id',
                 ],
               },
+              'credential': 'none',
               'response': <String, dynamic>{
                 'kind': 'json',
                 'media': 'application/json',
@@ -531,6 +587,7 @@ class Config {
                   'planet_id',
                 ],
               },
+              'credential': 'none',
             },
           ],
         },
@@ -599,6 +656,7 @@ class Config {
                   'planet_id',
                 ],
               },
+              'credential': 'none',
               'response': <String, dynamic>{
                 'kind': 'json',
                 'media': 'application/json',
@@ -610,7 +668,10 @@ class Config {
       'relations': <String, dynamic>{
         'ancestors': <dynamic>[
           <dynamic>[
-            '\$.main.kit.entity.planet',
+            <String, dynamic>{
+              'entity': '\$.main.kit.entity.planet',
+              'kind': 'param',
+            },
           ],
         ],
       },
@@ -724,6 +785,7 @@ class Config {
                   'id',
                 ],
               },
+              'credential': 'none',
               'response': <String, dynamic>{
                 'kind': 'json',
                 'media': 'application/json',
@@ -779,6 +841,7 @@ class Config {
                   'id',
                 ],
               },
+              'credential': 'none',
               'response': <String, dynamic>{
                 'kind': 'json',
                 'media': 'application/json',
@@ -807,6 +870,7 @@ class Config {
               },
               'args': <String, dynamic>{},
               'select': <String, dynamic>{},
+              'credential': 'none',
               'response': <String, dynamic>{
                 'kind': 'json',
                 'media': 'application/json',
@@ -841,6 +905,7 @@ class Config {
               },
               'args': <String, dynamic>{},
               'select': <String, dynamic>{},
+              'credential': 'none',
               'response': <String, dynamic>{
                 'kind': 'json',
                 'media': 'application/json',
@@ -897,6 +962,7 @@ class Config {
                   'id',
                 ],
               },
+              'credential': 'none',
               'response': <String, dynamic>{
                 'kind': 'json',
                 'media': 'application/json',
@@ -953,6 +1019,7 @@ class Config {
                   'id',
                 ],
               },
+              'credential': 'none',
             },
           ],
         },
@@ -1005,6 +1072,7 @@ class Config {
                   'id',
                 ],
               },
+              'credential': 'none',
               'response': <String, dynamic>{
                 'kind': 'json',
                 'media': 'application/json',
@@ -1024,6 +1092,10 @@ class Config {
         'main': main,
         'feature': feature,
         'options': options,
+        'credential': credential,
+        'needs': needs,
+        'servers': servers,
+        'schemes': schemes,
         'entity': entity,
       };
 }

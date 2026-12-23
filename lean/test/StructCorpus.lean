@@ -11,8 +11,7 @@
    actually belongs to this SDK: WHICH corpus group drives WHICH struct
    function, and with which flags.
 
-   The file keeps its name (and the `structcorpus` executable keeps its
-   root), so no call site — Makefile, lakefile, CI — needed churn.
+   `lake exe corpus structcorpus` runs it (test/Corpus.lean).
 
    Flags mirror canonical: typescript/test/utility/StructUtility.test.ts. -/
 
@@ -22,6 +21,8 @@ import OmniResolver
 
 open VoxgigStruct
 open OmniResolver
+
+namespace StructCorpus
 
 -- ---------------- subjects that need more than one expression ----------
 
@@ -105,7 +106,8 @@ def validateGroups : List (String × Bool) :=
   [("basic", false), ("child", true), ("nof", false), ("exact", true),
    ("invalid", false), ("special", true), ("directive", false), ("all", false),
    ("len", false), ("range", false), ("rest", false), ("like", false),
-   ("unknown", false)]
+   ("keys", false), ("match", false), ("contains", false), ("unique", false),
+   ("if", false), ("defs", false), ("unknown", false)]
 
 def runAll (r : Run) : SIO Unit := do
 
@@ -375,3 +377,5 @@ def main (argv : List String) : IO UInt32 := do
   let sctx ← mkCtx
   (runAll r).run sctx
   report r "STRUCT CORPUS: "
+
+end StructCorpus

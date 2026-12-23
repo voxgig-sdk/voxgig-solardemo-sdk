@@ -118,6 +118,15 @@ Context* context_new(CtxSpec cs, Context* basectx) {
     if (actor) { free(c->actor); c->actor = dup_str(actor); }
     voxgig_value* paging = getp(cs.ctrl, "paging");
     if (voxgig_is_map(paging)) c->paging = paging;
+    voxgig_value* transfer = getp(cs.ctrl, "transfer");
+    if (voxgig_is_map(transfer)) c->transfer = transfer;
+    c->record = binary_transfer_of(transfer);
+    voxgig_value* signal = getp(cs.ctrl, "signal");
+    if (voxgig_is_func(signal)) c->signal = signal;
+    const char* accept = get_str(cs.ctrl, "accept");
+    if (accept) c->accept = dup_str(accept);
+    voxgig_value* headers = getp(cs.ctrl, "headers");
+    if (voxgig_is_map(headers)) c->headers = headers;
     ctx->ctrl = c;
   } else if (cs.ctrl_obj) {
     ctx->ctrl = cs.ctrl_obj;
@@ -142,6 +151,8 @@ Context* context_new(CtxSpec cs, Context* basectx) {
   ctx->config = cs.config ? cs.config : (basectx ? basectx->config : voxgig_new_undef());
   ctx->entopts = cs.entopts ? cs.entopts : (basectx ? basectx->entopts : voxgig_new_undef());
   ctx->options = cs.options ? cs.options : (basectx ? basectx->options : voxgig_new_undef());
+  ctx->cleancfg = cs.cleancfg ? cs.cleancfg : (basectx ? basectx->cleancfg : voxgig_new_undef());
+  ctx->optable = cs.optable ? cs.optable : (basectx ? basectx->optable : NULL);
   ctx->entity = cs.entity ? cs.entity : (basectx ? basectx->entity : NULL);
   if (cs.shared) {
     ctx->shared = cs.shared;
@@ -168,6 +179,11 @@ Context* context_new(CtxSpec cs, Context* basectx) {
   ctx->spec = cs.spec ? cs.spec : (basectx ? basectx->spec : NULL);
   ctx->result = cs.result ? cs.result : (basectx ? basectx->result : NULL);
   ctx->response = cs.response ? cs.response : (basectx ? basectx->response : NULL);
+
+  ctx->transfer = NULL != ctx->ctrl ? ctx->ctrl->record : NULL;
+  ctx->given = cs.sources;
+  ctx->ngiven = cs.nsources;
+  ctx->lifted = voxgig_new_map();
 
   // Resolve operation.
   ctx->op = resolve_op(ctx, cs.opname);

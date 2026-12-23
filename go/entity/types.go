@@ -14,6 +14,21 @@ import (
 
 // Moon is the typed data model for the moon entity.
 type Moon struct {
+	Diameter float64 `json:"diameter"`
+	Id string `json:"id"`
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+	PlanetId string `json:"planet_id"`
+}
+
+// MoonMatch is what MoonEntity.MatchTyped holds: a field of the record or a path
+// parameter of a route. A name given more than one type is any.
+type MoonMatch struct {
+	Diameter *float64 `json:"diameter,omitempty"`
+	Id *string `json:"id,omitempty"`
+	Kind *string `json:"kind,omitempty"`
+	Name *string `json:"name,omitempty"`
+	PlanetId *string `json:"planet_id,omitempty"`
 }
 
 // MoonLoadMatch is the typed request payload for MoonEntity.LoadTyped.
@@ -53,6 +68,25 @@ type MoonRemoveMatch struct {
 
 // Planet is the typed data model for the planet entity.
 type Planet struct {
+	Diameter float64 `json:"diameter"`
+	ForbidReason *string `json:"forbidReason,omitempty"`
+	ForbidState *string `json:"forbidState,omitempty"`
+	Id string `json:"id"`
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+	TerraformState *string `json:"terraformState,omitempty"`
+}
+
+// PlanetMatch is what PlanetEntity.MatchTyped holds: a field of the record or a path
+// parameter of a route. A name given more than one type is any.
+type PlanetMatch struct {
+	Diameter *float64 `json:"diameter,omitempty"`
+	ForbidReason *string `json:"forbidReason,omitempty"`
+	ForbidState *string `json:"forbidState,omitempty"`
+	Id *string `json:"id,omitempty"`
+	Kind *string `json:"kind,omitempty"`
+	Name *string `json:"name,omitempty"`
+	TerraformState *string `json:"terraformState,omitempty"`
 }
 
 // PlanetLoadMatch is the typed request payload for PlanetEntity.LoadTyped.

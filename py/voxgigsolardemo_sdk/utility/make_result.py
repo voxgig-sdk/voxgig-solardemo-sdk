@@ -1,7 +1,14 @@
 # VoxgigSolardemo SDK utility: make_result
 
+from __future__ import annotations
+from typing import TYPE_CHECKING, Any
 
-def make_result_util(ctx):
+if TYPE_CHECKING:
+    from voxgigsolardemo_sdk.core.context import VoxgigSolardemoContext
+    from voxgigsolardemo_sdk.core.result import VoxgigSolardemoResult
+
+
+def make_result_util(ctx: VoxgigSolardemoContext) -> tuple[VoxgigSolardemoResult | None, Any]:
     pre = ctx.out.get("result")
     if pre is not None:
         # A feature hook may short-circuit with an error (see make_point).

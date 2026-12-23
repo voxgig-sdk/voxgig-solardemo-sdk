@@ -51,13 +51,13 @@ listed here: customise that and regenerate.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | `.sdk/tm/rb/feature/debug_feature.rb` | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | `.sdk/tm/rb/feature/debug_feature.rb` | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | `.sdk/tm/rb/feature/idempotency_feature.rb` | `PreRequest` |
 | **metrics** — Metrics | `.sdk/tm/rb/feature/metrics_feature.rb` | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | `.sdk/tm/rb/feature/paging_feature.rb` | `PreRequest`, `PreResult` |
 | **ratelimit** — Rate limiting | `.sdk/tm/rb/feature/ratelimit_feature.rb` | — |
 | **retry** — Retry | `.sdk/tm/rb/feature/retry_feature.rb` | — |
-| **secrets** — Secrets | `.sdk/tm/rb/feature/secrets/` | `PreSpec` |
+| **secrets** — Secrets | `.sdk/tm/rb/feature/secrets_feature.rb` | `PreSpec` |
 | **test** — Test transport | `.sdk/tm/rb/feature/test_feature.rb` | `GetData`, `GetMatch`, `PostConstruct`, `PostConstructEntity`, `PrePoint`, `PreRequest`, `PreResponse`, `PreResult`, `PreSpec`, `SetData`, `SetMatch` |
 | **timeout** — Timeout | `.sdk/tm/rb/feature/timeout_feature.rb` | — |
 

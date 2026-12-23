@@ -37,6 +37,28 @@ Or from a local source checkout:
 ```
 
 
+### On Windows
+
+The Makefile's `clean` recipe runs Unix shell commands: on Windows, run
+it from Git Bash or WSL. Its other recipes call the toolchain
+directly and run from any shell, and each one names the command it runs.
+
+## Set up with a coding agent
+
+To add this SDK to a project with a coding agent, paste this prompt into
+the agent in that project:
+
+```text
+Add the Solar System API SDK for Clojure to this project.
+Install it from the release tag at https://github.com/voxgig-sdk/voxgig-solardemo-sdk/tags. Its test client is `(api/test-sdk nil nil)`.
+Write one test that builds the test client, which answers from an
+in-memory mock with no network or credentials, calls one entity
+operation and checks the result. Entity operations return the entity,
+not plain data. Run the test until it passes.
+Then show me how to build the live client.
+```
+
+
 ## Tutorial: your first API call
 
 This tutorial walks through creating a client, listing entities, and loading a specific record.
@@ -173,8 +195,8 @@ Create a mock client for unit testing — no server required:
 (def client (api/test-sdk nil nil))
 
 ;; list returns a vector of entities, one per mock record; it raises on error.
-(def planets (e-planet/list (api/planet client nil) nil nil))
-(doseq [item planets]
+(def planet-list (e-planet/list (api/planet client nil) nil nil))
+(doseq [item planet-list]
   (println ((:data-get item))))
 ```
 
@@ -227,13 +249,33 @@ Creates a new SDK client. `options` is a `voxgig.struct` map (or `nil`).
 
 | Option | Type | Description |
 | --- | --- | --- |
-| `base` | `string` | Base URL of the API server. |
-| `prefix` | `string` | URL path prefix prepended to all requests. |
-| `suffix` | `string` | URL path suffix appended to all requests. |
-| `headers` | `map` | Headers sent with every request. |
-| `feature` | `map` | Feature activation flags. |
-| `extend` | `vector` | Additional feature instances to load. |
-| `system` | `map` | System overrides, such as a custom fetch function. |
+| `client.id` | string | The client id an OAuth2 token exchange sends. |
+| `client.scope` | string | The scope an OAuth2 token exchange asks for. |
+| `client.secret` | string | The client secret an OAuth2 token exchange sends. |
+| `refresh` | string | The refresh token an OAuth2 token exchange sends. |
+| `base` | string | The base URL every request path is joined to. |
+| `path.prefix` | string | A path added before every request path. |
+| `path.suffix` | string | A path added after every request path. |
+| `server.name` | string \| nil | The name of a declared server. A non-empty base URL option wins. |
+| `server.variable` | map | Values for the variables in the base URL, keyed by variable name. |
+| `headers` | map | Headers sent with every request, keyed by header name. |
+| `params` | map | Default values for path and query parameters, keyed by parameter name. A value given on the call or the entity wins, and an operation never receives a parameter it does not declare. |
+| `limit.buffer` | number \| nil | The most bytes a response body read into memory may hold. Unset, the client allows 16 MiB. |
+| `system.fetch` | any | A transport function the client sends every request through, in place of its own. |
+| `test.active` | boolean | Whether the client is in test mode, answered by the test feature's mock transport. |
+| `tls.ca` | string | A PEM certificate authority, trusted in place of the system's. |
+| `tls.fingerprint` | string | The SHA-256 fingerprint of the one server certificate to trust. |
+| `allow.method` | list | The HTTP methods the client may send. |
+| `allow.op` | list | The operations the client may call, each an operation key such as `load` or `<entity>.<op>`. |
+| `clean.active` | boolean | Whether the client masks credentials in everything it emits. |
+| `clean.hint` | integer | How many trailing characters of a masked value stay visible. |
+| `clean.keys` | list | Field names whose values are masked, matched by containment ignoring case, `-` and `_`. |
+| `clean.mask` | string | The text that replaces a masked value. |
+| `clean.min` | integer | The length of the shortest value the client registers for masking. |
+| `clean.values` | list | Further values to mask wherever they appear. |
+| `extend` | list \| nil | Feature instances to add to the client, beside those its options switch on. |
+| `feature` | map | Settings per feature, keyed by feature name. Each feature lists its own options. |
+| `utility` | map | Utilities to use in place of the client's own, keyed by utility name. |
 
 ### test-sdk
 
@@ -247,7 +289,7 @@ Creates a test-mode client with mock transport. Both arguments may be `nil`.
 
 | Function | Signature | Description |
 | --- | --- | --- |
-| `options-map` | `(client) -> map` | Deep copy of current SDK options. |
+| `options` | `(client) -> map` | Deep copy of current SDK options. |
 | `get-utility` | `(client) -> utility` | Copy of the SDK utility object. |
 | `prepare` | `(client fetchargs) -> map` | Build an HTTP request definition without sending. Raises on error. |
 | `direct` | `(client fetchargs) -> map` | Build and send an HTTP request. Returns a result map (branch on `ok`). |
@@ -293,7 +335,10 @@ branch on via `(vs/getprop result "ok")`:
 | `status` | `long` | HTTP status code. |
 | `headers` | `map` | Response headers. |
 | `data` | `any` | Parsed JSON response body. |
+| `text` | `string` | Response body as received, before parsing. |
 
+`text` is empty when the response has no body, and absent when the body is
+bytes rather than text or the client is in test mode.
 On error, `ok` is `false` and `err` contains the error value.
 
 ### Entities
@@ -368,7 +413,7 @@ Create an instance: `(def moon (api/moon client nil))`
 #### Example: List
 
 ```clojure
-(def moons (e-moon/list (api/moon client nil) (vs/jm "planet_id" "example") nil))
+(def moon-list (e-moon/list (api/moon client nil) (vs/jm "planet_id" "example") nil))
 ```
 
 #### Example: Create
@@ -424,7 +469,7 @@ Create an instance: `(def planet (api/planet client nil))`
 #### Example: List
 
 ```clojure
-(def planets (e-planet/list (api/planet client nil) nil nil))
+(def planet-list (e-planet/list (api/planet client nil) nil nil))
 ```
 
 #### Example: Create
@@ -475,6 +520,12 @@ Debug capture.
 | `active` | `false` |
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
+| `trace` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `onEntry` | function |
 
 Set `feature.debug.active` to enable it, then override any of the options above.
 
@@ -489,6 +540,10 @@ Idempotency.
 | `methods` | `['POST', 'PUT', 'PATCH', 'DELETE']` |
 | `ops` | `['create', 'update', 'remove']` |
 
+| Option | Type |
+|---|---|
+| `keygen` | function |
+
 Set `feature.idempotency.active` to enable it, then override any of the options above.
 
 ### metrics
@@ -498,6 +553,11 @@ Metrics.
 | Option | Default |
 |---|---|
 | `active` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `sink` | function |
 
 Set `feature.metrics.active` to enable it, then override any of the options above.
 
@@ -512,8 +572,14 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
+
+| Option | Type |
+|---|---|
+| `limit` | number |
+| `ops` | list |
 
 Set `feature.paging.active` to enable it, then override any of the options above.
 
@@ -524,8 +590,13 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
+
+| Option | Type |
+|---|---|
+| `burst` | number |
+| `now` | function |
+| `sleep` | function |
 
 Set `feature.ratelimit.active` to enable it, then override any of the options above.
 
@@ -546,6 +617,11 @@ Retry.
 | `retries` | `2` |
 | `statuses` | `[408, 425, 429, 500, 502, 503, 504]` |
 
+| Option | Type |
+|---|---|
+| `jitter` | boolean |
+| `sleep` | function |
+
 Set `feature.retry.active` to enable it, then override any of the options above.
 
 `retry` wraps the transport, so its position among the other
@@ -560,8 +636,8 @@ Secrets.
 |---|---|
 | `active` | `false` |
 | `cache` | `true` |
-| `exchange` | `{active: false, method: 'POST', path: 'auth/token', redirect: 'refuse', refresh: '', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401]}` |
-| `name` | `'apikey'` |
+| `exchange` | `{active: false, grant: 'refresh_token', method: 'POST', path: 'auth/token', redirect: 'refuse', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401], url: ''}` |
+| `name` | `''` |
 | `providers` | `[]` |
 
 Set `feature.secrets.active` to enable it, then override any of the options above.
@@ -578,6 +654,12 @@ Test transport.
 |---|---|
 | `active` | `false` |
 
+| Option | Type |
+|---|---|
+| `binary` | map |
+| `entity` | map |
+| `net` | any |
+
 Set `feature.test.active` to enable it, then override any of the options above.
 
 ### timeout
@@ -588,6 +670,12 @@ Timeout.
 |---|---|
 | `active` | `false` |
 | `ms` | `30000` |
+
+| Option | Type |
+|---|---|
+| `clearTimer` | function |
+| `now` | function |
+| `setTimer` | function |
 
 Set `feature.timeout.active` to enable it, then override any of the options above.
 

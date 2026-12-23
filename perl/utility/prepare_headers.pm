@@ -12,17 +12,32 @@ require(Cwd::abs_path("$__dir/../lib/Voxgig/Struct.pm"));
 require(Cwd::abs_path("$__dir/../core/helpers.pm"));
 require(Cwd::abs_path("$__dir/param.pm"));
 require(Cwd::abs_path("$__dir/media.pm"));
+require(Cwd::abs_path("$__dir/clean.pm"));
+require(Cwd::abs_path("$__dir/option.pm"));
 
 package VoxgigSolardemoUtilities;
 
 our %REGISTRY;
 
+# (VoxgigSolardemoContext $ctx) -> HashRef
 $REGISTRY{prepare_headers} = sub {
   my ($ctx) = @_;
-  my $options = $ctx->{client}->options_map;
-  my $headers = VoxgigSolardemoHelpers::gp($options, 'headers');
+  my $headers = VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::OPTION{headers});
   my $out = VoxgigSolardemoHelpers::rb_truthy($headers) ? Voxgig::Struct::clone($headers) : {};
   $out = {} unless Voxgig::Struct::ismap($out);
+
+  # A call's own headers replace the client's of the same name, whatever its case.
+  my $call = ref $ctx->{ctrl} ? $ctx->{ctrl}{headers} : undef;
+  if (Voxgig::Struct::ismap($call)) {
+    VoxgigSolardemoCleanSupport::add_sensitive($ctx, { 'headers' => $call });
+    for my $name (sort keys %$call) {
+      my $lower = lc $name;
+      delete $out->{$_} for grep { lc $_ eq $lower } keys %$out;
+      my $val = $call->{$name};
+      $out->{$name} = $val if defined $val && !Voxgig::Struct::is_jnull($val);
+    }
+  }
+
   $out = VoxgigSolardemoUtilities::media_headers($ctx->{point}, $out);
   # A header argument replaces a default of the same name, whatever its case.
   for my $arg (VoxgigSolardemoUtilities::call_args($ctx, 'header')) {
@@ -59,6 +74,7 @@ $REGISTRY{prepare_headers} = sub {
 
 # The caller's cookie pieces with the named cookies removed: a cookie is one
 # ;-delimited piece, whatever its value holds.
+# (Str $header, ArrayRef[Str] $names) -> ArrayRef[Str]
 sub cookie_keep {
   my ($header, $names) = @_;
   my @kept;
@@ -73,6 +89,7 @@ sub cookie_keep {
 
 # The form style of a cookie parameter: a list repeats the name, a map sends
 # its own keys, and every value is percent-encoded.
+# (Str $wire, Any $val) -> Str
 sub cookie_pair {
   my ($wire, $val) = @_;
   my $esc = sub { Voxgig::Struct::escurl(Voxgig::Struct::stringify($_[0])) };

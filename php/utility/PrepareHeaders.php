@@ -5,16 +5,34 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/Param.php';
 require_once __DIR__ . '/Media.php';
+require_once __DIR__ . '/Option.php';
+require_once __DIR__ . '/Clean.php';
 
 class VoxgigSolardemoPrepareHeaders
 {
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @return array<string, mixed>
+     */
     public static function call(VoxgigSolardemoContext $ctx): array
     {
-        $options = $ctx->client->options_map();
-        $headers = \Voxgig\Struct\Struct::getprop($options, 'headers');
-        $out = $headers ? \Voxgig\Struct\Struct::clone($headers) : [];
-        if (!is_array($out)) {
-            $out = [];
+        $out = VoxgigSolardemoOption::option($ctx, VoxgigSolardemoOption::entry('headers'));
+        $out = is_array($out) ? $out : [];
+        // A call's own headers replace the client's of the same name, whatever its case.
+        $call = $ctx->ctrl->headers ?? null;
+        if (is_array($call)) {
+            VoxgigSolardemoClean::add_sensitive($ctx, ['headers' => $call]);
+            foreach ($call as $name => $val) {
+                $lower = strtolower((string)$name);
+                foreach (array_keys($out) as $key) {
+                    if (strtolower((string)$key) === $lower) {
+                        unset($out[$key]);
+                    }
+                }
+                if (null !== $val) {
+                    $out[$name] = $val;
+                }
+            }
         }
         $out = VoxgigSolardemoMedia::headers($ctx->point, $out);
         // A header argument replaces a default of the same name, whatever its
@@ -93,6 +111,11 @@ class VoxgigSolardemoPrepareHeaders
 
     // The caller's cookie pieces with the named cookies removed: a cookie is
     // one ;-delimited piece, whatever its value holds.
+    /**
+     * @param string $header
+     * @param list<string> $names
+     * @return list<string>
+     */
     public static function cookieKeep(string $header, array $names): array
     {
         $kept = [];

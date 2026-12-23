@@ -13,12 +13,14 @@ use warnings;
 use File::Basename ();
 use Cwd ();
 use Scalar::Util ();
+use Time::Local ();
 
 my $__dir;
 BEGIN { $__dir = File::Basename::dirname(Cwd::abs_path(__FILE__)) }
 require(Cwd::abs_path("$__dir/../lib/Voxgig/Struct.pm"));
 require(Cwd::abs_path("$__dir/../core/helpers.pm"));
 require(Cwd::abs_path("$__dir/base_feature.pm"));
+require(Cwd::abs_path("$__dir/../utility/transfer.pm"));
 
 package VoxgigSolardemoRetryFeature;
 
@@ -68,17 +70,37 @@ sub with_retry {
     my ($res, $err) = $inner->($ctx, $url, $fetchdef);
 
     my $retryable = $self->_retryable($res, $err);
-    if (!$retryable || $attempt >= $max) {
+    if (VoxgigSolardemoHelpers::cancelled($fetchdef->{signal}) || !$retryable || $attempt >= $max) {
       # Out of attempts: return the last response/error tuple to preserve
       # pipeline semantics.
       return ($res, $err);
     }
 
+    # A stream body is sent again only from its reopen, and only where the
+    # method may be repeated; nothing buffers it to make it so.
+    if (VoxgigSolardemoUtilities::is_stream_body($fetchdef->{body})) {
+      return ($res, $err) unless VoxgigSolardemoUtilities::idempotent($ctx, $fetchdef);
+      return (undef, $self->_spent($ctx, $res, $err)) unless ref $fetchdef->{reopen} eq 'CODE';
+      my ($body) = VoxgigSolardemoUtilities::resend_body($fetchdef);
+      $fetchdef = { %$fetchdef, body => $body };
+    }
+
     my $wait = $self->_backoff($res, $attempt, $min_delay, $max_delay, $factor);
     $self->_track($ctx, $attempt + 1, $res, $err, $wait);
-    $self->_sleep($wait);
+    return (undef, $ctx->make_error('request_aborted', 'request aborted'))
+      if $self->_sleep($wait, $fetchdef);
     $attempt++;
   }
+}
+
+sub _spent {
+  my ($self, $ctx, $res, $err) = @_;
+  my $failed = defined $err ? (Scalar::Util::blessed($err) ? $err->msg : "$err")
+    : 'status ' . (Voxgig::Struct::ismap($res) ? $res->{status} : 'none');
+  my $spent = $ctx->make_error('binary_source_spent', "The request failed ($failed) and is "
+    . 'not retried: its body is a stream, which cannot be sent again.');
+  $spent->cause(defined $err ? $err : $res);
+  return $spent;
 }
 
 sub _retryable {
@@ -88,13 +110,13 @@ sub _retryable {
   my $status = Voxgig::Struct::ismap($res) ? $res->{status} : undef;
   return 0 unless defined $status && !ref($status)
     && Scalar::Util::looks_like_number($status);
-  my $statuses = $self->{options}{statuses} || [408, 425, 429, 500, 502, 503, 504];
+  my $statuses = $self->{options}{statuses} // [408, 425, 429, 500, 502, 503, 504];
   return (grep { $_ == int($status) } @$statuses) ? 1 : 0;
 }
 
 sub _backoff {
   my ($self, $res, $attempt, $min_delay, $max_delay, $factor) = @_;
-  # Honour a server-provided Retry-After (seconds) when present.
+  # A server-provided Retry-After wins over the computed backoff.
   my $ra = $self->_retry_after($res);
   if (defined $ra) {
     return $max_delay < $ra ? $max_delay : $ra;
@@ -116,21 +138,30 @@ sub _retry_after {
     $v = $headers->{$k} if lc("$k") eq 'retry-after';
   }
   return undef unless defined $v;
-  return undef unless Scalar::Util::looks_like_number("$v");
-  return int("$v" * 1000);
+  return retry_after_ms("$v", VoxgigSolardemoHelpers::now_ms());
+}
+
+my @MONTHS = qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec);
+
+# RFC 9110 Retry-After: delay-seconds or an IMF-fixdate, else undef.
+sub retry_after_ms {
+  my ($value, $now) = @_;
+  (my $s = $value) =~ s/\A[ \t]+|[ \t]+\z//g;
+  return $s * 1000 if $s =~ /\A[0-9]+\z/;
+  my @m = $s =~ /\A(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), ([0-9]{2}) ([A-Z][a-z]{2}) ([0-9]{4}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) GMT\z/;
+  return undef unless @m;
+  my ($month) = grep { $MONTHS[$_] eq $m[1] } 0 .. 11;
+  my ($day, $year, $hour, $min, $sec) = map { 0 + $_ } @m[0, 2, 3, 4, 5];
+  return undef if !defined $month || $day < 1 || $day > 31 || $hour > 23 || $min > 59 || $sec > 60;
+  my $at = eval { Time::Local::timegm($sec > 59 ? 59 : $sec, $min, $hour, $day, $month, $year) };
+  return undef unless defined $at;
+  $at = ($at + ($sec > 59 ? 1 : 0)) * 1000;
+  return $at > $now ? $at - $now : 0;
 }
 
 sub _sleep {
-  my ($self, $ms) = @_;
-  return if !defined $ms || $ms <= 0;
-  my $s = $self->{options}{sleep};
-  if (ref $s eq 'CODE') {
-    $s->($ms);
-  }
-  else {
-    VoxgigSolardemoHelpers::sleep_ms($ms);
-  }
-  return;
+  my ($self, $ms, $fetchdef) = @_;
+  return VoxgigSolardemoHelpers::wait_ms($ms, $self->{options}{sleep}, $fetchdef);
 }
 
 sub _track {

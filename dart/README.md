@@ -36,6 +36,22 @@ dependencies:
 ```
 
 
+## Set up with a coding agent
+
+To add this SDK to a project with a coding agent, paste this prompt into
+the agent in that project:
+
+```text
+Add the Solar System API SDK for Dart to this project.
+Install it from the release tag at https://github.com/voxgig-sdk/voxgig-solardemo-sdk/tags. Its test client is its test-mode constructor, as its README shows.
+Write one test that builds the test client, which answers from an
+in-memory mock with no network or credentials, calls one entity
+operation and checks the result. Entity operations return the entity,
+not plain data. Run the test until it passes.
+Then show me how to build the live client.
+```
+
+
 ## Tutorial: your first API call
 
 This tutorial walks through creating a client, listing entities, and loading a specific record.
@@ -55,8 +71,8 @@ iterate it and read each record with `.data()`.
 
 ```dart
 try {
-  final moons = await client.Moon().list({ planet_id: "example" });
-  for (final item in moons) {
+  final moonList = await client.Moon().list({'planet_id': 'example'});
+  for (final item in moonList) {
     print(item.data());
   }
 } catch (err) {
@@ -94,9 +110,34 @@ await client.Moon().remove({'id': created.data()['id'], 'planet_id': 'example_pl
 
 ## Error handling
 
-The low-level `direct` method does not fail on an error response — it
-returns the result envelope. Branch on `ok`; on failure `status` holds the
-HTTP status (for error responses) and `err` holds the error.
+Entity operations throw on failure, so wrap them in `try` / `catch`:
+
+```dart
+try {
+  final planetList = await client.Planet().list();
+  for (final item in planetList) {
+    print(item.data());
+  }
+} catch (err) {
+  print('list failed: $err');
+}
+```
+
+`direct()` does **not** throw — it returns the result map. Branch on
+`ok`; on failure `status` holds the HTTP status (for error responses) and
+`err` holds a transport error:
+
+```dart
+final result = await client.direct({
+  'path': '/api/planet/{planet_id}/moon',
+  'method': 'GET',
+  'params': {'planet_id': 'example_id'},
+});
+
+if (true != result['ok']) {
+  print('request failed: ${result["status"]} ${result["err"]}');
+}
+```
 
 
 ## How-to guides
@@ -155,15 +196,18 @@ final client = VoxgigSolardemoSDK.test({
 
 // list returns one entity per record and throws on error;
 // data() reads each mock record.
-final planets = await client.Planet().list();
-for (final item in planets) {
+final planetList = await client.Planet().list();
+for (final item in planetList) {
   print(item.data());
 }
 ```
 
 ### Use a custom fetch function
 
-Replace the HTTP transport with your own function:
+Replace the HTTP transport with your own function. It returns the
+response as a map: its `status`, `statusText` and `headers`, its text
+as `body`, and a `json` function that returns the parsed body. An
+entity operation reads `json` only when `body` is set.
 
 ```dart
 Future<dynamic> mockFetch(dynamic url, dynamic init) async {
@@ -171,6 +215,7 @@ Future<dynamic> mockFetch(dynamic url, dynamic init) async {
     'status': 200,
     'statusText': 'OK',
     'headers': <String, dynamic>{},
+    'body': '{"id":"mock01"}',
     'json': () => {'id': 'mock01'},
   };
 }
@@ -216,13 +261,28 @@ Creates a new SDK client.
 
 | Option | Type | Description |
 | --- | --- | --- |
-| `base` | `String` | Base URL of the API server. |
-| `prefix` | `String` | URL path prefix prepended to all requests. |
-| `suffix` | `String` | URL path suffix appended to all requests. |
-| `headers` | `Map` | Headers sent with every request. |
-| `feature` | `Map` | Feature activation flags. |
-| `extend` | `List` | Additional feature instances to load. |
-| `system` | `Map` | System overrides, such as a custom fetch function. |
+| `client.id` | string | The client id an OAuth2 token exchange sends. |
+| `client.scope` | string | The scope an OAuth2 token exchange asks for. |
+| `client.secret` | string | The client secret an OAuth2 token exchange sends. |
+| `refresh` | string | The refresh token an OAuth2 token exchange sends. |
+| `base` | string | The base URL every request path is joined to. |
+| `path.prefix` | string | A path added before every request path. |
+| `path.suffix` | string | A path added after every request path. |
+| `headers` | map | Headers sent with every request, keyed by header name. |
+| `params` | map | Default values for path and query parameters, keyed by parameter name. A value given on the call or the entity wins, and an operation never receives a parameter it does not declare. |
+| `system.fetch` | any | A transport function the client sends every request through, in place of its own. |
+| `test.active` | boolean | Whether the client is in test mode, answered by the test feature's mock transport. |
+| `allow.method` | list | The HTTP methods the client may send. |
+| `allow.op` | list | The operations the client may call, each an operation key such as `load` or `<entity>.<op>`. |
+| `clean.active` | boolean | Whether the client masks credentials in everything it emits. |
+| `clean.hint` | integer | How many trailing characters of a masked value stay visible. |
+| `clean.keys` | list | Field names whose values are masked, matched by containment ignoring case, `-` and `_`. |
+| `clean.mask` | string | The text that replaces a masked value. |
+| `clean.min` | integer | The length of the shortest value the client registers for masking. |
+| `clean.values` | list | Further values to mask wherever they appear. |
+| `extend` | list \| nil | Feature instances to add to the client, beside those its options switch on. |
+| `feature` | map | Settings per feature, keyed by feature name. Each feature lists its own options. |
+| `utility` | map | Utilities to use in place of the client's own, keyed by utility name. |
 
 ### test
 
@@ -276,7 +336,10 @@ branch on via `result['ok']`:
 | `status` | `int` | HTTP status code. |
 | `headers` | `Map` | Response headers. |
 | `data` | `dynamic` | Parsed JSON response body. |
+| `text` | `String` | Response body as received, before parsing. |
 
+`text` is empty when the response has no body, and absent when the body is
+bytes rather than text.
 On error, `ok` is `false` and `err` contains the error value.
 
 ### Entities
@@ -349,7 +412,7 @@ final moon = await client.Moon().load({'id': 'moon_id', 'planet_id': 'planet_id'
 #### Example: List
 
 ```dart
-final moons = await client.Moon().list({ planet_id: "example" });
+final moonList = await client.Moon().list({'planet_id': 'example'});
 ```
 
 #### Example: Create
@@ -400,7 +463,7 @@ final planet = await client.Planet().load({'id': 'planet_id'});
 #### Example: List
 
 ```dart
-final planets = await client.Planet().list();
+final planetList = await client.Planet().list();
 ```
 
 #### Example: Create
@@ -448,6 +511,12 @@ Debug capture.
 | `active` | `false` |
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
+| `trace` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `onEntry` | function |
 
 Set `feature.debug.active` to enable it, then override any of the options above.
 
@@ -462,6 +531,10 @@ Idempotency.
 | `methods` | `['POST', 'PUT', 'PATCH', 'DELETE']` |
 | `ops` | `['create', 'update', 'remove']` |
 
+| Option | Type |
+|---|---|
+| `keygen` | function |
+
 Set `feature.idempotency.active` to enable it, then override any of the options above.
 
 ### metrics
@@ -471,6 +544,11 @@ Metrics.
 | Option | Default |
 |---|---|
 | `active` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `sink` | function |
 
 Set `feature.metrics.active` to enable it, then override any of the options above.
 
@@ -485,8 +563,14 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
+
+| Option | Type |
+|---|---|
+| `limit` | number |
+| `ops` | list |
 
 Set `feature.paging.active` to enable it, then override any of the options above.
 
@@ -497,8 +581,13 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
+
+| Option | Type |
+|---|---|
+| `burst` | number |
+| `now` | function |
+| `sleep` | function |
 
 Set `feature.ratelimit.active` to enable it, then override any of the options above.
 
@@ -519,6 +608,11 @@ Retry.
 | `retries` | `2` |
 | `statuses` | `[408, 425, 429, 500, 502, 503, 504]` |
 
+| Option | Type |
+|---|---|
+| `jitter` | boolean |
+| `sleep` | function |
+
 Set `feature.retry.active` to enable it, then override any of the options above.
 
 `retry` wraps the transport, so its position among the other
@@ -533,8 +627,8 @@ Secrets.
 |---|---|
 | `active` | `false` |
 | `cache` | `true` |
-| `exchange` | `{active: false, method: 'POST', path: 'auth/token', redirect: 'refuse', refresh: '', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401]}` |
-| `name` | `'apikey'` |
+| `exchange` | `{active: false, grant: 'refresh_token', method: 'POST', path: 'auth/token', redirect: 'refuse', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401], url: ''}` |
+| `name` | `''` |
 | `providers` | `[]` |
 
 Set `feature.secrets.active` to enable it, then override any of the options above.
@@ -551,6 +645,12 @@ Test transport.
 |---|---|
 | `active` | `false` |
 
+| Option | Type |
+|---|---|
+| `binary` | map |
+| `entity` | map |
+| `net` | any |
+
 Set `feature.test.active` to enable it, then override any of the options above.
 
 ### timeout
@@ -561,6 +661,12 @@ Timeout.
 |---|---|
 | `active` | `false` |
 | `ms` | `30000` |
+
+| Option | Type |
+|---|---|
+| `clearTimer` | function |
+| `now` | function |
+| `setTimer` | function |
 
 Set `feature.timeout.active` to enable it, then override any of the options above.
 

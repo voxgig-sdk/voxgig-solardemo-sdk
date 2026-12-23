@@ -9,7 +9,7 @@
 static int CALLS = 0;
 static char LAST_URL[1024];
 
-// Mock transport: records the call, returns 200 + the ud response as json.
+// Mock transport: records the call, returns 200 + the ud response as json and text.
 static voxgig_value* planet_mock(void* ud, voxgig_value* args) {
   CALLS++;
   voxgig_value* url = voxgig_getelem(args, v_int(0), NULL);
@@ -17,18 +17,23 @@ static voxgig_value* planet_mock(void* ud, voxgig_value* args) {
     snprintf(LAST_URL, sizeof(LAST_URL), "%s", voxgig_as_string(url));
   }
   voxgig_value* data = (voxgig_value*)ud;
-  return cmap(4,
+  char* body = voxgig_jsonify(data, NULL);
+  voxgig_value* out = cmap(5,
     "status", v_num(200),
     "statusText", v_str("OK"),
     "headers", v_map(),
-    "json", json_thunk(data));
+    "json", json_thunk(data),
+    "body", v_str(body));
+  free(body);
+  return out;
 }
 
 static VoxgigSolardemoSDK* planet_direct_setup(voxgig_value* mockres) {
-  voxgig_value* opts = cmap(2,
+  voxgig_value* opts = cmap(3,
+    "auth", cmap(1, "active", v_bool(false)),
     "base", v_str("http://localhost:8080"),
     "system", cmap(1, "fetch", vfn(planet_mock, mockres)));
-  return voxgigsolardemo_sdk_new(opts, NULL);
+  return voxgigsolardemo_sdk_new(at_path(opts), NULL);
 }
 
 int main(void) {
@@ -53,6 +58,9 @@ int main(void) {
     voxgig_value* data = getp(result, "data");
     CHECK(voxgig_is_list(data), "list: data is array");
     CHECK_INT_EQ(voxgig_size(data), 2, "list: 2 items");
+    char* body = voxgig_jsonify(mockres, NULL);
+    CHECK_STR_EQ(get_str(result, "text"), body, "list: text is the body sent");
+    free(body);
     CHECK_INT_EQ(CALLS, 1, "list: one call");
   }
 
@@ -77,6 +85,9 @@ int main(void) {
     if (voxgig_is_map(data)) {
       CHECK_STR_EQ(get_str(data, "id"), "direct01", "load: data.id");
     }
+    char* body = voxgig_jsonify(mockres, NULL);
+    CHECK_STR_EQ(get_str(result, "text"), body, "load: text is the body sent");
+    free(body);
     CHECK_INT_EQ(CALLS, 1, "load: one call");
     CHECK(strstr(LAST_URL, "direct01") != NULL, "load: url has direct01");
   }

@@ -26,6 +26,7 @@ import voxgig.voxgigsolardemosdk.core.Context
 import voxgig.voxgigsolardemosdk.core.Entity
 import voxgig.voxgigsolardemosdk.core.Helpers
 import voxgig.voxgigsolardemosdk.core.Operation
+import voxgig.voxgigsolardemosdk.core.ParamDef
 import voxgig.voxgigsolardemosdk.core.VoxgigSolardemoSDK
 import voxgig.voxgigsolardemosdk.core.Result
 import voxgig.voxgigsolardemosdk.core.SdkError
@@ -63,9 +64,37 @@ class PrimaryUtilityTest {
         UTILITY = client.getUtility()
         r = OmniResolver.makeRunner(TEST_JSON_FILE, client).runner("primary", null)
         assertNotNull(r.spec, "primary section not found in test.json")
+        translatedCorpus(r.spec)
         RUN = r
       }
       return r
+    }
+
+    // The options a case gives, by id or by an earlier path, where this SDK sets
+    // them, with what makeOptions returns; an error naming an option by an
+    // earlier name names it by today's.
+    private fun translatedCorpus(spec: MutableMap<String, Any?>) {
+      for ((name, section) in spec) {
+        val sect = section as? MutableMap<String, Any?> ?: continue
+        val setup = Helpers.toMapAny(sect["DEF"])?.get("setup") as? MutableMap<String, Any?>
+        setup?.keys?.toList()?.forEach { key -> setup[key] = RunnerSupport.translated(Helpers.toMapAny(setup[key])) }
+        for (group in sect.values) {
+          val set = Helpers.toMapAny(group)?.get("set") as? List<*> ?: continue
+          for (kase in set.filterIsInstance<MutableMap<String, Any?>>()) {
+            for (keys in listOf(listOf("ctx"), listOf("in"), listOf("in", "config"))) {
+              val holder = keys.fold(kase as Any?) { node, key -> (node as? Map<*, *>)?.get(key) }
+                as? MutableMap<String, Any?>
+              val options = holder?.get("options")
+              if (options is Map<*, *>) holder["options"] = RunnerSupport.translated(options as Map<String, Any?>)
+            }
+            val match = kase["match"] as? MutableMap<String, Any?>
+            val out = match?.get("out")
+            if ("makeOptions" == name && out is Map<*, *>) match["out"] = RunnerSupport.translated(out as Map<String, Any?>)
+            val err = kase["err"]
+            if (err is String) kase["err"] = RunnerSupport.renamedText(err)
+          }
+        }
+      }
     }
 
     fun client(): VoxgigSolardemoSDK {
@@ -84,7 +113,7 @@ class PrimaryUtilityTest {
     }
 
     fun getOnlyProbe(): String {
-      val liveClient = VoxgigSolardemoSDK(fhMap("base", "http://127.0.0.1:9"))
+      val liveClient = VoxgigSolardemoSDK(RunnerSupport.atPath(fhMap("base", "http://127.0.0.1:9", "auth", mapOf("active" to false))))
       val liveUtility = liveClient.getUtility()
       val ctx = liveUtility.makeContext(
         fhMap("opname", "create", "client", liveClient, "utility", liveUtility), null)
@@ -110,7 +139,7 @@ class PrimaryUtilityTest {
   // a shared oracle lost without a single red test. (The guard lives here
   // rather than in the runner, which is vendored verbatim; the shared
   // corpus is a v0 spec, and v0 tolerates an empty set.)
-  private fun runsection(name: String, subject: OmniResolver.Subject) {
+  private fun runsection(name: String, scheme: Any? = null, subject: OmniResolver.Subject) {
     val run = run()
     val section = Helpers.toMapAny(run.spec[name])
     assertNotNull(
@@ -131,7 +160,7 @@ class PrimaryUtilityTest {
       return
     }
     if ("prepareAuth" == name) {
-      val cred = AuthCredential.discover()
+      val cred = AuthCredential.discover(scheme)
       assertNotNull(cred, "prepareAuth placed no credential in headers or query")
       run.runset(AuthCredential.retarget(basic, cred!!), subject)
       return
@@ -319,7 +348,9 @@ class PrimaryUtilityTest {
     val initClient = VoxgigSolardemoSDK.testSDK()
     val initUtility = initClient.getUtility()
     val ctx = makeTestCtx(initClient, initUtility, null)
-    ctx.options!!["feature"] = fhMap("initfeat", fhMap("active", true))
+    // Options of its own, read as given: a context with no table.
+    ctx.optable = null
+    ctx.options = RunnerSupport.atPath(fhMap("feature", fhMap("initfeat", fhMap("active", true))))
 
     val initCalled = booleanArrayOf(false)
     val feature = TestInitFeature()
@@ -336,7 +367,8 @@ class PrimaryUtilityTest {
     val initClient = VoxgigSolardemoSDK.testSDK()
     val initUtility = initClient.getUtility()
     val ctx = makeTestCtx(initClient, initUtility, null)
-    ctx.options!!["feature"] = fhMap("nofeat", fhMap("active", false))
+    ctx.optable = null
+    ctx.options = RunnerSupport.atPath(fhMap("feature", fhMap("nofeat", fhMap("active", false))))
 
     val initCalled = booleanArrayOf(false)
     val feature = TestInitFeature()
@@ -354,7 +386,8 @@ class PrimaryUtilityTest {
     // Concrete base: a live construction must satisfy any server variables a
     // templated base URL declares; a literal base sidesteps the requirement.
     val liveClient = VoxgigSolardemoSDK(
-      fhMap(
+      RunnerSupport.atPath(fhMap(
+        "auth", mapOf("active" to false),
         "base", "http://localhost:8080",
         "system",
         fhMap(
@@ -364,7 +397,7 @@ class PrimaryUtilityTest {
             fhMap("status", 200, "statusText", "OK")
           },
         ),
-      ),
+      )),
     )
     val liveUtility = liveClient.getUtility()
     val ctxmap = linkedMapOf<String, Any?>()
@@ -386,11 +419,12 @@ class PrimaryUtilityTest {
     // Concrete base: a live construction must satisfy any server variables a
     // templated base URL declares; a literal base sidesteps the requirement.
     val blockedClient = VoxgigSolardemoSDK(
-      fhMap(
+      RunnerSupport.atPath(fhMap(
+        "auth", mapOf("active" to false),
         "base", "http://localhost:8080",
         "system",
         fhMap("fetch", BiFunction<String, MutableMap<String, Any?>, MutableMap<String, Any?>> { _, _ -> linkedMapOf() }),
-      ),
+      )),
     )
     blockedClient.mode = "test"
 
@@ -432,7 +466,7 @@ class PrimaryUtilityTest {
     server.start()
     val base = "http://127.0.0.1:" + server.address.port
     try {
-      val liveClient = VoxgigSolardemoSDK(fhMap("base", base))
+      val liveClient = VoxgigSolardemoSDK(RunnerSupport.atPath(fhMap("base", base, "auth", mapOf("active" to false))))
       val liveUtility = liveClient.getUtility()
       val ctx = liveUtility.makeContext(
         fhMap("opname", "load", "client", liveClient, "utility", liveUtility), null)
@@ -473,7 +507,7 @@ class PrimaryUtilityTest {
     server.start()
     val base = "http://127.0.0.1:" + server.address.port
     try {
-      val liveClient = VoxgigSolardemoSDK(fhMap("base", base))
+      val liveClient = VoxgigSolardemoSDK(RunnerSupport.atPath(fhMap("base", base, "auth", mapOf("active" to false))))
       val liveUtility = liveClient.getUtility()
       val ctx = liveUtility.makeContext(
         fhMap("opname", "load", "client", liveClient, "utility", liveUtility), null)
@@ -532,11 +566,13 @@ class PrimaryUtilityTest {
       return server
     }
 
-    // Sent by a live client that holds the secret as its apikey, which is
-    // how a caller's reaches the registry.
+    // Sent by a live client that holds the secret as a caller's is registered:
+    // as its credential, and as a value to clean where this SDK binds none.
     fun send(cleanactive: Boolean, method: String, path: String, body: String?): Map<*, *> {
-      val liveClient = VoxgigSolardemoSDK(fhMap(
-        "base", apibase, "apikey", SECRET, "clean", fhMap("active", cleanactive)))
+      val opts = RunnerSupport.credential(SECRET, SECRET)
+      opts.putAll(fhMap("base", apibase, "auth", mapOf("active" to false),
+        "clean", fhMap("active", cleanactive, "values", listOf(SECRET))))
+      val liveClient = VoxgigSolardemoSDK(RunnerSupport.atPath(opts))
       val liveUtility = liveClient.getUtility()
       val ctx = liveUtility.makeContext(fhMap("opname", "load"), liveClient.getRootCtx())
       val headers = fhMap(
@@ -664,6 +700,7 @@ class PrimaryUtilityTest {
 
   // Nothing listens on port 9: a request the guard let through fails there.
   // A JVM cannot set its own environment, so the probe runs in a child JVM.
+  // It gets this JVM's heap ceiling, which a larger test heap raises.
   @Test
   fun fetcherGetOnlyGuard() {
     val out = if ("TRUE" == System.getenv("VOXGIG_GETONLY_GUARD")) {
@@ -671,10 +708,11 @@ class PrimaryUtilityTest {
     } else {
       val pb = ProcessBuilder(
         ProcessHandle.current().info().command().orElse("java"),
+        "-Xmx${Runtime.getRuntime().maxMemory() / 1048576}m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1",
         "-cp", System.getProperty("java.class.path"), PrimaryUtilityTest::class.java.name,
       )
       pb.environment()["VOXGIG_GETONLY_GUARD"] = "TRUE"
-      pb.redirectErrorStream(true)
+      pb.redirectError(ProcessBuilder.Redirect.INHERIT)
       val proc = pb.start()
       val text = proc.inputStream.readAllBytes().toString(Charsets.UTF_8)
       assertEquals(0, proc.waitFor(), text)
@@ -757,6 +795,50 @@ class PrimaryUtilityTest {
   }
 
   @Test
+  fun makeFetchDefCompactBody() {
+    val client = client()
+    val utility = utility()
+    val ctx = makeTestFullCtx(client, utility)
+    ctx.spec = Spec(
+      fhMap(
+        "base", "http://localhost:8080", "prefix", "", "path", "items", "suffix", "",
+        "params", linkedMapOf<String, Any?>(), "query", linkedMapOf<String, Any?>(),
+        "headers", linkedMapOf<String, Any?>(), "method", "POST", "step", "start",
+        "body", fhMap("thing", fhMap("items", listOf(1, true, fhMap("box", "a  b")))),
+      ),
+    )
+    ctx.result = Result(linkedMapOf())
+
+    val fetchdef = utility.makeFetchDef(ctx)
+    assertEquals("{\"thing\":{\"items\":[1,true,{\"box\":\"a  b\"}]}}", fetchdef["body"])
+
+    // A string or bytes on a point that declares no JSON body go as given.
+    for (given in listOf<Any>("{\n  \"box\": 1\n}", "{\n  }".toByteArray())) {
+      ctx.spec!!.body = given
+      assertTrue(given === utility.makeFetchDef(ctx)["body"], "expected the body as given")
+    }
+  }
+
+  @Test
+  fun makeFetchDefNumberDigits() {
+    val client = client()
+    val utility = utility()
+    val ctx = makeTestFullCtx(client, utility)
+    ctx.spec = Spec(
+      fhMap(
+        "base", "http://localhost:8080", "prefix", "", "path", "items", "suffix", "",
+        "params", linkedMapOf<String, Any?>(), "query", linkedMapOf<String, Any?>(),
+        "headers", linkedMapOf<String, Any?>(), "method", "POST", "step", "start",
+        "body", fhMap("n", listOf(1234567.89, 0.1234567890123456, 9007199254740993L)),
+      ),
+    )
+    ctx.result = Result(linkedMapOf())
+
+    val fetchdef = utility.makeFetchDef(ctx)
+    assertEquals("{\"n\":[1234567.89,0.1234567890123456,9007199254740993]}", fetchdef["body"])
+  }
+
+  @Test
   fun makeOptionsBasic() {
     runsection("makeOptions") { args ->
       val inm = Helpers.toMapAny(args.getOrNull(0))
@@ -776,7 +858,7 @@ class PrimaryUtilityTest {
   fun makeRequestBasic() {
     runsection("makeRequest") { args ->
       val ctx = OmniResolver.omniCtx(args[0], client(), utility())
-      ctx.options = client().optionsMap()
+      ctx.options = client().options()
 
       utility().makeRequest(ctx)
 
@@ -867,12 +949,12 @@ class PrimaryUtilityTest {
   @Test
   fun makeSpecBasic() {
     val setupOpts = RunnerSupport.getSpec(run().spec, "makeSpec", "DEF", "setup", "a")
-    val specClient = VoxgigSolardemoSDK.testSDK(null, setupOpts)
+    val specClient = VoxgigSolardemoSDK.testSDK(null, setupOpts?.let { RunnerSupport.atPath(it) })
     val specUtility = specClient.getUtility()
 
     runsection("makeSpec") { args ->
       val ctx = OmniResolver.omniCtx(args[0], specClient, specUtility)
-      ctx.options = specClient.optionsMap()
+      ctx.options = specClient.options()
 
       specUtility.makeSpec(ctx)
 
@@ -916,6 +998,7 @@ class PrimaryUtilityTest {
       }
 
       val ctx = OmniResolver.omniCtx(ctxmap, client(), utility())
+      ctx.options = ctx.options?.let { RunnerSupport.atPath(it) }
       try {
         utility().makePoint(ctx)
       } catch (e: SdkError) {
@@ -952,7 +1035,8 @@ class PrimaryUtilityTest {
       }
 
       val ctx = OmniResolver.omniCtx(args[0], client(), utility())
-      val paramdef = args[1]
+      // The corpus names the parameter; param takes its record.
+      val paramdef = (args[1] as? String)?.let { ParamDef(it) } ?: ParamDef.of(args[1]) ?: ParamDef(null)
 
       val result = utility().param(ctx, paramdef)
 
@@ -968,16 +1052,25 @@ class PrimaryUtilityTest {
   @Test
   fun prepareAuthBasic() {
     Assumptions.assumeTrue(
-      true == Helpers.toMapAny(Config.sharedConfig()["options"])?.containsKey("auth"),
+      RunnerSupport.atHome(Helpers.toMapAny(Config.sharedConfig()["options"]) ?: linkedMapOf())
+        .containsKey("auth"),
       "this SDK's config declares no auth, so it places no credential",
     )
 
-    val setupOpts = RunnerSupport.getSpec(run().spec, "prepareAuth", "DEF", "setup", "a")
-    val authClient = VoxgigSolardemoSDK.testSDK(null, setupOpts)
+    // The case sends its key as given: a scheme that encodes or signs it cannot.
+    val setup = RunnerSupport.getSpec(run().spec, "prepareAuth", "DEF", "setup", "a")
+    val setupOpts = RunnerSupport.keyed(setup, RunnerSupport.RAW)
+    Assumptions.assumeTrue(null != setupOpts,
+      if (null == RunnerSupport.keyed(setup)) RunnerSupport.UNKEYED else RunnerSupport.UNRAW)
+    val authClient = VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(setupOpts!!))
     val authUtility = authClient.getUtility()
 
-    runsection("prepareAuth") { args ->
+    // The probe asks prepareAuth under the scheme this client was pinned to.
+    val scheme = Helpers.toMapAny(setupOpts!!["auth"])?.get("scheme")
+    runsection("prepareAuth", scheme) { args ->
       val ctx = OmniResolver.omniCtx(args[0], authClient, authUtility)
+      // The client's own option table, scheme and all.
+      ctx.optable = authClient.getRootCtx().optable
 
       authUtility.prepareAuth(ctx)
 
@@ -1069,6 +1162,102 @@ class PrimaryUtilityTest {
       OmniResolver.omniSyncCtx(args[0], ctx)
 
       null
+    }
+  }
+
+  // A codec section a project's corpus has not pulled yet is skipped, as is one
+  // for a codec this SDK was generated without: its model has no such point.
+  private fun runcodec(name: String, kind: String, codec: String?, subject: OmniResolver.Subject) {
+    val run = run()
+    val section = Helpers.toMapAny(Helpers.toMapAny(run.spec[name])?.get(kind))
+    Assumptions.assumeTrue(section != null,
+      "this project's test.json has no $name.$kind section")
+    Assumptions.assumeTrue(codec == null || utility().codec[codec] != null,
+      "this SDK was generated without a $codec codec")
+    val set = section!!["set"]
+    assertTrue(set is List<*> && set.isNotEmpty(), "test corpus section '$name.$kind' is EMPTY")
+    run.runset(section, subject)
+  }
+
+  // `source$` is a source built by binary.bytes, `bytes$` bytes; both latin1.
+  private fun sourced(v: Any?): Any? {
+    if (v is List<*>) return v.mapTo(mutableListOf()) { sourced(it) }
+    if (v !is Map<*, *>) return v
+    val source = v["source\$"]
+    if (source is String) {
+      return client().binary.bytes(source.toByteArray(Charsets.ISO_8859_1),
+        v["name"] as? String, v["type"] as? String)
+    }
+    val bytes = v["bytes\$"]
+    if (bytes is String) return bytes.toByteArray(Charsets.ISO_8859_1)
+    return v.entries.associateTo(linkedMapOf<String, Any?>()) { it.key.toString() to sourced(it.value) }
+  }
+
+  private fun latin1(body: Any?): Any? =
+    if (body is ByteArray) String(body, Charsets.ISO_8859_1) else body
+
+  @Test
+  fun bodyForm() = runbody("form", "form")
+
+  @Test
+  fun bodyMultipart() = runbody("multipart", "multipart")
+
+  @Test
+  fun bodyRaw() = runbody("raw", null)
+
+  private fun runbody(kind: String, codec: String?) {
+    val boundary = utility().multipartBoundary
+    utility().multipartBoundary = { _ -> "BOUNDARY" }
+    try {
+      runcodec("prepareBody", kind, codec) { args ->
+        val ctx = OmniResolver.omniCtx(args[0], client(), utility())
+        ctx.reqdata = Helpers.toMapAny(sourced(ctx.reqdata)) ?: linkedMapOf()
+        ctx.reqmatch = Helpers.toMapAny(sourced(ctx.reqmatch)) ?: linkedMapOf()
+        ctx.spec = Spec()
+        val body = latin1(utility().prepareBody(ctx))
+        val type = ctx.spec!!.headers["content-type"]
+        if (null == type) fhMap("body", body) else fhMap("type", type, "body", body)
+      }
+    } finally {
+      utility().multipartBoundary = boundary
+    }
+  }
+
+  @Test
+  fun resbodyRaw() {
+    runcodec("resultBody", "raw", "raw") { args ->
+      val ctx = OmniResolver.omniCtx(args[0], client(), utility())
+      ctx.options = ctx.options?.let { RunnerSupport.atPath(it) }
+      ctx.response!!.body = sourced(ctx.response!!.body)
+      utility().resultBody(ctx)
+      val transfer = ctx.ctrl.transfer
+      if (transfer?.get("bytes") != null) transfer["bytes"] = latin1(transfer["bytes"])
+      OmniResolver.omniSyncCtx(args[0], ctx)
+      null
+    }
+  }
+
+  @Test
+  fun fetchdefEncoded() {
+    runcodec("makeFetchDef", "encoded", null) { args ->
+      val ctx = OmniResolver.omniCtx(args[0], client(), utility())
+      ctx.spec!!.body = sourced(ctx.spec!!.body)
+      val own = utility().copy()
+      own.makeUrl = { c -> c.spec!!.url }
+      ctx.utility = own
+      val fetchdef = LinkedHashMap(own.makeFetchDef(ctx))
+      fetchdef["body"] = latin1(fetchdef["body"])
+      fetchdef
+    }
+  }
+
+  // `spec$` is the context's own spec, read from the same map the context was built from.
+  @Test
+  fun cleanBinary() {
+    runcodec("clean", "binary", null) { args ->
+      val cmap = Helpers.toMapAny(sourced(args[0]))
+      val ctx = OmniResolver.omniCtx(cmap, client(), utility())
+      utility().clean(ctx, if ("spec\$" == args[1]) cmap!!["spec"] else sourced(args[1]))
     }
   }
 

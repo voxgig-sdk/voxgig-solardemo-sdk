@@ -11,7 +11,6 @@ VoxgigSolardemoSDK* voxgigsolardemo_sdk_new(voxgig_value* options, PNError** err
   if (err) *err = NULL;
   VoxgigSolardemoSDK* sdk = (VoxgigSolardemoSDK*)calloc(1, sizeof(VoxgigSolardemoSDK));
   sdk->mode = strdup("live");
-  sdk->options = voxgig_new_undef();
   sdk->utility = utility_new();
   sdk->features = NULL;
   sdk->features_len = 0;
@@ -37,19 +36,17 @@ VoxgigSolardemoSDK* voxgigsolardemo_sdk_new(voxgig_value* options, PNError** err
     free(sdk);
     return NULL;
   }
-  sdk->options = v_share(opts);
+  sdk->_options = opts;
 
-  voxgig_value* testactive;
-  {
-    const char* keys[4] = {"feature", "test", "active", NULL};
-    testactive = getpath_c(opts, keys);
-  }
+  voxgig_value* testactive = feature_option(rootctx, "test", "active");
   if (voxgig_is_bool(testactive) && voxgig_as_bool(testactive)) {
     free(sdk->mode);
     sdk->mode = strdup("test");
   }
+  voxgig_release(testactive);
 
-  rootctx->options = v_share(opts);
+  // A copy, so a write into the context's leaves the client's own as built.
+  rootctx->options = voxgig_clone(opts);
   sdk->rootctx = rootctx;
 
   // Add features in the resolved order (make_options puts an explicit list
@@ -57,29 +54,46 @@ VoxgigSolardemoSDK* voxgigsolardemo_sdk_new(voxgig_value* options, PNError** err
   // feature installs the base mock transport and the features whose model
   // declares `transport: 'wrap'` wrap whatever is current, so `test`
   // must be added before them to sit at the base of the transport chain.
-  voxgig_value* feature_opts = to_map(getp(opts, "feature"));
-  voxgig_value* feature_order = getpath2(opts, "__derived__", "featureorder");
-  if (voxgig_is_map(feature_opts) && v_is_list(feature_order)) {
+  voxgig_value* feature_order = option_value(rootctx, DERIVED.featureorder);
+  if (v_is_list(feature_order)) {
     voxgig_list* order = voxgig_as_list(feature_order);
     for (size_t i = 0; i < order->len; i++) {
       voxgig_value* fname_v = order->items[i];
       if (!v_is_str(fname_v)) continue;
       const char* fname = voxgig_as_string(fname_v);
-      voxgig_value* fopts = getp(feature_opts, fname);
-      if (voxgig_is_map(fopts)) {
-        bool active = false;
-        if (get_bool(fopts, "active", &active) && active) {
-          feature_add_util(rootctx, make_feature(fname));
-        }
+      voxgig_value* active = feature_option(rootctx, fname, "active");
+      if (voxgig_is_bool(active) && voxgig_as_bool(active)) {
+        feature_add_util(rootctx, make_feature(fname));
       }
+      voxgig_release(active);
     }
   }
+  voxgig_release(feature_order);
 
-  // Initialize features.
+  // A signer wraps the base transport wherever it sits in the order: it
+  // inits after the last base feature and before every wrapping one.
   size_t n = sdk->features_len;
+  Feature** ordered = (Feature**)malloc(sizeof(Feature*) * (n + 1));
+  size_t at = 0;
+  size_t rest = 0;
   for (size_t i = 0; i < n; i++) {
-    feature_init_util(rootctx, sdk->features[i]);
+    const char* role = get_str(getpath2(rootctx->config, "feature",
+      sdk->features[i]->vt->name(sdk->features[i])), "transport");
+    if (NULL != role && 0 == strcmp("sign", role)) continue;
+    ordered[rest++] = sdk->features[i];
+    if (NULL != role && 0 == strcmp("base", role)) at = rest;
   }
+  size_t signers = n - rest;
+  memmove(ordered + at + signers, ordered + at, sizeof(Feature*) * (rest - at));
+  for (size_t i = 0, s = at; i < n; i++) {
+    const char* role = get_str(getpath2(rootctx->config, "feature",
+      sdk->features[i]->vt->name(sdk->features[i])), "transport");
+    if (NULL != role && 0 == strcmp("sign", role)) ordered[s++] = sdk->features[i];
+  }
+  for (size_t i = 0; i < n; i++) {
+    feature_init_util(rootctx, ordered[i]);
+  }
+  free(ordered);
 
   feature_hook_util(rootctx, "PostConstruct");
 
@@ -102,8 +116,6 @@ voxgig_value* sdk_prepare(VoxgigSolardemoSDK* sdk, voxgig_value* fetchargs, PNEr
   cs.ctrl = ctrl;
   Context* ctx = make_context_util(cs, sdk_get_root_ctx(sdk));
 
-  voxgig_value* options = v_share(sdk->options);
-
   const char* path = get_str(fetchargs, "path");
   path = path ? path : "";
   const char* given = get_str(fetchargs, "method");
@@ -115,27 +127,27 @@ voxgig_value* sdk_prepare(VoxgigSolardemoSDK* sdk, voxgig_value* fetchargs, PNEr
   free(upper);
   const char* method = voxgig_as_string(method_v);
 
-  voxgig_value* allow_method_v = getpath2(options, "allow", "method");
-  if (!allow_list_has(allow_method_v, method)) {
+  if (!allows(option_value(ctx, DERIVED.allowmethod), method)) {
+    char* allow_method = allow_text(option_value(ctx, option_entry("allow.method")));
     char buf[512];
     snprintf(buf, sizeof(buf),
-      "Method \"%s\" not allowed by SDK option allow.method value: \"%s\"", method,
-      voxgig_is_string(allow_method_v) ? voxgig_as_string(allow_method_v) : "");
+      "Method \"%s\" not allowed by SDK option %s value: \"%s\"", method,
+      option_path("allow.method"), allow_method);
+    free(allow_method);
     *err = context_make_error(ctx, "spec_method_allow", buf);
     return NULL;
   }
 
-  voxgig_value* params = to_map(getp(fetchargs, "params"));
-  if (!voxgig_is_map(params)) params = voxgig_new_map();
+  voxgig_value* params = direct_params(ctx, path, to_map(getp(fetchargs, "params")));
   voxgig_value* query = to_map(getp(fetchargs, "query"));
   if (!voxgig_is_map(query)) query = voxgig_new_map();
 
   voxgig_value* headers = prepare_headers_util(ctx);
 
   voxgig_value* specmap = cmap(10,
-    "base", getp(options, "base"),
-    "prefix", getp(options, "prefix"),
-    "suffix", getp(options, "suffix"),
+    "base", option_value(ctx, option_entry("base")),
+    "prefix", option_value(ctx, option_entry("path.prefix")),
+    "suffix", option_value(ctx, option_entry("path.suffix")),
     "path", v_str(path),
     "method", v_str(method),
     "params", params,
@@ -182,16 +194,16 @@ static voxgig_value* err_map(const char* msg) {
 
 // Is this raw-access op permitted by the SDK's allow.op option?
 static bool sdk_op_allowed(VoxgigSolardemoSDK* sdk, const char* op) {
-  return allow_list_has(getpath2(sdk->options, "allow", "op"), op);
+  return allows(option_value(sdk->rootctx, DERIVED.allowop), op);
 }
 
 static voxgig_value* sdk_op_denied(VoxgigSolardemoSDK* sdk, const char* op) {
-  voxgig_value* allow_op = getpath2(sdk->options, "allow", "op");
-  const char* allow = voxgig_is_string(allow_op) ? voxgig_as_string(allow_op) : "";
+  char* allow = allow_text(option_value(sdk->rootctx, option_entry("allow.op")));
   char msg[512];
   snprintf(msg, sizeof(msg),
     "VoxgigSolardemoSDK: %s: operation not allowed by"
-    " SDK option allow.op value: \"%s\"", op, allow);
+    " SDK option %s value: \"%s\"", op, option_path("allow.op"), allow);
+  free(allow);
   return err_map(msg);
 }
 
@@ -272,6 +284,12 @@ static voxgig_value* sdk_raw_request(
       "status", v_num((double)status),
       "headers", v_share(headers),
       "data", json_data);
+    // Bytes are not text: decoding them would invent characters.
+    voxgig_value* body = getp(fetched, "body");
+    if ((no_body || voxgig_is_string(body)) &&
+        !response_is_binary(NULL, response_header(headers, "content-type"))) {
+      setp(out, "text", no_body ? v_str("") : v_share(body));
+    }
     if (body_err) {
       setp(out, "err", v_str(clean_str(ctx, body_err->msg)));
     }
@@ -358,15 +376,30 @@ Entity* voxgigsolardemo_planet(VoxgigSolardemoSDK* client, voxgig_value* entopts
   return planet_entity_new(client, entopts);
 }
 
+Entity* sdk_entity(VoxgigSolardemoSDK* client, const char* name, voxgig_value* entopts) {
+  if (0 == strcmp(name, "moon")) return moon_entity_new(client, entopts);
+  if (0 == strcmp(name, "planet")) return planet_entity_new(client, entopts);
+  return NULL;
+}
+
 
 VoxgigSolardemoSDK* test_sdk(voxgig_value* testopts, voxgig_value* sdkopts) {
   sdkopts = voxgig_is_map(sdkopts) ? voxgig_clone(sdkopts) : voxgig_new_map();
   testopts = voxgig_is_map(testopts) ? voxgig_clone(testopts) : voxgig_new_map();
   setp(testopts, "active", v_bool(true));
 
-  // set_path mutates sdkopts in place; discard the return (keep the ROOT).
-  voxgig_value* path = clist(2, v_str("feature"), v_str("test"));
-  voxgig_setpath(sdkopts, path, testopts, NULL);
+  // Each test option at the path the model gives it.
+  size_t tlen = strlen(option_path("feature")) + sizeof(".test");
+  char* tpath = (char*)malloc(tlen);
+  snprintf(tpath, tlen, "%s.test", option_path("feature"));
+  option_place(sdkopts, tpath, voxgig_new_map());
+  free(tpath);
+  voxgig_map* tm = voxgig_as_map(testopts);
+  for (size_t i = 0; i < tm->len; i++) {
+    char* path = feature_path("test", tm->entries[i].key);
+    option_place(sdkopts, path, tm->entries[i].value);
+    free(path);
+  }
 
   // Test mode fills every server variable, so construction cannot refuse.
   PNError* err = NULL;

@@ -20,6 +20,7 @@ class TimeoutFeature : BaseFeature("timeout", "0.0.1", true) {
   private var options: MutableMap<String, Any?>? = null
 
   // Activity tracking (mirrors the ts client._timeout record).
+  private val lock = Any()
   var count = 0
   var ms = 0
 
@@ -38,6 +39,15 @@ class TimeoutFeature : BaseFeature("timeout", "0.0.1", true) {
   }
 
   private fun withTimeout(ctx: Context, url: String, fetchdef: MutableMap<String, Any?>, inner: FetcherFn): Any? {
+    // A file transfer is bounded by its connect and idle limits instead.
+    if (voxgig.voxgigsolardemosdk.utility.Transfer.transferOf(ctx, fetchdef) != null) {
+      val res = voxgig.voxgigsolardemosdk.utility.Transfer.timed(ctx, fetchdef) { def -> inner(ctx, url, def) }
+      if (res is RuntimeException) {
+        throw res
+      }
+      return res
+    }
+
     val deadline = FeatureOptions.foptInt(this.options, "ms", 30000)
     if (deadline <= 0) {
       return inner(ctx, url, fetchdef)
@@ -61,7 +71,7 @@ class TimeoutFeature : BaseFeature("timeout", "0.0.1", true) {
     try {
       val remaining = maxOf(0L, deadline - (now.asLong - start))
       val out = try {
-        fut.get(remaining, TimeUnit.MILLISECONDS)
+        await(ctx, fut, remaining, FeatureOptions.fsignal(fetchdef))
       } catch (e: ExecutionException) {
         if (deadline < arrived.get() - start) {
           throw timeout(ctx, deadline)
@@ -80,6 +90,30 @@ class TimeoutFeature : BaseFeature("timeout", "0.0.1", true) {
     }
   }
 
+  // The response, or the caller's cancel, whichever comes first.
+  private fun await(ctx: Context, fut: CompletableFuture<Any?>, ms: Long,
+    signal: java.util.concurrent.Future<*>?): Any? {
+    if (signal == null) {
+      return fut.get(ms, TimeUnit.MILLISECONDS)
+    }
+    val end = System.nanoTime() + ms * 1_000_000L
+    while (true) {
+      if (signal.isDone) {
+        fut.cancel(true)
+        throw ctx.makeError("request_aborted", "request aborted")
+      }
+      val left = (end - System.nanoTime()) / 1_000_000L
+      if (left <= 0) {
+        throw TimeoutException()
+      }
+      try {
+        return fut.get(minOf(left, 10L), TimeUnit.MILLISECONDS)
+      } catch (e: TimeoutException) {
+        // Neither yet: look at the signal again.
+      }
+    }
+  }
+
   private fun unwrap(e: ExecutionException): Throwable {
     var cause: Throwable? = e.cause
     if (cause is CompletionException && cause.cause != null) {
@@ -95,7 +129,9 @@ class TimeoutFeature : BaseFeature("timeout", "0.0.1", true) {
   }
 
   private fun track(deadline: Int) {
-    this.count++
-    this.ms = deadline
+    synchronized(this.lock) {
+      this.count++
+      this.ms = deadline
+    }
   }
 }

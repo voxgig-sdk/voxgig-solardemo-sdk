@@ -23,6 +23,11 @@ class VoxgigSolardemoClean
     // Clean a value on its way out. A string is redacted; a Throwable is
     // redacted IN PLACE (it is about to be thrown, and its identity matters
     // to the caller); anything else comes back as a masked plain-data copy.
+    /**
+     * @param ?VoxgigSolardemoContext $ctx
+     * @param mixed $val
+     * @return mixed a cleaned plain-data copy
+     */
     public static function call(?VoxgigSolardemoContext $ctx, mixed $val): mixed
     {
         $cfg = self::config_of($ctx);
@@ -48,6 +53,11 @@ class VoxgigSolardemoClean
 
     // Register a secret value (clean_add). Idempotent; shorter than `min` is
     // not a secret the SDK can mask without blanking ordinary text.
+    /**
+     * @param ?VoxgigSolardemoContext $ctx
+     * @param mixed $value
+     * @return void
+     */
     public static function add(?VoxgigSolardemoContext $ctx, mixed $value): void
     {
         $cfg = self::config_of($ctx);
@@ -70,11 +80,18 @@ class VoxgigSolardemoClean
 
     // Every scalar under a sensitive name, at any depth and of any shape: a
     // credential mistyped as a map or a number is still a credential, and
-    // the validation error that rejects it quotes it.
-    public static function add_sensitive(?VoxgigSolardemoContext $ctx, mixed $val): void
+    // the validation error that rejects it quotes it. Under a credential's own
+    // record, every scalar is one, whatever its key.
+    /**
+     * @param ?VoxgigSolardemoContext $ctx
+     * @param mixed $val
+     * @param bool $under
+     * @return void
+     */
+    public static function add_sensitive(?VoxgigSolardemoContext $ctx, mixed $val, bool $under = false): void
     {
         $seen = [];
-        self::walk_sensitive($ctx, $val, false, 0, $seen);
+        self::walk_sensitive($ctx, $val, $under, 0, $seen);
     }
 
     private static function walk_sensitive(
@@ -106,15 +123,17 @@ class VoxgigSolardemoClean
 
     // A feature's name is not a field name: only the sensitive names inside
     // its settings count, so `secrets` does not make every setting a secret.
-    // Entity blocks (per-entity settings, seeded records) hold no credential,
-    // and nor do rbac's rules, keyed by entity and operation names.
+    // The test feature's entity data holds no credential, and nor do rbac's
+    // rules, keyed by entity and operation names.
+    /**
+     * @param ?VoxgigSolardemoContext $ctx
+     * @param array<string, mixed> $opts
+     * @return void
+     */
     public static function add_options(?VoxgigSolardemoContext $ctx, array $opts): void
     {
         $feature = $opts['feature'] ?? null;
-        unset($opts['feature'], $opts['entity']);
-        if (array_key_exists('test', $opts)) {
-            $opts['test'] = self::plain_settings($opts['test'], null);
-        }
+        unset($opts['feature']);
         self::add_sensitive($ctx, $opts);
         $feature = is_object($feature) ? get_object_vars($feature) : $feature;
         foreach (is_array($feature) ? $feature : [$feature] as $fname => $fopts) {
@@ -135,7 +154,22 @@ class VoxgigSolardemoClean
         return $block;
     }
 
+    // Whether `call` cleans for this context: off, it returns what it is given.
+    /**
+     * @param ?VoxgigSolardemoContext $ctx
+     * @return bool
+     */
+    public static function active(?VoxgigSolardemoContext $ctx): bool
+    {
+        return false !== self::config_of($ctx)->active;
+    }
+
     // Is this key name sensitive under the context's clean configuration?
+    /**
+     * @param ?VoxgigSolardemoContext $ctx
+     * @param mixed $key
+     * @return bool
+     */
     public static function key(?VoxgigSolardemoContext $ctx, mixed $key): bool
     {
         return self::sensitive_key(self::config_of($ctx), $key);
@@ -145,13 +179,17 @@ class VoxgigSolardemoClean
     // OBJECT, deliberately: every context copies the options array, and the
     // registry must be one shared, mutable thing for a feature to add to
     // after construction.
+    /**
+     * @param array<string, mixed>|\stdClass|null $cleanopts
+     * @return \stdClass
+     */
     public static function config(mixed $cleanopts): \stdClass
     {
         $opts = is_object($cleanopts) ? get_object_vars($cleanopts)
             : (is_array($cleanopts) ? $cleanopts : []);
         return (object)[
             'active' => ($opts['active'] ?? null) !== false,
-            'keys' => self::splitkeys($opts['keys'] ?? null),
+            'keys' => self::clean_keys($opts['keys'] ?? null),
             'values' => [],
             'mask' => is_string($opts['mask'] ?? null) ? $opts['mask'] : '[redacted]',
             'hint' => self::count($opts['hint'] ?? null, 0),
@@ -159,36 +197,40 @@ class VoxgigSolardemoClean
         ];
     }
 
-    // The comma-separated literal values a caller registers; a list is taken
-    // as-is for a caller that has one.
-    public static function splitvalues(mixed $values): array
+    /**
+     * @param mixed $values
+     * @return list<string>
+     */
+    public static function clean_values(mixed $values): array
     {
-        if (is_array($values)) {
-            return array_values(array_filter($values, 'is_string'));
-        }
-        $parts = preg_split('/\s*,\s*/', null === $values ? '' : (string)$values) ?: [];
-        return array_values(array_filter($parts, function (string $v): bool {
-            return '' !== $v;
-        }));
+        return is_array($values) ? array_values(array_filter($values, 'is_string')) : [];
     }
 
-    // A context without options (make_error is reached with a bare one)
-    // falls back to the schema defaults, so nothing leaves raw for want of a
-    // constructor.
+    // Each clean setting's default: the table's where the spec holds a type, else the spec's.
+    /**
+     * @return array<string, mixed>
+     */
+    public static function defaults(): array
+    {
+        require_once __DIR__ . '/Option.php';
+        $out = [];
+        foreach (['active', 'keys', 'values', 'mask', 'hint', 'min'] as $key) {
+            $entry = VoxgigSolardemoOption::entry('clean.' . $key) ?? [];
+            $out[$key] = array_key_exists('default', $entry) ? $entry['default']
+                : VoxgigSolardemoOption::walk(VoxgigSolardemoSchema::optspec(), VoxgigSolardemoOption::path('clean.' . $key));
+        }
+        return $out;
+    }
+
+    // A context without a registry (make_error is reached with a bare one)
+    // falls back to the schema defaults, read where the option records put
+    // them, so nothing leaves raw for want of a constructor.
     private static function config_of(?VoxgigSolardemoContext $ctx): \stdClass
     {
-        $derived = null;
-        if (null !== $ctx && is_array($ctx->options)) {
-            $derived = $ctx->options['__derived__']['clean'] ?? null;
+        if (null !== $ctx && $ctx->cleancfg instanceof \stdClass) {
+            return $ctx->cleancfg;
         }
-        if ($derived instanceof \stdClass) {
-            return $derived;
-        }
-        if (is_array($derived)) {
-            return (object)$derived;
-        }
-        require_once __DIR__ . '/../schema.php';
-        return self::config(\Voxgig\Struct\Struct::getprop(VoxgigSolardemoSchema::optspec(), 'clean'));
+        return self::config(self::defaults());
     }
 
     private static function normkey(mixed $key): string
@@ -196,12 +238,12 @@ class VoxgigSolardemoClean
         return str_replace(['-', '_'], '', strtolower((string)$key));
     }
 
-    private static function splitkeys(mixed $keys): array
+    // The names a list of keys gives, each as a key is compared.
+    private static function clean_keys(mixed $keys): array
     {
-        $parts = preg_split('/\s*,\s*/', null === $keys ? '' : (string)$keys) ?: [];
         $out = [];
-        foreach ($parts as $part) {
-            $nk = self::normkey($part);
+        foreach (self::clean_values($keys) as $key) {
+            $nk = self::normkey($key);
             if ('' !== $nk) {
                 $out[] = $nk;
             }
@@ -209,14 +251,12 @@ class VoxgigSolardemoClean
         return $out;
     }
 
-    // The spec carries numbers as strings, so every target reads it alike.
     private static function count(mixed $val, int $dflt): int
     {
-        if (!is_numeric($val)) {
-            return $dflt;
+        if (is_float($val) && is_finite($val) && floor($val) === $val) {
+            $val = (int)$val;
         }
-        $n = (int)floor((float)$val);
-        return 0 <= $n ? $n : $dflt;
+        return is_int($val) && 0 <= $val ? $val : $dflt;
     }
 
     // The encoded forms a value travels in: Basic and Bearer both carry
@@ -272,8 +312,9 @@ class VoxgigSolardemoClean
         return false;
     }
 
-    // The request body of a point the model marks binary, and a response
-    // body that is bytes, each with its type. A response read as text does
+    // The request body of a point the model marks binary, an encoded body
+    // that carries a file, and a response body that is bytes, each with its
+    // type. A response read as text does
     // not say how many bytes it was, so it is not sized.
     private static function binary_bodies(?VoxgigSolardemoContext $ctx): array
     {
@@ -290,17 +331,39 @@ class VoxgigSolardemoClean
         $body = $ctx->point['body'] ?? null;
         if (is_array($body) && 'raw' === ($body['kind'] ?? null) && true === ($body['binary'] ?? null)) {
             $media = $body['media'] ?? null;
+            $raw = $ctx->sources[VoxgigSolardemoMedia::RAW_BODY] ?? $ctx->reqdata[VoxgigSolardemoMedia::RAW_BODY] ?? null;
             $bodies[] = [
-                'live' => $known([$ctx->spec?->body, $ctx->reqdata[VoxgigSolardemoMedia::RAW_BODY] ?? null]),
+                'live' => $known([$ctx->spec?->body, $raw,
+                    $raw instanceof VoxgigSolardemoBinarySource ? $raw->data : null]),
                 'type' => is_string($media) ? $media : null,
                 'sized' => true,
             ];
         }
 
+        // An encoded multipart body, and a form body that carries a file.
+        $kind = is_array($body) ? ($body['kind'] ?? null) : null;
+        $files = is_array($body) && is_array($body['fields'] ?? null) && 0 < count(array_filter($body['fields'],
+            fn (mixed $f): bool => is_array($f) && true === ($f['binary'] ?? null)));
+        if ('multipart' === $kind || ('form' === $kind && $files)) {
+            $type = VoxgigSolardemoMedia::headerValue($ctx->spec?->headers, 'content-type');
+            $bodies[] = [
+                'live' => $known([$ctx->spec?->body]),
+                'type' => '' === $type ? null : $type,
+                'sized' => true,
+            ];
+        }
+
+        // What a binary handle read into memory travels in its transfer record.
+        $read = null === $ctx->transfer ? null : ($ctx->transfer['bytes'] ?? null);
+        if (is_string($read)) {
+            $bodies[] = ['live' => $known([$read]), 'type' => null, 'sized' => true];
+        }
+
         $response = $ctx->response ?? null;
         $type = VoxgigSolardemoMedia::headerValue($response?->headers, 'content-type');
         if (null !== $response && VoxgigSolardemoMedia::isBinaryResponse($ctx->point ?? null, $type)) {
-            $bodies[] = ['live' => $known([$response->body]), 'type' => '' === $type ? null : $type,
+            $text = $ctx->result?->text ?? null;
+            $bodies[] = ['live' => $known([$response->body, $text]), 'type' => '' === $type ? null : $type,
                 'sized' => false];
         }
 
@@ -535,6 +598,12 @@ class VoxgigSolardemoClean
     // Whether a named value is a secret (clean_secret): by its name, or by a
     // registered value it holds. Answered with clean off too: a redirect
     // asks, not a diagnostic.
+    /**
+     * @param ?VoxgigSolardemoContext $ctx
+     * @param mixed $key
+     * @param mixed $value
+     * @return bool
+     */
     public static function secret(?VoxgigSolardemoContext $ctx, mixed $key, mixed $value): bool
     {
         $cfg = self::config_of($ctx);

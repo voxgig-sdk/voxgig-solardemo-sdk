@@ -345,7 +345,7 @@ public static class OmniResolver
             {
                 var opts = FixNums(options) as Dictionary<string, object?>
                     ?? new Dictionary<string, object?>();
-                var sub = SdkProvider(VoxgigSolardemoSDK.TestSDK(null, opts));
+                var sub = SdkProvider(VoxgigSolardemoSDK.TestSDK(null, TestRunner.AtPath(opts)));
                 MarkDefProvider(sub);
                 return sub;
             },
@@ -409,6 +409,15 @@ public static class OmniResolver
 
         var ctx = TestRunner.MakeCtxFromMap(ctxmap, client, utility);
         TestRunner.FixCtx(ctx, client);
+
+        // A context starts with no step output; a case may set some, such as the auth step's mark.
+        if (ctxmap.GetValueOrDefault("out") is Dictionary<string, object?> outmap)
+        {
+            foreach (var entry in outmap)
+            {
+                ctx.Out[entry.Key] = entry.Value;
+            }
+        }
         return ctx;
     }
 

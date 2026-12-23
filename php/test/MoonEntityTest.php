@@ -30,7 +30,7 @@ class MoonEntityTest extends TestCase
         if (!isset($cfg["feature"]["validate"])) {
             $this->markTestSkipped('feature not present in this SDK: validate');
         }
-        $client = VoxgigSolardemoSDK::test(null, ["feature" => ["validate" => ["active" => true]]]);
+        $client = VoxgigSolardemoSDK::test(null, Runner::atPath(["feature" => ["validate" => ["active" => true]]]));
         $err = null;
         try {
             $client->Moon(null)->list(["planet_id" => 1], null);
@@ -38,6 +38,46 @@ class MoonEntityTest extends TestCase
             $err = $e;
         }
         $this->assertSame('validate_failed', $err->sdk_code ?? null);
+    }
+
+    public function test_create_route(): void
+    {
+        // explain is copied into the call, so the record is read off its context.
+        $watcher = new class () extends VoxgigSolardemoBaseFeature {
+            public ?VoxgigSolardemoContext $last = null;
+
+            public function __construct()
+            {
+                parent::__construct();
+                $this->name = 'watcher';
+            }
+
+            public function PrePoint(VoxgigSolardemoContext $ctx): void
+            {
+                $this->last = $ctx;
+            }
+        };
+        $opts = ["feature" => ["test" => ["active" => true]], "extend" => [$watcher]];
+        $client = Runner::extendedClient($opts);
+        $dflt = Runner::extendedClient(array_merge($opts, ["params" => ["planet_id" => 'route101']]));
+        foreach ([[$client->Moon(["planet_id" => 'route101']), []], [$client->Moon(null), ["planet_id" => 'route101']],
+            [$dflt->Moon(null), []]] as [$ent, $data]) {
+            $this->assertSame($ent, $ent->create($data, ["explain" => ["on" => true]]));
+            $url = (string) ($watcher->last?->ctrl->explain["fetchdef"]["url"] ?? "");
+            foreach (["planet_id" => 'route101'] as $val) {
+                $this->assertStringContainsString((string) $val, $url);
+            }
+        }
+    }
+
+    public function test_direct_route(): void
+    {
+        $given = ["planet_id" => 'route101'];
+        $fetchdef = VoxgigSolardemoSDK::test(null, Runner::atPath(["params" => $given]))
+            ->prepare(["path" => '/api/planet/{planet_id}/moon', "method" => "GET"]);
+        foreach ($given as $val) {
+            $this->assertStringContainsString((string) $val, $fetchdef["url"]);
+        }
     }
 
     public function test_basic_flow(): void
@@ -187,7 +227,19 @@ class MoonEntityTest extends TestCase
             "id" => $moon_ref01_data["id"],
         ];
         $moon_ref01_match_rm0["planet_id"] = $setup["idmap"]["planet_id"] ?? $setup["idmap"]["planet01"] ?? null;
+        if (empty($setup["live"])) {
+            $this->assertSame($moon_ref01_data["id"], Helpers::to_map($moon_ref01_ent->load($moon_ref01_match_rm0, null)->data_get())["id"] ?? null);
+        }
         $moon_ref01_ent->remove($moon_ref01_match_rm0, null);
+        if (empty($setup["live"])) {
+            $moon_ref01_match_rm0_gone = false;
+            try {
+                $moon_ref01_ent->load($moon_ref01_match_rm0, null);
+            } catch (\Throwable $err) {
+                $moon_ref01_match_rm0_gone = method_exists($err, 'notFound') && $err->notFound();
+            }
+            $this->assertTrue($moon_ref01_match_rm0_gone, "the removed record must not load");
+        }
 
         if (!empty($setup["live"])) {
             Runner::live_pace();
@@ -219,7 +271,7 @@ function moon_basic_setup($extra)
     $options = [];
     $options["entity"] = $entity_data["existing"];
 
-    $client = VoxgigSolardemoSDK::test($options, $extra);
+    $client = VoxgigSolardemoSDK::test($options, Runner::atPath($extra));
 
     // Generate idmap.
     $idmap = [];
@@ -268,7 +320,7 @@ function moon_basic_setup($extra)
         // fallback every such SDK died on "must be of type array, null given"
         // the moment live mode was switched on. Offline mode never reaches this
         // branch, which is why the offline suite stayed green.
-        $client = new VoxgigSolardemoSDK(Helpers::to_map($merged_opts) ?? []);
+        $client = new VoxgigSolardemoSDK(Runner::atPath(Helpers::to_map($merged_opts) ?? []));
     }
 
     $live = $env["VOXGIG_SOLARDEMO_TEST_LIVE"] === "TRUE";

@@ -27,7 +27,8 @@ object MoonEntityTest {
 
     rep.scope("moon.validate") {
       if (hasFeature("validate")) {
-        val client = VoxgigSolardemoSDK.testSDK(null, om("feature" -> om("validate" -> om("active" -> B(true)))))
+        val client = VoxgigSolardemoSDK.testSDK(null, SdkTestSupport.atPath(
+          om("feature" -> om("validate" -> om("active" -> B(true))))))
         val err = try {
           client.moon(null).list(om("planet_id" -> I(1)), null)
           null
@@ -103,7 +104,10 @@ object MoonEntityTest {
       val moonRef01MatchRm0 = new LinkedHashMap[String, Object]()
       moonRef01MatchRm0.put("id", moonRef01Data.get("id"))
       moonRef01MatchRm0.put("planet_id", Option(idmap.get("planet_id")).getOrElse(idmap.get("planet01")))
+      rep.eq("moon.remove.before", moonRef01Data.get("id"), Helpers.toMapAny(moonRef01Ent.load(moonRef01MatchRm0, null) match { case e: SdkEntity => e.data(); case o => o }).get("id"))
       moonRef01Ent.remove(moonRef01MatchRm0, null)
+      val moonRef01MatchRm0Gone = try { moonRef01Ent.load(moonRef01MatchRm0, null); false } catch { case err: SdkError => err.notFound }
+      rep.check("moon.remove.gone", moonRef01MatchRm0Gone, "the removed record must not load")
 
       // LIST
       val moonRef01MatchRt0 = new LinkedHashMap[String, Object]()

@@ -15,6 +15,18 @@ Complete API reference for the VoxgigSolardemo Lean SDK.
 | `VoxgigStruct` | the vendored voxgig struct value model |
 
 
+## Memory
+
+Each operation runs in `VoxgigStruct.scope` and releases the nodes and ids
+it made, keeping its result and what it wrote into the `ctrl` options and
+the client's `track` map. A handle kept past that raises
+`struct: a node handle (...) was used after the scope that made it ended`.
+Build a client outside any scope, keep nothing an operation made in Lean
+state, use one `Ctx` per thread, and run long-lived work in scopes of your
+own; the README's account of memory gives the reasons and the features that
+keep records.
+
+
 ## Features
 
 
@@ -52,6 +64,7 @@ Debug capture.
 | `active` | `false` |
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
+| `trace` | `false` |
 
 | Option | Type |
 |---|---|
@@ -116,6 +129,7 @@ Metrics.
 | Option | Type |
 |---|---|
 | `now` | function |
+| `sink` | function |
 
 These take no default: the feature behaves one way when you supply them and
 another when you do not.
@@ -144,6 +158,7 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
 
@@ -175,11 +190,11 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
 
 | Option | Type |
 |---|---|
+| `burst` | number |
 | `now` | function |
 | `sleep` | function |
 
@@ -241,8 +256,8 @@ Secrets.
 |---|---|
 | `active` | `false` |
 | `cache` | `true` |
-| `exchange` | `{active: false, method: 'POST', path: 'auth/token', redirect: 'refuse', refresh: '', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401]}` |
-| `name` | `'apikey'` |
+| `exchange` | `{active: false, grant: 'refresh_token', method: 'POST', path: 'auth/token', redirect: 'refuse', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401], url: ''}` |
+| `name` | `''` |
 | `providers` | `[]` |
 
 **Usage**
@@ -269,8 +284,9 @@ Test transport.
 
 | Option | Type |
 |---|---|
+| `binary` | map |
 | `entity` | map |
-| `net` | map |
+| `net` | any |
 
 These take no default: the feature behaves one way when you supply them and
 another when you do not.

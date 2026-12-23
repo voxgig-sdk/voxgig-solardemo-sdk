@@ -23,13 +23,3 @@ void** secrets_plugins(size_t* n) {
   *n = 0;
   return NULL;
 }
-
-// THE EXCHANGE TRANSPORT OF LAST RESORT, when no plugin group is active: the
-// SDK's own client (utility/http.c), called directly rather than through
-// the transport this feature wraps, which the token request must never pass
-// back through. Reached only by an exchange whose caller supplied no
-// system.fetch; a chain that resolves a static credential never comes here.
-voxgig_value* secrets_rawfetch(Context* ctx, const char* url,
-                               voxgig_value* fetchdef, PNError** err) {
-  return http_fetch(ctx, url, fetchdef, err);
-}

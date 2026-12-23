@@ -1,10 +1,12 @@
 // moon entity test - basic flow (generated from the API model).
 
+using System.Text;
 using System.Text.Json;
 
 using VoxgigSolardemoSdk.Feature;
 using Voxgig.Struct;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace VoxgigSolardemoSdk.Test;
 
@@ -15,6 +17,13 @@ public class MoonEntityTest
     // fails the test.
     // An account with no record for a test to read skips it either way.
     private const bool LIVE_STRICT = true;
+
+    private readonly ITestOutputHelper _out;
+
+    public MoonEntityTest(ITestOutputHelper output)
+    {
+        _out = output;
+    }
 
     [Fact]
     public void Instance()
@@ -147,7 +156,24 @@ public class MoonEntityTest
             ["id"] = moonRef01Data!["id"],
         };
         moonRef01MatchRm0["planet_id"] = StructUtils.GetProp(setup.Idmap, "planet_id") ?? StructUtils.GetProp(setup.Idmap, "planet01");
+        if (!setup.Live)
+        {
+            Assert.True(TestRunner.LiveSameId(StructUtils.GetProp(Helpers.ToMapAny(((IEntity)moonRef01Ent.Load(moonRef01MatchRm0, null)!).Data()), "id"), StructUtils.GetProp(moonRef01Data, "id")), "the record loads before remove");
+        }
         moonRef01Ent.Remove(moonRef01MatchRm0, null);
+        if (!setup.Live)
+        {
+            var moonRef01MatchRm0Gone = false;
+            try
+            {
+                moonRef01Ent.Load(moonRef01MatchRm0, null);
+            }
+            catch (Exception err)
+            {
+                moonRef01MatchRm0Gone = err is VoxgigSolardemoError moonRef01MatchRm0Err && moonRef01MatchRm0Err.NotFound;
+            }
+            Assert.True(moonRef01MatchRm0Gone, "the removed record must not load");
+        }
 
         if (setup.Live)
         {
@@ -246,8 +272,8 @@ public class MoonEntityTest
             Console.WriteLine("skip: feature not present in this SDK: validate");
             return;
         }
-        var client = VoxgigSolardemoSDK.TestSDK(null,
-            new Dictionary<string, object?> { ["feature"] = new Dictionary<string, object?> { ["validate"] = new Dictionary<string, object?> { ["active"] = true } } });
+        var client = VoxgigSolardemoSDK.TestSDK(null, TestRunner.AtPath(
+            new Dictionary<string, object?> { ["feature"] = new Dictionary<string, object?> { ["validate"] = new Dictionary<string, object?> { ["active"] = true } } }));
         var err = Assert.ThrowsAny<VoxgigSolardemoError>(() => client.Moon().List(
             new Dictionary<string, object?> { ["planet_id"] = 1 }, null));
         Assert.Equal("validate_failed", err.Code);
@@ -274,7 +300,7 @@ public class MoonEntityTest
             ["entity"] = entityData["existing"],
         };
 
-        var client = VoxgigSolardemoSDK.TestSDK(options, extra);
+        var client = VoxgigSolardemoSDK.TestSDK(options, TestRunner.AtPath(extra));
 
         // Generate idmap via transform, matching the TS pattern.
         var idmap = StructUtils.Transform(
@@ -323,17 +349,16 @@ public class MoonEntityTest
             // argument at all - so a bare 'extra' silently discarded the apikey
             // and server values above and handed the SDK null.
             var extraOpts = extra ?? new Dictionary<string, object?>();
+            var liveOpts = new Dictionary<string, object?>();
             var mergedOpts = StructUtils.Merge(new List<object?>
             {
                 // FIRST, so the generated fields below win: sdk-test-control.json's
                 // test.client.options adds to the live client, it does not redirect it.
                 TestRunner.LiveClientOptions(),
-                new Dictionary<string, object?>
-                {
-                },
+                liveOpts,
                 extraOpts,
             });
-            client = new VoxgigSolardemoSDK(Helpers.ToMapAny(mergedOpts));
+            client = new VoxgigSolardemoSDK(TestRunner.AtPath(Helpers.ToMapAny(mergedOpts)));
         }
 
         var live = Equals(env["VOXGIG_SOLARDEMO_TEST_LIVE"], "TRUE");

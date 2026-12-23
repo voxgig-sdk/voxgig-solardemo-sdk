@@ -19,7 +19,7 @@ test "sdk_constructs_in_test_mode" {
 test "moon_validate" {
     if (!fh.fh_has_feature("validate")) return error.SkipZigTest;
     const opts = h.jo(&.{.{ "feature", h.jo(&.{.{ "validate", h.jo(&.{.{ "active", h.vbool(true) }}) }}) }});
-    switch (sdk.test_sdk(vnull(), opts).moon(vnull()).list(h.jo(&.{ .{ "planet_id", h.vnum(1) } }), vnull())) {
+    switch (sdk.test_sdk(vnull(), fh.at_path(opts)).moon(vnull()).list(h.jo(&.{.{ "planet_id", h.vnum(1) }}), vnull())) {
         .err => |er| try std.testing.expect(std.mem.eql(u8, er.code, "validate_failed")),
         .ok => try std.testing.expect(false),
     }
@@ -37,6 +37,34 @@ test "moon_direct_smoke" {
     }));
     try std.testing.expect(result == .object);
     try std.testing.expect(h.get_bool(result, "ok") != null);
+}
+
+const moon_direct_body = "{\"id\":\"direct01\"}";
+
+fn moon_direct_fetch(_: *anyopaque, _: std.mem.Allocator, _: Value) anyerror!Value {
+    return h.jo(&.{
+        .{ "status", h.vnum(200) },
+        .{ "statusText", h.vstr("OK") },
+        .{ "headers", h.omap() },
+        .{ "json", h.json_thunk(h.jo(&.{.{ "id", h.vstr("direct01") }})) },
+        .{ "body", h.vstr(moon_direct_body) },
+    });
+}
+
+test "moon_direct_text" {
+    // The result's text is the body the transport answered with.
+    const ud = h.A().create(Value) catch unreachable;
+    ud.* = vnull();
+    const client = sdk.SDK.new(fh.at_path(h.jo(&.{
+        .{ "auth", fh.auth_off() },
+        .{ "base", h.vstr("http://localhost:8080") },
+        .{ "system", h.jo(&.{.{ "fetch", h.callable(@ptrCast(ud), moon_direct_fetch) }}) },
+    }))).ok;
+    const result = client.direct(h.jo(&.{
+        .{ "path", h.vstr("/moon") },
+        .{ "method", h.vstr("GET") },
+    }));
+    try std.testing.expect(std.mem.eql(u8, h.get_str(result, "text") orelse "", moon_direct_body));
 }
 
 test "moon_prepare_smoke" {
@@ -96,11 +124,13 @@ test "planet_stream_smoke" {
         .{ "strm01", h.jo(&.{.{ "id", h.vstr("strm01") }}) },
         .{ "strm02", h.jo(&.{.{ "id", h.vstr("strm02") }}) },
     }) }});
-    const sdkopts = h.jo(&.{.{ "feature", h.jo(&.{.{ "streaming", h.jo(&.{.{ "active", h.vbool(true) }}) }}) }});
-    const testsdk = sdk.test_sdk(h.jo(&.{.{ "entity", fixture }}), sdkopts);
-    const e = testsdk.planet(vnull());
-    const items = e.stream("list", vnull(), vnull());
-    try std.testing.expect(items == .ok and items.ok.len == 2);
+    if (fh.fh_has_feature("streaming")) {
+        const sdkopts = h.jo(&.{.{ "feature", h.jo(&.{.{ "streaming", h.jo(&.{.{ "active", h.vbool(true) }}) }}) }});
+        const testsdk = sdk.test_sdk(h.jo(&.{.{ "entity", fixture }}), fh.at_path(sdkopts));
+        const e = testsdk.planet(vnull());
+        const items = e.stream("list", vnull(), vnull());
+        try std.testing.expect(items == .ok and items.ok.len == 2);
+    }
 
     // Fallback: streaming inactive still yields both materialised items.
     const plainsdk = sdk.test_sdk(h.jo(&.{.{ "entity", fixture }}), vnull());
@@ -124,7 +154,7 @@ test "planet_stream_error" {
             .{ "active", h.vbool(true) },
             .{ "deny", h.vbool(true) },
         }) }}) }});
-        switch (sdk.test_sdk(vnull(), deny).planet(vnull()).stream("list", vnull(), vnull())) {
+        switch (sdk.test_sdk(vnull(), fh.at_path(deny)).planet(vnull()).stream("list", vnull(), vnull())) {
             .err => |er| try std.testing.expect(std.mem.eql(u8, er.code, "rbac_denied")),
             .ok => try std.testing.expect(false),
         }
@@ -142,7 +172,7 @@ test "planet_stream_ctrl" {
 test "planet_validate" {
     if (!fh.fh_has_feature("validate")) return error.SkipZigTest;
     const opts = h.jo(&.{.{ "feature", h.jo(&.{.{ "validate", h.jo(&.{.{ "active", h.vbool(true) }}) }}) }});
-    switch (sdk.test_sdk(vnull(), opts).planet(vnull()).list(h.jo(&.{ .{ "diameter", h.vstr("x") } }), vnull())) {
+    switch (sdk.test_sdk(vnull(), fh.at_path(opts)).planet(vnull()).list(h.jo(&.{.{ "diameter", h.vstr("x") }}), vnull())) {
         .err => |er| try std.testing.expect(std.mem.eql(u8, er.code, "validate_failed")),
         .ok => try std.testing.expect(false),
     }
@@ -160,6 +190,34 @@ test "planet_direct_smoke" {
     }));
     try std.testing.expect(result == .object);
     try std.testing.expect(h.get_bool(result, "ok") != null);
+}
+
+const planet_direct_body = "{\"id\":\"direct01\"}";
+
+fn planet_direct_fetch(_: *anyopaque, _: std.mem.Allocator, _: Value) anyerror!Value {
+    return h.jo(&.{
+        .{ "status", h.vnum(200) },
+        .{ "statusText", h.vstr("OK") },
+        .{ "headers", h.omap() },
+        .{ "json", h.json_thunk(h.jo(&.{.{ "id", h.vstr("direct01") }})) },
+        .{ "body", h.vstr(planet_direct_body) },
+    });
+}
+
+test "planet_direct_text" {
+    // The result's text is the body the transport answered with.
+    const ud = h.A().create(Value) catch unreachable;
+    ud.* = vnull();
+    const client = sdk.SDK.new(fh.at_path(h.jo(&.{
+        .{ "auth", fh.auth_off() },
+        .{ "base", h.vstr("http://localhost:8080") },
+        .{ "system", h.jo(&.{.{ "fetch", h.callable(@ptrCast(ud), planet_direct_fetch) }}) },
+    }))).ok;
+    const result = client.direct(h.jo(&.{
+        .{ "path", h.vstr("/planet") },
+        .{ "method", h.vstr("GET") },
+    }));
+    try std.testing.expect(std.mem.eql(u8, h.get_str(result, "text") orelse "", planet_direct_body));
 }
 
 test "planet_prepare_smoke" {
@@ -203,4 +261,12 @@ test "readme_quickstart_surface" {
         .{ "params", h.jo(&.{.{ "planet_id", h.vstr("example") }}) },
     })) catch h.vnull();
     _ = fetchdef;
+}
+
+// Every client reads one config, so an operation that wrote into it changed
+// what each client after it read.
+test "test_mode_operations_leave_the_shared_config_as_built" {
+    const testsdk = sdk.test_sdk(vnull(), vnull());
+    _ = testsdk.moon(vnull()).load(h.jo(&.{.{ "id", h.vstr("route101") }, .{ "planet_id", h.vstr("route102") }}), vnull());
+    try std.testing.expect(h.veq(testsdk.get_root_ctx().config, sdk.make_config()));
 }

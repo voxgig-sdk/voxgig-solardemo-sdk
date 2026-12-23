@@ -11,6 +11,15 @@ defmodule VoxgigSolardemo.Pipeline do
   alias Voxgig.Struct, as: S
   alias VoxgigSolardemo.Utility
 
+  # Elixir alone keeps a struct heap, and nothing collects it: every call
+  # runs in a struct scope (Voxgig.Struct.scope/1), which frees the rows it
+  # allocated that neither its result nor its writes into older nodes reach.
+  # A stream read after the call is reached through what it captures. The
+  # process key turns this off, as the heap test's control.
+  def scoped(fun) do
+    if Process.get({__MODULE__, :unscoped}) == true, do: fun.(), else: S.scope(fun)
+  end
+
   def run_op(ctx, post_done) do
     out = S.getprop(ctx, "out")
 
@@ -45,6 +54,7 @@ defmodule VoxgigSolardemo.Pipeline do
       S.setprop(out, "result", result)
       if err != nil, do: throw({:sdk_ret, Utility.make_error(ctx, err)})
 
+      S.setprop(ctx, "done_fired", true)
       Utility.feature_hook(ctx, "PreDone")
 
       post_done.()
@@ -54,7 +64,23 @@ defmodule VoxgigSolardemo.Pipeline do
       e -> unexpected(ctx, e, __STACKTRACE__)
     catch
       {:sdk_ret, v} -> v
+    after
+      # A refusal, a failed step or a raise left before PreDone.
+      if S.getprop(ctx, "done_fired") != true do
+        late_done(ctx)
+      end
     end
+  end
+
+  # PreDone on an exit that left before it. What the hook raises leaves
+  # cleaned, in place of the error already on its way out.
+  defp late_done(ctx) do
+    Utility.feature_hook(ctx, "PreDone")
+  rescue
+    e ->
+      if S.getprop(S.getprop(ctx, "ctrl"), "throw_err") != false do
+        reraise(Utility.clean_exception(ctx, e), __STACKTRACE__)
+      end
   end
 
   # The catch path every entity call leaves through: an error a hook raised

@@ -3,6 +3,8 @@
 
 #include "runner_support.hpp"
 
+namespace moon_direct_test {
+
 using namespace sdk;
 using namespace sdk::rs;
 
@@ -10,35 +12,40 @@ struct MoonDirectSetup {
   std::shared_ptr<VoxgigSolardemoSDK> client;
   Value calls;
   bool live = false;
+  std::string body;
 };
 
 static MoonDirectSetup moon_direct_setup(const Value& mockres) {
   Value calls = vlist();
   Value cshared = calls;
+  Value data = is_nullish(mockres) ? vmap({{"id", Value("direct01")}}) : mockres;
+  std::string body = Struct::jsonify(data);
 
-  vs::Injector mock_fetch = [cshared, mockres](vs::Injection&, const Value& args, const std::string&, const Value&) -> Value {
+  vs::Injector mock_fetch = [cshared, data, body](vs::Injection&, const Value& args, const std::string&, const Value&) -> Value {
     Value url = vs::getelem(args, Value(int64_t(0)));
     Value init = vs::getelem(args, Value(int64_t(1)));
     cshared.as_list()->push_back(vmap({{"url", url}, {"init", init}}));
-    Value data = is_nullish(mockres) ? vmap({{"id", Value("direct01")}}) : mockres;
     Value out = vmap();
     map_put(out, "status", Value(200));
     map_put(out, "statusText", Value("OK"));
     map_put(out, "headers", vmap());
     map_put(out, "json", json_thunk(data));
+    map_put(out, "body", Value(body));
     return out;
   };
 
   Value opts = vmap({
+    {"auth", vmap({{"active", Value(false)}})},
     {"base", Value("http://localhost:8080")},
     {"system", vmap({{"fetch", Value(mock_fetch)}})}
   });
-  auto client = std::make_shared<VoxgigSolardemoSDK>(opts);
+  auto client = std::make_shared<VoxgigSolardemoSDK>(sdktest::atPath(opts));
 
   MoonDirectSetup s;
   s.client = client;
   s.calls = calls;
   s.live = false;
+  s.body = body;
   return s;
 }
 
@@ -65,6 +72,7 @@ static void moon_direct_list() {
   Value data = getp(result, "data");
   ASSERT_TRUE(data.is_list(), "expected data to be an array");
   ASSERT_EQ((int)Struct::size(data), 2, "expected 2 items");
+  ASSERT_EQ_VAL(getp(result, "text"), Value(setup.body), "expected text to be the body sent");
   ASSERT_EQ((int)setup.calls.as_list()->size(), 1, "expected 1 call");
   {
     Value call = (*setup.calls.as_list())[0];
@@ -98,6 +106,7 @@ static void moon_direct_load() {
     if (data.is_map()) {
       ASSERT_EQ_VAL(getp(data, "id"), Value("direct01"), "expected data.id to be direct01");
     }
+    ASSERT_EQ_VAL(getp(result, "text"), Value(setup.body), "expected text to be the body sent");
     ASSERT_EQ((int)setup.calls.as_list()->size(), 1, "expected 1 call");
     Value call = (*setup.calls.as_list())[0];
     ASSERT_EQ_VAL(getp(getp(call, "init"), "method"), Value("GET"), "expected method GET");
@@ -109,8 +118,14 @@ static void moon_direct_load() {
   }
 }
 
-int main() {
+int suite() {
   T_RUN(moon_direct_list);
   T_RUN(moon_direct_load);
   return sdktest::summary("moon_direct_test");
 }
+
+} // namespace moon_direct_test
+
+#ifndef SDK_TEST_GROUPED
+int main() { return moon_direct_test::suite(); }
+#endif

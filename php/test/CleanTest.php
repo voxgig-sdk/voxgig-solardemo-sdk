@@ -10,6 +10,7 @@ declare(strict_types=1);
 // the same for a body of bytes. With clean off the canary MUST show.
 
 require_once __DIR__ . '/../voxgigsolardemo_sdk.php';
+require_once __DIR__ . '/Runner.php';
 
 use PHPUnit\Framework\TestCase;
 
@@ -25,7 +26,7 @@ class CleanTest extends TestCase
     ];
 
     private const CANARY = [
-        'apikey' => 'CANARY-APIKEY-k9x2m7q4p1',
+        'credential' => 'CANARY-APIKEY-k9x2m7q4p1',
         'secret' => 'CANARY-SECRET-w3e8r5t2y6',
         'header' => 'CANARY-HEADER-z1x4c7v0b3',
         'value' => 'CANARY-VALUE-n5m8b2v9c4',
@@ -40,6 +41,14 @@ class CleanTest extends TestCase
     // The marker a response of bytes carries.
     private const RESPONSE = 'CANARY-RESPONSE-k2m8q4w6z0';
 
+    // A capability URL: another origin's presigned address, with a marker in
+    // its path and in a query value.
+    private const CAP_HOST = 'files.example.net';
+    private const CAP_PATH = 'CANARY-CAPPATH-r6t1y8u3i5';
+    private const CAP_SIG = 'CANARY-CAPSIG-o2p7a4s9d3';
+    private const CAPABILITY = 'https://' . self::CAP_HOST . '/' . self::CAP_PATH . '/object.bin?sig=' .
+        self::CAP_SIG . '&x=1';
+
     // Every form a canary can travel in.
     private static function forms(): array
     {
@@ -49,8 +58,26 @@ class CleanTest extends TestCase
             $out[] = base64_encode($v);
             $out[] = rawurlencode($v);
         }
-        $out[] = base64_encode(self::CANARY['apikey'] . ':' . self::CANARY['secret']);
+        $out[] = base64_encode(self::CANARY['credential'] . ':' . self::CANARY['secret']);
         return $out;
+    }
+
+    // The options the client's scheme binds, its credential's first.
+    private static function keys(): array
+    {
+        return VoxgigSolardemoTestRunner::slotIds(VoxgigSolardemoTestRunner::schemeOf());
+    }
+
+    // The values a sweep's client registers. Where the client takes no
+    // credential, nothing else registers the credential canary the scenarios quote.
+    private static function values(): array
+    {
+        return array_merge([self::CANARY['value']], [] === self::keys() ? [self::CANARY['credential']] : []);
+    }
+
+    private static function credential(mixed $value, mixed $second = null): array
+    {
+        return VoxgigSolardemoTestRunner::credential($value, $second);
     }
 
     // Header maps keep the caller's spelling; the assertion should not care.
@@ -76,6 +103,19 @@ class CleanTest extends TestCase
         foreach (self::forms() as $f) {
             if (str_contains($text, $f)) {
                 $found[] = $f;
+            }
+        }
+        return $found;
+    }
+
+    private static function capability_leaks(string $text): array
+    {
+        $found = [];
+        foreach ([self::CAP_PATH, self::CAP_SIG] as $v) {
+            foreach ([$v, base64_encode($v), rawurlencode($v)] as $f) {
+                if (str_contains($text, $f)) {
+                    $found[] = $f;
+                }
             }
         }
         return $found;
@@ -190,7 +230,7 @@ class CleanTest extends TestCase
             },
             // The SDK's own error, its code quoting a registered value.
             'coded' => function (string $_url, array $_fetchdef): array {
-                return [null, new VoxgigSolardemoError('denied_' . self::CANARY['apikey'], 'coded failure')];
+                return [null, new VoxgigSolardemoError('denied_' . self::CANARY['credential'], 'coded failure')];
             },
             // A body that is not JSON: the fetcher answers no parsed body.
             'notjson' => function (string $_url, array $_fetchdef): array {
@@ -410,11 +450,25 @@ class CleanTest extends TestCase
         };
     }
 
-    // Offline, as every generated suite is: the test OPTION resolves a
-    // required server variable to test-<name>, and installs no transport.
+    // Offline, as every generated suite is: test mode resolves a required
+    // server variable to test-<name>, and with the test feature off the
+    // scenario's own transport answers.
     private static function offline(array $opts): array
     {
+        if (self::has_feature('test')) {
+            $feature = is_array($opts['feature'] ?? null) ? $opts['feature'] : [];
+            $feature['test'] = array_merge(['active' => false],
+                is_array($feature['test'] ?? null) ? $feature['test'] : []);
+            $opts['feature'] = $feature;
+        }
         return array_merge($opts, ['test' => ['active' => true]]);
+    }
+
+    // A signing scheme places no credential in the request: its signature is
+    // written on the transport's own copy, which no diagnostic reads.
+    private static function signs(): bool
+    {
+        return VoxgigSolardemoTestRunner::signs();
     }
 
     // A client the sweep cannot build leaves nothing swept: a harness error,
@@ -422,7 +476,7 @@ class CleanTest extends TestCase
     private static function construct(array $opts): VoxgigSolardemoSDK
     {
         try {
-            return new VoxgigSolardemoSDK(self::offline($opts));
+            return VoxgigSolardemoTestRunner::extendedClient(self::offline($opts));
         } catch (\Throwable $e) {
             throw new \RuntimeException('clean harness: the client could not be constructed, ' .
                 'so nothing was swept: ' . $e->getMessage(), 0, $e);
@@ -433,6 +487,33 @@ class CleanTest extends TestCase
         callable $respond, \ArrayObject $sinks, ?array $cleanopts = null, array $extra = [],
         ?array $auth = null
     ): array
+    {
+        $feature = self::diagnostics($sinks);
+
+        $watcher = self::capture_feature($sinks);
+
+        $opts = self::credential(self::CANARY['credential'], self::CANARY['secret']) + [
+            'headers' => ['X-Custom-Token' => self::CANARY['header']],
+            'clean' => array_merge(['values' => self::values()], $cleanopts ?? []),
+            'extend' => array_merge([$watcher], $extra),
+            'utility' => [
+                'fetcher' => function (VoxgigSolardemoContext $_ctx, string $url, array $fetchdef) use ($respond): array {
+                    return $respond($url, $fetchdef);
+                },
+            ],
+        ];
+        if (0 < count($feature)) {
+            $opts['feature'] = $feature;
+        }
+        if (null !== $auth) {
+            $opts['auth'] = $auth;
+        }
+
+        return [self::construct($opts), $watcher];
+    }
+
+    // Every diagnostic feature this SDK ships, on, each with a capturing sink.
+    private static function diagnostics(\ArrayObject $sinks): array
     {
         $capture = function (string $name) use ($sinks): callable {
             return function (mixed $rec) use ($name, $sinks): void {
@@ -447,7 +528,7 @@ class CleanTest extends TestCase
             $feature['log'] = ['active' => true, 'logger' => $capture('log')];
         }
         if (self::has_feature('debug')) {
-            $feature['debug'] = ['active' => true, 'onEntry' => $capture('debug')];
+            $feature['debug'] = ['active' => true, 'trace' => true, 'sink' => $capture('debug')];
         }
         if (self::has_feature('audit')) {
             $feature['audit'] = ['active' => true, 'sink' => $capture('audit')];
@@ -464,29 +545,7 @@ class CleanTest extends TestCase
         if (self::has_feature('clienttrack')) {
             $feature['clienttrack'] = ['active' => true];
         }
-
-        $watcher = self::capture_feature($sinks);
-
-        $opts = [
-            'apikey' => self::CANARY['apikey'],
-            'secret' => self::CANARY['secret'],
-            'headers' => ['X-Custom-Token' => self::CANARY['header']],
-            'clean' => array_merge(['values' => self::CANARY['value']], $cleanopts ?? []),
-            'extend' => array_merge([$watcher], $extra),
-            'utility' => [
-                'fetcher' => function (VoxgigSolardemoContext $_ctx, string $url, array $fetchdef) use ($respond): array {
-                    return $respond($url, $fetchdef);
-                },
-            ],
-        ];
-        if (0 < count($feature)) {
-            $opts['feature'] = $feature;
-        }
-        if (null !== $auth) {
-            $opts['auth'] = $auth;
-        }
-
-        return [self::construct($opts), $watcher];
+        return $feature;
     }
 
     // An entity accessor is a capitalised client method whose result answers
@@ -517,8 +576,7 @@ class CleanTest extends TestCase
     // in.
     private static function usable_op(): ?array
     {
-        $plain = self::construct([
-            'apikey' => self::CANARY['apikey'],
+        $plain = self::construct(self::credential(self::CANARY['credential']) + [
             'utility' => [
                 'fetcher' => function (VoxgigSolardemoContext $_ctx, string $_url, array $_fetchdef): array {
                     return [self::response(200, ['id' => 'i1']), null];
@@ -565,7 +623,7 @@ class CleanTest extends TestCase
     // binary, with every path parameter of that point filled in.
     private static function binary_op(): ?array
     {
-        $plain = self::construct(['apikey' => self::CANARY['apikey']]);
+        $plain = self::construct(self::credential(self::CANARY['credential']));
         $entities = VoxgigSolardemoConfig::shared_config()['entity'] ?? [];
         foreach (self::accessors($plain) as $entname => $accessor) {
             $ops = (array)($entities[$entname]['op'] ?? []);
@@ -580,12 +638,7 @@ class CleanTest extends TestCase
                         || true !== ($body['binary'] ?? null)) {
                         continue;
                     }
-                    $match = [];
-                    foreach ((array)($point['args']['params'] ?? []) as $p) {
-                        if (is_string($p['name'] ?? null)) {
-                            $match[$p['name']] = 'p1';
-                        }
-                    }
+                    $match = self::given($point);
                     if (null !== ($point['select']['$action'] ?? null)) {
                         $match['$action'] = $point['select']['$action'];
                     }
@@ -611,6 +664,170 @@ class CleanTest extends TestCase
             },
             'file' => fn () => fopen($path, 'rb'),
         ];
+    }
+
+    // What a call on a point must give: each path parameter, and each field
+    // its selector requires.
+    private static function given(array $point): array
+    {
+        $match = [];
+        foreach ((array)($point['args']['params'] ?? []) as $p) {
+            if (is_string($p['name'] ?? null)) {
+                $match[$p['name']] = 'p1';
+            }
+        }
+        foreach ((array)($point['select']['exist'] ?? []) as $name) {
+            $match[(string)$name] ??= 'p1';
+        }
+        return $match;
+    }
+
+    // Every transfer this SDK can make: a slot's read and a slot's write, as
+    // the entity's own table (the generator's one definition of a slot)
+    // names them, with what its point needs filled in.
+    private static function binary_slots(): array
+    {
+        $plain = self::construct(self::credential(self::CANARY['credential']));
+        $entities = VoxgigSolardemoConfig::shared_config()['entity'] ?? [];
+        $out = [];
+        foreach (self::accessors($plain) as $entname => $accessor) {
+            $class = new \ReflectionClass($plain->$accessor());
+            $table = $class->hasConstant('BINARY_SLOTS') ? (array)$class->getConstant('BINARY_SLOTS') : [];
+            foreach (['load', 'update', 'patch', 'create'] as $op) {
+                foreach ((array)($entities[$entname]['op'][$op]['points'] ?? []) as $point) {
+                    $res = $point['response'] ?? null;
+                    $body = $point['body'] ?? null;
+                    $slot = $table[(string)($point['select']['$action'] ?? '')] ?? [];
+                    $read = 'load' === $op && 'load' === ($slot['read'] ?? null) && is_array($res)
+                        && 'raw' === ($res['kind'] ?? null) && true === ($res['binary'] ?? null);
+                    $write = 'load' !== $op && $op === ($slot['write'] ?? null) && is_array($body)
+                        && 'raw' === ($body['kind'] ?? null) && true === ($body['binary'] ?? null);
+                    if (!$read && !$write) {
+                        continue;
+                    }
+                    $out[] = ['accessor' => $accessor, 'slot' => (string)($point['select']['$action'] ?? ''),
+                        'way' => $read ? 'read' : 'write', 'match' => self::given($point),
+                        'media' => $read ? ($res['media'] ?? null) : ($body['media'] ?? null)];
+                }
+            }
+        }
+        return $out;
+    }
+
+    private const FAR = ['ok', 'denied', 'transport'];
+
+    // The transport's exchange, scripted: the API redirects every request to
+    // the capability URL, and that origin answers as far says, in the shape
+    // the default transport hands on: a 2xx file read as a stream of chunks,
+    // anything else read whole, and a request that got no answer as the
+    // message the transport gives. The SDK's own redirect loop runs on it.
+    private static function far_fetch(string $far, array $slot, array &$hops): callable
+    {
+        return function (string $url, array $def) use ($far, $slot, &$hops): array {
+            $hops[] = $url;
+            if (!str_starts_with($url, 'https://' . self::CAP_HOST . '/')) {
+                $get = 'GET' === strtoupper((string)($def['method'] ?? 'GET'));
+                return [[
+                    'status' => $get ? 302 : 307,
+                    'statusText' => 'Found',
+                    'headers' => ['location' => self::CAPABILITY],
+                    'json' => fn () => null,
+                    'body' => '',
+                ], null];
+            }
+            $head = ['content-location' => $url];
+            if ('transport' === $far) {
+                return [null, 'Could not resolve host: ' . self::CAP_HOST . ' (URL was: "' . $url . '")'];
+            }
+            if ('denied' === $far) {
+                $denied = ['error' => 'signature expired', 'url' => $url];
+                return [['url' => $url, 'body' => json_encode($denied, JSON_UNESCAPED_SLASHES)] +
+                    self::response(403, $denied, $head), null];
+            }
+            if ('read' === $slot['way']) {
+                return [[
+                    'status' => 200,
+                    'statusText' => 'OK',
+                    'url' => $url,
+                    'headers' => $head + ['content-type' => (string)$slot['media']],
+                    'json' => fn () => null,
+                    'stream' => (function () { yield self::CONTENT; })(),
+                ], null];
+            }
+            return [self::response(200, ['id' => 'p1'], $head) + ['url' => $url], null];
+        };
+    }
+
+    // A live client, as a transfer's redirect is followed only live, sending
+    // through the scripted exchange; the other origin is one a write may
+    // follow to when listed.
+    private static function capability_sdk(
+        \ArrayObject $sinks, bool $listed, callable $fetch, ?array $cleanopts = null
+    ): array
+    {
+        $feature = self::diagnostics($sinks);
+        $feature['binary'] = ['active' => false, 'hosts' => $listed ? [self::CAP_HOST] : []];
+        // Live, a signing scheme is refused without its feature.
+        if (self::signs()) {
+            $feature['hmac'] = ['active' => true];
+        }
+        $watcher = self::capture_feature($sinks);
+        try {
+            $sdk = VoxgigSolardemoTestRunner::extendedClient(self::credential(self::CANARY['credential'],
+                self::CANARY['secret']) + [
+                'base' => 'https://api.example.test',
+                'feature' => $feature,
+                'extend' => [$watcher],
+                'clean' => array_merge(['values' => self::values()], $cleanopts ?? []),
+                'system' => ['fetch' => $fetch],
+            ]);
+        } catch (\Throwable $e) {
+            throw new \RuntimeException('clean harness: the client could not be constructed, ' .
+                'so nothing was swept: ' . $e->getMessage(), 0, $e);
+        }
+        return [$sdk, $watcher];
+    }
+
+    private static function transfer(
+        object $sdk, object $watcher, array $slot, array $ctrl, \ArrayObject $sinks
+    ): ?\Throwable
+    {
+        $held = $ctrl['explain'] ?? null;
+        $accessor = $slot['accessor'];
+        $entity = $sdk->$accessor();
+        $entity->data_set($slot['match']);
+        $entity->match_set($slot['match']);
+        $handle = '' === $slot['slot'] ? $entity->binary() : $entity->binary($slot['slot']);
+        $out = null;
+        $err = null;
+        try {
+            $out = 'read' === $slot['way'] ? $handle->bytes(null, $ctrl) : $handle->put(self::CONTENT, null, $ctrl);
+        } catch (\Throwable $e) {
+            $err = $e;
+        }
+        foreach (array_merge(
+            null === $err ? [] : self::surfaces('error', $err),
+            null === $out ? [] : self::surfaces('result', $out),
+            self::surfaces('match', $entity->match_get())
+        ) as $s) {
+            $sinks[] = $s;
+        }
+        $last = $watcher->last;
+        $explain = null !== $last && is_array($last->ctrl->explain) ? $last->ctrl->explain : null;
+        if (null !== $explain) {
+            foreach (self::surfaces('explain', $explain) as $s) {
+                $sinks[] = $s;
+            }
+        }
+        if (null !== $held && $held !== $explain) {
+            foreach (self::surfaces('explain:held', $held) as $s) {
+                $sinks[] = $s;
+            }
+        }
+        foreach (self::surfaces('sdk', $sdk) as $s) {
+            $sinks[] = $s;
+        }
+        return $err;
     }
 
     private static function drive(
@@ -731,18 +948,19 @@ class CleanTest extends TestCase
 
         // A credential mistyped as a map is rejected by validation, whose
         // message quotes the value it rejected.
-        $rejected = null;
-        try {
-            new VoxgigSolardemoSDK(self::offline([
-                'apikey' => ['value' => self::CANARY['apikey']],
-                'clean' => ['values' => self::CANARY['value']],
-            ]));
-        } catch (\Throwable $e) {
-            $rejected = $e;
-        }
-        $this->assertNotNull($rejected, 'a credential mistyped as a map should be rejected');
-        foreach (self::surfaces('rejected', $rejected) as $s) {
-            $sinks[] = $s;
+        foreach ([] === self::keys() ? [] : [['clean' => ['values' => [self::CANARY['value']]]], []]
+            as $cleanblock) {
+            $rejected = null;
+            try {
+                new VoxgigSolardemoSDK(VoxgigSolardemoTestRunner::atPath(self::offline(
+                    self::credential(['value' => self::CANARY['credential']]) + $cleanblock)));
+            } catch (\Throwable $e) {
+                $rejected = $e;
+            }
+            $this->assertNotNull($rejected, 'a credential mistyped as a map should be rejected');
+            foreach (self::surfaces('rejected', $rejected) as $s) {
+                $sinks[] = $s;
+            }
         }
 
         // An error a feature hook throws, quoting the request, skips make_error.
@@ -758,7 +976,7 @@ class CleanTest extends TestCase
         // Iterating a stream runs inside the same catch path as the operation,
         // and the explain record is cleaned however it ends. The caller's copy
         // is its own, so the record is read back as the watcher saw it.
-        foreach ([['stream', [self::stream_throw_feature(self::CANARY['apikey'])]],
+        foreach ([['stream', [self::stream_throw_feature(self::CANARY['credential'])]],
             ['stream-ok', [self::stream_ok_feature()]], ['stream-plain', []]] as [$name, $extra]) {
             [$streamed, $swatcher] = self::make_sdk(self::scenarios()['ok'], $sinks, null, $extra);
             $streamerr = null;
@@ -794,34 +1012,32 @@ class CleanTest extends TestCase
 
         // A foreign exception a hook throws, its string code quoting the key.
         [$codedhook, $cwatcher] = self::make_sdk(self::scenarios()['ok'], $sinks, null,
-            [self::coded_throw_feature('denied_' . self::CANARY['apikey'])]);
+            [self::coded_throw_feature('denied_' . self::CANARY['credential'])]);
         [$codederr, $_cexplain] = self::drive($codedhook, $cwatcher, $target, [], $sinks);
         $this->assertNotNull($codederr, 'the coded hook should fail the operation');
 
         // The generated config's own clean block is read beside the caller's,
         // and is not changed by it.
-        $config = ['options' => ['clean' => ['keys' => 'zzsens', 'values' => self::CANARY['config']]]];
+        $cfgclean = ['keys' => ['zzsens'], 'values' => [self::CANARY['config']]];
+        $config = ['options' => VoxgigSolardemoTestRunner::atPath(['clean' => $cfgclean])];
         $util = $hooked->get_utility();
-        $built = ($util->make_options)(new VoxgigSolardemoContext([
+        $cfgctx = new VoxgigSolardemoContext([
             'utility' => $util,
             'config' => $config,
-            'options' => ['clean' => ['values' => self::CANARY['value']]],
-        ], null));
-        $cfgctx = new VoxgigSolardemoContext(['options' => $built], null);
+            'options' => VoxgigSolardemoTestRunner::atPath(['clean' => ['values' => [self::CANARY['value']]]]),
+        ], null);
+        $cfgctx->options = ($util->make_options)($cfgctx);
         $seeded = ($util->clean)($cfgctx, 'config ' . self::CANARY['config'] . ' caller ' . self::CANARY['value']);
         $sinks[] = ['name' => 'config-clean', 'text' => (string)$seeded];
         $this->assertSame('config ' . self::MASK . ' caller ' . self::MASK, $seeded);
         $this->assertSame(['my_zzsens' => self::MASK, 'other' => 'y'],
             ($util->clean)($cfgctx, ['my_zzsens' => 'x', 'other' => 'y']));
-        $this->assertSame(['keys' => 'zzsens', 'values' => self::CANARY['config']],
-            $config['options']['clean']);
+        $this->assertSame($cfgclean, VoxgigSolardemoTestRunner::atHome($config['options'])['clean'] ?? null);
 
         // With no clean option at all, the schema defaults still apply.
         $respond404 = self::scenarios()['notfound'];
         $bwatcher = self::capture_feature($sinks);
-        $bare = self::construct([
-            'apikey' => self::CANARY['apikey'],
-            'secret' => self::CANARY['secret'],
+        $bare = self::construct(self::credential(self::CANARY['credential'], self::CANARY['secret']) + [
             'headers' => ['X-Custom-Token' => self::CANARY['header']],
             'extend' => [$bwatcher],
             'utility' => [
@@ -834,11 +1050,10 @@ class CleanTest extends TestCase
         $this->assertNotNull($bareerr, 'the 404 should fail');
 
         // A feature's name is not a field name: only the sensitive names
-        // inside its settings register. An entity block, of per-entity
-        // settings or seeded records keyed by entity name and id, is not read,
-        // and nor are rbac's rules, keyed by entity and operation names.
-        $featured = self::construct([
-            'apikey' => self::CANARY['apikey'],
+        // inside its settings register. Seeded records keyed by entity name
+        // and id are not read, and nor are rbac's rules, keyed by entity and
+        // operation names.
+        $featured = self::construct(self::credential(self::CANARY['credential']) + [
             'feature' => [
                 'zzsecrets' => ['active' => false, 'kind' => 'PLAINSETTING-q8w2e4r6'],
                 'zzfeat' => ['active' => false, 'apitoken' => 'FEATTOKEN-z9y8x7w6'],
@@ -846,14 +1061,21 @@ class CleanTest extends TestCase
                 'test' => ['active' => false, 'entity' => [
                     'zztoken' => ['ZZTOKEN01' => ['note' => 'PLAINRECORD-t5r3e1w9']]]],
             ],
-            'entity' => ['zztoken' => ['alias' => ['zzkey' => 'PLAINALIAS-m2n4b6v8']]],
         ]);
         $fclean = $featured->get_utility()->clean;
         $fplain = $fclean($featured->get_root_ctx(), 'kind PLAINSETTING-q8w2e4r6');
         $ftoken = $fclean($featured->get_root_ctx(), 'token FEATTOKEN-z9y8x7w6');
         $frecord = $fclean($featured->get_root_ctx(), 'record PLAINRECORD-t5r3e1w9');
-        $falias = $fclean($featured->get_root_ctx(), 'alias PLAINALIAS-m2n4b6v8');
         $frule = $fclean($featured->get_root_ctx(), 'rule PLAINRULE-k7j5h3g1');
+
+        // The clean registry holds every credential in plain form, and is no option.
+        $held = VoxgigSolardemoTestRunner::atHome(self::construct(self::credential(self::CANARY['credential']))->options);
+        $heldjson = (string)json_encode($held, JSON_PARTIAL_OUTPUT_ON_ERROR);
+        if ([] !== self::keys()) {
+            $this->assertSame(self::CANARY['credential'], VoxgigSolardemoTestRunner::walk($held, self::keys()[0]));
+        }
+        $this->assertSame([], self::leaks(preg_replace('/' . preg_quote(json_encode(self::CANARY['credential']), '/') . '/',
+            '', $heldjson, 1)), 'options carries a credential beyond the option the caller set: ' . $heldjson);
 
         $leaked = [];
         $excerpt = '';
@@ -882,7 +1104,7 @@ class CleanTest extends TestCase
         $this->assertInstanceOf(VoxgigSolardemoError::class, $notfound, 'the 404 scenario must throw');
         $this->assertSame(404, $notfound->status);
         $spec = $notfound->spec;
-        if (!self::AUTH['suppressed']) {
+        if (!self::AUTH['suppressed'] && !self::signs()) {
             if ('query' === self::AUTH['where']) {
                 $this->assertSame(self::MASK,
                     self::header(self::header($spec, 'query'), self::AUTH['name']));
@@ -904,7 +1126,6 @@ class CleanTest extends TestCase
         $this->assertSame('kind PLAINSETTING-q8w2e4r6', $fplain);
         $this->assertSame('token ' . self::MASK, $ftoken);
         $this->assertSame('record PLAINRECORD-t5r3e1w9', $frecord);
-        $this->assertSame('alias PLAINALIAS-m2n4b6v8', $falias);
         $this->assertSame('rule PLAINRULE-k7j5h3g1', $frule);
 
         $explained = $explains['ok/explain'] ?? [];
@@ -960,13 +1181,27 @@ class CleanTest extends TestCase
         }
         $this->assertGreaterThan(0, $leaked, 'with clean off, nothing showed the canary: the sweep is blind');
 
-        if (!self::AUTH['suppressed']) {
+        if (!self::AUTH['suppressed'] && !self::signs()) {
             $text = (string)json_encode($err instanceof VoxgigSolardemoError ? $err->spec : null);
             $this->assertTrue(
-                str_contains($text, self::CANARY['apikey'])
-                || str_contains($text, base64_encode(self::CANARY['apikey'] . ':' . self::CANARY['secret'])),
+                str_contains($text, self::CANARY['credential'])
+                || str_contains($text, base64_encode(self::CANARY['credential'] . ':' . self::CANARY['secret'])),
                 'the raw spec should carry the credential when clean is off');
         }
+    }
+
+    public function test_a_clean_setting_registers_nothing_where_the_model_places_it(): void
+    {
+        $util = new VoxgigSolardemoUtility();
+        $ctx = new VoxgigSolardemoContext([
+            'utility' => $util,
+            'config' => ['options' => []],
+            'options' => VoxgigSolardemoTestRunner::atPath(['clean' => ['keys' => ['key', 'pass']]]),
+        ], null);
+        $ctx->options = ($util->make_options)($ctx);
+
+        $this->assertSame('a key,pass b', ($util->clean)($ctx, 'a key,pass b'));
+        $this->assertSame(['pass' => self::MASK], ($util->clean)($ctx, ['pass' => 'v']));
     }
 
     public function test_no_body_of_bytes_leaves_the_sdk_in_any_form(): void
@@ -1051,19 +1286,25 @@ class CleanTest extends TestCase
                 $this->assertSame($desc, $failed->spec['body'] ?? null, $carrier . ': the thrown spec');
                 $explained = $explains[$carrier . '/ok/explain'] ?? [];
                 $this->assertSame($desc, $explained['spec']['body'] ?? null, $carrier . ': the explain record');
-                $this->assertSame($desc, $explained['fetchdef']['body'] ?? null,
+                // The explained fetch keeps the size of what was sent, never
+                // the body.
+                $fetched = $explained['fetchdef'] ?? [];
+                $this->assertArrayNotHasKey('body', $fetched, $carrier . ': the explained fetch definition');
+                $this->assertSame(strlen(self::CONTENT), $fetched['bodySize'] ?? null,
                     $carrier . ': the explained fetch definition');
 
-                // The request data holds what the caller gave: a stream is a
-                // stream there, and an equal string is the body wherever it
-                // sits.
+                // The sources lifted from the request data hold what the
+                // caller gave: a stream is a stream there, and an equal string
+                // is the body wherever it sits.
                 $ctx = $failed->ctx();
                 $body = $given[$carrier . '/notfound/throw'];
-                $held = ($ctx->utility->clean)($ctx, ['reqdata' => $ctx->reqdata, 'copy' => self::CONTENT]);
-                $this->assertSame(is_string($body) ? $desc : $stream, $held['reqdata']['$body'] ?? null,
+                $held = ($ctx->utility->clean)($ctx, ['sources' => $ctx->sources, 'copy' => self::CONTENT]);
+                $this->assertSame(is_string($body) ? $desc : $stream, $held['sources']['$body'] ?? null,
                     $carrier . ': the request data');
                 $this->assertSame($desc, $held['copy'] ?? null, $carrier . ': an equal string');
-                $this->assertSame($body, $ctx->reqdata['$body'] ?? null, $carrier . ': the live request data');
+                $this->assertSame($body, $ctx->sources['$body'] ?? null, $carrier . ': the live request data');
+                $this->assertArrayNotHasKey('$body', $ctx->reqdata,
+                    $carrier . ': the body is lifted out of the request data');
             }
         } finally {
             foreach ($given as $body) {
@@ -1192,5 +1433,96 @@ class CleanTest extends TestCase
             }
         }
         $this->assertGreaterThan(0, $leaked, 'with clean off, nothing showed the response: the sweep is blind');
+    }
+
+    public function test_no_capability_url_leaves_the_sdk_in_any_form(): void
+    {
+        $this->with_trace_args(fn () => $this->capability_sweep());
+    }
+
+    private function capability_sweep(): void
+    {
+        $slots = self::binary_slots();
+        if ([] === $slots) {
+            fwrite(STDERR, "clean: capability skipped, this SDK declares no binary slot\n");
+            fwrite(STDERR, "clean: capability swept 0 surface(s), 0 leak(s)\n");
+            $this->markTestSkipped('no slot of this SDK moves bytes; nothing to sweep');
+        }
+
+        $sinks = new \ArrayObject();
+        $hops = [];
+        $errors = [];
+
+        foreach ($slots as $slot) {
+            // A write follows to another origin only where its host is listed.
+            foreach ('write' === $slot['way'] ? [true, false] : [false] as $listed) {
+                foreach (self::FAR as $far) {
+                    foreach (self::VARIANTS as $vname => $ctrl) {
+                        $key = $slot['way'] . '/' . $slot['slot'] . '/' . ($listed ? 'listed' : 'unlisted') .
+                            '/' . $far . '/' . $vname;
+                        [$sdk, $watcher] = self::capability_sdk($sinks, $listed, self::far_fetch($far, $slot, $hops));
+                        $err = self::transfer($sdk, $watcher, $slot, $ctrl, $sinks);
+                        if (null !== $err) {
+                            $errors[$key] = $err;
+                        }
+                    }
+                }
+            }
+        }
+
+        $leaked = [];
+        foreach ($sinks as $s) {
+            $found = self::capability_leaks($s['text']);
+            if (0 < count($found)) {
+                $leaked[] = $s['name'] . ' [' . implode(', ', $found) . ']';
+            }
+        }
+
+        // The one line the generator's compile lane reads.
+        fwrite(STDERR, sprintf("clean: capability swept %d surface(s), %d leak(s)\n",
+            count($sinks), count($leaked)));
+
+        $this->assertSame(0, count($leaked),
+            'a capability URL leaked through: ' . implode('; ', array_unique($leaked)));
+
+        // The positive half: the redirect was followed, and what was refused says so.
+        $this->assertContains(self::CAPABILITY, $hops, 'no transfer reached the other origin: the sweep followed nothing');
+        foreach ($slots as $slot) {
+            if ('write' !== $slot['way']) {
+                continue;
+            }
+            $refused = $errors['write/' . $slot['slot'] . '/unlisted/ok/throw'] ?? null;
+            $this->assertSame('binary_redirect_refused',
+                $refused instanceof VoxgigSolardemoError ? $refused->sdk_code : (string)$refused,
+                'an unlisted write must refuse the redirect');
+        }
+    }
+
+    public function test_the_sweep_can_see_a_capability_url_clean_switched_off_shows_it(): void
+    {
+        $this->without_trace_args(fn () => $this->capability_control());
+    }
+
+    private function capability_control(): void
+    {
+        $slots = self::binary_slots();
+        if ([] === $slots) {
+            $this->markTestSkipped('no slot of this SDK moves bytes; nothing to sweep');
+        }
+
+        $sinks = new \ArrayObject();
+        $hops = [];
+        [$sdk, $watcher] = self::capability_sdk($sinks, true, self::far_fetch('transport', $slots[0], $hops),
+            ['active' => false]);
+        $err = self::transfer($sdk, $watcher, $slots[0], ['explain' => ['on' => true]], $sinks);
+        $this->assertNotNull($err, 'a transport failure at the other origin must fail the transfer');
+
+        $leaked = 0;
+        foreach ($sinks as $s) {
+            if (0 < count(self::capability_leaks($s['text']))) {
+                $leaked++;
+            }
+        }
+        $this->assertGreaterThan(0, $leaked, 'with clean off, nothing showed the capability URL: the sweep is blind');
     }
 }

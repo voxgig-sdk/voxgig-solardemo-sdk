@@ -27,6 +27,14 @@ public:
     return std::make_shared<PlanetEntity>(this, entopts);
   }
 
+  // By name, for code that knows no entity (the codec suite); null for none.
+  SdkEntityPtr entityByName(const std::string& name, Value entopts = Value::undef()) {
+    if ("moon" == name) return std::make_shared<MoonEntity>(this, entopts);
+    if ("planet" == name) return std::make_shared<PlanetEntity>(this, entopts);
+    (void)entopts;
+    return nullptr;
+  }
+
 
   // testSDK builds a client in test mode: the test feature is activated,
   // installing the in-memory mock transport (no network activity).

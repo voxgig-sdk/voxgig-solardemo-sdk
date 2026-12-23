@@ -2,12 +2,17 @@
 
 local json = require("dkjson")
 
+---@class VoxgigSolardemoError
 local VoxgigSolardemoError = {}
 VoxgigSolardemoError.__index = VoxgigSolardemoError
 
 -- Reachable for a debugger, absent from the table itself: the context holds
 -- the live spec and options, and an error is what gets dumped or encoded.
 local CONTEXT = setmetatable({}, { __mode = "k" })
+
+-- What a failure was caused by, kept for a debugger and out of every dump:
+-- a platform message can hold a path.
+local CAUSE = setmetatable({}, { __mode = "k" })
 
 
 function VoxgigSolardemoError.new(code, msg, ctx)
@@ -26,6 +31,14 @@ end
 
 function VoxgigSolardemoError:context()
   return CONTEXT[self]
+end
+
+
+function VoxgigSolardemoError:cause(...)
+  if select("#", ...) > 0 then
+    CAUSE[self] = ...
+  end
+  return CAUSE[self]
 end
 
 

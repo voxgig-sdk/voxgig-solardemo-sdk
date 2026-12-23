@@ -67,6 +67,18 @@ pub fn make_error_util(
     sdk_err.spec = crate::utility::clean::clean_util(ctx, &spec_val);
 
     sdk_err.status = result.borrow().status;
+    sdk_err.cause = err.cause.clone().filter(|cause| {
+        let mut text = String::new();
+        let mut at: Option<&dyn std::error::Error> = Some(cause.as_ref());
+        while let Some(e) = at {
+            text.push_str(&e.to_string());
+            text.push('\n');
+            at = e.source();
+        }
+        text == crate::utility::clean::clean_str(ctx, &text)
+    });
+    sdk_err.timeout = err.timeout.clone();
+    sdk_err.resume = err.resume.as_ref().map(|token| clean_token(ctx, token));
 
     ctrl.borrow_mut().err = Some(sdk_err.clone());
 
@@ -81,4 +93,21 @@ pub fn make_error_util(
     }
 
     Err(sdk_err)
+}
+
+fn clean_token(
+    ctx: &Rc<Context>,
+    token: &crate::core::control::ResumeToken,
+) -> crate::core::control::ResumeToken {
+    let clean = |text: &str| crate::utility::clean::clean_str(ctx, text);
+    crate::core::control::ResumeToken {
+        entity: clean(&token.entity),
+        matched: token.matched.iter().map(|(k, v)| (clean(k), clean(v))).collect(),
+        slot: clean(&token.slot),
+        part: clean(&token.part),
+        offset: token.offset,
+        size: token.size,
+        etag: clean(&token.etag),
+        sha256: clean(&token.sha256),
+    }
 }

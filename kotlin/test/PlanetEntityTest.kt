@@ -161,7 +161,19 @@ class PlanetEntityTest {
     // REMOVE
     val planetRef01MatchRm0 = linkedMapOf<String, Any?>()
     planetRef01MatchRm0["id"] = planetRef01Data["id"]
+    if (!setup.live) {
+      assertTrue(RunnerSupport.liveSameId(Helpers.toMapAny((planetRef01Ent.load(planetRef01MatchRm0, null) as SdkEntity).data())?.get("id"), planetRef01Data["id"]), "the record loads before remove")
+    }
     planetRef01Ent.remove(planetRef01MatchRm0, null)
+    if (!setup.live) {
+      val planetRef01MatchRm0Gone = try {
+        planetRef01Ent.load(planetRef01MatchRm0, null)
+        false
+      } catch (err: RuntimeException) {
+        err is SdkError && err.notFound
+      }
+      assertTrue(planetRef01MatchRm0Gone, "the removed record must not load")
+    }
 
     if (setup.live) {
       RunnerSupport.livePace()
@@ -188,7 +200,7 @@ class PlanetEntityTest {
         "streaming" to linkedMapOf<String, Any?>("active" to true),
       ),
     )
-    val setup = planetBasicSetup(streamingActive)
+    val setup = planetBasicSetup(if (hasFeature("streaming")) streamingActive else null)
     Assumptions.assumeFalse(
       setup.live,
       "stream test streams the seeded fixture data (unit mode only)",
@@ -237,9 +249,9 @@ class PlanetEntityTest {
       linkedMapOf<String, Any?>("ctrl" to linkedMapOf<String, Any?>("throw" to false))).toList()
 
     if (hasFeature("rbac")) {
-      val denied = VoxgigSolardemoSDK.testSDK(null, linkedMapOf<String, Any?>(
+      val denied = VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(linkedMapOf<String, Any?>(
         "feature" to linkedMapOf<String, Any?>(
-          "rbac" to linkedMapOf<String, Any?>("active" to true, "deny" to true))))
+          "rbac" to linkedMapOf<String, Any?>("active" to true, "deny" to true)))))
       val denyerr = assertThrows(SdkError::class.java) {
         denied.planet(null).stream("list", null, null).toList()
       }
@@ -260,7 +272,7 @@ class PlanetEntityTest {
   @Test
   fun unexpected() {
     val hook = FailHook()
-    val client = VoxgigSolardemoSDK(linkedMapOf<String, Any?>(
+    val client = RunnerSupport.extendedClient(linkedMapOf<String, Any?>(
       "feature" to linkedMapOf<String, Any?>("test" to linkedMapOf<String, Any?>("active" to true)),
       "extend" to mutableListOf<Any?>(hook)))
 
@@ -278,9 +290,9 @@ class PlanetEntityTest {
   @Test
   fun validate() {
     Assumptions.assumeTrue(hasFeature("validate"), "feature not present in this SDK: validate")
-    val client = VoxgigSolardemoSDK.testSDK(null, linkedMapOf<String, Any?>(
+    val client = VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(linkedMapOf<String, Any?>(
       "feature" to linkedMapOf<String, Any?>(
-        "validate" to linkedMapOf<String, Any?>("active" to true))))
+        "validate" to linkedMapOf<String, Any?>("active" to true)))))
     val err = assertThrows(SdkError::class.java) {
       client.planet(null).list(linkedMapOf<String, Any?>("diameter" to "x"), null)
     }
@@ -303,7 +315,7 @@ class PlanetEntityTest {
       val options = linkedMapOf<String, Any?>()
       options["entity"] = entityData["existing"]
 
-      var client = VoxgigSolardemoSDK.testSDK(options, extra)
+      var client = VoxgigSolardemoSDK.testSDK(options, extra?.let { RunnerSupport.atPath(it) })
 
       // Generate idmap via transform, matching TS pattern.
       val idnames = mutableListOf<Any?>()
@@ -338,7 +350,7 @@ class PlanetEntityTest {
         val liveOpts = RunnerSupport.liveClientOptions()
         // An empty map, not null: merge answers null when its last entry is null.
         val mergedOpts = Struct.merge(Struct.jt(liveOpts, extra ?: linkedMapOf<String, Any?>()))
-        client = VoxgigSolardemoSDK(Helpers.toMapAny(mergedOpts))
+        client = VoxgigSolardemoSDK(Helpers.toMapAny(mergedOpts)?.let { RunnerSupport.atPath(it) })
       }
 
       val setup = RunnerSupport.EntityTestSetup()

@@ -27,9 +27,25 @@ Run the offline struct-corpus test (no server needed) and the live entity
 tests (point them at a server with `SDK_TEST_BASE`):
 
 ```bash
-lake exe omnismoke
-lake exe structcorpus
+lake exe corpus omnismoke
+lake exe corpus structcorpus
 SDK_TEST_BASE=http://localhost:8901 lake exe runner
+```
+
+
+## Set up with a coding agent
+
+To add this SDK to a project with a coding agent, paste this prompt into
+the agent in that project:
+
+```text
+Add the Solar System API SDK for Lean to this project.
+Install it from the release tag at https://github.com/voxgig-sdk/voxgig-solardemo-sdk/tags. Its test client is its test-mode constructor, as its README shows.
+Write one test that builds the test client, which answers from an
+in-memory mock with no network or credentials, calls one entity
+operation and checks the result. Entity operations return their result
+as a plain value, not an entity instance. Run the test until it passes.
+Then show me how to build the live client.
 ```
 
 
@@ -57,9 +73,36 @@ def main : IO Unit := do
 
 ## Error handling
 
-The low-level `direct` method does not fail on an error response — it
-returns the result envelope. Branch on `ok`; on failure `status` holds the
-HTTP status (for error responses) and `err` holds the error.
+Entity operations throw an `IO.userError` on failure, so wrap them in
+`try` / `catch`:
+
+```lean
+import SdkClient
+
+open VoxgigStruct
+
+def main : IO Unit := do
+  let ctx ← mkCtx
+  (do
+    let sdk ← Sdk.newSdk (← emptyMap)
+    try
+      let result ← Planet.list sdk (← emptyMap) (← emptyMap)
+      IO.println s!"result: {← stringify result}"
+    catch err =>
+      IO.eprintln s!"list failed: {err}"
+  ).run ctx
+```
+
+With `throw` set to `false` in the control map the operation returns
+instead, and the map's `err` holds the error:
+
+```lean
+    let ctrl ← newMap #[("throw", .bool false)]
+    let _ ← Planet.list sdk (← emptyMap) ctrl
+    let err ← getprop ctrl (.str "err") .noval
+    if !(isNullish err) then
+      IO.eprintln s!"list failed: {← stringify err}"
+```
 
 
 ## How-to guides
@@ -72,6 +115,22 @@ match (← Moon.load sdk m (← emptyMap)) with
 | .map _ => IO.println "found"
 | _ => IO.println "not found"
 ```
+
+**Run a long-lived program.** Each operation releases what it made, but
+a result it returns stays on the heap after you drop it. Run each unit of work
+in a scope of your own that returns a scalar, and keep what you need as Lean
+data:
+
+```lean
+for id in ids do
+  let _ ← scope (do
+    match (← Moon.load sdk (← newMap #[("id", .str id)]) (← emptyMap)) with
+    | .map _ => IO.println s!"{id} found"
+    | _ => IO.println s!"{id} not found"
+    pure .noval)
+```
+
+Build `sdk` before the loop, outside every scope.
 
 **Test without a server.** `Sdk.testSdk0` takes seed data (the shape of the
 generated test data) and answers operations from an in-memory store, so entity
@@ -107,12 +166,30 @@ and render them with `stringify` (debug) or `jsonify` (strict JSON).
 
 | Option | Type | Description |
 | --- | --- | --- |
-| `base` | `String` | Base URL of the API server. |
-| `prefix` | `String` | URL path prefix prepended to all requests. |
-| `suffix` | `String` | URL path suffix appended to all requests. |
-| `headers` | `Value` | Headers sent with every request. |
-| `feature` | `Value` | Feature activation flags. |
+| `client.id` | `String` | The client id an OAuth2 token exchange sends. |
+| `client.scope` | `String` | The scope an OAuth2 token exchange asks for. |
+| `client.secret` | `String` | The client secret an OAuth2 token exchange sends. |
+| `refresh` | `String` | The refresh token an OAuth2 token exchange sends. |
+| `base` | `String` | The base URL every request path is joined to. |
+| `path.prefix` | `String` | A path added before every request path. |
+| `path.suffix` | `String` | A path added after every request path. |
+| `headers` | `Value` | Headers sent with every request, keyed by header name. |
+| `params` | `Value` | Defaults for the path and query parameters an operation declares, keyed by the model's name or the API's: used where the call gives none. A parameter no operation declares is never sent. |
+| `test.active` | `Value` | Whether the client is in test mode, answered by the test feature's mock transport. |
+| `allow.method` | `Value` | The HTTP methods the client may send. |
+| `allow.op` | `Value` | The operations the client may call, each an operation key such as `load` or `<entity>.<op>`. |
+| `clean.active` | `Value` | Whether the client masks credentials in everything it emits. |
+| `clean.hint` | `Value` | How many trailing characters of a masked value stay visible. |
+| `clean.keys` | `Value` | Field names whose values are masked, matched by containment ignoring case, `-` and `_`. |
+| `clean.mask` | `String` | The text that replaces a masked value. |
+| `clean.min` | `Value` | The length of the shortest value the client registers for masking. |
+| `clean.values` | `Value` | Further values to mask wherever they appear. |
+| `feature` | `Value` | Settings per feature, keyed by feature name. Each feature lists its own options. |
 
+A dotted name is a key inside a map, so `client.id` is the `id` key of `client`.
+
+`Sdk.options client` returns a copy of the options the client resolved: a
+write to the copy changes nothing.
 
 
 ## Entities
@@ -176,6 +253,12 @@ Debug capture.
 | `active` | `false` |
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
+| `trace` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `onEntry` | function |
 
 Set `feature.debug.active` to enable it, then override any of the options above.
 
@@ -190,6 +273,10 @@ Idempotency.
 | `methods` | `['POST', 'PUT', 'PATCH', 'DELETE']` |
 | `ops` | `['create', 'update', 'remove']` |
 
+| Option | Type |
+|---|---|
+| `keygen` | function |
+
 Set `feature.idempotency.active` to enable it, then override any of the options above.
 
 ### metrics
@@ -199,6 +286,11 @@ Metrics.
 | Option | Default |
 |---|---|
 | `active` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `sink` | function |
 
 Set `feature.metrics.active` to enable it, then override any of the options above.
 
@@ -213,8 +305,14 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
+
+| Option | Type |
+|---|---|
+| `limit` | number |
+| `ops` | list |
 
 Set `feature.paging.active` to enable it, then override any of the options above.
 
@@ -225,8 +323,13 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
+
+| Option | Type |
+|---|---|
+| `burst` | number |
+| `now` | function |
+| `sleep` | function |
 
 Set `feature.ratelimit.active` to enable it, then override any of the options above.
 
@@ -247,6 +350,11 @@ Retry.
 | `retries` | `2` |
 | `statuses` | `[408, 425, 429, 500, 502, 503, 504]` |
 
+| Option | Type |
+|---|---|
+| `jitter` | boolean |
+| `sleep` | function |
+
 Set `feature.retry.active` to enable it, then override any of the options above.
 
 `retry` wraps the transport, so its position among the other
@@ -261,8 +369,8 @@ Secrets.
 |---|---|
 | `active` | `false` |
 | `cache` | `true` |
-| `exchange` | `{active: false, method: 'POST', path: 'auth/token', redirect: 'refuse', refresh: '', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401]}` |
-| `name` | `'apikey'` |
+| `exchange` | `{active: false, grant: 'refresh_token', method: 'POST', path: 'auth/token', redirect: 'refuse', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401], url: ''}` |
+| `name` | `''` |
 | `providers` | `[]` |
 
 Set `feature.secrets.active` to enable it, then override any of the options above.
@@ -279,6 +387,12 @@ Test transport.
 |---|---|
 | `active` | `false` |
 
+| Option | Type |
+|---|---|
+| `binary` | map |
+| `entity` | map |
+| `net` | any |
+
 Set `feature.test.active` to enable it, then override any of the options above.
 
 ### timeout
@@ -289,6 +403,12 @@ Timeout.
 |---|---|
 | `active` | `false` |
 | `ms` | `30000` |
+
+| Option | Type |
+|---|---|
+| `clearTimer` | function |
+| `now` | function |
+| `setTimer` | function |
 
 Set `feature.timeout.active` to enable it, then override any of the options above.
 
@@ -355,16 +475,69 @@ The HTTP transport shells out to `curl` via `IO.Process` — Lean 4 has no HTTP
 library in its standard distribution, and this keeps the package free of Lake
 dependencies.
 
-### Direct vs entity access
+**Memory.** Every `Value` map and list is a slot on a heap that the struct
+context (`Ctx`) owns, and function values, modify functions and injections
+are ids into arrays beside it. Each operation runs inside
+`VoxgigStruct.scope`: when it returns, every slot and id it made is
+released, apart from what its result holds and what it wrote into a node that
+existed before the call. Those older nodes are the options map passed as
+`ctrl` (its `err`, the `explain` record when one is asked for, and
+`paging`) and the client's `track` map, where features keep their
+records. A failed operation releases too: its error is Lean data, raised after
+its scope has closed, and it leaves only `ctrl.err`, the explain record and
+the features' records.
+
+A released slot can be handed out again, so a handle to one is checked: using
+it raises `struct: a node handle (<index> generation <n>) was used after the
+scope that made it ended` (`function`, `modify function` or
+`injection` in place of `node` for those kinds). Three rules follow:
+
+- Build a client outside any scope of your own. A client built inside one
+  holds nodes that scope releases, and using it afterwards raises.
+- Keep nothing an operation made in Lean state past the operation: an
+  `IO.Ref`, a closure or a structure field holding a `Value` handle goes
+  stale when the operation returns. Copy what you need into Lean data (a
+  `String`, a number), or write it into a node made before the call. The
+  same holds for a function you supply: a transport passed to
+  `SdkRuntime.mkClientWith`, or a feature your project defines, may keep
+  strings, numbers and its own Lean data across operations, and may write
+  into the client's `track` map, but may not keep a node it was handed.
+- Use one `Ctx` per thread. A scope truncates the context's arrays when it
+  closes, so two operations running at once on one context release each
+  other's nodes.
+
+A node that outlives a scope is never released afterwards, even once nothing
+reaches it: a result you drop, or a feature record that a newer one replaced,
+stays on the heap. A long-running program therefore runs each call, or each
+unit of work, in a scope of its own that returns a scalar or nothing.
+
+Some features keep records on `track` for every operation. Each record
+replaces or joins the ones before it, and a replaced record's node is not
+released, so with one of these on the heap grows by about this much per
+operation (measured by `test/TMemory.lean` on its own small model):
+
+| Feature | What it keeps | Slots per operation |
+| --- | --- | --- |
+| `log` | the last request spec and context, cleaned | the size of that record, about 35 there |
+| `rbac` | the last permission decision | 1 |
+| `paging` | the last paging record, also on the result and `ctrl.paging` | 1 per `list` |
+| `cost` | the last priced call | 1 |
+| `debug` | recent entries, capped in number | 3 |
+| `audit` | recent entries, capped in number | 2 |
+| `telemetry` | every span | 2 |
+| `netsim` | every condition it applied | 2 |
+
+The other features keep only counters and strings, and grow nothing.
+
+### Entity access
 
 The entity interface handles URL construction, parameter placement,
 and response parsing automatically. Use it for the operations each
 entity declares.
 
-The `direct` method gives full control over the HTTP request. Use it
-for non-standard endpoints, bulk operations, or any path not modelled
-as an entity. The `prepare` method is useful for debugging — it
-shows exactly what `direct` would send.
+This SDK has no `direct` or `prepare` method: every call is an
+entity operation, so a route that no entity declares is out of its
+reach.
 
 
 ## Full Reference

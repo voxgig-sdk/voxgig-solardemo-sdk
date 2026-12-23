@@ -51,13 +51,13 @@ listed here: customise that and regenerate.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | `.sdk/tm/lua/feature/debug_feature.lua` | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | `.sdk/tm/lua/feature/debug_feature.lua` | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | `.sdk/tm/lua/feature/idempotency_feature.lua` | `PreRequest` |
 | **metrics** — Metrics | `.sdk/tm/lua/feature/metrics_feature.lua` | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | `.sdk/tm/lua/feature/paging_feature.lua` | `PreRequest`, `PreResult` |
 | **ratelimit** — Rate limiting | `.sdk/tm/lua/feature/ratelimit_feature.lua` | — |
 | **retry** — Retry | `.sdk/tm/lua/feature/retry_feature.lua` | — |
-| **secrets** — Secrets | `.sdk/tm/lua/feature/secrets/` | `PreSpec` |
+| **secrets** — Secrets | `.sdk/tm/lua/feature/secrets_feature.lua` | `PreSpec` |
 | **test** — Test transport | `.sdk/tm/lua/feature/test_feature.lua` | `GetData`, `GetMatch`, `PostConstruct`, `PostConstructEntity`, `PrePoint`, `PreRequest`, `PreResponse`, `PreResult`, `PreSpec`, `SetData`, `SetMatch` |
 | **timeout** — Timeout | `.sdk/tm/lua/feature/timeout_feature.lua` | — |
 

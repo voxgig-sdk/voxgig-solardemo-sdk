@@ -33,6 +33,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
     final makeSpec = utility.makeSpec;
 
     dynamic fres;
+    var predone = false;
 
     final ctx = makeContext({
       'opname': 'load',
@@ -98,6 +99,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
         return error(ctx, ctx.out['result']);
       }
 
+      predone = true;
 
       fres = featureHook(ctx, 'PreDone');
       if (fres is Future) {
@@ -126,10 +128,13 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       // What a hook throws here must not escape the cleaning below.
       dynamic failure = err;
       try {
+        // Once per operation: makeError fires it for its own error.
+        if (true != ctx.unexpectedFired) {
 
-        fres = featureHook(ctx, 'PreUnexpected');
-        if (fres is Future) {
-          await fres;
+          fres = featureHook(ctx, 'PreUnexpected');
+          if (fres is Future) {
+            await fres;
+          }
         }
       } catch (hookerr) {
         failure = hookerr;
@@ -142,6 +147,11 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       } else {
         // Off-happy-path (throw disabled).
         return null;
+      }
+    } finally {
+      // A refusal, a failed step or a throw left before PreDone.
+      if (!predone) {
+        await lateDone(ctx);
       }
     }
   }
@@ -164,6 +174,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
     final makeSpec = utility.makeSpec;
 
     dynamic fres;
+    var predone = false;
 
     final ctx = makeContext({
       'opname': 'list',
@@ -229,6 +240,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
         return error(ctx, ctx.out['result']);
       }
 
+      predone = true;
 
       fres = featureHook(ctx, 'PreDone');
       if (fres is Future) {
@@ -246,10 +258,13 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       // What a hook throws here must not escape the cleaning below.
       dynamic failure = err;
       try {
+        // Once per operation: makeError fires it for its own error.
+        if (true != ctx.unexpectedFired) {
 
-        fres = featureHook(ctx, 'PreUnexpected');
-        if (fres is Future) {
-          await fres;
+          fres = featureHook(ctx, 'PreUnexpected');
+          if (fres is Future) {
+            await fres;
+          }
         }
       } catch (hookerr) {
         failure = hookerr;
@@ -262,6 +277,11 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       } else {
         // Off-happy-path (throw disabled).
         return null;
+      }
+    } finally {
+      // A refusal, a failed step or a throw left before PreDone.
+      if (!predone) {
+        await lateDone(ctx);
       }
     }
   }
@@ -284,6 +304,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
     final makeSpec = utility.makeSpec;
 
     dynamic fres;
+    var predone = false;
 
     final ctx = makeContext({
       'opname': 'create',
@@ -349,6 +370,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
         return error(ctx, ctx.out['result']);
       }
 
+      predone = true;
 
       fres = featureHook(ctx, 'PreDone');
       if (fres is Future) {
@@ -373,10 +395,13 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       // What a hook throws here must not escape the cleaning below.
       dynamic failure = err;
       try {
+        // Once per operation: makeError fires it for its own error.
+        if (true != ctx.unexpectedFired) {
 
-        fres = featureHook(ctx, 'PreUnexpected');
-        if (fres is Future) {
-          await fres;
+          fres = featureHook(ctx, 'PreUnexpected');
+          if (fres is Future) {
+            await fres;
+          }
         }
       } catch (hookerr) {
         failure = hookerr;
@@ -389,6 +414,11 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       } else {
         // Off-happy-path (throw disabled).
         return null;
+      }
+    } finally {
+      // A refusal, a failed step or a throw left before PreDone.
+      if (!predone) {
+        await lateDone(ctx);
       }
     }
   }
@@ -411,6 +441,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
     final makeSpec = utility.makeSpec;
 
     dynamic fres;
+    var predone = false;
 
     final ctx = makeContext({
       'opname': 'update',
@@ -476,6 +507,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
         return error(ctx, ctx.out['result']);
       }
 
+      predone = true;
 
       fres = featureHook(ctx, 'PreDone');
       if (fres is Future) {
@@ -504,10 +536,13 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       // What a hook throws here must not escape the cleaning below.
       dynamic failure = err;
       try {
+        // Once per operation: makeError fires it for its own error.
+        if (true != ctx.unexpectedFired) {
 
-        fres = featureHook(ctx, 'PreUnexpected');
-        if (fres is Future) {
-          await fres;
+          fres = featureHook(ctx, 'PreUnexpected');
+          if (fres is Future) {
+            await fres;
+          }
         }
       } catch (hookerr) {
         failure = hookerr;
@@ -520,6 +555,11 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       } else {
         // Off-happy-path (throw disabled).
         return null;
+      }
+    } finally {
+      // A refusal, a failed step or a throw left before PreDone.
+      if (!predone) {
+        await lateDone(ctx);
       }
     }
   }
@@ -543,6 +583,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
     final makeSpec = utility.makeSpec;
 
     dynamic fres;
+    var predone = false;
 
     final ctx = makeContext({
       'opname': 'remove',
@@ -608,6 +649,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
         return error(ctx, ctx.out['result']);
       }
 
+      predone = true;
 
       fres = featureHook(ctx, 'PreDone');
       if (fres is Future) {
@@ -642,10 +684,13 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       // What a hook throws here must not escape the cleaning below.
       dynamic failure = err;
       try {
+        // Once per operation: makeError fires it for its own error.
+        if (true != ctx.unexpectedFired) {
 
-        fres = featureHook(ctx, 'PreUnexpected');
-        if (fres is Future) {
-          await fres;
+          fres = featureHook(ctx, 'PreUnexpected');
+          if (fres is Future) {
+            await fres;
+          }
         }
       } catch (hookerr) {
         failure = hookerr;
@@ -658,6 +703,11 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       } else {
         // Off-happy-path (throw disabled).
         return null;
+      }
+    } finally {
+      // A refusal, a failed step or a throw left before PreDone.
+      if (!predone) {
+        await lateDone(ctx);
       }
     }
   }

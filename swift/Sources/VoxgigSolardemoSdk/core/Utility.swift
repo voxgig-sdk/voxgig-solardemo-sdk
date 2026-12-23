@@ -16,16 +16,16 @@ public final class Utility {
   public var fetcher: FetcherFunc!
   public var makeFetchDef: ((Context) throws -> VMap)!
   public var makeContext: (([String: Any?]?, Context?) -> Context)!
-  public var makeOptions: ((Context) -> VMap)!
+  public var makeOptions: ((Context) throws -> VMap)!
   public var makeRequest: ((Context) throws -> Response)!
   public var makeResponse: ((Context) throws -> Response)!
   public var makeResult: ((Context) throws -> Result)!
   public var makePoint: ((Context) throws -> VMap?)!
   public var makeSpec: ((Context) throws -> Spec)!
   public var makeUrl: ((Context) throws -> String)!
-  public var param: ((Context, Value) -> Value)!
+  public var param: ((Context, ParamDef) -> Value)!
   public var prepareAuth: ((Context) throws -> Spec)!
-  public var prepareBody: ((Context) -> Value)!
+  public var prepareBody: ((Context) throws -> Value)!
   public var prepareHeaders: ((Context) -> VMap)!
   public var prepareMethod: ((Context) -> String)!
   public var prepareParams: ((Context) -> VMap)!
@@ -40,6 +40,13 @@ public final class Utility {
   public var transformResponse: ((Context) -> Value)!
   public var custom: [String: Any?] = [:]
 
+  // A form or multipart encoder: the content type and the encoded body.
+  public typealias BodyEncoder = (Context, Value, VMap) throws -> (media: String, body: Value)
+
+  // The body codecs this SDK was generated with; see the generated codecIndex.
+  public var codec: [String: Any] = [:]
+  public var multipartBoundary: ((Context) -> String)? = nil
+
   public init() {
     registerAll(self)
   }
@@ -47,7 +54,7 @@ public final class Utility {
   private init(noregister: Bool) {}
 
   // A shallow copy sharing the same closures but with an independent Custom
-  // map, so per-entity utility views can diverge safely.
+  // map, so a caller's copy can diverge safely.
   public static func copy(_ src: Utility) -> Utility {
     let u = Utility(noregister: true)
     u.clean = src.clean
@@ -84,6 +91,8 @@ public final class Utility {
     u.transformRequest = src.transformRequest
     u.transformResponse = src.transformResponse
     u.custom = src.custom
+    u.codec = src.codec
+    u.multipartBoundary = src.multipartBoundary
     return u
   }
 }

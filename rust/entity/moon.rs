@@ -10,7 +10,7 @@ use crate::core::context::{Context, CtxSpec};
 use crate::core::error::VoxgigSolardemoError;
 use crate::core::helpers::{get_bool, getp, setp, to_map};
 use crate::core::sdk::VoxgigSolardemoSDK;
-use crate::core::types::{Entity, VoxgigSolardemoEntityBase};
+use crate::core::types::{Entity, OpWith, VoxgigSolardemoEntityBase};
 use crate::core::utility_type::Utility;
 use crate::utility::voxgigstruct as vs;
 use crate::utility::voxgigstruct::Value;
@@ -26,14 +26,20 @@ pub struct MoonEntity {
     entctx: RefCell<Option<Rc<Context>>>,
     // Set when a remove marks this instance deleted.
     deleted: RefCell<bool>,
+    binary_info: crate::utility::binary::SlotInfos,
 }
 
 impl MoonEntity {
-    pub fn new(client: &Rc<VoxgigSolardemoSDK>, entopts: Value) -> Rc<MoonEntity> {
-        let entopts = match entopts {
-            Value::Map(m) => Value::Map(m),
-            _ => Value::empty_map(),
-        };
+    // `active` is the one entity option; any other member of the accessor's
+    // argument starts the match, so `client.Moon(planet_id_map)` names the parent.
+    pub fn new(client: &Rc<VoxgigSolardemoSDK>, entarg: Value) -> Rc<MoonEntity> {
+        let entopts = Value::empty_map();
+        let start = Value::empty_map();
+        if let Value::Map(m) = &entarg {
+            for (k, v) in m.borrow().iter() {
+                setp(if k.as_str() == "active" { &entopts } else { &start }, k, v.clone());
+            }
+        }
         if get_bool(&entopts, "active").is_none() {
             setp(&entopts, "active", Value::Bool(true));
         } else if get_bool(&entopts, "active") != Some(false) {
@@ -46,9 +52,10 @@ impl MoonEntity {
             utility: client.get_utility(),
             entopts: entopts.clone(),
             data: RefCell::new(Value::empty_map()),
-            mtch: RefCell::new(Value::empty_map()),
+            mtch: RefCell::new(vs::clone(&start)),
             entctx: RefCell::new(None),
             deleted: RefCell::new(false),
+            binary_info: Default::default(),
         });
 
         let entctx = e.utility.make_context(
@@ -82,6 +89,21 @@ impl MoonEntity {
         &self,
         ctx: &Rc<Context>,
         post_done: &dyn Fn(&Rc<Context>),
+    ) -> Result<Value, VoxgigSolardemoError> {
+        let predone = std::cell::Cell::new(false);
+        let out = self.run_steps(ctx, post_done, &predone);
+        // A refusal or a failed step left before PreDone.
+        if !predone.get() {
+            self.utility.feature_hook(ctx, "PreDone");
+        }
+        out
+    }
+
+    fn run_steps(
+        &self,
+        ctx: &Rc<Context>,
+        post_done: &dyn Fn(&Rc<Context>),
+        predone: &std::cell::Cell<bool>,
     ) -> Result<Value, VoxgigSolardemoError> {
         let utility = &self.utility;
 
@@ -120,6 +142,7 @@ impl MoonEntity {
         };
         ctx.out_set("result", crate::core::types::OutVal::Result(result));
 
+        predone.set(true);
         self.utility.feature_hook(ctx, "PreDone");
         post_done(ctx);
 
@@ -166,8 +189,12 @@ impl MoonEntity {
         );
 
         // Run the same pipeline as run_op. A failed step leaves through
-        // make_error, as an operation's does.
-        let fail = |e: VoxgigSolardemoError| self.utility.make_error(&ctx, Some(e)).map(stream_items);
+        // make_error, then PreDone, as an operation's does.
+        let fail = |e: VoxgigSolardemoError| {
+            let out = self.utility.make_error(&ctx, Some(e)).map(stream_items);
+            self.utility.feature_hook(&ctx, "PreDone");
+            out
+        };
         self.utility.feature_hook(&ctx, "PrePoint");
         let point = match self.utility.make_point(&ctx) {
             Ok(p) => p,
@@ -233,6 +260,15 @@ fn stream_items(data: Value) -> std::vec::IntoIter<Value> {
 }
 
 impl Entity for MoonEntity {
+    fn binary_ext(&self) -> Option<Rc<dyn crate::utility::binary::BinaryExt>> {
+        self.client.binary_ext()
+    }
+
+    fn binary_info(&self) -> Option<crate::utility::binary::SlotInfos> {
+        Some(self.binary_info.clone())
+    }
+
+
     fn get_name(&self) -> String {
         self.name.clone()
     }
@@ -286,7 +322,7 @@ impl Entity for MoonEntity {
 
 impl VoxgigSolardemoEntityBase for MoonEntity {
 
-    fn load(self: &Rc<Self>, reqmatch: Value, ctrl: Value) -> Result<Rc<Self>, VoxgigSolardemoError> {
+    fn load_with(self: &Rc<Self>, reqmatch: Value, ctrl: Value, opwith: OpWith) -> Result<Rc<Self>, VoxgigSolardemoError> {
         let ctx = self.utility.make_context(
             CtxSpec {
                 opname: Some("load".to_string()),
@@ -294,6 +330,8 @@ impl VoxgigSolardemoEntityBase for MoonEntity {
                 mtch: Some(self.mtch.borrow().clone()),
                 data: Some(self.data.borrow().clone()),
                 reqmatch: Some(reqmatch),
+                sources: Some(opwith.sources),
+                transfer: opwith.transfer,
                 ..Default::default()
             },
             Some(&self.ent_ctx()),
@@ -365,7 +403,7 @@ impl VoxgigSolardemoEntityBase for MoonEntity {
     
 
 
-    fn create(self: &Rc<Self>, reqdata: Value, ctrl: Value) -> Result<Rc<Self>, VoxgigSolardemoError> {
+    fn create_with(self: &Rc<Self>, reqdata: Value, ctrl: Value, opwith: OpWith) -> Result<Rc<Self>, VoxgigSolardemoError> {
         let ctx = self.utility.make_context(
             CtxSpec {
                 opname: Some("create".to_string()),
@@ -373,6 +411,8 @@ impl VoxgigSolardemoEntityBase for MoonEntity {
                 mtch: Some(self.mtch.borrow().clone()),
                 data: Some(self.data.borrow().clone()),
                 reqdata: Some(reqdata),
+                sources: Some(opwith.sources),
+                transfer: opwith.transfer,
                 ..Default::default()
             },
             Some(&self.ent_ctx()),
@@ -398,7 +438,7 @@ impl VoxgigSolardemoEntityBase for MoonEntity {
     
 
 
-    fn update(self: &Rc<Self>, reqdata: Value, ctrl: Value) -> Result<Rc<Self>, VoxgigSolardemoError> {
+    fn update_with(self: &Rc<Self>, reqdata: Value, ctrl: Value, opwith: OpWith) -> Result<Rc<Self>, VoxgigSolardemoError> {
         let ctx = self.utility.make_context(
             CtxSpec {
                 opname: Some("update".to_string()),
@@ -406,6 +446,8 @@ impl VoxgigSolardemoEntityBase for MoonEntity {
                 mtch: Some(self.mtch.borrow().clone()),
                 data: Some(self.data.borrow().clone()),
                 reqdata: Some(reqdata),
+                sources: Some(opwith.sources),
+                transfer: opwith.transfer,
                 ..Default::default()
             },
             Some(&self.ent_ctx()),
@@ -436,7 +478,7 @@ impl VoxgigSolardemoEntityBase for MoonEntity {
     }
     
 
-    fn patch(self: &Rc<Self>, _reqdata: Value, _ctrl: Value) -> Result<Rc<Self>, VoxgigSolardemoError> {
+    fn patch_with(self: &Rc<Self>, _reqdata: Value, _ctrl: Value, _opwith: OpWith) -> Result<Rc<Self>, VoxgigSolardemoError> {
         Err(crate::core::helpers::unsupported_op("patch", &self.name))
     }
 

@@ -15,7 +15,7 @@ let () =
   test "moon.validate" (fun () ->
       if Harness.has_feature "validate" then begin
         let client = Sdk_client.test_with Noval
-            (jo [("feature", jo [("validate", jo [("active", Bool true)])])]) in
+            (at_path (jo [("feature", jo [("validate", jo [("active", Bool true)])])])) in
         let ent = Sdk_client.moon client Noval in
         let err = (try ignore (ent.e_list (jo [("planet_id", Num 1.)]) Noval); None with e -> Some e) in
         check_str "validate refuses an invalid request"

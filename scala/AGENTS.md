@@ -50,7 +50,7 @@ listed here: customise that and regenerate.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | `.sdk/tm/scala/feature/DebugFeature.scala` | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | `.sdk/tm/scala/feature/DebugFeature.scala` | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | `.sdk/tm/scala/feature/IdempotencyFeature.scala` | `PreRequest` |
 | **metrics** — Metrics | `.sdk/tm/scala/feature/MetricsFeature.scala` | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | `.sdk/tm/scala/feature/PagingFeature.scala` | `PreRequest`, `PreResult` |

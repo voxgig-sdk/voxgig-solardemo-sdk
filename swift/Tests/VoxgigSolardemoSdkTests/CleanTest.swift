@@ -14,11 +14,18 @@ private let authSuppressed = true
 private let authWhere = "header"
 private let authName = "authorization"
 
-private let canaryApikey = "CANARY-APIKEY-k9x2m7q4p1"
+private let canaryCredential = "CANARY-APIKEY-k9x2m7q4p1"
 private let canarySecret = "CANARY-SECRET-w3e8r5t2y6"
 private let canaryHeader = "CANARY-HEADER-z1x4c7v0b3"
 private let canaryValue = "CANARY-VALUE-n5m8b2v9c4"
 private let canaryConfig = "CANARY-CONFIG-h6j3k8l2m5"
+
+// The options the client's scheme binds, its credential's first.
+private let KEYS: [String] = SdkRunner.slotIds(SdkRunner.schemeOf())
+
+// The values a sweep's client registers. Where the client takes no
+// credential, nothing else registers the credential canary the scenarios quote.
+private let VALUES: [Value] = [Value.string(canaryValue)] + (KEYS.isEmpty ? [Value.string(canaryCredential)] : [Value]())
 
 private let mask = "[redacted]"
 
@@ -35,12 +42,12 @@ private func percent(_ s: String) -> String {
 // Every form a canary can travel in.
 private let forms: [String] = {
   var out: [String] = []
-  for v in [canaryApikey, canarySecret, canaryHeader, canaryValue, canaryConfig] {
+  for v in [canaryCredential, canarySecret, canaryHeader, canaryValue, canaryConfig] {
     out.append(v)
     out.append(base64(v))
     out.append(percent(v))
   }
-  out.append(base64(canaryApikey + ":" + canarySecret))
+  out.append(base64(canaryCredential + ":" + canarySecret))
   return out
 }()
 
@@ -305,7 +312,7 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     }),
     // The SDK's own error, its code quoting a registered value.
     Scenario(name: "coded", respond: { _, _ in
-      throw VoxgigSolardemoError("denied_" + canaryApikey, "coded failure", nil)
+      throw VoxgigSolardemoError("denied_" + canaryCredential, "coded failure", nil)
     }),
     Scenario(name: "notjson", respond: { _, _ in
       let m = VMap()
@@ -323,20 +330,32 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     gp(SdkConfig.makeConfig(), "feature").asMap?.entries[name] != nil
   }
 
-  // Offline, as every generated suite is: the test OPTION resolves a required
-  // server variable to test-<name>, and installs no transport. A construction
-  // that fails traps, which no harness can catch, so the option is the guard.
+  // Offline, as every generated suite is: test mode resolves a required
+  // server variable to test-<name>, and with the test feature off the
+  // scenario's own transport answers.
   static func offline(_ opts: VMap) -> VMap {
     let out = VMap()
     for (k, v) in opts.entries { out.entries[k] = v }
+    if hasFeature("test") {
+      let feature = VMap()
+      for (k, v) in gp(opts, "feature").asMap?.entries ?? [:] { feature.entries[k] = v }
+      let test = vm(("active", .bool(false)))
+      for (k, v) in gp(feature, "test").asMap?.entries ?? [:] { test.entries[k] = v }
+      feature.entries["test"] = .map(test)
+      out.entries["feature"] = .map(feature)
+    }
     out.entries["test"] = .map(vm(("active", .bool(true))))
     return out
   }
 
-  static func makeSdk(
-    _ scenario: Scenario, _ box: SinkBox, _ cleanopts: VMap? = nil, _ extra: [BaseFeature] = [],
-    auth: VMap? = nil
-  ) -> VoxgigSolardemoSDK {
+  // A signing scheme places no credential in the request: its signature is
+  // written on the transport's own copy, which no diagnostic reads.
+  static func signs() -> Bool {
+    SdkRunner.signs(nil)
+  }
+
+  // Every diagnostic feature this SDK ships, each with a capturing sink.
+  static func diagnostics(_ box: SinkBox) -> VMap {
     func capture(_ name: String) -> (VMap) -> Void {
       return { rec in box.sinks += formsOf(name, rec) }
     }
@@ -349,7 +368,7 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
       feature.entries["log"] = .map(vm(("active", .bool(true)), ("logger", .nat(logger))))
     }
     if hasFeature("debug") {
-      feature.entries["debug"] = .map(vm(("active", .bool(true)), ("onEntry", .nat(capture("debug")))))
+      feature.entries["debug"] = .map(vm(("active", .bool(true)), ("trace", .bool(true)), ("sink", .nat(capture("debug")))))
     }
     if hasFeature("audit") {
       feature.entries["audit"] = .map(vm(("active", .bool(true)), ("sink", .nat(capture("audit")))))
@@ -363,18 +382,24 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     if hasFeature("clienttrack") {
       feature.entries["clienttrack"] = .map(vm(("active", .bool(true))))
     }
+    return feature
+  }
+
+  static func makeSdk(
+    _ scenario: Scenario, _ box: SinkBox, _ cleanopts: VMap? = nil, _ extra: [BaseFeature] = [],
+    auth: VMap? = nil
+  ) throws -> VoxgigSolardemoSDK {
+    let feature = diagnostics(box)
 
     let clean = VMap()
-    clean.entries["values"] = .string(canaryValue)
+    clean.entries["values"] = .list(VALUES)
     if let extra = cleanopts {
       for (k, v) in extra.entries { clean.entries[k] = v }
     }
 
     let fetch: FetcherFunc = { _, url, fetchdef in try scenario.respond(url, fetchdef) }
 
-    let opts = VMap()
-    opts.entries["apikey"] = .string(canaryApikey)
-    opts.entries["secret"] = .string(canarySecret)
+    let opts = SdkRunner.credential(.string(canaryCredential), .string(canarySecret))
     opts.entries["headers"] = .map(vm(("X-Custom-Token", .string(canaryHeader))))
     opts.entries["clean"] = .map(clean)
     opts.entries["feature"] = .map(feature)
@@ -383,7 +408,7 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     opts.entries["extend"] = .list(VList(extend))
     opts.entries["utility"] = .map(vm(("fetcher", .nat(fetch))))
     if let a = auth { opts.entries["auth"] = .map(a) }
-    return VoxgigSolardemoSDK(VoxgigSolardemoCleanTest.offline(opts))
+    return try SdkRunner.extendedClient(VoxgigSolardemoCleanTest.offline(opts))
   }
 
   // Emitted from the model: every active entity with the operations it
@@ -415,12 +440,11 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
 
   // The first operation that completes against a plain 200: with no
   // arguments, else with every path parameter its points declare filled in.
-  static func usableOp() -> Target? {
+  static func usableOp() throws -> Target? {
     let fetch: FetcherFunc = { _, _, _ in response(200, .map(vm(("id", .string("i1"))))) }
-    let opts = VMap()
-    opts.entries["apikey"] = .string(canaryApikey)
+    let opts = SdkRunner.credential(.string(canaryCredential))
     opts.entries["utility"] = .map(vm(("fetcher", .nat(fetch))))
-    let plain = VoxgigSolardemoSDK(VoxgigSolardemoCleanTest.offline(opts))
+    let plain = try VoxgigSolardemoSDK(SdkRunner.atPath(VoxgigSolardemoCleanTest.offline(opts)))
     for candidate in candidates {
       for op in candidate.ops {
         let filled: [String] = candidate.params[op] ?? []
@@ -506,8 +530,200 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     return err
   }
 
+  // A capability URL: another origin's presigned address, with a marker in
+  // its path and in a query value.
+  static let capHost = "files.example.net"
+  static let capPath = "CANARY-CAPPATH-r6t1y8u3i5"
+  static let capSig = "CANARY-CAPSIG-o2p7a4s9d3"
+  static let capability = "https://" + capHost + "/" + capPath + "/object.bin?sig=" + capSig + "&x=1"
+
+  static func capabilityLeaks(_ text: String) -> [String] {
+    var found: [String] = []
+    for v in [capPath, capSig] {
+      for f in [v, base64(v), percent(v)] where text.contains(f) {
+        found.append(f)
+      }
+    }
+    return found
+  }
+
+  // A slot's read or write, as the config declares its point.
+  struct CapSlot {
+    let entity: String
+    let slot: String
+    let way: String
+    let match: VMap
+    let media: String?
+  }
+
+  // The URLs the transport was asked for, in order.
+  final class HopBox {
+    var urls: [String] = []
+  }
+
+  // What a call on a point needs: a value for each path parameter and each
+  // field its selector requires.
+  static func pointMatch(_ point: Value) -> VMap {
+    let match = VMap()
+    for arg in gpath(point, "args", "params").asList?.items ?? [] {
+      if let pname = gp(arg, "name").asString { match.entries[pname] = .string("p1") }
+    }
+    for field in gpath(point, "select", "exist").asList?.items ?? [] {
+      if let fname = field.asString { match.entries[fname] = .string("p1") }
+    }
+    return match
+  }
+
+  static func rawBinary(_ part: Value) -> Bool {
+    return gp(part, "kind").asString == "raw" && gp(part, "binary").asBool == true
+  }
+
+  // Every transfer this SDK can make, by its slots as the generator makes
+  // them: a raw binary load is a read slot, by its action or ''; a raw binary
+  // write is one by its action, and an unnamed one only beside an unnamed
+  // read. Any other raw binary write is an operation's own body, or an upload
+  // session's append. The handle is reached through CodecEntities.
+  static func binarySlots() throws -> [CapSlot] {
+    let entities = gp(SdkConfig.makeConfig(), "entity").asMap?.entries ?? [:]
+    let plainopts = SdkRunner.credential(.string(canaryCredential))
+    let plain = try VoxgigSolardemoSDK(SdkRunner.atPath(VoxgigSolardemoCleanTest.offline(plainopts)))
+    var out: [CapSlot] = []
+    for name in entities.keys.sorted() {
+      guard let make = CodecEntities.entities[name] else { continue }
+      let made = make(plain)
+      var unnamedRead = false
+      for load in gpath(entities[name] ?? .noval, "op", "load", "points").asList?.items ?? [] {
+        if rawBinary(gp(load, "response")) && gpath(load, "select", "$action").asString == nil {
+          unnamedRead = true
+        }
+      }
+      for op in ["load", "update", "patch", "create"] {
+        for point in gpath(entities[name] ?? .noval, "op", op, "points").asList?.items ?? [] {
+          let part = gp(point, "load" == op ? "response" : "body")
+          guard rawBinary(part) else {
+            continue
+          }
+          let action = gpath(point, "select", "$action").asString ?? ""
+          if "load" != op && action.isEmpty && !unnamedRead { continue }
+          if CodecEntities.handle(made, action.isEmpty ? nil : action) == nil { continue }
+          let match = pointMatch(point)
+          out.append(CapSlot(entity: name, slot: action,
+            way: "load" == op ? "read" : "write", match: match, media: gp(part, "media").asString))
+        }
+      }
+    }
+    return out
+  }
+
+  // What the other origin answers once the redirect is followed, carrying its
+  // own URL as the platform's would: a read's body as the transport streams a
+  // raw point's, a write's as JSON.
+  static func farAnswer(_ far: String, _ url: String, _ slot: CapSlot) -> Value {
+    if "transport" == far {
+      return .map(vm(("err", .nat(TransportError(message: "connection reset (URL was: \"" + url + "\")")))))
+    }
+    let ok = "ok" == far
+    let type = ok && "read" == slot.way ? (slot.media ?? "application/octet-stream") : "application/json"
+    // The denied body is written unescaped, so the URL in it is exactly the URL.
+    let text = ok ? ("read" == slot.way ? canaryContent : "{\"id\":\"p1\"}") :
+      "{\"error\":\"signature expired\",\"url\":\"" + url + "\"}"
+    let m = VMap()
+    m.entries["status"] = .int(ok ? 200 : 403)
+    m.entries["statusText"] = .string(ok ? "OK" : "Forbidden")
+    m.entries["headers"] = .map(vm(("content-type", .string(type)), ("content-location", .string(url))))
+    m.entries["url"] = .string(url)
+    if "read" == slot.way {
+      var pending: Data? = Data(text.utf8)
+      let reader: () throws -> Data? = {
+        let chunk = pending
+        pending = nil
+        return chunk
+      }
+      m.entries["stream"] = .nat(reader)
+    } else {
+      let data: Value = ok ? .map(vm(("id", .string("p1")))) :
+        .map(vm(("error", .string("signature expired")), ("url", .string(url))))
+      m.entries["json"] = .nat({ () -> Value in data } as NativeCall0)
+      m.entries["body"] = .string(text)
+    }
+    return .map(m)
+  }
+
+  // The transport beneath the hop rule: the API redirects every transfer to
+  // the capability URL, and that origin answers as far does.
+  static func capFetch(_ far: String, _ slot: CapSlot, _ hops: HopBox) -> SystemFetch {
+    return { url, def in
+      hops.urls.append(url)
+      if !url.hasPrefix("https://" + capHost + "/") {
+        let get = (gp(def, "method").asString ?? "GET").uppercased() == "GET"
+        let m = VMap()
+        m.entries["status"] = .int(get ? 302 : 307)
+        m.entries["statusText"] = .string("Redirect")
+        m.entries["headers"] = .map(vm(("location", .string(capability))))
+        m.entries["body"] = .string("")
+        m.entries["json"] = .nat({ () -> Value in .noval } as NativeCall0)
+        return .map(m)
+      }
+      return farAnswer(far, url, slot)
+    }
+  }
+
+  // A live client, as a transfer's redirect is followed only live; the other
+  // origin is one a write may follow to when listed.
+  static func capabilitySdk(
+    _ fetch: @escaping SystemFetch, _ box: SinkBox, _ listed: Bool, _ cleanopts: VMap? = nil
+  ) throws -> VoxgigSolardemoSDK {
+    let feature = diagnostics(box)
+    let hosts: [Value] = listed ? [.string(capHost)] : []
+    feature.entries["binary"] = .map(vm(("active", .bool(false)), ("hosts", .list(VList(hosts)))))
+    if signs() {
+      feature.entries["hmac"] = .map(vm(("active", .bool(true))))
+    }
+    let clean = VMap()
+    clean.entries["values"] = .list(VALUES)
+    for (k, v) in cleanopts?.entries ?? [:] { clean.entries[k] = v }
+    let opts = SdkRunner.credential(.string(canaryCredential), .string(canarySecret))
+    opts.entries["base"] = .string("https://api.example.test")
+    opts.entries["clean"] = .map(clean)
+    opts.entries["feature"] = .map(feature)
+    opts.entries["extend"] = .list(VList([.nat(CaptureFeature(box))]))
+    opts.entries["system"] = .map(vm(("fetch", .nat(fetch))))
+    return try SdkRunner.extendedClient(opts)
+  }
+
+  static func capTransfer(_ sdk: VoxgigSolardemoSDK, _ slot: CapSlot, _ ctrl: VMap, _ box: SinkBox) -> Error? {
+    let held = ctrl.entries["explain"]?.asMap
+    guard let make = CodecEntities.entities[slot.entity] else {
+      return TransportError(message: "no accessor for " + slot.entity)
+    }
+    let entity = make(sdk)
+    _ = entity.data(.map(VMap(slot.match.entries)))
+    _ = entity.matchv(.map(VMap(slot.match.entries)))
+    guard let handle = CodecEntities.handle(entity, slot.slot.isEmpty ? nil : slot.slot) else {
+      return TransportError(message: "no binary handle on " + slot.entity)
+    }
+    var out: Any? = nil
+    var err: Error? = nil
+    do {
+      if "read" == slot.way {
+        out = try handle.bytes(nil, ctrl)
+      } else {
+        out = try handle.put(Data(canaryContentBytes), nil, ctrl)
+      }
+    } catch {
+      err = error
+    }
+    if let e = err { box.sinks += formsOf("error", e) }
+    if let o = out { box.sinks += formsOf("result", o) }
+    box.sinks += formsOf("match", entity.matchv(nil))
+    if let explain = ctrl.entries["explain"]?.asMap { box.sinks += formsOf("explain", explain) }
+    if let h = held, h !== ctrl.entries["explain"]?.asMap { box.sinks += formsOf("explain:held", h) }
+    box.sinks += formsOf("sdk", sdk)
+    return err
+  }
+
   func testNoCredentialLeavesTheSdkInAnyForm() throws {
-    guard let target = VoxgigSolardemoCleanTest.usableOp() else {
+    guard let target = try VoxgigSolardemoCleanTest.usableOp() else {
       throw XCTSkip("no operation of this SDK completes against a plain 200; nothing to sweep")
     }
 
@@ -517,7 +733,7 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
 
     for scenario in VoxgigSolardemoCleanTest.scenarios {
       for (vname, makeCtrl) in VoxgigSolardemoCleanTest.variants {
-        let sdk = VoxgigSolardemoCleanTest.makeSdk(scenario, box)
+        let sdk = try VoxgigSolardemoCleanTest.makeSdk(scenario, box)
         let ctrl = makeCtrl()
         let err = VoxgigSolardemoCleanTest.drive(sdk, target, ctrl, box)
         let key = scenario.name + "/" + vname
@@ -529,21 +745,29 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
 
     // A name given at run time replaces the declared one: the match leaves
     // out whichever name prepareAuth placed.
-    _ = VoxgigSolardemoCleanTest.drive(
+    _ = try VoxgigSolardemoCleanTest.drive(
       VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[0], box, auth: vm(("name", .string("zzcred")))),
       target, VMap(), box)
 
-    // A credential mistyped as a map. This struct port's validate collects
-    // its errors instead of throwing, so nothing rejects it: the client it
-    // produced is swept instead.
-    let mistyped = VMap()
-    mistyped.entries["apikey"] = .map(vm(("value", .string(canaryApikey))))
-    mistyped.entries["clean"] = .map(vm(("values", .string(canaryValue))))
-    box.sinks += VoxgigSolardemoCleanTest.formsOf("mistyped", VoxgigSolardemoSDK(VoxgigSolardemoCleanTest.offline(mistyped)))
+    // A credential mistyped as a map is refused by validation, whose message
+    // quotes the value it refused; with and without a clean block.
+    let cleanblocks: [VMap] = KEYS.isEmpty ? [] : [vm(("clean", .map(vm(("values", .list([.string(canaryValue)])))))), VMap()]
+    for cleanblock in cleanblocks {
+      let mistyped = SdkRunner.credential(.map(vm(("value", .string(canaryCredential)))))
+      for (k, v) in cleanblock.entries { mistyped.entries[k] = v }
+      var rejected: Error? = nil
+      do {
+        _ = try VoxgigSolardemoSDK(SdkRunner.atPath(VoxgigSolardemoCleanTest.offline(mistyped)))
+      } catch {
+        rejected = error
+      }
+      XCTAssertNotNil(rejected, "a credential mistyped as a map should be refused")
+      if let e = rejected { box.sinks += VoxgigSolardemoCleanTest.formsOf("rejected", e) }
+    }
 
     // An error a feature hook raises, quoting the request, skips makeError.
     // A swift hook cannot throw, so no variant fails from PreUnexpected.
-    let hooked = VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[0], box, nil, [FailFeature()])
+    let hooked = try VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[0], box, nil, [FailFeature()])
     let hookerr = VoxgigSolardemoCleanTest.drive(hooked, target, vm(("explain", .map(VMap()))), box)
     XCTAssertNotNil(hookerr, "the failing hook should fail the operation")
 
@@ -553,7 +777,7 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     let streams: [(String, [BaseFeature])] = [("stream-ok", [StreamOkFeature()]), ("stream-plain", [])]
     for (label, extra) in streams {
       let explain = VMap()
-      let streamed = VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[0], box, nil, extra)
+      let streamed = try VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[0], box, nil, extra)
       let reqmatch = VMap()
       for p in target.params { reqmatch.entries[p] = .string("p1") }
       XCTAssertNoThrow(try target.candidate.accessor(streamed).stream(
@@ -565,72 +789,73 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
 
     // The generated config's own clean block is read beside the caller's,
     // and is not changed by it.
-    let config = vm(("options", .map(vm(("clean", .map(vm(
-      ("keys", .string("zzsens")), ("values", .string(canaryConfig)))))))))
-    let built = makeOptionsUtil(Context(
-      ["config": config, "options": vm(("clean", .map(vm(("values", .string(canaryValue))))))], nil))
-    let cfgctx = Context(["options": built], nil)
+    let config = vm(("options", .map(SdkRunner.atPath(vm(("clean", .map(vm(
+      ("keys", .list([.string("zzsens")])), ("values", .list([.string(canaryConfig)]))))))))))
+    let cfgctx = Context(["config": config,
+      "options": SdkRunner.atPath(vm(("clean", .map(vm(("values", .list([.string(canaryValue)])))))))], nil)
+    cfgctx.options = try makeOptionsUtil(cfgctx)
     let seeded = cleanUtil(cfgctx, .string("config " + canaryConfig + " caller " + canaryValue)).asString ?? ""
     box.sinks.append(Sink(name: "config-clean", text: seeded))
     XCTAssertEqual(seeded, "config " + mask + " caller " + mask)
     let bykey = cleanUtil(cfgctx, .map(vm(("my_zzsens", .string("x")), ("other", .string("y"))))).asMap
     XCTAssertEqual(bykey?.entries["my_zzsens"], Value.string(mask))
     XCTAssertEqual(bykey?.entries["other"], Value.string("y"))
-    XCTAssertEqual(gpath(config, "options", "clean", "values"), .string(canaryConfig))
-    XCTAssertEqual(gpath(config, "options", "clean", "keys"), .string("zzsens"))
+    let cfgheld = SdkRunner.atHome(gp(config, "options").asMap)
+    XCTAssertEqual(gpath(cfgheld, "clean", "values"), .list([.string(canaryConfig)]))
+    XCTAssertEqual(gpath(cfgheld, "clean", "keys"), .list([.string("zzsens")]))
 
     // A coded SDK error inside a structure is cleaned like any other field.
     let nested = cleanUtil(cfgctx, .map(vm(
       ("err", .nat(VoxgigSolardemoError("denied_" + canaryValue, "coded failure", nil))))))
     box.sinks += VoxgigSolardemoCleanTest.formsOf("coded-nested", nested)
 
-    // With no clean option at all, or one that is not a map, the schema
-    // defaults still apply.
-    for clean in [Value.noval, Value.bool(true)] {
-      let fetch404: FetcherFunc = { _, url, fetchdef in
-        try VoxgigSolardemoCleanTest.scenarios[1].respond(url, fetchdef)
-      }
-      let bareopts = VMap()
-      bareopts.entries["apikey"] = .string(canaryApikey)
-      bareopts.entries["secret"] = .string(canarySecret)
-      bareopts.entries["headers"] = .map(vm(("X-Custom-Token", .string(canaryHeader))))
-      bareopts.entries["utility"] = .map(vm(("fetcher", .nat(fetch404))))
-      if !isNil(clean) {
-        bareopts.entries["clean"] = clean
-      }
-      let bareerr = VoxgigSolardemoCleanTest.drive(
-        VoxgigSolardemoSDK(VoxgigSolardemoCleanTest.offline(bareopts)), target, vm(("explain", .map(VMap()))), box)
-      XCTAssertNotNil(bareerr, "the 404 should fail with clean: " + stringify(clean))
+    // With no clean option at all, the schema defaults still apply.
+    let fetch404: FetcherFunc = { _, url, fetchdef in
+      try VoxgigSolardemoCleanTest.scenarios[1].respond(url, fetchdef)
     }
+    let bareopts = SdkRunner.credential(.string(canaryCredential), .string(canarySecret))
+    bareopts.entries["headers"] = .map(vm(("X-Custom-Token", .string(canaryHeader))))
+    bareopts.entries["utility"] = .map(vm(("fetcher", .nat(fetch404))))
+    let bareerr = try VoxgigSolardemoCleanTest.drive(VoxgigSolardemoSDK(SdkRunner.atPath(VoxgigSolardemoCleanTest.offline(bareopts))),
+      target, vm(("explain", .map(VMap()))), box)
+    XCTAssertNotNil(bareerr, "the 404 should fail")
 
     // A feature's name is not a field name: only the sensitive names inside
-    // its settings register. An entity block, of entity settings or seeded
-    // records keyed by entity name and id, is not read at all, and nor are
-    // rbac's rules, keyed by entity and operation names.
+    // its settings register. The test feature's seeded records, keyed by
+    // entity name and id, are not read at all, and nor are rbac's rules,
+    // keyed by entity and operation names.
     let record = vm(("zztoken", .map(vm(("ZZTOKEN01", .map(vm(("note", .string("PLAINRECORD-t5r3e1w9")))))))))
-    let alias = vm(("zztoken", .map(vm(("alias", .map(vm(("zzkey", .string("PLAINALIAS-m2n4b6v8")))))))))
-    let featopts = VMap()
-    featopts.entries["apikey"] = .string(canaryApikey)
+    let featopts = SdkRunner.credential(.string(canaryCredential))
     featopts.entries["feature"] = .map(vm(
       ("zzsecrets", .map(vm(("active", .bool(false)), ("kind", .string("PLAINSETTING-q8w2e4r6"))))),
       ("zzfeat", .map(vm(("active", .bool(false)), ("apitoken", .string("FEATTOKEN-z9y8x7w6"))))),
       ("rbac", .map(vm(("active", .bool(false)),
         ("rules", .map(vm(("zztoken.load", .string("PLAINRULE-k7j5h3g1")))))))),
       ("test", .map(vm(("active", .bool(false)), ("entity", .map(record)))))))
-    featopts.entries["entity"] = .map(alias)
-    let fctx = Context(["options": makeOptionsUtil(Context(["options": featopts], nil))], nil)
+    let fctx = Context(["options": SdkRunner.atPath(featopts)], nil)
+    fctx.options = try makeOptionsUtil(fctx)
     let fplain = cleanUtil(fctx, .string("kind PLAINSETTING-q8w2e4r6")).asString
     let ftoken = cleanUtil(fctx, .string("token FEATTOKEN-z9y8x7w6")).asString
     let frecord = cleanUtil(fctx, .string("record PLAINRECORD-t5r3e1w9")).asString
-    let falias = cleanUtil(fctx, .string("alias PLAINALIAS-m2n4b6v8")).asString
     let frule = cleanUtil(fctx, .string("rule PLAINRULE-k7j5h3g1")).asString
 
     // direct() returns its error rather than throwing it. Only the SDK's own
     // error can be cleaned in place, so the coded transport is the one used.
-    let raw = VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[4], box).direct(vm(("path", .string("raw"))))
+    let raw = try VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[4], box).direct(vm(("path", .string("raw"))))
     XCTAssertEqual(gp(raw, "ok"), .bool(false))
     let rawerr = gp(raw, "err").asNative as? VoxgigSolardemoError
     box.sinks += VoxgigSolardemoCleanTest.formsOf("direct", rawerr)
+
+    // The clean registry holds every credential in plain form, and is no option.
+    let heldopts = SdkRunner.credential(.string(canaryCredential))
+    let held = try SdkRunner.atHome(VoxgigSolardemoSDK(SdkRunner.atPath(VoxgigSolardemoCleanTest.offline(heldopts))).options())
+    var helddump = ""
+    dump(held, to: &helddump, maxDepth: 16)
+    if let key = KEYS.first {
+      XCTAssertEqual(optionWalk(.map(held), key), .string(canaryCredential))
+    }
+    let heldrest = helddump.range(of: canaryCredential).map { helddump.replacingCharacters(in: $0, with: "") } ?? helddump
+    XCTAssertEqual(leaks(heldrest), [], "options() carries a credential beyond the option the caller set: " + helddump)
 
     let leaked = box.sinks
       .map { (name: $0.name, found: leaks($0.text)) }
@@ -649,7 +874,7 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     }
     XCTAssertEqual(notfound.status, 404)
     let spec = notfound.specVal
-    if !authSuppressed {
+    if !authSuppressed && !VoxgigSolardemoCleanTest.signs() {
       if "query" == authWhere {
         XCTAssertEqual(header(gp(spec, "query"), authName), .string(mask))
       } else if "cookie" == authWhere {
@@ -667,7 +892,6 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     XCTAssertEqual(fplain, "kind PLAINSETTING-q8w2e4r6")
     XCTAssertEqual(ftoken, "token " + mask)
     XCTAssertEqual(frecord, "record PLAINRECORD-t5r3e1w9")
-    XCTAssertEqual(falias, "alias PLAINALIAS-m2n4b6v8")
     XCTAssertEqual(frule, "rule PLAINRULE-k7j5h3g1")
     XCTAssertEqual(rawerr?.code, "denied_" + mask)
 
@@ -678,17 +902,17 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
   }
 
   func testTheSweepCanSeeALeakCleanSwitchedOffShowsTheCredential() throws {
-    guard let target = VoxgigSolardemoCleanTest.usableOp() else {
+    guard let target = try VoxgigSolardemoCleanTest.usableOp() else {
       throw XCTSkip("no operation of this SDK completes against a plain 200; nothing to sweep")
     }
 
     let box = SinkBox()
-    let sdk = VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[1], box, vm(("active", .bool(false))))
+    let sdk = try VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[1], box, vm(("active", .bool(false))))
     let err = VoxgigSolardemoCleanTest.drive(sdk, target, VMap(), box)
     XCTAssertNotNil(err, "the 404 scenario must throw")
 
     // Explaining a failure must not cost it its error.
-    let explained = VoxgigSolardemoCleanTest.drive(
+    let explained = try VoxgigSolardemoCleanTest.drive(
       VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[1], SinkBox(), vm(("active", .bool(false)))),
       target, vm(("explain", .map(VMap()))), SinkBox())
     XCTAssertEqual(explained.map { errMessage($0) }, err.map { errMessage($0) },
@@ -697,16 +921,16 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     let leaked = box.sinks.filter { !leaks($0.text).isEmpty }
     XCTAssertTrue(!leaked.isEmpty, "with clean off, nothing showed the canary: the sweep is blind")
 
-    if !authSuppressed, let e = err as? VoxgigSolardemoError {
+    if !authSuppressed, !VoxgigSolardemoCleanTest.signs(), let e = err as? VoxgigSolardemoError {
       let text = render(e.specVal)
-      XCTAssertTrue(text.contains(canaryApikey) || text.contains(base64(canaryApikey + ":" + canarySecret)),
+      XCTAssertTrue(text.contains(canaryCredential) || text.contains(base64(canaryCredential + ":" + canarySecret)),
         "the raw spec should carry the credential when clean is off")
     }
   }
 
   func testARegisteredValueUsedAsAPropertyNameIsMaskedCollisionsKept() {
-    let cfg = makeCleanConfig(gp(SdkSchema.optspec, "clean"))
-    let ctx = Context(["options": vm(("__derived__", .map(vm(("clean", .nat(cfg))))))], nil)
+    let cfg = cleanConfigOf(Context([:], nil))
+    let ctx = Context(["cleancfg": cfg], nil)
     cleanAddUtil(ctx, .string("ZZVAL-abc123"))
     cleanAddUtil(ctx, .string("ZZVAL-xyz789"))
     let src = vm(("ZZVAL-abc123", .int(1)), ("ZZVAL-xyz789", .int(2)), ("plain", .int(3)))
@@ -721,8 +945,8 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
   }
 
   func testCleanAddSensitiveRegistersEveryScalarUnderASensitiveName() {
-    let cfg = makeCleanConfig(gp(SdkSchema.optspec, "clean"))
-    let ctx = Context(["options": vm(("__derived__", .map(vm(("clean", .nat(cfg))))))], nil)
+    let cfg = cleanConfigOf(Context([:], nil))
+    let ctx = Context(["cleancfg": cfg], nil)
     cleanAddSensitiveUtil(ctx, .map(vm(
       ("apikey", .map(vm(("value", .string("NESTED-SECRET-1"))))),
       ("headers", .map(vm(("X-Api-Token", .list(VList([.string("LISTED-SECRET-2")])))))),
@@ -732,6 +956,15 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     XCTAssertTrue(cfg.values.contains("LISTED-SECRET-2"))
     XCTAssertTrue(cfg.values.contains("123456789"))
     XCTAssertFalse(cfg.values.contains("not-a-secret"))
+  }
+
+  func testACleanSettingRegistersNothingWhereTheModelPlacesIt() throws {
+    let ctx = Context(["config": vm(("options", .map(VMap()))),
+      "options": SdkRunner.atPath(vm(("clean", .map(vm(("keys", .list([.string("key"), .string("pass")])))))))], nil)
+    ctx.options = try makeOptionsUtil(ctx)
+
+    XCTAssertEqual(cleanUtil(ctx, .string("a key pass b")), .string("a key pass b"))
+    XCTAssertEqual(gp(cleanUtil(ctx, .map(vm(("pass", .string("v"))))), "pass"), .string(mask))
   }
 
   func testNoBodyOfBytesLeavesTheSdkInAnyForm() throws {
@@ -753,7 +986,7 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
             sent.bodies[key] = gp(fetchdef, "body")
             return try scenario.respond(url, fetchdef)
           })
-          let sdk = VoxgigSolardemoCleanTest.makeSdk(seen, box)
+          let sdk = try VoxgigSolardemoCleanTest.makeSdk(seen, box)
           let ctrl = makeCtrl()
           let err = VoxgigSolardemoCleanTest.drive(
             sdk, upload.target, ctrl, box, VoxgigSolardemoCleanTest.uploadData(upload, make()))
@@ -790,7 +1023,10 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
       XCTAssertEqual(gp(failed.specVal, "body"), desc, carrier + ": the thrown spec")
       let explained = explains[carrier + "/ok/explain"] ?? VMap()
       XCTAssertEqual(gpath(explained, "spec", "body"), desc, carrier + ": the explain record")
-      XCTAssertEqual(gpath(explained, "fetchdef", "body"), desc,
+      // The explained fetch keeps the size of what was sent, never the body.
+      let fetched = explained.entries["fetchdef"]?.asMap
+      XCTAssertNil(fetched?.entries["body"], carrier + ": the explained fetch definition keeps the body")
+      XCTAssertEqual(fetched?.entries["bodySize"], .int(Int64(canaryContentBytes.count)),
         carrier + ": the explained fetch definition")
     }
   }
@@ -803,7 +1039,7 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     }
 
     let box = SinkBox()
-    let sdk = VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[1], box, vm(("active", .bool(false))))
+    let sdk = try VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[1], box, vm(("active", .bool(false))))
     let err = VoxgigSolardemoCleanTest.drive(
       sdk, upload.target, vm(("explain", .map(VMap()))), box,
       VoxgigSolardemoCleanTest.uploadData(upload, .string(canaryContent)))
@@ -819,9 +1055,8 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
   }
 
   func testBytesAreDescribedWhereverTheySit() {
-    let cfg = makeCleanConfig(gp(SdkSchema.optspec, "clean"))
-    let options = vm(("__derived__", .map(vm(("clean", .nat(cfg))))))
-    let ctx = Context(["options": options], nil)
+    let cfg = cleanConfigOf(Context([:], nil))
+    let ctx = Context(["cleancfg": cfg], nil)
     let bytes = VoxgigSolardemoCleanTest.described(canaryContentBytes.count, nil)
 
     let live = Value.nat(Data(canaryContentBytes))
@@ -842,13 +1077,13 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     XCTAssertEqual(cleanUtil(ctx, .string(canaryContent)), .string(canaryContent))
 
     let offcfg = makeCleanConfig(.map(vm(("active", .bool(false)))))
-    let offctx = Context(["options": vm(("__derived__", .map(vm(("clean", .nat(offcfg))))))], nil)
+    let offctx = Context(["cleancfg": offcfg], nil)
     XCTAssertEqual(cleanUtil(offctx, live), live)
 
     // By the model: only at a point marked binary is a string body bytes.
     func cleanedAt(_ declared: VMap, _ body: Value) -> Value {
       let pctx = Context([
-        "options": options,
+        "cleancfg": cfg,
         "point": vm(("body", .map(declared))),
         "spec": Spec(vm(("body", body))),
         "reqdata": vm(("$body", body)),
@@ -887,7 +1122,7 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
   }
 
   func testNoResponseOfBytesLeavesTheSdkInAnyForm() throws {
-    guard let target = VoxgigSolardemoCleanTest.usableOp() else {
+    guard let target = try VoxgigSolardemoCleanTest.usableOp() else {
       throw XCTSkip("no operation of this SDK completes against a plain 200; nothing to sweep")
     }
 
@@ -897,7 +1132,7 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     for status in [200, 404, 500] {
       for (vname, makeCtrl) in VoxgigSolardemoCleanTest.variants {
         let scenario = Scenario(name: "bytes", respond: { _, _ in bytesResponse(status, "audio/wav") })
-        let sdk = VoxgigSolardemoCleanTest.makeSdk(scenario, box)
+        let sdk = try VoxgigSolardemoCleanTest.makeSdk(scenario, box)
         let err = VoxgigSolardemoCleanTest.drive(sdk, target, makeCtrl(), box)
         if let e = err { errors[String(status) + "/" + vname] = e }
         box.sinks += VoxgigSolardemoCleanTest.formsOf("sdk", sdk)
@@ -923,16 +1158,74 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
   }
 
   func testTheSweepCanSeeAResponseCleanSwitchedOffShowsTheBytes() throws {
-    guard let target = VoxgigSolardemoCleanTest.usableOp() else {
+    guard let target = try VoxgigSolardemoCleanTest.usableOp() else {
       throw XCTSkip("no operation of this SDK completes against a plain 200; nothing to sweep")
     }
 
     let box = SinkBox()
     let scenario = Scenario(name: "bytes", respond: { _, _ in bytesResponse(200, "audio/wav") })
-    let sdk = VoxgigSolardemoCleanTest.makeSdk(scenario, box, vm(("active", .bool(false))))
+    let sdk = try VoxgigSolardemoCleanTest.makeSdk(scenario, box, vm(("active", .bool(false))))
     let err = VoxgigSolardemoCleanTest.drive(sdk, target, VMap(), box)
     XCTAssertNotNil(err, "a response of bytes must fail the operation")
     let leaked = box.sinks.filter { !contentLeaks($0.text, canaryResponse).isEmpty }
     XCTAssertTrue(!leaked.isEmpty, "with clean off, nothing showed the response: the sweep is blind")
+  }
+
+  func testNoCapabilityUrlLeavesTheSdkInAnyForm() throws {
+    let slots = try VoxgigSolardemoCleanTest.binarySlots()
+    if slots.isEmpty {
+      print("clean: capability skipped, this SDK declares no binary slot")
+      print("clean: capability swept 0 surface(s), 0 leak(s)")
+      throw XCTSkip("no slot of this SDK moves bytes; nothing to sweep")
+    }
+
+    let box = SinkBox()
+    let hops = HopBox()
+    var errors: [String: Error] = [:]
+
+    for slot in slots {
+      // A write follows to another origin only where its host is listed.
+      for listed in "write" == slot.way ? [true, false] : [false] {
+        for far in ["ok", "denied", "transport"] {
+          for (vname, makeCtrl) in VoxgigSolardemoCleanTest.variants {
+            let listing = listed ? "listed" : "unlisted"
+            let key = "\(slot.entity)/\(slot.slot)/\(slot.way)/\(listing)/\(far)/\(vname)"
+            let sdk = try VoxgigSolardemoCleanTest.capabilitySdk(VoxgigSolardemoCleanTest.capFetch(far, slot, hops), box, listed)
+            if let e = VoxgigSolardemoCleanTest.capTransfer(sdk, slot, makeCtrl(), box) { errors[key] = e }
+          }
+        }
+      }
+    }
+
+    let leaked = box.sinks
+      .map { (name: $0.name, found: VoxgigSolardemoCleanTest.capabilityLeaks($0.text)) }
+      .filter { !$0.found.isEmpty }
+
+    print("clean: capability swept \(box.sinks.count) surface(s), \(leaked.count) leak(s)")
+
+    XCTAssertEqual(leaked.count, 0, "a capability URL leaked through: " +
+      leaked.map { $0.name + " [" + $0.found.joined(separator: ", ") + "]" }.joined(separator: "; "))
+
+    // The positive half: the redirect was followed, and what was refused says so.
+    XCTAssertTrue(hops.urls.contains(VoxgigSolardemoCleanTest.capability),
+      "no transfer reached the other origin: the sweep followed nothing")
+    for slot in slots where "write" == slot.way {
+      let refused = errors[slot.entity + "/" + slot.slot + "/write/unlisted/ok/throw"] as? VoxgigSolardemoError
+      XCTAssertEqual(refused?.code, "binary_redirect_refused", "an unlisted write must refuse the redirect")
+    }
+  }
+
+  func testTheSweepCanSeeACapabilityUrlCleanSwitchedOffShowsIt() throws {
+    guard let slot = try VoxgigSolardemoCleanTest.binarySlots().first else {
+      throw XCTSkip("no slot of this SDK moves bytes; nothing to sweep")
+    }
+
+    let box = SinkBox()
+    let fetch = VoxgigSolardemoCleanTest.capFetch("transport", slot, HopBox())
+    let sdk = try VoxgigSolardemoCleanTest.capabilitySdk(fetch, box, true, vm(("active", .bool(false))))
+    let err = VoxgigSolardemoCleanTest.capTransfer(sdk, slot, vm(("explain", .map(VMap()))), box)
+    XCTAssertNotNil(err, "a transport failure at the other origin must fail the transfer")
+    let leaked = box.sinks.filter { !VoxgigSolardemoCleanTest.capabilityLeaks($0.text).isEmpty }
+    XCTAssertTrue(!leaked.isEmpty, "with clean off, nothing showed the capability URL: the sweep is blind")
   }
 }

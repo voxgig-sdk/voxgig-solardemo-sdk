@@ -8,13 +8,14 @@ Complete API reference for the VoxgigSolardemo Haskell SDK.
 ### Constructors
 
 ```haskell
+{-# LANGUAGE PatternSynonyms #-}
 import qualified SdkClient as Sdk
-import VoxgigStruct (Value (..))
+import VoxgigStruct (Value (..), pattern Str)
 import SdkHelpers (jo)
 
 makeClient :: IO Sdk.Client
 makeClient = do
-  opts <- jo [("base", VStr "https://api.example.com")]
+  opts <- jo [("base", Str "https://api.example.com")]
   Sdk.newSdk opts
 ```
 
@@ -31,12 +32,28 @@ Construct a live SDK client.
 
 | Key | Type | Description |
 | --- | --- | --- |
-| `base` | `String` | Base URL of the API server. |
-| `prefix` | `String` | URL path prefix prepended to all requests. |
-| `suffix` | `String` | URL path suffix appended to all requests. |
-| `headers` | `Value` | Headers sent with every request. |
-| `feature` | `Value` | Feature activation flags. |
-| `system` | `Value` | System overrides, such as a custom fetch function. |
+| `client.id` | `String` | The client id an OAuth2 token exchange sends. |
+| `client.scope` | `String` | The scope an OAuth2 token exchange asks for. |
+| `client.secret` | `String` | The client secret an OAuth2 token exchange sends. |
+| `refresh` | `String` | The refresh token an OAuth2 token exchange sends. |
+| `base` | `String` | The base URL every request path is joined to. |
+| `path.prefix` | `String` | A path added before every request path. |
+| `path.suffix` | `String` | A path added after every request path. |
+| `headers` | `Value` | Headers sent with every request, keyed by header name. |
+| `params` | `Value` | Default values for path and query parameters, keyed by parameter name. A value given on the call or the entity wins, and an operation never receives a parameter it does not declare. |
+| `system.fetch` | `Value` | A transport function the client sends every request through, in place of its own. |
+| `test.active` | `Value` | Whether the client is in test mode, answered by the test feature's mock transport. |
+| `allow.method` | `Value` | The HTTP methods the client may send. |
+| `allow.op` | `Value` | The operations the client may call, each an operation key such as `load` or `<entity>.<op>`. |
+| `clean.active` | `Value` | Whether the client masks credentials in everything it emits. |
+| `clean.hint` | `Value` | How many trailing characters of a masked value stay visible. |
+| `clean.keys` | `Value` | Field names whose values are masked, matched by containment ignoring case, `-` and `_`. |
+| `clean.mask` | `String` | The text that replaces a masked value. |
+| `clean.min` | `Value` | The length of the shortest value the client registers for masking. |
+| `clean.values` | `Value` | Further values to mask wherever they appear. |
+| `feature` | `Value` | Settings per feature, keyed by feature name. Each feature lists its own options. |
+
+A dotted name is a key inside a map, so `client.id` is the `id` key of `client`.
 
 
 ### Test constructors
@@ -65,8 +82,8 @@ Construct a `Planet` entity bound to the client. Pass `VNoval` for no initial op
 #### `direct :: Client -> Value -> IO Value` (module `SdkFeatures`)
 
 Make a direct HTTP request to any API endpoint. Returns a result `Value` with
-`ok`, `status`, `headers`, and `data` (or `err` on failure). This escape
-hatch never raises — branch on `getp result "ok"`.
+`ok`, `status`, `headers`, `data`, and `text` (or `err` on failure). This
+escape hatch never raises — branch on `getp result "ok"`.
 
 **Argument (map keys):**
 
@@ -122,7 +139,7 @@ Load a single entity matching the given criteria. Resolves to the entity, whose 
 
 ```haskell
   ent <- Sdk.moon sdk VNoval
-  match <- jo [("id", VStr "moon_id"), ("planet_id", VStr "planet_id")]
+  match <- jo [("id", Str "moon_id"), ("planet_id", Str "planet_id")]
   ctrl <- emptyMap
   result <- Sdk.eLoad ent match ctrl
 ```
@@ -134,11 +151,11 @@ Create a new entity with the given data. Resolves to the created entity and rais
 ```haskell
   ent <- Sdk.moon sdk VNoval
   d <- jo
-    [ ("planet_id", VStr "example_planet_id")   -- String
+    [ ("planet_id", Str "example_planet_id")   -- String
     , ("diameter", VNum 1)   -- Double
-    , ("id", VStr "example_id")   -- String
-    , ("kind", VStr "example_kind")   -- String
-    , ("name", VStr "example_name")   -- String
+    , ("id", Str "example_id")   -- String
+    , ("kind", Str "example_kind")   -- String
+    , ("name", Str "example_name")   -- String
     ]
   ctrl <- emptyMap
   result <- Sdk.eCreate ent d ctrl   -- the ENTITY
@@ -152,8 +169,8 @@ Update an existing entity. The data must include the entity `id`. Resolves to th
 ```haskell
   ent <- Sdk.moon sdk VNoval
   d <- jo
-    [ ("id", VStr "moon_id")
-    , ("planet_id", VStr "planet_id")
+    [ ("id", Str "moon_id")
+    , ("planet_id", Str "planet_id")
     ]  -- fields to update
   ctrl <- emptyMap
   result <- Sdk.eUpdate ent d ctrl   -- the ENTITY
@@ -166,7 +183,7 @@ Remove the entity matching the given criteria. Resolves to the entity, marked as
 
 ```haskell
   ent <- Sdk.moon sdk VNoval
-  match <- jo [("id", VStr "moon_id"), ("planet_id", VStr "planet_id")]
+  match <- jo [("id", Str "moon_id"), ("planet_id", Str "planet_id")]
   ctrl <- emptyMap
   result <- Sdk.eRemove ent match ctrl
 ```
@@ -234,7 +251,7 @@ Load a single entity matching the given criteria. Resolves to the entity, whose 
 
 ```haskell
   ent <- Sdk.planet sdk VNoval
-  match <- jo [("id", VStr "planet_id")]
+  match <- jo [("id", Str "planet_id")]
   ctrl <- emptyMap
   result <- Sdk.eLoad ent match ctrl
 ```
@@ -247,9 +264,9 @@ Create a new entity with the given data. Resolves to the created entity and rais
   ent <- Sdk.planet sdk VNoval
   d <- jo
     [ ("diameter", VNum 1)   -- Double
-    , ("id", VStr "example_id")   -- String
-    , ("kind", VStr "example_kind")   -- String
-    , ("name", VStr "example_name")   -- String
+    , ("id", Str "example_id")   -- String
+    , ("kind", Str "example_kind")   -- String
+    , ("name", Str "example_name")   -- String
     ]
   ctrl <- emptyMap
   result <- Sdk.eCreate ent d ctrl   -- the ENTITY
@@ -263,7 +280,7 @@ Update an existing entity. The data must include the entity `id`. Resolves to th
 ```haskell
   ent <- Sdk.planet sdk VNoval
   d <- jo
-    [ ("id", VStr "planet_id")
+    [ ("id", Str "planet_id")
     ]  -- fields to update
   ctrl <- emptyMap
   result <- Sdk.eUpdate ent d ctrl   -- the ENTITY
@@ -276,7 +293,7 @@ Remove the entity matching the given criteria. Resolves to the entity, marked as
 
 ```haskell
   ent <- Sdk.planet sdk VNoval
-  match <- jo [("id", VStr "planet_id")]
+  match <- jo [("id", Str "planet_id")]
   ctrl <- emptyMap
   result <- Sdk.eRemove ent match ctrl
 ```
@@ -316,6 +333,7 @@ The entity name.
 | `paging` | 0.0.1 | Paging |
 | `ratelimit` | 0.0.1 | Rate limiting |
 | `retry` | 0.0.1 | Retry |
+| `secrets` | 0.1.0 | Secrets |
 | `test` | 0.0.1 | Test transport |
 | `timeout` | 0.0.1 | Timeout |
 
@@ -331,6 +349,7 @@ Features are activated via the `feature` option:
     , ("paging", active)
     , ("ratelimit", active)
     , ("retry", active)
+    , ("secrets", active)
     , ("test", active)
     , ("timeout", active)
     ]

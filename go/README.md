@@ -27,6 +27,28 @@ go mod edit -replace github.com/voxgig-sdk/voxgig-solardemo-sdk/go=../voxgig-sol
 ```
 
 
+### On Windows
+
+The Makefile's `publish` recipe runs Unix shell commands: on Windows, run
+it from Git Bash or WSL. Its other recipes call the toolchain
+directly and run from any shell, and each one names the command it runs.
+
+## Set up with a coding agent
+
+To add this SDK to a project with a coding agent, paste this prompt into
+the agent in that project:
+
+```text
+Add the Solar System API SDK for Go to this project.
+Install it with `go get github.com/voxgig-sdk/voxgig-solardemo-sdk/go@latest`. Its test client is `sdk.Test()`.
+Write one test that builds the test client, which answers from an
+in-memory mock with no network or credentials, calls one entity
+operation and checks the result. Entity operations return the entity,
+not plain data. Run the test until it passes.
+Then show me how to build the live client.
+```
+
+
 ## Tutorial: your first API call
 
 This tutorial walks through creating a client, listing entities, and loading a specific record.
@@ -54,11 +76,11 @@ func main() {
     }
 
     // List moon records — the value is a []any of entities, one per record.
-    moons, err := client.Moon(nil).List(map[string]any{"planet_id": "example"}, nil)
+    moonList, err := client.Moon(nil).List(map[string]any{"planet_id": "example"}, nil)
     if err != nil {
         panic(err)
     }
-    for _, item := range moons.([]any) {
+    for _, item := range moonList.([]any) {
         fmt.Println(item.(sdk.Entity).Data())
     }
 
@@ -99,12 +121,12 @@ Every entity operation returns `(value, error)`. Check `err` before
 using the value — there is no exception to catch:
 
 ```go
-planets, err := client.Planet(nil).List(nil, nil)
+planetList, err := client.Planet(nil).List(nil, nil)
 if err != nil {
     // handle err
     return
 }
-_ = planets
+_ = planetList
 ```
 
 `Direct` follows the same `(value, error)` convention:
@@ -168,14 +190,14 @@ Create a mock client for unit testing — no server required:
 ```go
 client := sdk.Test()
 
-planets, err := client.Planet(nil).List(
+planetList, err := client.Planet(nil).List(
     nil, nil,
 )
 if err != nil {
     panic(err)
 }
 // A []any of entities, one per mock record.
-for _, item := range planets.([]any) {
+for _, item := range planetList.([]any) {
     fmt.Println(item.(sdk.Entity).Data())
 }
 ```
@@ -222,8 +244,11 @@ the tests that do not create their own.
 Then run:
 
 ```bash
-cd go && go test ./test/...
+cd go && go test -count=1 ./test/...
 ```
+
+Go caches test results and does not track `.env.local`, so `-count=1` makes
+it run the tests again rather than report the last run.
 
 
 ## Reference
@@ -238,13 +263,33 @@ Creates a new SDK client.
 
 | Option | Type | Description |
 | --- | --- | --- |
-| `"base"` | `string` | Base URL of the API server. |
-| `"prefix"` | `string` | URL path prefix prepended to all requests. |
-| `"suffix"` | `string` | URL path suffix appended to all requests. |
-| `"headers"` | `map[string]any` | Headers sent with every request. |
-| `"feature"` | `map[string]any` | Feature activation flags. |
-| `"extend"` | `[]any` | Additional feature instances to load. |
-| `"system"` | `map[string]any` | System overrides, such as a custom fetch function. |
+| `client.id` | string | The client id an OAuth2 token exchange sends. |
+| `client.scope` | string | The scope an OAuth2 token exchange asks for. |
+| `client.secret` | string | The client secret an OAuth2 token exchange sends. |
+| `refresh` | string | The refresh token an OAuth2 token exchange sends. |
+| `base` | string | The base URL every request path is joined to. |
+| `path.prefix` | string | A path added before every request path. |
+| `path.suffix` | string | A path added after every request path. |
+| `server.name` | string \| nil | The name of a declared server. A non-empty base URL option wins. |
+| `server.variable` | map | Values for the variables in the base URL, keyed by variable name. |
+| `headers` | map | Headers sent with every request, keyed by header name. |
+| `params` | map | Default values for path and query parameters, keyed by parameter name. A value given on the call or the entity wins, and an operation never receives a parameter it does not declare. |
+| `limit.buffer` | number \| nil | The most bytes a response body read into memory may hold. Unset, the client allows 16 MiB. |
+| `system.fetch` | any | A transport function the client sends every request through, in place of its own. |
+| `test.active` | boolean | Whether the client is in test mode, answered by the test feature's mock transport. |
+| `tls.ca` | string | A PEM certificate authority, trusted in place of the system's. |
+| `tls.fingerprint` | string | The SHA-256 fingerprint of the one server certificate to trust. |
+| `allow.method` | list | The HTTP methods the client may send. |
+| `allow.op` | list | The operations the client may call, each an operation key such as `load` or `<entity>.<op>`. |
+| `clean.active` | boolean | Whether the client masks credentials in everything it emits. |
+| `clean.hint` | integer | How many trailing characters of a masked value stay visible. |
+| `clean.keys` | list | Field names whose values are masked, matched by containment ignoring case, `-` and `_`. |
+| `clean.mask` | string | The text that replaces a masked value. |
+| `clean.min` | integer | The length of the shortest value the client registers for masking. |
+| `clean.values` | list | Further values to mask wherever they appear. |
+| `extend` | list \| nil | Feature instances to add to the client, beside those its options switch on. |
+| `feature` | map | Settings per feature, keyed by feature name. Each feature lists its own options. |
+| `utility` | map | Utilities to use in place of the client's own, keyed by utility name. |
 
 ### TestSDK
 
@@ -258,7 +303,7 @@ Creates a test-mode client with mock transport. Both arguments may be `nil`.
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| `OptionsMap` | `() map[string]any` | Deep copy of current SDK options. |
+| `Options` | `() map[string]any` | Deep copy of current SDK options. |
 | `GetUtility` | `() *Utility` | Copy of the SDK utility object. |
 | `Prepare` | `(fetchargs map[string]any) (map[string]any, error)` | Build an HTTP request definition without sending. |
 | `Direct` | `(fetchargs map[string]any) (map[string]any, error)` | Build and send an HTTP request. |
@@ -300,7 +345,10 @@ slice):
     // moon is a []any of entities, one per record
 
 Only `Direct()` returns a response envelope — a `map[string]any` with
-`"ok"`, `"status"`, `"headers"`, and `"data"` keys.
+`"ok"`, `"status"`, `"headers"`, `"data"`, and `"text"` keys. `"text"` is the
+response body as received, before parsing: empty when the response has no
+body, and absent when the body is bytes rather than text or the client is in
+test mode.
 
 ### Entities
 
@@ -376,12 +424,12 @@ fmt.Println(moon.(sdk.Entity).Data()) // the loaded entity's record
 #### Example: List
 
 ```go
-moons, err := client.Moon(nil).List(map[string]any{"planet_id": "example"}, nil)
+moonList, err := client.Moon(nil).List(map[string]any{"planet_id": "example"}, nil)
 if err != nil {
     panic(err)
 }
 // A []any of entities, one per record.
-for _, item := range moons.([]any) {
+for _, item := range moonList.([]any) {
     fmt.Println(item.(sdk.Entity).Data())
 }
 ```
@@ -442,12 +490,12 @@ fmt.Println(planet.(sdk.Entity).Data()) // the loaded entity's record
 #### Example: List
 
 ```go
-planets, err := client.Planet(nil).List(nil, nil)
+planetList, err := client.Planet(nil).List(nil, nil)
 if err != nil {
     panic(err)
 }
 // A []any of entities, one per record.
-for _, item := range planets.([]any) {
+for _, item := range planetList.([]any) {
     fmt.Println(item.(sdk.Entity).Data())
 }
 ```
@@ -501,6 +549,12 @@ Debug capture.
 | `active` | `false` |
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
+| `trace` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `onEntry` | function |
 
 Set `feature.debug.active` to enable it, then override any of the options above.
 
@@ -515,6 +569,10 @@ Idempotency.
 | `methods` | `['POST', 'PUT', 'PATCH', 'DELETE']` |
 | `ops` | `['create', 'update', 'remove']` |
 
+| Option | Type |
+|---|---|
+| `keygen` | function |
+
 Set `feature.idempotency.active` to enable it, then override any of the options above.
 
 ### metrics
@@ -524,6 +582,11 @@ Metrics.
 | Option | Default |
 |---|---|
 | `active` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `sink` | function |
 
 Set `feature.metrics.active` to enable it, then override any of the options above.
 
@@ -538,8 +601,14 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
+
+| Option | Type |
+|---|---|
+| `limit` | number |
+| `ops` | list |
 
 Set `feature.paging.active` to enable it, then override any of the options above.
 
@@ -550,8 +619,13 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
+
+| Option | Type |
+|---|---|
+| `burst` | number |
+| `now` | function |
+| `sleep` | function |
 
 Set `feature.ratelimit.active` to enable it, then override any of the options above.
 
@@ -572,6 +646,11 @@ Retry.
 | `retries` | `2` |
 | `statuses` | `[408, 425, 429, 500, 502, 503, 504]` |
 
+| Option | Type |
+|---|---|
+| `jitter` | boolean |
+| `sleep` | function |
+
 Set `feature.retry.active` to enable it, then override any of the options above.
 
 `retry` wraps the transport, so its position among the other
@@ -586,8 +665,8 @@ Secrets.
 |---|---|
 | `active` | `false` |
 | `cache` | `true` |
-| `exchange` | `{active: false, method: 'POST', path: 'auth/token', redirect: 'refuse', refresh: '', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401]}` |
-| `name` | `'apikey'` |
+| `exchange` | `{active: false, grant: 'refresh_token', method: 'POST', path: 'auth/token', redirect: 'refuse', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401], url: ''}` |
+| `name` | `''` |
 | `providers` | `[]` |
 
 Set `feature.secrets.active` to enable it, then override any of the options above.
@@ -604,6 +683,12 @@ Test transport.
 |---|---|
 | `active` | `false` |
 
+| Option | Type |
+|---|---|
+| `binary` | map |
+| `entity` | map |
+| `net` | any |
+
 Set `feature.test.active` to enable it, then override any of the options above.
 
 ### timeout
@@ -614,6 +699,12 @@ Timeout.
 |---|---|
 | `active` | `false` |
 | `ms` | `30000` |
+
+| Option | Type |
+|---|---|
+| `clearTimer` | function |
+| `now` | function |
+| `setTimer` | function |
 
 Set `feature.timeout.active` to enable it, then override any of the options above.
 

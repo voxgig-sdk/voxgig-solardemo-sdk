@@ -5,12 +5,19 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/BaseFeature.php';
 require_once __DIR__ . '/../utility/Param.php';
+require_once __DIR__ . '/../utility/Binary.php';
+require_once __DIR__ . '/../utility/Transfer.php';
 
 class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
 {
     private mixed $client;
     private ?array $options;
     private int $_netcalls;
+    // A slot's bytes, by entity, record id and slot: beside the records, never in them.
+    private array $bytes = [];
+
+    private const SLOT_CHUNK = 65536;
+    private const OCTET = 'application/octet-stream';
 
     // The record the mock keeps: the request data without `$body`, which only the
     // wire carries.
@@ -68,6 +75,8 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
         }
 
         $this->client->mode = 'test';
+        $this->bytes = [];
+        $this->seedSlots($options['binary'] ?? null);
 
         // Ensure entity ids are correct (walk is by value: keep its result).
         $config = $ctx->config;
@@ -130,7 +139,8 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
                     'status' => $status,
                     'statusText' => 'OK',
                     'json' => function () use ($payload) { return $payload; },
-                    'body' => 'not-used',
+                    // Chunks, not text: the mock offers no text.
+                    'body' => ['not-used'],
                 ];
                 if ($extra) {
                     foreach ($extra as $k => $v) {
@@ -148,7 +158,15 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
             // filter that matches by exact-equality on each provided key,
             // with alias fallback. An empty match matches every entry, as an
             // empty `$AND` does in select; a non-empty miss matches nothing.
-            $find_first = function (array $entmap, $match, $alias) {
+            // `id.from` places a part in a nested field: an alternative to the flat key.
+            $idfrom = \Voxgig\Struct\Struct::getpath($fctx->config, ['entity', $entname, 'id', 'from']);
+            $nested_match = function ($e, $k, $v) use ($idfrom) {
+                $kf = is_array($idfrom) ? ($idfrom[$k] ?? null) : null;
+                return is_string($kf) && $kf !== $k &&
+                    \Voxgig\Struct\Struct::getpath($e, explode('.', $kf)) === $v;
+            };
+
+            $find_first = function (array $entmap, $match, $alias) use ($nested_match) {
                 if (!is_array($match) || empty($match)) {
                     foreach ($entmap as $e) {
                         if (is_array($e)) return $e;
@@ -161,7 +179,7 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
                     foreach ($match as $k => $v) {
                         if ($v === null || $v === '__UNDEFINED__') continue;
                         $ev = $e[$k] ?? null;
-                        if ($ev !== $v) {
+                        if ($ev !== $v && !$nested_match($e, $k, $v)) {
                             // Try alias key if any
                             $ka = is_array($alias) ? ($alias[$k] ?? null) : null;
                             $aliased = ($ka !== null) ? ($e[$ka] ?? null) : null;
@@ -176,7 +194,7 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
                 return null;
             };
 
-            $find_all = function (array $entmap, $match, $alias) use ($find_first) {
+            $find_all = function (array $entmap, $match, $alias) use ($nested_match) {
                 if (!is_array($match) || empty($match)) {
                     return array_values($entmap);
                 }
@@ -187,7 +205,7 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
                     foreach ($match as $k => $v) {
                         if ($v === null || $v === '__UNDEFINED__') continue;
                         $ev = $e[$k] ?? null;
-                        if ($ev !== $v) {
+                        if ($ev !== $v && !$nested_match($e, $k, $v)) {
                             $ka = is_array($alias) ? ($alias[$k] ?? null) : null;
                             $aliased = ($ka !== null) ? ($e[$ka] ?? null) : null;
                             if ($aliased !== $v) { $ok = false; break; }
@@ -199,6 +217,8 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
             };
 
             $alias = is_object($op) ? ($op->alias ?? null) : \Voxgig\Struct\Struct::getprop($op, 'alias');
+            $slotkind = self::slotKind($fctx->point, $op->name,
+                $fctx->config['entity'][$entname]['op']['load']['points'] ?? []);
 
             // Every op filters through buildArgs, which keeps `id` and the
             // point's required params and drops the rest. find_first/find_all
@@ -217,25 +237,13 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
                 return $flat;
             };
 
-            // For single-entity ops (load, remove) with an empty explicit
-            // match, fall back to the id the entity client already knows from a
-            // prior create/load (carried in $fctx->match / $fctx->data). This
-            // mirrors the TS mock where param() resolves the id from that
-            // accumulated state — e.g. `create()` then `remove([])` removes the
-            // just-created entity, not an arbitrary fixture.
-            $resolve_match = function ($explicit) use ($fctx) {
-                if (is_array($explicit) && !empty($explicit)) return $explicit;
-                foreach ([$fctx->match, $fctx->data] as $src) {
-                    $arr = is_array($src) ? $src : (is_object($src) ? (array) $src : []);
-                    if (isset($arr['id']) && $arr['id'] !== null && $arr['id'] !== '__UNDEFINED__') {
-                        return ['id' => $arr['id']];
-                    }
-                }
-                return [];
-            };
+            if ('read' === $slotkind || 'write' === $slotkind) {
+                $ent = $this->slotRecord($fctx, $entmap, $find_first, $query_match, $alias);
+                return $this->slotAnswer($fctx, $ent, $_fetchdef, $slotkind, $respond);
+            }
 
             if ($op->name === 'load') {
-                $ent = $find_first($entmap, $query_match($resolve_match($fctx->reqmatch)), $alias);
+                $ent = $find_first($entmap, $query_match($fctx->reqmatch), $alias);
                 if ($ent === null) {
                     return $respond(404, null, ['statusText' => 'Not found']);
                 }
@@ -254,27 +262,7 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
                 return $respond(200, $out);
 
             } elseif ($op->name === 'update' || $op->name === 'patch') {
-                // Match the existing entity by id only (or its alias). reqdata
-                // also contains the new field values, which would otherwise
-                // cause find_first to filter out the entity we want to update.
-                // When reqdata has no id, fall back to the id the entity
-                // client carries from a prior create/load (in $fctx->match /
-                // $fctx->data), mirroring the TS mock where param(ctx,'id')
-                // resolves from accumulated state.
-                $update_match = [];
-                if (is_array($fctx->reqdata)) {
-                    if (array_key_exists('id', $fctx->reqdata)) {
-                        $update_match['id'] = $fctx->reqdata['id'];
-                    }
-                    $id_alias = is_array($alias) ? ($alias['id'] ?? null) : null;
-                    if ($id_alias !== null && array_key_exists($id_alias, $fctx->reqdata)) {
-                        $update_match[$id_alias] = $fctx->reqdata[$id_alias];
-                    }
-                }
-                if (empty($update_match)) {
-                    $update_match = $resolve_match([]);
-                }
-                $ent = $find_first($entmap, $query_match($update_match), $alias);
+                $ent = $find_first($entmap, $query_match(self::record($fctx->reqdata)), $alias);
                 if ($ent === null) {
                     // update miss: 404, never another record
                     return $respond(404, null, ['statusText' => 'Not found']);
@@ -288,11 +276,14 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
                     $entity->data[$entname] = $entmap;
                 }
                 if (is_array($ent)) unset($ent['$KEY']);
+                if ('parts' === $slotkind && null !== $id) {
+                    $this->partsAnswer($fctx, $entname, $id, $_fetchdef);
+                }
                 $out = \Voxgig\Struct\Struct::clone($ent);
                 return $respond(200, $out);
 
             } elseif ($op->name === 'remove') {
-                $ent = $find_first($entmap, $query_match($resolve_match($fctx->reqmatch)), $alias);
+                $ent = $find_first($entmap, $query_match($fctx->reqmatch), $alias);
                 // Remove only the first matched entity. If nothing matches,
                 // succeed as a no-op rather than erroring.
                 $id = is_array($ent) ? ($ent['id'] ?? null) : null;
@@ -303,7 +294,7 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
                 return $respond(200, null);
 
             } elseif ($op->name === 'create') {
-                $id = VoxgigSolardemoParam::call($fctx, 'id');
+                $id = VoxgigSolardemoParam::value($fctx, $fctx->point, 'id');
                 if ($id === null || $id === '__UNDEFINED__') {
                     $id = sprintf('%04x%04x%04x%04x',
                         random_int(0, 0xFFFF), random_int(0, 0xFFFF),
@@ -319,6 +310,9 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
                 $entmap[$id] = $ent;
                 $entity->data[$entname] = $entmap;
                 if (is_array($ent)) unset($ent['$KEY']);
+                if ('parts' === $slotkind) {
+                    $this->partsAnswer($fctx, $entname, $id, $_fetchdef);
+                }
                 $out = \Voxgig\Struct\Struct::clone($ent);
                 return $respond(200, $out);
 
@@ -336,6 +330,340 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
         $ctx->utility->fetcher = !is_array($net)
             ? $test_fetcher
             : $this->makeNetsim($net, $test_fetcher);
+    }
+
+    // What a point moves: bytes out of a slot, bytes into one, or a multipart
+    // body whose binary fields each fill a slot. An unnamed raw write is a
+    // slot's only beside an unnamed read among the entity's load points;
+    // else it is the operation's own body, and its bytes are not kept.
+    public static function slotKind(mixed $point, string $opname, mixed $loads = []): ?string
+    {
+        if (!is_array($point)) {
+            return null;
+        }
+        $writes = in_array($opname, ['create', 'update', 'patch'], true);
+        $res = is_array($point['response'] ?? null) ? $point['response'] : [];
+        $body = is_array($point['body'] ?? null) ? $point['body'] : [];
+        if ('load' === $opname && 'raw' === ($res['kind'] ?? null) && true === ($res['binary'] ?? null)) {
+            return 'read';
+        }
+        if ($writes && 'raw' === ($body['kind'] ?? null) && true === ($body['binary'] ?? null)) {
+            if (null !== ($point['select']['$action'] ?? null)) {
+                return 'write';
+            }
+            foreach (is_array($loads) ? $loads : [] as $load) {
+                if (is_array($load) && null === ($load['select']['$action'] ?? null) &&
+                    'read' === self::slotKind($load, 'load')) {
+                    return 'write';
+                }
+            }
+        }
+        if ($writes && 'multipart' === ($body['kind'] ?? null)) {
+            foreach ($body['fields'] ?? [] as $field) {
+                if (is_array($field) && true === ($field['binary'] ?? null)) {
+                    return 'parts';
+                }
+            }
+        }
+        return null;
+    }
+
+    private static function slotKey(string $entity, string $id, string $slot): string
+    {
+        return $entity . "\0" . $id . "\0" . $slot;
+    }
+
+    private static function seedBytes(mixed $value): string
+    {
+        if (is_string($value)) {
+            return $value;
+        }
+        if (is_array($value)) {
+            return pack('C*', ...array_map('intval', $value));
+        }
+        return '';
+    }
+
+    // `binary => [entity => [id => [slot => content | [data, type, digest]]]]`,
+    // content a string or a list of byte values. The unnamed slot is seeded as
+    // `$body`. A seeded digest is answered as given.
+    public function seedSlots(mixed $seeds): void
+    {
+        if (!is_array($seeds)) {
+            return;
+        }
+        foreach ($seeds as $entity => $ids) {
+            foreach (is_array($ids) ? $ids : [] as $id => $slots) {
+                foreach (is_array($slots) ? $slots : [] as $slot => $seed) {
+                    $plain = is_array($seed) && !array_is_list($seed);
+                    $stored = [
+                        'data' => self::seedBytes($plain ? ($seed['data'] ?? '') : $seed),
+                        'type' => $plain && is_string($seed['type'] ?? null) ? $seed['type'] : self::OCTET,
+                    ];
+                    if ($plain && is_string($seed['digest'] ?? null)) {
+                        $stored['digest'] = $seed['digest'];
+                    }
+                    // A seed that names no type is served as the operation declares.
+                    if (!$plain || !is_string($seed['type'] ?? null)) {
+                        $stored['untyped'] = true;
+                    }
+                    $this->bytes[self::slotKey((string)$entity, (string)$id,
+                        '$body' === $slot ? '' : (string)$slot)] = $stored;
+                }
+            }
+        }
+    }
+
+    // Slots described, never their bytes: `[entity => [id => [slot => [size, type, etag]]]]`.
+    public function slots(): array
+    {
+        $out = [];
+        foreach (array_keys($this->bytes) as $key) {
+            [$entity, $id, $slot] = explode("\0", (string)$key, 3);
+            $out[$entity][$id][$slot] = $this->describeSlot($this->tagged($key));
+        }
+        return $out;
+    }
+
+    private function describeSlot(array $stored): array
+    {
+        return ['size' => strlen($stored['data']), 'type' => $stored['type'], 'etag' => $stored['etag']];
+    }
+
+    private function tagged(string $key): array
+    {
+        if (!isset($this->bytes[$key]['etag'])) {
+            $sum = hash('sha256', $this->bytes[$key]['data'], true);
+            $this->bytes[$key]['digest'] ??= 'sha-256=:' . base64_encode($sum) . ':';
+            $this->bytes[$key]['etag'] = '"' . bin2hex(substr($sum, 0, 16)) . '"';
+        }
+        return $this->bytes[$key];
+    }
+
+    private static function bodyBytes(mixed $body): string
+    {
+        if (null === $body) {
+            return '';
+        }
+        if (is_string($body)) {
+            return $body;
+        }
+        if ($body instanceof VoxgigSolardemoBodyReader) {
+            return $body->readAll();
+        }
+        if (is_resource($body)) {
+            return (string)stream_get_contents($body);
+        }
+        if (is_iterable($body)) {
+            $out = '';
+            foreach ($body as $chunk) {
+                $out .= VoxgigSolardemoBinaryUtility::toBytes($chunk);
+            }
+            return $out;
+        }
+        return VoxgigSolardemoBinaryUtility::toBytes($body);
+    }
+
+    private static function header(mixed $headers, string $name): string
+    {
+        foreach (is_array($headers) ? $headers : [] as $k => $v) {
+            if (strtolower((string)$k) === $name) {
+                return trim((string)$v);
+            }
+        }
+        return '';
+    }
+
+    private static function etagList(string $header): array
+    {
+        return array_values(array_filter(array_map('trim', explode(',', $header)), fn ($t) => '' !== $t));
+    }
+
+    // The 412 or 304 a request's conditions call for (RFC 9110 13.2.2), if any.
+    private static function precondition(?array $stored, mixed $headers, bool $read): ?int
+    {
+        $ifMatch = self::header($headers, 'if-match');
+        if ('' !== $ifMatch &&
+            (null === $stored || ('*' !== $ifMatch && !in_array($stored['etag'], self::etagList($ifMatch), true)))) {
+            return 412;
+        }
+        $ifNone = self::header($headers, 'if-none-match');
+        if ('' !== $ifNone && null !== $stored) {
+            $weak = array_map(fn ($t) => preg_replace('/^W\//', '', $t), self::etagList($ifNone));
+            if ('*' === $ifNone || in_array($stored['etag'], $weak, true)) {
+                return $read ? 304 : 412;
+            }
+        }
+        return null;
+    }
+
+    // One range of `bytes=a-b`, `bytes=a-` or `bytes=-n`; anything else is
+    // ignored, as a server may: the whole answers.
+    private static function rangeOf(string $header, int $size): array|string|null
+    {
+        if (1 !== preg_match('/^\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/i', $header, $m) || ('' === $m[1] && '' === $m[2])) {
+            return null;
+        }
+        if ('' === $m[1]) {
+            $last = (int)$m[2];
+            return 0 === $last || 0 === $size ? 'none' : [max(0, $size - $last), $size - 1];
+        }
+        $start = (int)$m[1];
+        $stop = '' === $m[2] ? $size - 1 : (int)$m[2];
+        if ($size <= $start) {
+            return 'none';
+        }
+        return $stop < $start ? null : [$start, min($stop, $size - 1)];
+    }
+
+    private static function digestHolds(string $header, string $data): bool
+    {
+        foreach (['sha-256' => 'sha256', 'sha-512' => 'sha512'] as $label => $algo) {
+            if (1 === preg_match('/(?:^|,)\s*' . $label . '\s*=\s*:([^:]*):/i', $header, $m)) {
+                return $m[1] === base64_encode(hash($algo, $data, true));
+            }
+        }
+        return true;
+    }
+
+    // An answer of bytes: a stream in chunks, as a transport that streams gives one.
+    private static function bytesAnswer(int $status, string $statusText, array $headers, ?string $data = null): array
+    {
+        return [[
+            'status' => $status, 'statusText' => $statusText, 'headers' => $headers,
+            'json' => fn () => null,
+            'stream' => null === $data ? null : ('' === $data ? [] : str_split($data, self::SLOT_CHUNK)),
+        ], null];
+    }
+
+    private function explainSlot(VoxgigSolardemoContext $ctx, array $stored): void
+    {
+        if (!is_array($ctx->ctrl->explain)) {
+            return;
+        }
+        $test = is_array($ctx->ctrl->explain['test'] ?? null) ? $ctx->ctrl->explain['test'] : [];
+        $test['slot'] = $this->describeSlot($stored);
+        $ctx->ctrl->explain['test'] = $test;
+    }
+
+    // The record a slot point names by its path parameters. A point with none
+    // names the entity's one record: the first by key, where more are held.
+    private function slotRecord(VoxgigSolardemoContext $ctx, array $entmap, callable $findFirst,
+        callable $queryMatch, mixed $alias): ?array
+    {
+        $args = [];
+        foreach (is_array($ctx->point['parts'] ?? null) ? $ctx->point['parts'] : [] as $part) {
+            if (1 === preg_match('/^\{([^{}\/]+)\}$/', (string)$part, $m)) {
+                $args[$m[1]] = VoxgigSolardemoParam::value($ctx, $ctx->point, $m[1]);
+            }
+        }
+        if (0 === count($args)) {
+            $keys = array_map('strval', array_keys($entmap));
+            sort($keys, SORT_STRING);
+            $ent = 0 < count($keys) ? $entmap[$keys[0]] : null;
+        } else {
+            $ent = $findFirst($entmap, $queryMatch($args), $alias);
+        }
+        if (is_array($ent)) {
+            unset($ent['$KEY']);
+        }
+        return is_array($ent) ? $ent : null;
+    }
+
+    private function slotAnswer(VoxgigSolardemoContext $ctx, ?array $ent, array $fetchdef, string $way,
+        callable $respond): array
+    {
+        if (null === $ent) {
+            return $respond(404, null, ['statusText' => 'Not found']);
+        }
+        $slot = (string)($ctx->point['select']['$action'] ?? '');
+        $key = self::slotKey((string)$ctx->op->entity, (string)($ent['id'] ?? ''), $slot);
+        $headers = $fetchdef['headers'] ?? [];
+        $stored = isset($this->bytes[$key]) ? $this->tagged($key) : null;
+
+        if ('write' === $way) {
+            $data = self::bodyBytes($fetchdef['body'] ?? null);
+            if (null !== self::precondition($stored, $headers, false)) {
+                return $respond(412, null, ['statusText' => 'Precondition Failed']);
+            }
+            if (!self::digestHolds(self::header($headers, 'repr-digest'), $data)) {
+                return $respond(400, null, ['statusText' => 'Digest Mismatch']);
+            }
+            $type = self::header($headers, 'content-type');
+            $this->bytes[$key] = ['data' => $data, 'type' => '' === $type ? self::OCTET : $type];
+            $stored = $this->tagged($key);
+            $this->explainSlot($ctx, $stored);
+            return $respond(200, \Voxgig\Struct\Struct::clone($ent), ['headers' => ['etag' => $stored['etag']]]);
+        }
+
+        if (null === $stored) {
+            return $respond(404, null, ['statusText' => 'Not found']);
+        }
+        $this->explainSlot($ctx, $stored);
+
+        $size = strlen($stored['data']);
+        $media = \Voxgig\Struct\Struct::getpath($ctx->point, 'response.media');
+        $type = true === ($stored['untyped'] ?? null) && is_string($media) ? $media : $stored['type'];
+        $tags = ['etag' => $stored['etag'], 'accept-ranges' => 'bytes', 'repr-digest' => $stored['digest']];
+        $failed = self::precondition($stored, $headers, true);
+        if (412 === $failed) {
+            return self::bytesAnswer(412, 'Precondition Failed', []);
+        }
+        if (304 === $failed) {
+            return self::bytesAnswer(304, 'Not Modified', ['etag' => $stored['etag']]);
+        }
+
+        $ifRange = self::header($headers, 'if-range');
+        $range = '' === $ifRange || $ifRange === $stored['etag'] ?
+            self::rangeOf(self::header($headers, 'range'), $size) : null;
+        if ('none' === $range) {
+            return self::bytesAnswer(416, 'Range Not Satisfiable', ['content-range' => "bytes */{$size}"]);
+        }
+        if (is_array($range)) {
+            [$first, $last] = $range;
+            return self::bytesAnswer(206, 'Partial Content', $tags + [
+                'content-type' => $type, 'content-length' => (string)($last - $first + 1),
+                'content-range' => "bytes {$first}-{$last}/{$size}"], substr($stored['data'], $first, $last - $first + 1));
+        }
+        return self::bytesAnswer(200, 'OK', $tags + ['content-type' => $type,
+            'content-length' => (string)$size], $stored['data']);
+    }
+
+    // A multipart write fills a slot per binary field, named for the field; a
+    // list field keeps its last part.
+    private function partsAnswer(VoxgigSolardemoContext $ctx, string $entity, mixed $id, array $fetchdef): void
+    {
+        $binary = [];
+        foreach ($ctx->point['body']['fields'] ?? [] as $field) {
+            if (is_array($field) && true === ($field['binary'] ?? null)) {
+                $binary[] = $field['name'];
+            }
+        }
+        $type = self::header($fetchdef['headers'] ?? [], 'content-type');
+        if (1 !== preg_match('/boundary=(?:"([^"]+)"|([^;\s]+))/i', $type, $m)) {
+            return;
+        }
+        $boundary = '' !== $m[1] ? $m[1] : $m[2];
+        $data = self::bodyBytes($fetchdef['body'] ?? null);
+        $chunks = explode('--' . $boundary, $data);
+        array_shift($chunks);
+        foreach ($chunks as $chunk) {
+            if (str_starts_with($chunk, '--')) {
+                break;
+            }
+            $split = explode("\r\n\r\n", substr($chunk, 2), 2);
+            if (2 !== count($split)) {
+                continue;
+            }
+            [$head, $part] = $split;
+            if (1 !== preg_match('/content-disposition:[^\r\n]*;\s*name="([^"]*)"/i', $head, $nm) ||
+                !in_array($nm[1], $binary, true)) {
+                continue;
+            }
+            $ctype = 1 === preg_match('/^content-type:\s*([^\r\n]*)$/im', $head, $tm) ? trim($tm[1]) : '';
+            $this->bytes[self::slotKey($entity, (string)$id, $nm[1])] = [
+                'data' => substr($part, 0, strlen($part) - 2), 'type' => '' === $ctype ? self::OCTET : $ctype];
+        }
     }
 
     /**
@@ -365,45 +693,48 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
             return $max <= $min ? (float)$min : (float)($min + (($max - $min) >> 1));
         };
 
-        $sleep = function (mixed $ms) use ($net): void {
-            if (!is_numeric($ms) || $ms <= 0) {
-                return;
-            }
-            $s = $net['sleep'] ?? null;
-            if (is_callable($s)) {
-                $s($ms);
-                return;
-            }
-            usleep((int)($ms * 1000));
+        $sleep = function (mixed $ms, array $fetchdef) use ($net): bool {
+            return $this->_wait($ms, $net['sleep'] ?? null, $fetchdef);
         };
+        $faults = VoxgigSolardemoTransfer::bodyFaults($net['body'] ?? null,
+            fn (mixed $ms) => $this->_wait($ms, $net['sleep'] ?? null, []));
 
-        return function (VoxgigSolardemoContext $fctx, string $url, array $fetchdef) use ($net, $inner, $pick_latency, $sleep): array {
+        return function (VoxgigSolardemoContext $fctx, string $url, array $fetchdef) use ($net, $inner, $pick_latency, $sleep, $faults): array {
             $this->_netcalls++;
             $call = $this->_netcalls;
 
             if (($net['offline'] ?? null) === true) {
-                $sleep($pick_latency());
+                if ($sleep($pick_latency(), $fetchdef)) {
+                    return [null, $this->_aborted($fctx)];
+                }
                 return [null, $fctx->make_error('netsim_offline',
                     "Simulated network offline (URL was: \"{$url}\")")];
             }
             if ($call <= (int)($net['errorTimes'] ?? 0)) {
-                $sleep($pick_latency());
+                if ($sleep($pick_latency(), $fetchdef)) {
+                    return [null, $this->_aborted($fctx)];
+                }
                 return [null, $fctx->make_error('netsim_conn',
                     "Simulated connection error (call {$call})")];
             }
             if ($call <= (int)($net['failTimes'] ?? 0)) {
-                $sleep($pick_latency());
+                if ($sleep($pick_latency(), $fetchdef)) {
+                    return [null, $this->_aborted($fctx)];
+                }
                 $status = is_numeric($net['failStatus'] ?? null) ? (int)$net['failStatus'] : 503;
                 return [[
                     'status' => $status,
                     'statusText' => 'Simulated Failure',
-                    'body' => 'not-used',
+                    'body' => ['not-used'],
                     'json' => function () { return null; },
                     'headers' => [],
                 ], null];
             }
-            $sleep($pick_latency());
-            return $inner($fctx, $url, $fetchdef);
+            if ($sleep($pick_latency(), $fetchdef)) {
+                return [null, $this->_aborted($fctx)];
+            }
+            [$res, $err] = $inner($fctx, $url, $fetchdef);
+            return [$faults($fctx, $res, $fetchdef), $err];
         };
     }
 
@@ -421,9 +752,6 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
         // every entry — the TS test feature relies on this for empty-match
         // load against fixture entries.
         $keys = is_array($args) ? \Voxgig\Struct\Struct::keysof($args) : [];
-        if (empty($keys)) {
-            return ['$AND' => []];
-        }
 
         $opname = is_object($op) ? ($op->name ?? null) : (\Voxgig\Struct\Struct::getprop($op, 'name'));
 
@@ -492,11 +820,33 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
         $alias = is_object($op) ? ($op->alias ?? null) : \Voxgig\Struct\Struct::getprop($op, 'alias');
         $qand = [];
 
+        $idpath = function ($leaf) use ($ctx, $entityName) {
+            return is_string($entityName) && isset($ctx->config)
+                ? \Voxgig\Struct\Struct::getpath($ctx->config, ['entity', $entityName, 'id', $leaf]) : null;
+        };
+
+        // With no id in the call, the entity's held id (or composite parts) stands in.
+        if (!is_array($args) || null === ($args['id'] ?? null)) {
+            $parts = $idpath('parts');
+            if (!is_array($parts)) {
+                $parts = 'list' === $opname ? [] : ['id'];
+            }
+            foreach ($parts as $part) {
+                $pname = (string) $part;
+                if (!in_array($pname, $keys, true) &&
+                    (self::held($ctx->match, $pname) || self::held($ctx->data, $pname))) {
+                    $keys[] = $pname;
+                }
+            }
+        }
+
+        $idfrom = $idpath('from');
+
         foreach ($keys as $k) {
             $is_id = ($k === 'id');
             $in_reqd = in_array($k, $reqd_names, true);
             if ($is_id || $in_reqd) {
-                $v = VoxgigSolardemoParam::call($ctx, $k);
+                $v = VoxgigSolardemoParam::value($ctx, $ctx->point, (string)$k);
                 $ka = \Voxgig\Struct\Struct::getprop($alias, $k);
 
                 $qor = [[$k => $v]];
@@ -504,10 +854,28 @@ class VoxgigSolardemoTestFeature extends VoxgigSolardemoBaseFeature
                     $qor[] = [$ka => $v];
                 }
 
+                // An alternative, never a replacement: a seed keeping the
+                // parameter flat is still found.
+                $kf = is_array($idfrom) ? ($idfrom[$k] ?? null) : null;
+                if (is_string($kf) && $kf !== $k) {
+                    $nest = $v;
+                    foreach (array_reverse(explode('.', $kf)) as $seg) {
+                        $nest = [$seg => $nest];
+                    }
+                    $qor[] = $nest;
+                }
+
                 $qand[] = ['$OR' => $qor];
             }
         }
 
         return ['$AND' => $qand];
+    }
+
+    private static function held($src, string $key): bool
+    {
+        $arr = is_array($src) ? $src : (is_object($src) ? (array) $src : []);
+        $v = $arr[$key] ?? null;
+        return null !== $v && '__UNDEFINED__' !== $v;
     }
 }

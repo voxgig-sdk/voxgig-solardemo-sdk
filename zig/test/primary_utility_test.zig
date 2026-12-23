@@ -22,6 +22,15 @@ fn baseClient() *sdk.SDK {
     return sdk.test_sdk(vnull(), vnull());
 }
 
+// Auth off, in test mode as baseClient is, so a server variable the API
+// leaves empty takes its test value rather than refusing the options.
+fn testmodeOptions() Value {
+    return fh.at_path(h.jo(&.{
+        .{ "auth", fh.auth_off() },
+        .{ "test", h.jo(&.{.{ "active", h.vbool(true) }}) },
+    }));
+}
+
 fn makeTestCtx(client: *sdk.SDK, utility: *sdk.Utility) *sdk.Context {
     return utility.make_context(sdk.CtxSpec{
         .opname = "load",
@@ -116,6 +125,7 @@ test "primary utility exists" {
     try testing.expect(utility.prepare_headers(ctx) == .object);
     try testing.expect(util.prepare_query_util(ctx) == .object);
     try testing.expect(util.prepare_params_util(ctx) == .object);
+    ctx.options = testmodeOptions();
     try testing.expect((try utility.make_options(ctx)) == .object);
     _ = utility.clean(ctx, h.vstr("x"));
 }
@@ -143,7 +153,8 @@ test "primary make_options basic" {
     const client = baseClient();
     const utility = client.get_utility();
     const ctx = makeTestCtx(client, utility);
-    const opts = try utility.make_options(ctx);
+    ctx.options = testmodeOptions();
+    const opts = fh.at_home(try utility.make_options(ctx));
     try testing.expect(opts == .object);
     try testing.expect(!h.is_noval(h.getp(opts, "base")));
 }
@@ -195,6 +206,35 @@ test "primary make_fetch_def with body" {
     try testing.expect(h.veq(h.getp(fetchdef, "method"), h.vstr("POST")));
     const body = h.get_str(fetchdef, "body") orelse "";
     try testing.expect(std.mem.indexOf(u8, body, "\"name\"") != null);
+}
+
+test "primary make_fetch_def number digits" {
+    const client = baseClient();
+    const utility = client.get_utility();
+    const ctx = makeTestFullCtx(client, utility);
+    ctx.spec = sdk.Spec.make(h.jo(&.{
+        .{ "base", h.vstr("http://localhost:8080") },
+        .{ "prefix", h.vstr("") },
+        .{ "path", h.vstr("items") },
+        .{ "suffix", h.vstr("") },
+        .{ "params", h.omap() },
+        .{ "query", h.omap() },
+        .{ "headers", h.omap() },
+        .{ "method", h.vstr("POST") },
+        .{ "step", h.vstr("start") },
+        .{ "body", h.jo(&.{.{ "n", h.ja(&.{
+            h.vfloat(1234567.89),
+            h.vfloat(0.1234567890123456),
+            h.vnum(9007199254740993),
+        }) }}) },
+    }));
+    ctx.result = sdk.SdkResult.make(h.omap());
+
+    const fetchdef = utility.make_fetch_def(ctx) catch unreachable;
+    try testing.expectEqualStrings(
+        "{\"n\":[1234567.89,0.1234567890123456,9007199254740993]}",
+        h.get_str(fetchdef, "body") orelse "",
+    );
 }
 
 test "primary make_result basic" {
@@ -289,12 +329,20 @@ test "primary feature_hook basic" {
     try testing.expect(hooked);
 }
 
+// A context built by hand reads its own options, not its client's table.
+fn featureCtx(client: *sdk.SDK, utility: *sdk.Utility, feature: Value) *sdk.Context {
+    return utility.make_context(sdk.CtxSpec{
+        .opname = "load",
+        .client = client,
+        .utility = utility,
+        .options = fh.at_path(h.jo(&.{.{ "feature", feature }})),
+    }, null);
+}
+
 test "primary feature_init basic" {
     const client = baseClient();
     const utility = client.get_utility();
-    const ctx = makeTestCtx(client, utility);
-    const fmap = h.to_map(h.getp(ctx.options, "feature"));
-    h.setp(fmap, "initfeat", h.jo(&.{.{ "active", h.vbool(true) }}));
+    const ctx = featureCtx(client, utility, h.jo(&.{.{ "initfeat", h.jo(&.{.{ "active", h.vbool(true) }}) }}));
 
     var hooked = false;
     var inited = false;
@@ -306,9 +354,7 @@ test "primary feature_init basic" {
 test "primary feature_init inactive" {
     const client = baseClient();
     const utility = client.get_utility();
-    const ctx = makeTestCtx(client, utility);
-    const fmap = h.to_map(h.getp(ctx.options, "feature"));
-    h.setp(fmap, "nofeat", h.jo(&.{.{ "active", h.vbool(false) }}));
+    const ctx = featureCtx(client, utility, h.jo(&.{.{ "nofeat", h.jo(&.{.{ "active", h.vbool(false) }}) }}));
 
     var hooked = false;
     var inited = false;
@@ -369,10 +415,12 @@ test "primary fetcher getonly guard" {
 }
 
 test "primary new sdk smoke" {
-    // A templated base URL with no default refuses a client with no options.
+    // A client with no options is refused where the base URL is templated with
+    // no default, or where the API requires a credential.
     switch (sdk.new()) {
         .ok => |client| try testing.expect(std.mem.eql(u8, client.mode, "live")),
-        .err => |e| try testing.expectEqualStrings("server_var_required", e.code),
+        .err => |e| try testing.expect(std.mem.eql(u8, "server_var_required", e.code) or
+            std.mem.eql(u8, "auth_required", e.code)),
     }
 }
 
@@ -407,7 +455,7 @@ fn corpusCtx(alloc: std.mem.Allocator, ctxstd: StdJson) !*sdk.Context {
 }
 
 /// As corpusCtx, with SDK options — make_spec and prepare_auth read their
-/// defaults off the CLIENT (client.options_map()), as the ts reference does
+/// defaults off the CLIENT (client.options()), as the ts reference does
 /// via client.options(), so a section's DEF.setup cannot reach them through
 /// ctx.options.
 fn corpusCtxOpts(alloc: std.mem.Allocator, ctxstd: StdJson, sdkopts: sdk.Value) !*sdk.Context {
@@ -487,6 +535,15 @@ fn corpusCtxOpts(alloc: std.mem.Allocator, ctxstd: StdJson, sdkopts: sdk.Value) 
     if (ctxstd.object.get("reqmatch")) |v| {
         ctx.reqmatch = try vs.fromStdJson(alloc, v);
     }
+    // A context starts with no step output; a case may set some, such as the auth step's mark.
+    if (ctxstd.object.get("out")) |v| {
+        if (v == .object) {
+            var it = v.object.iterator();
+            while (it.next()) |kv| {
+                ctx.out_set(kv.key_ptr.*, .{ .val = try vs.fromStdJson(alloc, kv.value_ptr.*) });
+            }
+        }
+    }
     return ctx;
 }
 
@@ -509,9 +566,9 @@ fn publishCtx(alloc: std.mem.Allocator, ctx: *sdk.Context) !StdJson {
     return StdJson{ .object = out };
 }
 
-/// A section's DEF.setup.a block, as SDK options. Read straight off the
-/// loaded spec, BEFORE omni's null normalisation — a DEF block is
-/// configuration, not a test entry.
+/// A section's DEF.setup.a block, as SDK options at the paths this SDK takes
+/// them. Read straight off the loaded spec, BEFORE omni's null normalisation —
+/// a DEF block is configuration, not a test entry.
 fn setupOpts(r: *const omnirun.Runner, name: []const u8) !sdk.Value {
     // The SDK's own arena, not the testing allocator: these values outlive the
     // call and are owned by the SDK for the run, so allocating them from the
@@ -520,6 +577,64 @@ fn setupOpts(r: *const omnirun.Runner, name: []const u8) !sdk.Value {
     const setup = omni.jget(omni.jget(omni.jget(r.spec(), name), "DEF"), "setup");
     const aa = omni.jget(setup, "a") orelse return sdk.Value{ .null = {} };
     return try vs.fromStdJson(a, aa);
+}
+
+/// A runner over the primary section, its options as this SDK takes them.
+fn primaryRunner() !omnirun.Runner {
+    var run = try omnirun.makeRunner(testing.allocator, "primary");
+    errdefer run.deinit();
+    try translatedCorpus(&run);
+    return run;
+}
+
+// The corpus names options by id or by a path they were set at, some in an
+// earlier form: each case's options in today's, at this SDK's paths, with
+// what make_options returns, and an error naming an option by a former name.
+fn translatedCorpus(run: *omnirun.Runner) !void {
+    const a = run.alloc;
+    if (run.pack.spec != .object) return;
+    var sections = run.pack.spec.object.iterator();
+    while (sections.next()) |section| {
+        const node = section.value_ptr;
+        if (jptr(jptr(node, "DEF"), "setup")) |setup| {
+            if (setup.* == .object) {
+                var it = setup.*.object.iterator();
+                while (it.next()) |kv| kv.value_ptr.* = try translatedJson(a, kv.value_ptr.*);
+            }
+        }
+        if (node.* != .object) continue;
+        var groups = node.*.object.iterator();
+        while (groups.next()) |group| {
+            const set = jptr(group.value_ptr, "set") orelse continue;
+            if (set.* != .array) continue;
+            for (set.*.array.items) |*kase| {
+                for ([_][]const []const u8{ &.{"ctx"}, &.{"in"}, &.{ "in", "config" } }) |keys| {
+                    var holder: ?*StdJson = kase;
+                    for (keys) |key| holder = jptr(holder, key);
+                    const opts = jptr(holder, "options") orelse continue;
+                    if (opts.* == .object) opts.* = try translatedJson(a, opts.*);
+                }
+                if (std.mem.eql(u8, section.key_ptr.*, "makeOptions")) {
+                    if (jptr(jptr(kase, "match"), "out")) |out| {
+                        if (out.* == .object) out.* = try translatedJson(a, out.*);
+                    }
+                }
+                if (jptr(kase, "err")) |err| {
+                    if (err.* == .string) err.* = StdJson{ .string = fh.renamed_text(err.*.string) };
+                }
+            }
+        }
+    }
+}
+
+fn jptr(node: ?*StdJson, key: []const u8) ?*StdJson {
+    const n = node orelse return null;
+    if (n.* != .object) return null;
+    return n.*.object.getPtr(key);
+}
+
+fn translatedJson(a: std.mem.Allocator, j: StdJson) !StdJson {
+    return try vs.toStdJson(a, fh.translated(try vs.fromStdJson(h.A(), j)));
 }
 
 /// One positional argument of the entry, as omni resolved it: the
@@ -540,7 +655,7 @@ const CASES_FLOOR = 60;
 const SECTIONS_FLOOR = 20;
 
 test "primary corpus: the shared cases drive this SDK's utilities" {
-    var run = try omnirun.makeRunner(testing.allocator, "primary");
+    var run = try primaryRunner();
     defer run.deinit();
 
     setup_spec = try setupOpts(&run, "makeSpec");
@@ -609,7 +724,9 @@ test "primary corpus: the shared cases drive this SDK's utilities" {
             const inv = entryarg(args, 0);
             const ctx = try corpusCtx(a, StdJson{ .null = {} });
             if (inv == .object) {
-                if (inv.object.get("config")) |c| ctx.config = try vs.fromStdJson(a, c);
+                if (inv.object.get("config")) |c| {
+                    ctx.config = try vs.fromStdJson(a, c);
+                }
                 if (inv.object.get("options")) |o| ctx.options = try vs.fromStdJson(a, o);
             }
             const v = util.make_options_util(ctx) catch |er| return sdkfail(ctx, em, er);
@@ -660,16 +777,20 @@ test "primary corpus: the shared cases drive this SDK's utilities" {
         fn param(a: std.mem.Allocator, args: []const StdJson, po: *?StdJson, em: *?[]const u8) anyerror!StdJson {
             _ = em;
             const ctx = try corpusCtx(a, entryarg(args, 0));
-            const pd = try vs.fromStdJson(a, entryarg(args, 1));
+            // The corpus names the parameter; param takes its record.
+            const named = try vs.fromStdJson(a, entryarg(args, 1));
+            const pd: sdk.ParamDef = switch (named) {
+                .string => |s| .{ .name = s },
+                else => sdk.ParamDef.from_value(named),
+            };
             const v = util.param_util(ctx, pd);
             po.* = try publishCtx(a, ctx);
             return try vs.toStdJson(a, v);
         }
 
         fn body(a: std.mem.Allocator, args: []const StdJson, po: *?StdJson, em: *?[]const u8) anyerror!StdJson {
-            _ = em;
             const ctx = try ctxOf(a, args);
-            const v = util.prepare_body_util(ctx);
+            const v = util.prepare_body_util(ctx) catch |e| return sdkfail(ctx, em, e);
             po.* = try publishCtx(a, ctx);
             return try vs.toStdJson(a, v);
         }
@@ -750,6 +871,42 @@ test "primary corpus: the shared cases drive this SDK's utilities" {
             return try vs.toStdJson(a, v);
         }
 
+        // corpusCtx carries no data, match, options, config or entity, so the
+        // op is resolved here as Context resolves it; a refusal is read as its code.
+        fn point(a: std.mem.Allocator, args: []const StdJson, po: *?StdJson, em: *?[]const u8) anyerror!StdJson {
+            _ = em;
+            const ctx = try ctxOf(a, args);
+            const m = entryarg(args, 0);
+            if (m == .object) {
+                if (m.object.get("data")) |v| ctx.data = try vs.fromStdJson(a, v);
+                if (m.object.get("match")) |v| ctx.mtch = try vs.fromStdJson(a, v);
+                if (m.object.get("options")) |v| {
+                    // A context given options of its own reads them, not its client's table.
+                    ctx.options = try vs.fromStdJson(a, v);
+                    ctx.optable = null;
+                }
+                if (m.object.get("config")) |v| ctx.config = try vs.fromStdJson(a, v);
+            }
+            const map = try vs.fromStdJson(a, m);
+            const entname = h.get_str(h.getp(map, "entity"), "name") orelse "";
+            const opname = h.get_str(map, "opname") orelse "";
+            const input = if (std.mem.eql(u8, opname, "update") or std.mem.eql(u8, opname, "create") or
+                std.mem.eql(u8, opname, "patch")) "data" else "match";
+            const opcfg = h.getp(h.getp(h.getp(h.getp(ctx.config, "entity"), entname), "op"), opname);
+            ctx.op = sdk.Operation.make(h.jo(&.{
+                .{ "entity", h.vstr(entname) },
+                .{ "name", h.vstr(opname) },
+                .{ "input", h.vstr(input) },
+                .{ "points", h.getp(opcfg, "points") },
+            }));
+            const v = util.make_point_util(ctx) catch |er| {
+                if (ctx.pending_err) |pe| return try vs.toStdJson(a, h.jo(&.{.{ "code", h.vstr(pe.code) }}));
+                return er;
+            };
+            po.* = try publishCtx(a, ctx);
+            return try vs.toStdJson(a, v);
+        }
+
         fn tres(a: std.mem.Allocator, args: []const StdJson, po: *?StdJson, em: *?[]const u8) anyerror!StdJson {
             _ = em;
             const ctx = try ctxOf(a, args);
@@ -768,6 +925,7 @@ test "primary corpus: the shared cases drive this SDK's utilities" {
     try run.runsetctx(run.group("makeResponse", "basic"), .{ .name = "makeResponse" }, S.makeResponse);
     try run.runsetctx(run.group("makeSpec", "basic"), .{ .name = "makeSpec" }, S.makeSpec);
     try run.runsetctx(run.group("makeUrl", "basic"), .{ .name = "makeUrl" }, S.url);
+    try run.runsetctx(run.group("makePoint", "basic"), .{ .name = "makePoint" }, S.point);
     try run.runsetctx(run.group("operator", "basic"), .{ .name = "operator" }, S.operator);
     try run.runsetctx(run.group("param", "basic"), .{ .name = "param" }, S.param);
     try run.runsetctx(run.group("prepareBody", "basic"), .{ .name = "prepareBody" }, S.body);
@@ -803,14 +961,21 @@ test "primary corpus: the shared cases drive this SDK's utilities" {
 
 // Where this SDK's prepare_auth puts the credential, probed once over empty
 // headers and query. `pair` is the `<scheme>=` lead-in of a cookie
-// credential, which rides the header bag under "cookie".
-const AuthCred = struct { query: bool, name: []const u8, pair: []const u8 };
+// credential, which rides the header bag under "cookie". A `scheme` given is
+// the one the section's own client was pinned to.
+const AuthCred = struct { query: bool, name: []const u8, pair: []const u8, basic: bool = false };
 
-fn authCredential() ?AuthCred {
-    const client = sdk.test_sdk(vnull(), h.jo(&.{
-        .{ "apikey", h.vstr("PROBE") },
-        .{ "auth", h.jo(&.{ .{ "prefix", h.vstr("") }, .{ "basic", h.vbool(false) } }) },
-    }));
+fn basicPair(user: []const u8) []const u8 {
+    const text = std.mem.concat(h.A(), u8, &.{ user, ":" }) catch unreachable;
+    const enc = std.base64.standard.Encoder;
+    const buf = h.A().alloc(u8, enc.calcSize(text.len)) catch unreachable;
+    return enc.encode(buf, text);
+}
+
+fn authCredential(scheme: Value) ?AuthCred {
+    const auth = h.jo(&.{.{ "prefix", h.vstr("") }});
+    if (scheme == .string) h.setp(auth, "scheme", scheme);
+    const client = sdk.test_sdk(vnull(), fh.at_path(fh.bound(h.jo(&.{.{ "auth", auth }}), "PROBE", null)));
     const ctx = makeTestCtx(client, client.get_utility());
     const spec = sdk.Spec.make(h.jo(&.{
         .{ "headers", h.omap() },
@@ -832,7 +997,9 @@ fn authCredential() ?AuthCred {
         {
             pair = value.string[0 .. value.string.len - "PROBE".len];
         }
-        return .{ .query = query, .name = name, .pair = pair };
+        // An HTTP Basic scheme sends the key as the user of an encoded pair.
+        const basic = value == .string and std.mem.eql(u8, value.string, basicPair("PROBE"));
+        return .{ .query = query, .name = name, .pair = pair, .basic = basic };
     }
     return null;
 }
@@ -866,7 +1033,8 @@ fn authRetarget(a: std.mem.Allocator, node: StdJson, cred: AuthCred) !StdJson {
                     if (!std.mem.eql(u8, bkv.key_ptr.*, "authorization")) {
                         try bag.put(a, bkv.key_ptr.*, bv);
                     } else if (bv == .string) {
-                        placed = StdJson{ .string = try std.mem.concat(a, u8, &.{ cred.pair, bv.string }) };
+                        const sent = if (cred.basic) basicPair(bv.string) else bv.string;
+                        placed = StdJson{ .string = try std.mem.concat(a, u8, &.{ cred.pair, sent }) };
                     } else {
                         placed = bv;
                     }
@@ -906,17 +1074,24 @@ fn authSubject(a: std.mem.Allocator, args: []const StdJson, po: *?StdJson, em: *
 // Read from the config, never from a probe: a probe that finds no credential
 // is the regression this section exists to catch.
 test "primary corpus: prepareAuth, on this SDK's own credential" {
-    if (h.getp(h.getp(sdk.make_config(), "options"), "auth") != .object) {
+    if (h.getp(fh.at_home(h.getp(sdk.make_config(), "options")), "auth") != .object) {
         std.debug.print("\n  SKIP primary prepareAuth: this SDK's config declares no auth, so it places no credential\n", .{});
         return error.SkipZigTest;
     }
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var run = try omnirun.makeRunner(testing.allocator, "primary");
+    var run = try primaryRunner();
     defer run.deinit();
 
-    setup_auth = try setupOpts(&run, "prepareAuth");
-    const cred = authCredential() orelse {
+    // The case sends its key as given: a scheme that encodes or signs it cannot.
+    // fh keys options where the generator sets them, so the setup goes there and back.
+    const setup = fh.at_home(try setupOpts(&run, "prepareAuth"));
+    const pinned = fh.keyed_by(setup, fh.RAW) orelse {
+        std.debug.print("\n  SKIP primary prepareAuth: {s}\n", .{if (null == fh.keyed(setup)) fh.UNKEYED else fh.UNRAW});
+        return error.SkipZigTest;
+    };
+    setup_auth = fh.at_path(pinned);
+    const cred = authCredential(sdk.option.walk(pinned, fh.id_home("auth.scheme"))) orelse {
         std.debug.print("\n  prepare_auth placed no credential in headers or query\n", .{});
         return error.NoCredentialPlaced;
     };
@@ -925,4 +1100,272 @@ test "primary corpus: prepareAuth, on this SDK's own credential" {
     const before = omnirun.CASES;
     try run.runsetctx(try authRetarget(arena.allocator(), group, cred), .{ .name = "prepareAuth" }, authSubject);
     std.debug.print("\n  primary prepareAuth: {d} case(s)\n", .{omnirun.CASES - before});
+}
+
+// ---------------------------------------------------------------------------
+// THE CODEC SECTIONS. A section a project's corpus has not pulled yet is a
+// skip, as is one for a codec this SDK was generated without.
+// ---------------------------------------------------------------------------
+
+// Cases a closed value union cannot state: the data and the match are a
+// `Value`, which holds no source, so a source sits only beside the data, by
+// field name. One passed under a field not declared binary is refused, as the
+// sections' other cases check.
+const INEXPRESSIBLE = [_][]const u8{
+    "multipart: a source nested in other data is refused",
+    "multipart: a source in the match is refused",
+    "a source in a record",
+};
+
+fn hasCodec(name: []const u8) bool {
+    for (sdk.codec.CODECS) |c| {
+        if (std.mem.eql(u8, c, name)) return true;
+    }
+    return false;
+}
+
+fn expressible(a: std.mem.Allocator, group: StdJson) !StdJson {
+    var out: std.json.ObjectMap = .empty;
+    var it = group.object.iterator();
+    while (it.next()) |kv| {
+        if (!std.mem.eql(u8, kv.key_ptr.*, "set") or kv.value_ptr.* != .array) {
+            try out.put(a, kv.key_ptr.*, kv.value_ptr.*);
+            continue;
+        }
+        var kept = std.json.Array.init(a);
+        for (kv.value_ptr.*.array.items) |entry| {
+            const name: []const u8 = if (entry == .object)
+                (if (entry.object.get("name")) |n| (if (n == .string) n.string else "") else "")
+            else
+                "";
+            var drop = false;
+            for (INEXPRESSIBLE) |x| {
+                if (std.mem.eql(u8, x, name)) drop = true;
+            }
+            if (!drop) try kept.append(entry);
+        }
+        try out.put(a, "set", StdJson{ .array = kept });
+    }
+    return StdJson{ .object = out };
+}
+
+fn runCodec(section: []const u8, kind: []const u8, codec: ?[]const u8, subject: omnirun.CtxSubject) !void {
+    var run = try primaryRunner();
+    defer run.deinit();
+    const group = run.group(section, kind) orelse {
+        std.debug.print("\n  SKIP primary {s}.{s}: this project's test.json has no such section\n", .{ section, kind });
+        return error.SkipZigTest;
+    };
+    if (codec) |c| {
+        if (!hasCodec(c)) {
+            std.debug.print("\n  SKIP primary {s}.{s}: this SDK was generated without a {s} codec\n", .{ section, kind, c });
+            return error.SkipZigTest;
+        }
+    }
+    const name = try std.fmt.allocPrint(h.A(), "{s}.{s}", .{ section, kind });
+    try run.runsetctx(try expressible(h.A(), group), .{ .name = name }, subject);
+    std.debug.print("\n  primary {s}: ran\n", .{name});
+}
+
+// `source$` and `bytes$` are latin1: one char per byte.
+fn latin1Bytes(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var view = try std.unicode.Utf8View.init(text);
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| try out.append(a, @intCast(cp & 0xff));
+    return out.items;
+}
+
+fn bytesLatin1(a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (bytes) |b| {
+        var buf: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(b, &buf);
+        try out.appendSlice(a, buf[0..n]);
+    }
+    return out.items;
+}
+
+fn marker(node: StdJson, key: []const u8) ?[]const u8 {
+    if (node != .object) return null;
+    const v = node.object.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+// A `bytes$` marker as the string of bytes the pipeline carries.
+fn sourcedBytes(a: std.mem.Allocator, node: StdJson) !StdJson {
+    if (marker(node, "bytes$")) |m| return StdJson{ .string = try latin1Bytes(a, m) };
+    return node;
+}
+
+fn markedSource(a: std.mem.Allocator, node: StdJson) !?sdk.BinarySource {
+    const data = marker(node, "source$") orelse marker(node, "bytes$") orelse return null;
+    const named = marker(node, "source$") != null;
+    return sdk.BinarySource.bytes(try latin1Bytes(a, data), if (named) marker(node, "name") else null, if (named) marker(node, "type") else null);
+}
+
+fn withKey(a: std.mem.Allocator, node: StdJson, key: []const u8, val: StdJson) !StdJson {
+    var out: std.json.ObjectMap = .empty;
+    var it = node.object.iterator();
+    while (it.next()) |kv| try out.put(a, kv.key_ptr.*, kv.value_ptr.*);
+    try out.put(a, key, val);
+    return StdJson{ .object = out };
+}
+
+fn fixedBoundary(_: *sdk.Context) []const u8 {
+    return "BOUNDARY";
+}
+
+fn codecCtx(a: std.mem.Allocator, raw: StdJson) !*sdk.Context {
+    const ctx = try corpusCtx(a, raw);
+    ctx.ctrl = sdk.Control.make();
+    if (raw == .object) {
+        if (raw.object.get("options")) |o| {
+            // A context given options of its own reads them, not its client's table.
+            ctx.options = try vs.fromStdJson(a, o);
+            ctx.optable = null;
+        }
+        if (raw.object.get("ctrl")) |c| {
+            if (c == .object) {
+                if (c.object.get("transfer")) |t| {
+                    ctx.ctrl.transfer = sdk.Transfer.make(marker(t, "slot") orelse "", marker(t, "direction") orelse "");
+                }
+            }
+        }
+    }
+    return ctx;
+}
+
+const Codec = struct {
+    // The data's top-level sources move beside it, as a caller passes them.
+    fn body(a: std.mem.Allocator, args: []const StdJson, po: *?StdJson, em: *?[]const u8) anyerror!StdJson {
+        _ = po;
+        var raw = entryarg(args, 0);
+        var sources: std.ArrayList(sdk.SourceEntry) = .empty;
+        if (raw == .object) {
+            if (raw.object.get("reqdata")) |rd| {
+                if (rd == .object) {
+                    var kept: std.json.ObjectMap = .empty;
+                    var it = rd.object.iterator();
+                    while (it.next()) |kv| {
+                        const v = kv.value_ptr.*;
+                        if (try markedSource(a, v)) |src| {
+                            try sources.append(a, .{ .name = kv.key_ptr.*, .source = src });
+                        } else if (v == .array and 0 < v.array.items.len and (try markedSource(a, v.array.items[0])) != null) {
+                            for (v.array.items) |item| {
+                                if (try markedSource(a, item)) |src| try sources.append(a, .{ .name = kv.key_ptr.*, .source = src });
+                            }
+                        } else {
+                            try kept.put(a, kv.key_ptr.*, v);
+                        }
+                    }
+                    raw = try withKey(a, raw, "reqdata", StdJson{ .object = kept });
+                }
+            }
+        }
+        const ctx = try codecCtx(a, raw);
+        ctx.passed = sources.items;
+        ctx.spec = sdk.Spec.make(h.jo(&.{.{ "headers", h.omap() }}));
+        ctx.util().multipart_boundary = fixedBoundary;
+        const v = util.prepare_body_util(ctx) catch |e| {
+            if (ctx.pending_err) |pe| em.* = pe.msg;
+            return e;
+        };
+        var out: std.json.ObjectMap = .empty;
+        try out.put(a, "body", if (v == .string) StdJson{ .string = try bytesLatin1(a, v.string) } else try vs.toStdJson(a, v));
+        if (h.get_str(ctx.spec.?.headers, "content-type")) |t| try out.put(a, "type", StdJson{ .string = t });
+        return StdJson{ .object = out };
+    }
+
+    fn resbody(a: std.mem.Allocator, args: []const StdJson, po: *?StdJson, em: *?[]const u8) anyerror!StdJson {
+        var raw = entryarg(args, 0);
+        if (raw == .object) {
+            if (raw.object.get("response")) |r| {
+                if (r == .object) {
+                    if (r.object.get("body")) |b| raw = try withKey(a, raw, "response", try withKey(a, r, "body", try sourcedBytes(a, b)));
+                }
+            }
+        }
+        const ctx = try codecCtx(a, raw);
+        const result = util.result_body_util(ctx) orelse return error.NoResult;
+        if (result.err) |e| {
+            em.* = e.msg;
+            return error.Sdk;
+        }
+        var published = try publishCtx(a, ctx);
+        if (ctx.ctrl.transfer) |t| {
+            if (t.bytes) |b| {
+                var tr: std.json.ObjectMap = .empty;
+                try tr.put(a, "bytes", StdJson{ .string = try bytesLatin1(a, b) });
+                var ctrl: std.json.ObjectMap = .empty;
+                try ctrl.put(a, "transfer", StdJson{ .object = tr });
+                published = try withKey(a, published, "ctrl", StdJson{ .object = ctrl });
+            }
+        }
+        po.* = published;
+        return StdJson{ .null = {} };
+    }
+
+    fn fetchdef(a: std.mem.Allocator, args: []const StdJson, po: *?StdJson, em: *?[]const u8) anyerror!StdJson {
+        _ = po;
+        var raw = entryarg(args, 0);
+        if (raw == .object) {
+            if (raw.object.get("spec")) |s| {
+                if (s == .object) {
+                    if (s.object.get("body")) |b| raw = try withKey(a, raw, "spec", try withKey(a, s, "body", try sourcedBytes(a, b)));
+                }
+            }
+        }
+        const ctx = try codecCtx(a, raw);
+        const fd = util.make_fetch_def_util(ctx) catch |e| {
+            if (ctx.pending_err) |pe| em.* = pe.msg;
+            return e;
+        };
+        const sent = h.getp(fd, "body");
+        if (sent == .string) h.setp(fd, "body", h.vstr(try bytesLatin1(a, sent.string)));
+        return try vs.toStdJson(a, fd);
+    }
+
+    fn clean(a: std.mem.Allocator, args: []const StdJson, po: *?StdJson, em: *?[]const u8) anyerror!StdJson {
+        _ = po;
+        _ = em;
+        var raw = entryarg(args, 0);
+        var spec: StdJson = StdJson{ .null = {} };
+        if (raw == .object) {
+            if (raw.object.get("spec")) |s| {
+                if (s == .object) {
+                    spec = if (s.object.get("body")) |b| try withKey(a, s, "body", try sourcedBytes(a, b)) else s;
+                    raw = try withKey(a, raw, "spec", spec);
+                }
+            }
+        }
+        const ctx = try codecCtx(a, raw);
+        const arg = entryarg(args, 1);
+        const val = if (arg == .string and std.mem.eql(u8, arg.string, "spec$")) spec else arg;
+        return try vs.toStdJson(a, util.clean_util(ctx, try vs.fromStdJson(a, val)));
+    }
+};
+
+test "primary corpus: prepareBody.form" {
+    try runCodec("prepareBody", "form", "form", Codec.body);
+}
+
+test "primary corpus: prepareBody.multipart" {
+    try runCodec("prepareBody", "multipart", "multipart", Codec.body);
+}
+
+test "primary corpus: prepareBody.raw" {
+    try runCodec("prepareBody", "raw", null, Codec.body);
+}
+
+test "primary corpus: resultBody.raw" {
+    try runCodec("resultBody", "raw", "raw", Codec.resbody);
+}
+
+test "primary corpus: makeFetchDef.encoded" {
+    try runCodec("makeFetchDef", "encoded", null, Codec.fetchdef);
+}
+
+test "primary corpus: clean.binary" {
+    try runCodec("clean", "binary", null, Codec.clean);
 }

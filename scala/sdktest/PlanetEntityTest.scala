@@ -44,8 +44,8 @@ object PlanetEntityTest {
         .stream("list", null, om("ctrl" -> om("throw" -> B(false)))).toList
 
       if (hasFeature("rbac")) {
-        val denied = VoxgigSolardemoSDK.testSDK(null,
-          om("feature" -> om("rbac" -> om("active" -> B(true), "deny" -> B(true)))))
+        val denied = VoxgigSolardemoSDK.testSDK(null, SdkTestSupport.atPath(
+          om("feature" -> om("rbac" -> om("active" -> B(true), "deny" -> B(true))))))
         val denyerr = try {
           denied.planet(null).stream("list", null, null).toList
           null
@@ -66,7 +66,8 @@ object PlanetEntityTest {
 
     rep.scope("planet.unexpected") {
       val hook = new FailHook()
-      val client = new VoxgigSolardemoSDK(om("feature" -> om("test" -> om("active" -> B(true))), "extend" -> jl(hook)))
+      val client = SdkTestSupport.extendedClient(
+        om("feature" -> om("test" -> om("active" -> B(true))), "extend" -> jl(hook)))
       val err = try {
         client.planet(null).list(null, null)
         null
@@ -83,7 +84,8 @@ object PlanetEntityTest {
 
     rep.scope("planet.validate") {
       if (hasFeature("validate")) {
-        val client = VoxgigSolardemoSDK.testSDK(null, om("feature" -> om("validate" -> om("active" -> B(true)))))
+        val client = VoxgigSolardemoSDK.testSDK(null, SdkTestSupport.atPath(
+          om("feature" -> om("validate" -> om("active" -> B(true))))))
         val err = try {
           client.planet(null).list(om("diameter" -> "x"), null)
           null
@@ -147,7 +149,10 @@ object PlanetEntityTest {
       // REMOVE
       val planetRef01MatchRm0 = new LinkedHashMap[String, Object]()
       planetRef01MatchRm0.put("id", planetRef01Data.get("id"))
+      rep.eq("planet.remove.before", planetRef01Data.get("id"), Helpers.toMapAny(planetRef01Ent.load(planetRef01MatchRm0, null) match { case e: SdkEntity => e.data(); case o => o }).get("id"))
       planetRef01Ent.remove(planetRef01MatchRm0, null)
+      val planetRef01MatchRm0Gone = try { planetRef01Ent.load(planetRef01MatchRm0, null); false } catch { case err: SdkError => err.notFound }
+      rep.check("planet.remove.gone", planetRef01MatchRm0Gone, "the removed record must not load")
 
       // LIST
       val planetRef01MatchRt0 = new LinkedHashMap[String, Object]()

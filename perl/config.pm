@@ -35,13 +35,14 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
           "apikey",
           "x-api-key",
           "idempotency-key"
-        ]
+        ],
+        "trace": false
       },
       "optspec": {
         "now": "`$FUNCTION`",
         "onEntry": "`$FUNCTION`"
       },
-      "strict": false,
+      "strict": true,
       "transport": "none"
     },
     "idempotency": {
@@ -63,7 +64,7 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
       "optspec": {
         "keygen": "`$FUNCTION`"
       },
-      "strict": false,
+      "strict": true,
       "transport": "none"
     },
     "metrics": {
@@ -71,48 +72,51 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
         "active": false
       },
       "optspec": {
-        "now": "`$FUNCTION`"
+        "now": "`$FUNCTION`",
+        "sink": "`$FUNCTION`"
       },
-      "strict": false,
+      "strict": true,
       "transport": "none"
     },
     "paging": {
       "options": {
         "active": false,
-        "afterVar": "after",
-        "cursorParam": "cursor",
-        "firstVar": "first",
-        "limitParam": "limit",
-        "pageParam": "page",
-        "startPage": 1
+        "next": "auto",
+        "variable": {
+          "after": "after",
+          "first": "first"
+        },
+        "param": {
+          "cursor": "cursor",
+          "limit": "limit",
+          "page": "page"
+        },
+        "start": 1
       },
       "optspec": {
         "limit": "`$NUMBER`",
         "ops": "`$LIST`"
       },
-      "strict": false,
+      "strict": true,
       "transport": "none"
     },
     "ratelimit": {
       "options": {
         "active": false,
-        "burst": 5,
         "rate": 5
       },
       "optspec": {
+        "burst": "`$NUMBER`",
         "now": "`$FUNCTION`",
         "sleep": "`$FUNCTION`"
       },
-      "strict": false,
+      "strict": true,
       "transport": "wrap"
     },
     "retry": {
       "options": {
         "active": false,
         "factor": 2,
-        "maxDelay": 2000,
-        "minDelay": 50,
-        "retries": 2,
         "statuses": [
           408,
           425,
@@ -121,13 +125,18 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
           502,
           503,
           504
-        ]
+        ],
+        "delay": {
+          "max": 2000,
+          "min": 50
+        },
+        "count": 2
       },
       "optspec": {
         "jitter": "`$BOOLEAN`",
         "sleep": "`$FUNCTION`"
       },
-      "strict": false,
+      "strict": true,
       "transport": "wrap"
     },
     "secrets": {
@@ -136,22 +145,41 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
         "cache": true,
         "exchange": {
           "active": false,
+          "grant": "refresh_token",
           "method": "POST",
           "path": "auth/token",
           "redirect": "refuse",
-          "refresh": "",
           "request": "refresh_token",
           "response": "access_token",
           "retries": 1,
           "statuses": [
             401
-          ]
+          ],
+          "url": ""
         },
-        "name": "apikey",
+        "name": "",
         "providers": []
       },
-      "optspec": {},
-      "strict": false,
+      "optspec": {
+        "exchange": {
+          "url": [
+            "`$NOF`",
+            {
+              "min": 1
+            },
+            [
+              "`$EXACT`",
+              ""
+            ],
+            [
+              "`$LIKE`",
+              "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]"
+            ],
+            "`$NIL`"
+          ]
+        }
+      },
+      "strict": true,
       "transport": "wrap"
     },
     "test": {
@@ -159,10 +187,22 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
         "active": false
       },
       "optspec": {
+        "binary": "`$MAP`",
         "entity": "`$MAP`",
-        "net": "`$MAP`"
+        "net": {
+          "body": "`$MAP`",
+          "errorTimes": "`$NUMBER`",
+          "failStatus": "`$NUMBER`",
+          "failTimes": "`$NUMBER`",
+          "latency": {
+            "max": "`$NUMBER`",
+            "min": "`$NUMBER`"
+          },
+          "offline": "`$BOOLEAN`",
+          "sleep": "`$FUNCTION`"
+        }
       },
-      "strict": false,
+      "strict": true,
       "transport": "base"
     },
     "timeout": {
@@ -175,7 +215,7 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
         "now": "`$FUNCTION`",
         "setTimer": "`$FUNCTION`"
       },
-      "strict": false,
+      "strict": true,
       "transport": "wrap"
     }
   },
@@ -183,10 +223,6 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
     "base": "http://localhost:8901",
     "headers": {
       "content-type": "application/json"
-    },
-    "entity": {
-      "moon": {},
-      "planet": {}
     }
   },
   "entity": {
@@ -279,6 +315,7 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
                   "planet_id"
                 ]
               },
+              "credential": "none",
               "response": {
                 "kind": "json",
                 "media": "application/json"
@@ -335,6 +372,7 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
                   "planet_id"
                 ]
               },
+              "credential": "none",
               "response": {
                 "kind": "json",
                 "media": "application/json"
@@ -407,6 +445,7 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
                   "planet_id"
                 ]
               },
+              "credential": "none",
               "response": {
                 "kind": "json",
                 "media": "application/json"
@@ -478,7 +517,8 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
                   "id",
                   "planet_id"
                 ]
-              }
+              },
+              "credential": "none"
             }
           ]
         },
@@ -547,6 +587,7 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
                   "planet_id"
                 ]
               },
+              "credential": "none",
               "response": {
                 "kind": "json",
                 "media": "application/json"
@@ -558,7 +599,10 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
       "relations": {
         "ancestors": [
           [
-            "$.main.kit.entity.planet"
+            {
+              "entity": "$.main.kit.entity.planet",
+              "kind": "param"
+            }
           ]
         ]
       }
@@ -672,6 +716,7 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
                   "id"
                 ]
               },
+              "credential": "none",
               "response": {
                 "kind": "json",
                 "media": "application/json"
@@ -727,6 +772,7 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
                   "id"
                 ]
               },
+              "credential": "none",
               "response": {
                 "kind": "json",
                 "media": "application/json"
@@ -755,6 +801,7 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
               },
               "args": {},
               "select": {},
+              "credential": "none",
               "response": {
                 "kind": "json",
                 "media": "application/json"
@@ -789,6 +836,7 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
               },
               "args": {},
               "select": {},
+              "credential": "none",
               "response": {
                 "kind": "json",
                 "media": "application/json"
@@ -845,6 +893,7 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
                   "id"
                 ]
               },
+              "credential": "none",
               "response": {
                 "kind": "json",
                 "media": "application/json"
@@ -900,7 +949,8 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
                 "exist": [
                   "id"
                 ]
-              }
+              },
+              "credential": "none"
             }
           ]
         },
@@ -953,6 +1003,7 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
                   "id"
                 ]
               },
+              "credential": "none",
               "response": {
                 "kind": "json",
                 "media": "application/json"
@@ -965,7 +1016,13 @@ my $CONFIG_JSON = <<'END_CONFIG_JSON';
         "ancestors": []
       }
     }
-  }
+  },
+  "servers": [
+    {
+      "name": "0",
+      "url": "http://localhost:8901"
+    }
+  ]
 }
 END_CONFIG_JSON
 

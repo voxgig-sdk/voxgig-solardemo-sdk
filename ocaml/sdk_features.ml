@@ -33,12 +33,40 @@ let now_of opts =
 
 let sleep_of opts (ms : float) =
   if ms > 0.0 then
-    (match getp opts "sleep" with Func _ as f -> ignore (call_vfn f (Num ms)) | _ -> ())
+    (match getp opts "sleep" with
+     | Func _ as f -> ignore (call_vfn f (Num ms))
+     | _ -> Unix.sleepf (ms /. 1000.))
 
+let wait_slice_ms = 10.
+
+(* Sleeps as sleep_of does; true once fetchdef's signal is cancelled. A
+   caller's sleep cannot be interrupted, so the signal is read either side of
+   it; the default sleep reads it between slices. *)
+let wait_of opts fetchdef (ms : float) =
+  let signal = getp fetchdef "signal" in
+  (* A clock set back during a slice counts as no time passed. *)
+  let rec sliced left last =
+    if left > 0. && not (signal_cancelled signal) then begin
+      Unix.sleepf (Float.min left wait_slice_ms /. 1000.);
+      let now = default_now_ms () in
+      sliced (left -. Float.max 0. (now -. last)) now
+    end in
+  signal_cancelled signal
+  || ((if is_callable signal && not (is_callable (getp opts "sleep"))
+       then sliced ms (default_now_ms ())
+       else sleep_of opts ms);
+      signal_cancelled signal)
+
+(* Each feature changes its bucket holding a lock of its own, and holds none
+ * across a request. *)
 let track_bucket (client : sdk_client) (name : string) (mk : unit -> value) : value =
   match track_get client name with
   | Map _ as m -> m
-  | _ -> let m = mk () in track_set client name m; m
+  | _ ->
+    locked track_lock (fun () ->
+        match track_get client name with
+        | Map _ as m -> m
+        | _ -> let m = mk () in setp client.cl_track name m; m)
 
 let bump_num (m : value) (key : string) (by : float) =
   setp m key (Num ((match getp m key with Num n -> n | _ -> 0.) +. by))
@@ -113,17 +141,61 @@ let log_feature () : feature =
 (* retry                                                               *)
 (* ------------------------------------------------------------------ *)
 
+(* RFC 9110 Retry-After: delay-seconds or an IMF-fixdate, else None. *)
+let retry_after_ms value (now : float) =
+  let is_ws c = c = ' ' || c = '\t' in
+  let n = String.length value in
+  let i = ref 0 and j = ref n in
+  while !i < n && is_ws value.[!i] do incr i done;
+  while !j > !i && is_ws value.[!j - 1] do decr j done;
+  let s = String.sub value !i (!j - !i) in
+  let len = String.length s in
+  let num a b =
+    let r = ref 0. in
+    (try for k = a to b - 1 do
+         match s.[k] with
+         | '0' .. '9' as c -> r := !r *. 10. +. float_of_int (Char.code c - 48)
+         | _ -> raise Exit
+       done; !r
+     with Exit -> -1.) in
+  let find hay x =
+    let rec go k = if k + 3 > String.length hay then -1
+      else if String.sub hay k 3 = x then k else go (k + 1) in go 0 in
+  if len > 0 && num 0 len >= 0. then Some (num 0 len *. 1000.)
+  else if len <> 29 || String.sub s 3 2 <> ", " || s.[7] <> ' ' || s.[11] <> ' '
+          || s.[16] <> ' ' || s.[19] <> ':' || s.[22] <> ':' || String.sub s 25 4 <> " GMT"
+          || not (List.mem (String.sub s 0 3) ["Mon"; "Tue"; "Wed"; "Thu"; "Fri"; "Sat"; "Sun"])
+  then None
+  else
+    let mi = find "JanFebMarAprMayJunJulAugSepOctNovDec" (String.sub s 8 3) in
+    let day = num 5 7 and year = num 12 16 and hour = num 17 19
+    and minute = num 20 22 and sec = num 23 25 in
+    if mi < 0 || mi mod 3 <> 0 || day < 1. || day > 31. || year < 0. || hour < 0. || hour > 23.
+       || minute < 0. || minute > 59. || sec < 0. || sec > 60. then None
+    else begin
+      let m = mi / 3 + 1 in
+      let y = int_of_float year - (if m <= 2 then 1 else 0) in
+      let era = (if y >= 0 then y else y - 399) / 400 in
+      let yoe = y - era * 400 in
+      let doy = (153 * ((m + 9) mod 12) + 2) / 5 + int_of_float day - 1 in
+      let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy in
+      let days = float_of_int (era * 146097 + doe - 719468) in
+      let at = (((days *. 24. +. hour) *. 60. +. minute) *. 60. +. sec) *. 1000. in
+      Some (Float.max 0. (at -. now))
+    end
+
 let retry_feature () : feature =
   let options = ref (empty_map ()) in
   let f = { f_name = "retry"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let retry_after res_v =
     match res_v with
     | Map _ ->
       (match getp res_v "headers" with
        | Map _ as h -> (match header_ci h "retry-after" with
            | Noval | Null -> None
-           | v -> (try Some (float_of_string (vstr_of v) *. 1000.) with _ -> None))
+           | v -> retry_after_ms (vstr_of v) (default_now_ms ()))
        | _ -> None)
     | _ -> None
   in
@@ -149,24 +221,64 @@ let retry_feature () : feature =
   let track ctx =
     let cl = cc ctx in
     let bucket = track_bucket cl "retry" (fun () -> jo [("attempts", Num 0.); ("retries", empty_list ())]) in
-    bump_num bucket "attempts" 1. in
+    locked lock (fun () -> bump_num bucket "attempts" 1.) in
+  (* A method whose request may be sent again with the same effect, or one
+     the idempotency feature keyed. *)
+  let idempotent ctx fetchdef =
+    let meth = String.uppercase_ascii (opt_str fetchdef "method" ~default:"GET") in
+    List.mem meth ["GET"; "HEAD"; "OPTIONS"; "PUT"; "DELETE"; "TRACE"]
+    || (let name = String.lowercase_ascii
+            (match Sdk_option.feature_option ctx "idempotency" "header" with
+             | Str s when s <> "" -> s
+             | _ -> "idempotency-key") in
+        List.exists (fun k -> String.lowercase_ascii k = name) (keysof (getp fetchdef "headers"))) in
+  let spent res err raised =
+    let failed = match raised, err with
+      | Some e, _ -> Printexc.to_string e
+      | None, Some e -> e.err_msg
+      | None, None -> "status " ^ (match getp res "status" with Num n -> string_of_int (int_of_float n) | _ -> "?") in
+    mk_error "binary_source_spent"
+      ("The request failed (" ^ failed ^ ") and is not retried: its body is a stream, which cannot be sent again.") in
   let with_retry ctx url fetchdef inner =
     let retries = opt_int !options "retries" ~default:2 in
     let attempt = ref 0 in
     let result = ref (Noval, None) in
     let running = ref true in
+    (* A stream body (a reader) is sent again only from its reopen, and only
+       where the method may be repeated; nothing buffers it to make it so. *)
+    let streamed = match getp fetchdef "body" with Func _ -> true | _ -> false in
+    let fd = ref fetchdef in
     while !running do
       let res = ref Noval and err = ref None and raised = ref None in
-      (try let (r, e) = inner ctx url fetchdef in res := r; err := e
+      (try let (r, e) = inner ctx url !fd in res := r; err := e
        with e -> raised := Some e);
-      if not (retryable !res !err !raised) || !attempt >= retries then begin
+      if signal_cancelled (getp fetchdef "signal") || not (retryable !res !err !raised)
+         || !attempt >= retries then begin
         (match !raised with Some e -> raise e | None -> ());
         result := (!res, !err); running := false
-      end else begin
+      end
+      else if streamed && not (idempotent ctx fetchdef) then begin
+        (match !raised with Some e -> raise e | None -> ());
+        result := (!res, !err); running := false
+      end
+      else if streamed && not (is_callable (getp fetchdef "reopen")) then begin
+        result := (Noval, Some (spent !res !err !raised)); running := false
+      end
+      else begin
         let wait = backoff !res !attempt in
         track ctx;
-        sleep_of !options wait;
-        incr attempt
+        if wait_of !options fetchdef wait then begin
+          result := (Noval, Some (ctx_make_error ctx "request_aborted" "request aborted"));
+          running := false
+        end else begin
+          incr attempt;
+          if streamed then begin
+            let next = empty_map () in
+            List.iter (fun k -> setp next k (getp fetchdef k)) (keysof fetchdef);
+            setp next "body" (call_vfn (getp fetchdef "reopen") Noval);
+            fd := next
+          end
+        end
       end
     done;
     !result in
@@ -188,13 +300,16 @@ let timeout_feature () : feature =
   let options = ref (empty_map ()) in
   let f = { f_name = "timeout"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let track ctx ms =
     let cl = cc ctx in
     let bucket = track_bucket cl "timeout" (fun () -> jo [("count", Num 0.); ("ms", Num ms)]) in
-    bump_num bucket "count" 1. in
+    locked lock (fun () -> bump_num bucket "count" 1.) in
   let with_timeout ctx url fetchdef inner =
     let ms = opt_num !options "ms" ~default:30000. in
-    if ms <= 0. then inner ctx url fetchdef
+    (* A file transfer is bounded by its connect and idle limits instead,
+       which the core fetcher applies, once. *)
+    if ms <= 0. || (match getp fetchdef "transfer" with Map _ -> true | _ -> false) then inner ctx url fetchdef
     else begin
       let fd = match clone fetchdef with Map _ as m -> m | _ -> empty_map () in
       setp fd "timeout" (Num (ms /. 1000.));
@@ -225,27 +340,28 @@ let ratelimit_feature () : feature =
   let tokens = ref 0. and last = ref 0. in
   let f = { f_name = "ratelimit"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let rate () = match getp !options "rate" with Num n when n <> 0. -> n | _ -> 5. in
   let burst () = match getp !options "burst" with Num n -> n | _ -> rate () in
   let track ctx wait_ms =
     let cl = cc ctx in
     let bucket = track_bucket cl "ratelimit" (fun () -> jo [("throttled", Num 0.); ("waitMs", Num 0.)]) in
-    bump_num bucket "throttled" 1.; bump_num bucket "waitMs" wait_ms in
-  let acquire ctx =
+    locked lock (fun () -> bump_num bucket "throttled" 1.; bump_num bucket "waitMs" wait_ms) in
+  let acquire ctx fetchdef =
     let r = rate () and b = burst () in
-    let now = now_of !options in
-    let elapsed = now -. !last in
-    last := now;
-    tokens := Float.min b (!tokens +. (elapsed /. 1000.) *. r);
-    if !tokens >= 1. then tokens := !tokens -. 1.
-    else begin
-      let needed = 1. -. !tokens in
-      let wait_ms = Float.of_int (int_of_float (ceil ((needed /. r) *. 1000.))) in
+    (* Refill, then reserve this call's token before any wait: a negative
+       count is the calls already queued, so overlapping calls pace in turn. *)
+    let left = locked lock (fun () ->
+        let now = now_of !options in
+        let elapsed = now -. !last in
+        last := now;
+        tokens := Float.min b (!tokens +. (elapsed /. 1000.) *. r) -. 1.;
+        !tokens) in
+    if left < 0. then begin
+      let wait_ms = Float.of_int (int_of_float (ceil ((-. left /. r) *. 1000.))) in
       track ctx wait_ms;
-      sleep_of !options wait_ms;
-      last := now_of !options;
-      tokens := 0.
-    end in
+      wait_of !options fetchdef wait_ms
+    end else false in
   f.f_init <- (fun ctx opts ->
       options := (match to_map opts with Map _ -> opts | _ -> empty_map ());
       f.f_active <- opt_active opts;
@@ -254,7 +370,9 @@ let ratelimit_feature () : feature =
         last := now_of !options;
         let u = cu ctx in
         let inner = u.u_fetcher in
-        u.u_fetcher <- (fun fctx url fd -> acquire fctx; inner fctx url fd)
+        u.u_fetcher <- (fun fctx url fd ->
+            if acquire fctx fd then (Noval, Some (ctx_make_error fctx "request_aborted" "request aborted"))
+            else inner fctx url fd)
       end);
   f
 
@@ -262,15 +380,100 @@ let ratelimit_feature () : feature =
 (* cache                                                               *)
 (* ------------------------------------------------------------------ *)
 
+(* No HMAC in the stdlib: HMAC-MD5 over Digest separates header sets within
+   one client's store without holding a header value. It is not a
+   cryptographic commitment. *)
+let cache_hmac (key : string) (msg : string) : string =
+  let key = if String.length key > 64 then Digest.string key else key in
+  let key = key ^ String.make (64 - String.length key) '\000' in
+  let pad c = String.map (fun ch -> Char.chr (Char.code ch lxor c)) key in
+  Digest.to_hex (Digest.string (pad 0x5c ^ Digest.string (pad 0x36 ^ msg)))
+
+let cache_secret () : string =
+  let from_os =
+    try
+      let ic = open_in_bin "/dev/urandom" in
+      Fun.protect ~finally:(fun () -> close_in_noerr ic) (fun () -> Some (really_input_string ic 32))
+    with _ -> None in
+  match from_os with
+  | Some s -> s
+  | None ->
+    let st = Random.State.make_self_init () in
+    String.init 32 (fun _ -> Char.chr (Random.State.int st 256))
+
+let cache_header_text (v : value) : string option =
+  match v with Noval | Null -> None | Str s -> Some s | _ -> Some (vstr_of v)
+
+let cache_digest (secret : string) (headers : value) : string =
+  let pairs = match headers with
+    | Map _ ->
+      List.filter_map (fun k ->
+          Option.map (fun t -> (string_lower k, t)) (cache_header_text (getp headers k))) (keysof headers)
+    | _ -> [] in
+  let text = String.concat "" (List.map (fun (k, v) -> k ^ ":" ^ v ^ "\n") (List.sort compare pairs)) in
+  cache_hmac secret text
+
+(* The configured ttl capped by the response's Cache-Control; zero when the
+   response may not be stored. *)
+let cache_lifetime (headers : value) (ttl : float) : float =
+  let control = match headers with
+    | Map _ ->
+      List.fold_left (fun acc k ->
+          if string_lower k = "cache-control" then
+            (match cache_header_text (getp headers k) with Some t -> string_lower t | None -> acc)
+          else acc) "" (keysof headers)
+    | _ -> "" in
+  let directives = List.map String.trim (String.split_on_char ',' control) in
+  if List.exists (fun d -> List.mem d ["no-store"; "private"; "no-cache"]) directives then 0.
+  else
+    List.fold_left (fun life d ->
+        let n = String.length d in
+        if n > 7 && String.sub d 0 7 = "max-age" then begin
+          let rest = String.trim (String.sub d 7 (n - 7)) in
+          if String.length rest > 0 && rest.[0] = '=' then begin
+            let v = String.trim (String.sub rest 1 (String.length rest - 1)) in
+            let lv = String.length v in
+            let v = if lv >= 2 && v.[0] = '"' && v.[lv - 1] = '"' then String.sub v 1 (lv - 2) else v in
+            let rec digits i = i >= String.length v || (v.[i] >= '0' && v.[i] <= '9' && digits (i + 1)) in
+            if v <> "" && digits 0 then
+              (match float_of_string_opt v with Some secs -> Float.min life (secs *. 1000.) | None -> life)
+            else life
+          end else life
+        end else life) ttl directives
+
+let cache_scope (url : string) : string =
+  let n = String.length url in
+  let rec cut i = if i >= n then n else (match url.[i] with '?' | '#' -> i | _ -> cut (i + 1)) in
+  let rec trim e = if e > 0 && url.[e - 1] = '/' then trim (e - 1) else e in
+  String.sub url 0 (trim (cut 0))
+
+let cache_parent (scope : string) : string =
+  let n = String.length scope in
+  let rec find_scheme i = if i + 3 > n then None else if String.sub scope i 3 = "://" then Some i else find_scheme (i + 1) in
+  let root = match find_scheme 0 with
+    | None -> Some 0
+    | Some at -> String.index_from_opt scope (at + 3) '/' in
+  match root with
+  | None -> scope
+  | Some root ->
+    let cut = match String.rindex_opt scope '/' with Some c -> c | None -> 0 in
+    String.sub scope 0 (max cut root)
+
+let cache_under (scope : string) (prefix : string) : bool =
+  let lp = String.length prefix in
+  scope = prefix || (String.length scope > lp && String.sub scope 0 lp = prefix && scope.[lp] = '/')
+
 let cache_feature () : feature =
   let options = ref (empty_map ()) in
   let store = ref [] in
+  let secret = ref "" in
   let f = { f_name = "cache"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let track ctx kind =
     let cl = cc ctx in
     let bucket = track_bucket cl "cache" (fun () -> jo [("hit", Num 0.); ("miss", Num 0.); ("bypass", Num 0.)]) in
-    bump_num bucket kind 1. in
+    locked lock (fun () -> bump_num bucket kind 1.) in
   (* A body the transport could not read as JSON passes through, for the operation to report. *)
   let cacheable res = match res with
     | Map _ when getp res "unreadable" = Bool true -> false
@@ -284,23 +487,40 @@ let cache_feature () : feature =
     let data = match getp res "json" with Func _ as fn -> (try call_json fn with _ -> Noval) | _ -> Noval in
     let headers = empty_map () in
     (match getp res "headers" with Map _ as h -> List.iter (fun k -> setp headers (string_lower k) (getp h k)) (keysof h) | _ -> ());
-    jo [("status", getp res "status"); ("statusText", getp res "statusText"); ("data", data); ("headers", headers)] in
+    let text = match getp res "body" with Str _ as t -> t | _ -> Noval in
+    jo [("status", getp res "status"); ("statusText", getp res "statusText"); ("data", data); ("headers", headers);
+        ("text", text)] in
+  (* The text the transport read, or chunks when it read none: a replay offers
+   * no text the original did not. *)
   let replay snap =
     let data = getp snap "data" in
+    let body = match getp snap "text" with Str _ as t -> t | _ -> ja [Str "not-used"] in
     jo [("status", getp snap "status"); ("statusText", getp snap "statusText");
-        ("body", Str "not-used"); ("json", json_thunk data);
+        ("body", body); ("json", json_thunk data);
         ("headers", (match clone (getp snap "headers") with Map _ as m -> m | _ -> empty_map ()))] in
   let evict () =
     let mx = opt_int !options "max" ~default:256 in
-    while List.length !store >= mx do (match !store with _ :: tl -> store := tl | [] -> ()) done in
+    let rec drop () = match !store with
+      | _ :: tl when List.length !store >= mx -> store := tl; drop ()
+      | _ -> () in
+    drop () in
+  let invalidate url =
+    let path = cache_scope url in
+    let collection = cache_parent path in
+    locked lock (fun () ->
+        store := List.filter (fun (_, e) ->
+            let scope = vstr_of (getp e "scope") in
+            not (cache_under scope path || scope = collection)) !store) in
   let through ctx url fetchdef inner =
     let meth = match getp fetchdef "method" with Str s -> string_upper s | _ -> "GET" in
     let methods = List.map string_upper (opt_str_list !options "methods" ~default:["GET"]) in
-    if not (List.mem meth methods) then inner ctx url fetchdef
-    else begin
-      let key = meth ^ " " ^ url in
+    if not (List.mem meth methods) then begin
+      if meth = "GET" || meth = "HEAD" then inner ctx url fetchdef
+      else Fun.protect ~finally:(fun () -> invalidate url) (fun () -> inner ctx url fetchdef)
+    end else begin
+      let key = meth ^ " " ^ url ^ " " ^ cache_digest !secret (getp fetchdef "headers") in
       let now = now_of !options in
-      match List.assoc_opt key !store with
+      match locked lock (fun () -> List.assoc_opt key !store) with
       | Some hit when (match getp hit "expiry" with Num e -> e > now | _ -> false) ->
         track ctx "hit"; (replay (getp hit "snapshot"), None)
       | _ ->
@@ -309,11 +529,17 @@ let cache_feature () : feature =
         if err = None && cacheable res && not (json res) then (track ctx "bypass"; (res, err))
         else if err = None && cacheable res then begin
           let snap = snapshot res in
-          let ttl = opt_num !options "ttl" ~default:5000. in
-          evict ();
-          store := (List.remove_assoc key !store) @ [(key, jo [("expiry", Num (now +. ttl)); ("snapshot", snap)])];
-          track ctx "miss";
-          (replay snap, None)
+          let ttl = cache_lifetime (getp snap "headers") (opt_num !options "ttl" ~default:5000.) in
+          if ttl <= 0. then (track ctx "bypass"; (replay snap, None))
+          else begin
+            let entry = jo [("expiry", Num (now +. ttl)); ("scope", Str (cache_scope url)); ("snapshot", snap)] in
+            locked lock (fun () ->
+                store := List.remove_assoc key !store;
+                evict ();
+                store := !store @ [(key, entry)]);
+            track ctx "miss";
+            (replay snap, None)
+          end
         end else (track ctx "bypass"; (res, err))
     end in
   f.f_init <- (fun ctx opts ->
@@ -321,6 +547,7 @@ let cache_feature () : feature =
       f.f_active <- opt_active opts;
       if f.f_active then begin
         store := [];
+        secret := cache_secret ();
         let u = cu ctx in
         let inner = u.u_fetcher in
         u.u_fetcher <- (fun fctx url fd -> through fctx url fd inner)
@@ -335,6 +562,7 @@ let idempotency_feature () : feature =
   let options = ref (empty_map ()) in
   let f = { f_name = "idempotency"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let genkey () = match getp !options "keygen" with Func _ as fn -> vstr_of (call_vfn fn Noval) | _ -> random_id16 () in
   let mutating ctx =
     let methods = List.map string_upper (opt_str_list !options "methods" ~default:["POST"; "PUT"; "PATCH"; "DELETE"]) in
@@ -350,14 +578,17 @@ let idempotency_feature () : feature =
         | None -> ()
         | Some spec ->
           if mutating ctx then begin
-            let header = opt_str !options "header" ~default:"Idempotency-Key" in
+            let header = match opt_str !options "header" ~default:"" with
+              | "" -> "Idempotency-Key"
+              | named -> named in
             if is_noval (header_ci spec.sp_headers header) then begin
               let key = genkey () in
               setp spec.sp_headers header (Str key);
               let cl = cc ctx in
               let bucket = track_bucket cl "idempotency" (fun () -> jo [("issued", Num 0.); ("last", Noval)]) in
-              bump_num bucket "issued" 1.;
-              setp bucket "last" (Str key)
+              locked lock (fun () ->
+                  bump_num bucket "issued" 1.;
+                  setp bucket "last" (Str key))
             end
           end);
   f
@@ -371,23 +602,24 @@ let rbac_feature () : feature =
   let perms = ref [] in
   let f = { f_name = "rbac"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let track ctx required allowed =
     let cl = cc ctx in
     let bucket = track_bucket cl "rbac" (fun () -> jo [("allowed", Num 0.); ("denied", Num 0.); ("last", Noval)]) in
-    bump_num bucket (if allowed then "allowed" else "denied") 1.;
-    setp bucket "last" (jo [("required", Str required); ("allowed", Bool allowed);
-                            ("op", Str ctx.c_op.op_name)]) in
+    let last = (cu ctx).u_clean ctx
+        (jo ([("required", Str required); ("allowed", Bool allowed);
+              ("op", Str ctx.c_op.op_name)] @ action_fields ctx)) in
+    locked lock (fun () ->
+        bump_num bucket (if allowed then "allowed" else "denied") 1.;
+        setp bucket "last" last) in
   let required ctx =
     let rules = match getp !options "rules" with Map _ as m -> m | _ -> empty_map () in
-    let entity = match ctx.c_entity with Some e -> e.e_name | None -> (if ctx.c_op.op_entity <> "" then ctx.c_op.op_entity else "") in
-    let opname = ctx.c_op.op_name in
     let rule_for k = match getp rules k with Noval | Null -> None | v -> Some (vstr_of v) in
-    (match rule_for (entity ^ "." ^ opname) with Some v -> Some v
-     | None -> (match rule_for opname with Some v -> Some v
-       | None -> (match rule_for "*" with Some v -> Some v | None -> None))) in
+    List.find_map rule_for (op_keys ctx) in
   let reject ctx req =
     track ctx req false;
     let opname = if ctx.c_op.op_name <> "" && ctx.c_op.op_name <> "_" then ctx.c_op.op_name else "?" in
+    let opname = match op_action ctx with Some a -> opname ^ ":" ^ a | None -> opname in
     let err = ctx_make_error ctx "rbac_denied"
         ("Permission \"" ^ req ^ "\" required for operation \"" ^ opname ^ "\"") in
     Hashtbl.replace ctx.c_out "point" (OErr err) in
@@ -448,6 +680,52 @@ let rec validate_close (node : value) : value =
     out
   | v -> v
 
+(* A binary field's value was lifted out of the data before this hook: it is
+ * checked as file content and described in the payload, never typed as
+ * text. In this closed union content is a source passed beside the data, a
+ * string, a reader, or a list of them; a list of numbers is not content. *)
+let rec describe_content (l : lifted) : value option =
+  match l with
+  | LSource s -> Some (Sdk_binary.describe s)
+  | LValue (Str t) -> Some (jo [("binary$", Str "bytes"); ("size", vint_of (String.length t))])
+  | LValue (Func _) -> Some (jo [("binary$", Str "stream")])
+  | LValue (List r) ->
+    let items = List.map (fun v -> describe_content (LValue v)) (List.filter (fun v -> not (is_nullish v)) !r) in
+    if List.mem None items then None else Some (ja (List.filter_map (fun x -> x) items))
+  | LValue _ -> None
+
+let type_word (l : lifted) : string =
+  match l with
+  | LValue (List _) -> "a list holding other values"
+  | LValue (Num _) -> "number"
+  | LValue (Bool _) -> "boolean"
+  | LValue (Map _) -> "object"
+  | LValue Null -> "null"
+  | _ -> "undefined"
+
+let lifted_content (ctx : ctx) (opspec : value) (payload : value) : value * string list =
+  let lifted = List.filter (fun (n, _) -> n <> Sdk_binary.raw_body_key)
+      (Option.value ctx.c_sources ~default:[]) in
+  if lifted = [] then (opspec, [])
+  else begin
+    let spec = empty_map () in
+    (match opspec with Map _ -> List.iter (fun k -> setp spec k (getp opspec k)) (keysof opspec) | _ -> ());
+    let any = String.make 1 (Char.chr 96) ^ "$ANY" ^ String.make 1 (Char.chr 96) in
+    let names = List.sort_uniq compare (List.map fst lifted) in
+    let errs = List.filter_map (fun name ->
+        let values = List.filter_map (fun (n, l) -> if n = name then Some l else None) lifted in
+        let descs = List.map describe_content values in
+        setp spec name (Str any);
+        if List.mem None descs then
+          Some ("Expected field " ^ name ^ " to be file content (a binary source, bytes or a string), but found " ^
+                type_word (List.hd (List.filter (fun l -> describe_content l = None) values)) ^ ".")
+        else begin
+          setp payload name (match descs with [Some d] -> d | ds -> ja (List.filter_map (fun x -> x) ds));
+          None
+        end) names in
+    (spec, errs)
+  end
+
 let validate_feature () : feature =
   let options = ref (empty_map ()) in
   let spec = ref (empty_map ()) in
@@ -486,7 +764,7 @@ let validate_feature () : feature =
     ignore (delprop out (Str "$action"));
     (* Nor is `$body`, the raw request body. *)
     ignore (delprop out (Str "$body"));
-    out in
+    if body then canonical_request ctx.c_point out else out in
 
   (* One validate call. Errors are COLLECTED, never raised: validate raises on
    * the first failure unless given an errs list, and a caller fixing a
@@ -535,7 +813,9 @@ let validate_feature () : feature =
         let opname = ctx.c_op.op_name in
         let opspec = getp (getp (entity_spec ctx) "op") opname in
         if not (is_nullish opspec) then begin
-          let errs = check ctx (payload ctx opname) opspec in
+          let data = payload ctx opname in
+          let (opspec, contenterrs) = lifted_content ctx opspec data in
+          let errs = contenterrs @ check ctx data opspec in
           if errs <> [] && !mode <> "report" then
             let err = ctx_make_error ctx "validate_failed"
                 ("Invalid " ^ opname ^ " request for entity \"" ^ entname ctx ^ "\": "
@@ -587,6 +867,7 @@ let metrics_feature () : feature =
   let options = ref (empty_map ()) in
   let f = { f_name = "metrics"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let metrics ctx = track_bucket (cc ctx) "metrics"
       (fun () -> jo [("total", jo [("count", Num 0.); ("ok", Num 0.); ("err", Num 0.); ("totalMs", Num 0.); ("maxMs", Num 0.)]);
                      ("ops", empty_map ())]) in
@@ -595,17 +876,43 @@ let metrics_feature () : feature =
     bump_num b (if ok then "ok" else "err") 1.;
     bump_num b "totalMs" dur;
     if dur > (match getp b "maxMs" with Num n -> n | _ -> 0.) then setp b "maxMs" (Num dur) in
+  (* Each bucket is cleaned on its own, so a sensitive word in an operation
+     name cannot mask the counters filed under it. *)
+  let counters ctx m =
+    let clean = (cu ctx).u_clean ctx in
+    let ops = getp m "ops" in
+    let out = empty_map () in
+    List.iter (fun k -> setp out k (clean (getp ops k))) (keysof ops);
+    jo [("total", clean (getp m "total")); ("ops", out)] in
   let record ctx ok =
     match scratch_get ctx "metrics_start" with
     | Some (Num start) ->
       scratch_del ctx "metrics_start";
       let dur = Float.max 0. (now_of !options -. start) in
       let m = metrics ctx in
-      let key = ctx.c_op.op_entity ^ "." ^ ctx.c_op.op_name in
-      let ops = getp m "ops" in
-      let opb = match getp ops key with Map _ as b -> b
-        | _ -> let b = jo [("count", Num 0.); ("ok", Num 0.); ("err", Num 0.); ("totalMs", Num 0.); ("maxMs", Num 0.)] in setp ops key b; b in
-      bump (getp m "total") ok dur; bump opb ok dur
+      let key = op_file_key ctx in
+      let moved = Sdk_binary.transfer_moved ctx in
+      let sink = getp !options "sink" in
+      (* The sink is called without the lock, with the counters as they were. *)
+      let held = locked lock (fun () ->
+          let ops = getp m "ops" in
+          let opb = match getp ops key with Map _ as b -> b
+            | _ -> let b = jo [("count", Num 0.); ("ok", Num 0.); ("err", Num 0.); ("totalMs", Num 0.); ("maxMs", Num 0.)] in setp ops key b; b in
+          bump (getp m "total") ok dur; bump opb ok dur;
+          (* Bytes a file transfer moved, beside the counts; never the bytes. *)
+          (match moved with
+           | Some (_, way, Some n) ->
+             List.iter (fun b ->
+                 let bytes = match getp b "bytes" with
+                   | Map _ as x -> x
+                   | _ -> let x = jo [("read", Num 0.); ("written", Num 0.)] in setp b "bytes" x; x in
+                 bump_num bytes (if way = "read" then "read" else "written") (float_of_int n))
+               [getp m "total"; opb]
+           | Some (_, _, None) | None -> ());
+          match sink with Func _ -> clone m | _ -> Noval) in
+      (match sink with
+       | Func _ as fn -> (try ignore (call_vfn fn (counters ctx held)) with _ -> ())
+       | _ -> ())
     | _ -> () in
   f.f_init <- (fun ctx opts ->
       options := (match to_map opts with Map _ -> opts | _ -> empty_map ());
@@ -625,21 +932,38 @@ let metrics_feature () : feature =
 (* telemetry                                                           *)
 (* ------------------------------------------------------------------ *)
 
+(* W3C trace context: lowercase hex from the platform's random source, never all
+   zeros. Where /dev/urandom cannot be read, Random stands in. *)
+let telemetry_random_hex nbytes =
+  let read () =
+    try
+      let ic = open_in_bin "/dev/urandom" in
+      let s = (try really_input_string ic nbytes with e -> close_in ic; raise e) in
+      close_in ic; s
+    with _ -> String.init nbytes (fun _ -> Char.chr (Random.int 256)) in
+  let rec go () =
+    let s = read () in
+    let zero = ref true in
+    String.iter (fun c -> if c <> '\000' then zero := false) s;
+    if !zero then go ()
+    else begin
+      let b = Buffer.create (2 * nbytes) in
+      String.iter (fun c -> Buffer.add_string b (Printf.sprintf "%02x" (Char.code c))) s;
+      Buffer.contents b
+    end in
+  go ()
+
 let telemetry_feature () : feature =
   let options = ref (empty_map ()) in
-  let seq = ref 0 in
   let f = { f_name = "telemetry"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let telemetry ctx = track_bucket (cc ctx) "telemetry"
       (fun () -> jo [("spans", empty_list ()); ("active", Num 0.)]) in
   let gen_id kind =
     match getp !options "idgen" with
     | Func _ as fn -> vstr_of (call_vfn fn (Str kind))
-    | _ ->
-      incr seq;
-      let n = Printf.sprintf "%04x" !seq in
-      let padded = n ^ String.make (max 0 (16 - String.length n)) '0' in
-      (if kind = "trace" then "t" else "s") ^ padded in
+    | _ -> telemetry_random_hex (if kind = "trace" then 16 else 8) in
   let close ctx ok =
     match scratch_get ctx "telemetry_span" with
     | Some (Map _ as span) ->
@@ -650,14 +974,14 @@ let telemetry_feature () : feature =
       setp span "ok" (Bool ok);
       let out = (cu ctx).u_clean ctx span in
       let t = telemetry ctx in
-      bump_num t "active" (-1.);
-      (match getp t "spans" with List r -> r := !r @ [out] | _ -> ());
+      locked lock (fun () ->
+          bump_num t "active" (-1.);
+          match getp t "spans" with List r -> r := !r @ [out] | _ -> ());
       (match getp !options "exporter" with Func _ as fn -> (try ignore (call_vfn fn out) with _ -> ()) | _ -> ())
     | _ -> () in
   f.f_init <- (fun ctx opts ->
       options := (match to_map opts with Map _ -> opts | _ -> empty_map ());
       f.f_active <- opt_active opts;
-      seq := 0;
       ignore (telemetry ctx));
   f.f_hook <- (fun name ctx ->
       if f.f_active then match name with
@@ -665,10 +989,12 @@ let telemetry_feature () : feature =
           let entity = if ctx.c_op.op_entity <> "" then ctx.c_op.op_entity else "_" in
           let opname = if ctx.c_op.op_name <> "" then ctx.c_op.op_name else "_" in
           let span = jo [("traceId", Str (gen_id "trace")); ("spanId", Str (gen_id "span"));
+                         ("correlationId", Str ctx.c_id);
                          ("name", Str (entity ^ "." ^ opname)); ("start", Num (now_of !options));
                          ("end", Noval); ("durationMs", Noval); ("ok", Noval)] in
           scratch_set ctx "telemetry_span" span;
-          bump_num (telemetry ctx) "active" 1.
+          let t = telemetry ctx in
+          locked lock (fun () -> bump_num t "active" 1.)
         | "PreRequest" ->
           (match scratch_get ctx "telemetry_span", ctx.c_spec with
            | Some (Map _ as span), Some spec ->
@@ -694,6 +1020,7 @@ let debug_feature () : feature =
   let options = ref (empty_map ()) in
   let f = { f_name = "debug"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let debug ctx = track_bucket (cc ctx) "debug" (fun () -> jo [("entries", empty_list ())]) in
   (* The core clean rules apply (clean.keys, every registered value); the
      feature's own `redact` list ADDS header names on top of them. *)
@@ -705,6 +1032,30 @@ let debug_feature () : feature =
       List.iter (fun k -> if List.mem (string_lower k) patterns then setp out k (Str "[redacted]") else setp out k (getp headers k)) (keysof headers);
       (cu ctx).u_clean ctx out
     | _ -> empty_map () in
+  let tracing () = getp !options "trace" = Bool true in
+  (* Names, never values: bounded whatever the call carries. *)
+  let key_names v =
+    match v with
+    | Map _ -> lst (List.map (fun k -> Str k) (List.sort compare (keysof v)))
+    | _ -> lst [] in
+  let copy_map v =
+    let out = empty_map () in
+    (match v with Map _ -> List.iter (fun k -> setp out k (getp v k)) (keysof v) | _ -> ());
+    out in
+  let open_entry ctx =
+    match scratch_get ctx "debug_entry" with
+    | Some (Map _ as entry) -> entry
+    | _ ->
+      let opname = (if ctx.c_op.op_entity <> "" then ctx.c_op.op_entity else "_") ^ "." ^ (if ctx.c_op.op_name <> "" then ctx.c_op.op_name else "_") in
+      let entry = jo [
+        ("op", Str opname);
+        ("correlationId", Str ctx.c_id);
+        ("method", Noval); ("url", Noval); ("headers", Noval);
+        ("start", Num (now_of !options)); ("status", Noval); ("ok", Noval);
+        ("durationMs", Noval); ("error", Noval) ] in
+      if tracing () then setp entry "trace" (empty_map ());
+      scratch_set ctx "debug_entry" entry;
+      entry in
   let finish ctx ok =
     match scratch_get ctx "debug_entry" with
     | Some (Map _ as entry) ->
@@ -718,9 +1069,13 @@ let debug_feature () : feature =
          never saw. *)
       let entry = (cu ctx).u_clean ctx entry in
       let buf = getp (debug ctx) "entries" in
-      (match buf with List r -> r := !r @ [entry] | _ -> ());
       let mx = opt_int !options "max" ~default:100 in
-      (match buf with List r -> while List.length !r > mx do (match !r with _ :: tl -> r := tl | [] -> ()) done | _ -> ());
+      locked lock (fun () ->
+          match buf with
+          | List r ->
+            r := !r @ [entry];
+            while List.length !r > mx do (match !r with _ :: tl -> r := tl | [] -> ()) done
+          | _ -> ());
       (match getp !options "onEntry" with Func _ as fn -> (try ignore (call_vfn fn entry) with _ -> ()) | _ -> ())
     | _ -> () in
   f.f_init <- (fun ctx opts ->
@@ -729,21 +1084,54 @@ let debug_feature () : feature =
       ignore (debug ctx));
   f.f_hook <- (fun name ctx ->
       if f.f_active then match name with
+        (* A trace opens the entry with the call, so a call that stops before
+           its request is recorded too. *)
+        | "PrePoint" ->
+          if tracing () then
+            (match getp (open_entry ctx) "trace" with
+             | Map _ as trace ->
+               setp trace "context" (jo [
+                 ("op", Str ctx.c_op.op_name); ("entity", Str ctx.c_op.op_entity);
+                 ("match", key_names ctx.c_match); ("data", key_names ctx.c_data);
+                 ("reqmatch", key_names ctx.c_reqmatch); ("reqdata", key_names ctx.c_reqdata) ])
+             | _ -> ())
         | "PreRequest" ->
-          let opname = (if ctx.c_op.op_entity <> "" then ctx.c_op.op_entity else "_") ^ "." ^ (if ctx.c_op.op_name <> "" then ctx.c_op.op_name else "_") in
-          let entry = jo [
-            ("op", Str opname);
-            ("method", (match ctx.c_spec with Some s -> Str s.sp_method | None -> Noval));
-            ("url", (match ctx.c_spec with Some s -> Str (if s.sp_url <> "" then s.sp_url else s.sp_path) | None -> Noval));
-            ("headers", redact ctx (match ctx.c_spec with Some s -> s.sp_headers | None -> Noval));
-            ("start", Num (now_of !options)); ("status", Noval); ("ok", Noval);
-            ("durationMs", Noval); ("error", Noval) ] in
-          scratch_set ctx "debug_entry" entry
+          let entry = open_entry ctx in
+          (match ctx.c_spec with
+           | Some s ->
+             setp entry "method" (Str s.sp_method);
+             setp entry "url" (Str (if s.sp_url <> "" then s.sp_url else s.sp_path));
+             let headers = redact ctx s.sp_headers in
+             setp entry "headers" headers;
+             (* Copied now: a later hook adds to the live spec. *)
+             (match getp entry "trace" with
+              | Map _ as trace ->
+                let snap = jo [
+                  ("method", Str s.sp_method); ("path", Str s.sp_path);
+                  ("params", copy_map s.sp_params); ("query", copy_map s.sp_query);
+                  ("headers", headers) ] in
+                if s.sp_url <> "" then setp snap "url" (Str s.sp_url);
+                (match s.sp_body with Noval -> () | b -> setp snap "body" b);
+                setp trace "spec" snap
+              | _ -> ())
+           | None -> setp entry "headers" (redact ctx Noval))
         | "PreResponse" ->
           (match scratch_get ctx "debug_entry" with
            | Some (Map _ as entry) ->
              (match ctx.c_response with Some r -> setp entry "status" (vint_of r.rs_status) | None -> ());
-             (match getp entry "url" with (Noval | Str "") -> (match ctx.c_spec with Some s when s.sp_url <> "" -> setp entry "url" (Str s.sp_url) | _ -> ()) | _ -> ())
+             (match getp entry "url" with (Noval | Str "") -> (match ctx.c_spec with Some s when s.sp_url <> "" -> setp entry "url" (Str s.sp_url) | _ -> ()) | _ -> ());
+             (* The body is serialised here, where clean cannot mask a field by its
+                name, so only its size is kept; trace.spec.body holds the payload. *)
+             (match getp entry "trace", scratch_get ctx "fetchdef" with
+              | (Map _ as trace), Some (Map _ as fetchdef) ->
+                let sent = jo [
+                  ("url", getp fetchdef "url"); ("method", getp fetchdef "method");
+                  ("headers", redact ctx (getp fetchdef "headers")) ] in
+                (match getp fetchdef "body" with
+                 | Str b -> setp sent "bodySize" (vint_of (String.length b))
+                 | _ -> ());
+                setp trace "fetchdef" sent
+              | _ -> ())
            | _ -> ())
         | "PreDone" -> finish ctx true
         | "PreUnexpected" ->
@@ -764,27 +1152,40 @@ let audit_feature () : feature =
   let seq = ref 0 in
   let f = { f_name = "audit"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let audit ctx = track_bucket (cc ctx) "audit" (fun () -> jo [("records", empty_list ())]) in
   let emit ctx outcome =
     match scratch_get ctx "audit_seen" with
     | Some (Bool true) -> ()
     | _ ->
       scratch_set ctx "audit_seen" (Bool true);
-      incr seq;
       let actor = match ctx.c_ctrl.ctrl_actor with
         | Noval | Null -> (match getp !options "actor" with Noval | Null -> Str "anonymous" | a -> a)
         | a -> a in
-      let record = (cu ctx).u_clean ctx (jo [
-        ("seq", vint_of !seq); ("ts", Num (now_of !options)); ("actor", actor);
+      let fields = [
+        ("ts", Num (now_of !options)); ("actor", actor);
         ("entity", Str (if ctx.c_op.op_entity <> "" then ctx.c_op.op_entity else "_"));
         ("op", Str (if ctx.c_op.op_name <> "" then ctx.c_op.op_name else "_"));
         ("outcome", Str outcome);
         ("status", (match ctx.c_result with Some r -> vint_of r.rt_status | None -> Noval));
-        ("correlationId", Str ctx.c_id) ]) in
+        ("correlationId", Str ctx.c_id) ] @ action_fields ctx
+        @ (match Sdk_binary.transfer_moved ctx with
+            | Some (slot, _, Some n) -> [("slot", Str slot); ("bytes", vint_of n)]
+            | Some (slot, _, None) -> [("slot", Str slot); ("streamed", Bool true)]
+            | None -> []) in
       let records = getp (audit ctx) "records" in
-      (match records with List r -> r := !r @ [record] | _ -> ());
       let mx = opt_int !options "max" ~default:1000 in
-      (match records with List r -> while List.length !r > mx do (match !r with _ :: tl -> r := tl | [] -> ()) done | _ -> ());
+      (* The sequence number is taken with the append, so the records keep
+         its order. *)
+      let record = locked lock (fun () ->
+          incr seq;
+          let record = (cu ctx).u_clean ctx (jo (("seq", vint_of !seq) :: fields)) in
+          (match records with
+           | List r ->
+             r := !r @ [record];
+             while List.length !r > mx do (match !r with _ :: tl -> r := tl | [] -> ()) done
+           | _ -> ());
+          record) in
       (match getp !options "sink" with Func _ as fn -> (try ignore (call_vfn fn record) with _ -> ()) | _ -> ()) in
   f.f_init <- (fun ctx opts ->
       options := (match to_map opts with Map _ -> opts | _ -> empty_map ());
@@ -819,6 +1220,8 @@ let cost_feature () : feature =
   let seq = ref 0 in
   let f = { f_name = "cost"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  (* The pending table and the record; a call's own pending entry is its alone. *)
+  let lock = Atomic.make false in
 
   let per_unit () = opt_num !options "perUnit" ~default:0. in
   let limit () = opt_num !options "budget" ~default:0. in
@@ -839,9 +1242,10 @@ let cost_feature () : feature =
         ("estimated", Num 0.); ("source", Str "none"); ("piped", Bool false)] in
 
   let pending_for ctx =
-    match Hashtbl.find_opt pending ctx.c_id with
-    | Some p -> p
-    | None -> let p = new_pending () in Hashtbl.replace pending ctx.c_id p; p in
+    locked lock (fun () ->
+        match Hashtbl.find_opt pending ctx.c_id with
+        | Some p -> p
+        | None -> let p = new_pending () in Hashtbl.replace pending ctx.c_id p; p) in
 
   (* A header figure is server-stated, so it beats the table and the unit. *)
   let price_header res =
@@ -853,20 +1257,11 @@ let cost_feature () : feature =
           | Some n -> Some (n *. per_unit (), "header")
           | None -> None) in
 
-  (* Same lookup grammar as rbac's rules: '<entity>.<op>', then '<op>',
-     then '*'. *)
+  (* Keyed as rbac's rules are. *)
   let price_rate ctx =
     let rates = match getp !options "rates" with Map _ as m -> m | _ -> empty_map () in
-    let entity = match ctx.c_entity with
-      | Some e -> e.e_name
-      | None -> ctx.c_op.op_entity in
-    let opname = ctx.c_op.op_name in
-    let pick k = match getp rates k with Num n -> Some n | _ -> None in
-    match pick (entity ^ "." ^ opname) with
-    | Some n -> Some (n, "table")
-    | None -> (match pick opname with
-        | Some n -> Some (n, "table")
-        | None -> (match pick "*" with Some n -> Some (n, "table") | None -> None)) in
+    let pick k = match getp rates k with Num n -> Some (n, "table") | _ -> None in
+    List.find_map pick (op_keys ctx) in
 
   let price ctx res =
     match price_header res with
@@ -914,7 +1309,8 @@ let cost_feature () : feature =
     bump_num b "calls" 1.;
     bump_num b "amount" amount in
 
-  let commit ctx p entity opname =
+  (* `key` files the spend; `action` is named on the record when there is one. *)
+  let commit ctx p key entity opname action =
     let rec_ = record ctx in
     let amount = ref (match getp p "amount" with Num n -> n | _ -> 0.) in
     let reported = ref (match getp p "reported" with Num n -> n | _ -> 0.) in
@@ -928,31 +1324,34 @@ let cost_feature () : feature =
      | Some b -> amount := b; reported := b; estimated := 0.; source := "body"
      | None -> ());
 
-    spend rec_ !amount !reported !estimated;
-
     let actor = match ctx.c_ctrl.ctrl_actor with
       | Str a when a <> "" -> a
       | _ -> opt_str !options "actor" ~default:"anonymous" in
 
-    bump_num (getp rec_ "total") "calls" 1.;
-    bump (getp rec_ "ops") (entity ^ "." ^ opname) !amount;
-    bump (getp rec_ "actors") actor !amount;
-
-    incr seq;
-    let last = (cu ctx).u_clean ctx
-        (jo [("seq", Num (float_of_int !seq)); ("entity", Str entity); ("op", Str opname);
-             ("actor", Str actor); ("amount", Num !amount);
-             ("currency", getp rec_ "currency"); ("source", Str !source);
-             ("attempts", getp p "attempts")]) in
-    setp rec_ "last" last;
+    (* The spend, its sequence number and the last record change together. *)
+    let last = locked lock (fun () ->
+        spend rec_ !amount !reported !estimated;
+        bump_num (getp rec_ "total") "calls" 1.;
+        bump (getp rec_ "ops") key !amount;
+        bump (getp rec_ "actors") actor !amount;
+        incr seq;
+        let last = (cu ctx).u_clean ctx
+            (jo ([("seq", Num (float_of_int !seq)); ("entity", Str entity); ("op", Str opname);
+                  ("actor", Str actor); ("amount", Num !amount);
+                  ("currency", getp rec_ "currency"); ("source", Str !source);
+                  ("attempts", getp p "attempts")] @ action)) in
+        setp rec_ "last" last;
+        last) in
     (match getp !options "sink" with Func _ as fn -> (try ignore (call_vfn fn last) with _ -> ()) | _ -> ()) in
 
   let finish ctx done_ =
     if f.f_active then
-      match Hashtbl.find_opt pending ctx.c_id with
+      match locked lock (fun () ->
+          let p = Hashtbl.find_opt pending ctx.c_id in
+          Hashtbl.remove pending ctx.c_id;
+          p) with
       | None -> ()
       | Some p ->
-        Hashtbl.remove pending ctx.c_id;
         let attempts = match getp p "attempts" with Num n -> n | _ -> 0. in
         (* A FAILED operation that made no attempt never reached the network:
            the budget gate (or rbac, or an unresolvable endpoint) refused it.
@@ -964,7 +1363,7 @@ let cost_feature () : feature =
         if done_ || attempts > 0. then begin
           let entity = if ctx.c_op.op_entity <> "" then ctx.c_op.op_entity else "_" in
           let opname = if ctx.c_op.op_name <> "" then ctx.c_op.op_name else "_" in
-          commit ctx p entity opname
+          commit ctx p (op_file_key ctx) entity opname (action_fields ctx)
         end in
 
   let charge ctx url fetchdef inner =
@@ -978,14 +1377,15 @@ let cost_feature () : feature =
     bump_num p "amount" amount;
     bump_num p (if source = "header" || source = "body" then "reported" else "estimated") amount;
     setp p "source" (Str source);
-    bump_num (getp (record ctx) "total") "attempts" 1.;
+    let rec_ = record ctx in
+    locked lock (fun () -> bump_num (getp rec_ "total") "attempts" 1.);
 
     (* direct() and graphql() dispatch no pipeline hooks at all - no PrePoint
        to gate on and no PreDone to commit - so their spend is committed here
        or never. `piped` is set by PrePoint, so its absence is the signal. *)
     if getp p "piped" <> Bool true then begin
-      Hashtbl.remove pending ctx.c_id;
-      commit ctx p "_" "direct"
+      locked lock (fun () -> Hashtbl.remove pending ctx.c_id);
+      commit ctx p "_.direct" "_" "direct" []
     end;
     (res, err) in
 
@@ -1011,9 +1411,11 @@ let cost_feature () : feature =
           let lim = limit () in
           if lim > 0. then begin
             let rec_ = record ctx in
-            let spent = match getp (getp rec_ "total") "amount" with Num n -> n | _ -> 0. in
+            let spent = locked lock (fun () ->
+                let spent = match getp (getp rec_ "total") "amount" with Num n -> n | _ -> 0. in
+                if spent >= lim then setp (getp rec_ "budget") "exceeded" (Bool true);
+                spent) in
             if spent >= lim then begin
-              setp (getp rec_ "budget") "exceeded" (Bool true);
               if opt_str !options "onBudget" ~default:"warn" = "deny" then begin
                 let err = ctx_make_error ctx "cost_budget"
                     ("Cost budget of " ^ js_string (Num lim) ^ " " ^ vstr_of (getp rec_ "currency")
@@ -1040,6 +1442,7 @@ let clienttrack_feature () : feature =
   let session = ref "" and requests = ref 0 in
   let f = { f_name = "clienttrack"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let name () = (opt_str !options "clientName" ~default:"VoxgigSolardemo-SDK") ^ "/" ^ (opt_str !options "clientVersion" ~default:"0.0.1") in
   let gen_id kind =
     match getp !options "idgen" with
@@ -1056,25 +1459,31 @@ let clienttrack_feature () : feature =
   f.f_hook <- (fun hname ctx ->
       if f.f_active then match hname with
         | "PostConstruct" ->
-          session := (match getp !options "sessionId" with Str s -> s | _ -> gen_id "session");
+          let sid = locked lock (fun () ->
+              session := (match getp !options "sessionId" with Str s -> s | _ -> gen_id "session");
+              !session) in
           let cl = cc ctx in
-          track_set cl "clienttrack" (jo [("session", Str !session); ("requests", Num 0.); ("clientName", Str (name ()))])
+          track_set cl "clienttrack" (jo [("session", Str sid); ("requests", Num 0.); ("clientName", Str (name ()))])
         | "PreRequest" ->
           (match ctx.c_spec with
            | None -> ()
            | Some spec ->
-             if !session = "" then session := (match getp !options "sessionId" with Str s -> s | _ -> gen_id "session");
+             let cl = cc ctx in
+             (* Requests at once share the session the first of them sets, and
+                the record names the request counted last. *)
+             let (sid, request_id) = locked lock (fun () ->
+                 if !session = "" then session := (match getp !options "sessionId" with Str s -> s | _ -> gen_id "session");
+                 incr requests;
+                 let request_id = gen_id "request" in
+                 let bucket = track_bucket cl "clienttrack" (fun () -> jo [("session", Str !session); ("requests", Num 0.); ("clientName", Str (name ()))]) in
+                 setp bucket "requests" (vint_of !requests);
+                 setp bucket "lastRequestId" (Str request_id);
+                 (!session, request_id)) in
              let hopt = match getp !options "headers" with Map _ as h -> h | _ -> empty_map () in
              let hget k d = match getp hopt k with Str s -> s | _ -> d in
-             incr requests;
-             let request_id = gen_id "request" in
              set_nc spec.sp_headers (hget "agent" "User-Agent") (name ());
-             set_nc spec.sp_headers (hget "client" "X-Client-Id") !session;
-             setp spec.sp_headers (hget "request" "X-Request-Id") (Str request_id);
-             let cl = cc ctx in
-             let bucket = track_bucket cl "clienttrack" (fun () -> jo [("session", Str !session); ("requests", Num 0.); ("clientName", Str (name ()))]) in
-             setp bucket "requests" (vint_of !requests);
-             setp bucket "lastRequestId" (Str request_id))
+             set_nc spec.sp_headers (hget "client" "X-Client-Id") sid;
+             setp spec.sp_headers (hget "request" "X-Request-Id") (Str request_id))
         | _ -> ());
   f
 
@@ -1112,6 +1521,143 @@ let graphql_pre_request (options : value) (spec : spec) (point : value)
        if List.mem first_var declared && is_nullish (getp variables first_var)
        then setp variables first_var lim)
   | _ -> ()
+
+(* The length of a URL's scheme and authority, or zero when it has none. *)
+let paging_origin_len (s : string) : int =
+  let n = String.length s in
+  let is_alpha c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') in
+  let is_scheme c = is_alpha c || (c >= '0' && c <= '9') || c = '+' || c = '.' || c = '-' in
+  if n = 0 || not (is_alpha s.[0]) then 0
+  else begin
+    let i = ref 1 in
+    while !i < n && is_scheme s.[!i] do incr i done;
+    if !i + 3 <= n && String.sub s !i 3 = "://" then begin
+      let j = ref (!i + 3) in
+      while !j < n && s.[!j] <> '/' && s.[!j] <> '?' && s.[!j] <> '#' do incr j done;
+      !j
+    end else 0
+  end
+
+(* Under the `next` option's default, a URL or an absolute path is a link and
+ * anything else a cursor; `cursor` and `url` pin the reading. *)
+let paging_is_link (v : value) (mode : string) : bool = match v with
+  | Str s ->
+    mode = "url" ||
+    (mode <> "cursor" && (paging_origin_len s > 0 || (String.length s > 0 && s.[0] = '/')))
+  | _ -> false
+
+let paging_origin_of (s : string) : string =
+  String.lowercase_ascii (String.sub s 0 (paging_origin_len s))
+
+let paging_foreign (link : string) (base : string) : bool =
+  let origin = paging_origin_of link in
+  origin <> "" && origin <> paging_origin_of base
+
+let paging_unescape (s : string) : string =
+  let n = String.length s in
+  let b = Buffer.create n in
+  let hex c = match c with
+    | '0'..'9' -> Some (Char.code c - 48)
+    | 'a'..'f' -> Some (Char.code c - 87)
+    | 'A'..'F' -> Some (Char.code c - 55)
+    | _ -> None in
+  let i = ref 0 in
+  while !i < n do
+    (match s.[!i] with
+     | '+' -> Buffer.add_char b ' '
+     | '%' when !i + 2 < n ->
+       (match hex s.[!i + 1], hex s.[!i + 2] with
+        | Some h, Some l -> Buffer.add_char b (Char.chr (h * 16 + l)); i := !i + 2
+        | _ -> Buffer.add_char b '%')
+     | c -> Buffer.add_char b c);
+    incr i
+  done;
+  Buffer.contents b
+
+let paging_has_scheme (s : string) : bool =
+  let n = String.length s in
+  let is_alpha c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') in
+  let is_scheme c = is_alpha c || (c >= '0' && c <= '9') || c = '+' || c = '.' || c = '-' in
+  if n = 0 || not (is_alpha s.[0]) then false
+  else begin
+    let i = ref 1 in
+    while !i < n && is_scheme s.[!i] do incr i done;
+    !i < n && s.[!i] = ':'
+  end
+
+let paging_cut (s : string) (c : char) : string * string option =
+  match String.index_opt s c with
+  | Some k -> (String.sub s 0 k, Some (String.sub s (k + 1) (String.length s - k - 1)))
+  | None -> (s, None)
+
+(* RFC 3986 section 5.2.4. *)
+let paging_remove_dots (path : string) : string =
+  let abs = String.length path > 0 && path.[0] = '/' in
+  let segs = String.split_on_char '/' path in
+  let segs = if abs then List.tl segs else segs in
+  let n = List.length segs in
+  let step (i, acc) seg =
+    let acc =
+      if seg = "." || seg = ".." then begin
+        let acc = if seg = ".." then (match acc with _ :: tl -> tl | [] -> []) else acc in
+        if i = n - 1 then "" :: acc else acc
+      end else seg :: acc in
+    (i + 1, acc) in
+  let out = List.rev (snd (List.fold_left step (0, []) segs)) in
+  (if abs then "/" else "") ^ String.concat "/" out
+
+(* RFC 3986 reference resolution against the URL of the request that returned
+ * the link, by hand: the standard library has no resolver. A link on that
+ * URL's origin comes back as its path and query; an absolute link is left as
+ * it is. *)
+let paging_resolve (link : string) (url : string) : string =
+  if url = "" || paging_has_scheme link then link
+  else begin
+    let link = fst (paging_cut link '#') in
+    let on = paging_origin_len url in
+    if String.length link >= 2 && String.sub link 0 2 = "//" then
+      (if on = 0 then link else fst (paging_cut url ':') ^ ":" ^ link)
+    else begin
+      let from = fst (paging_cut (String.sub url on (String.length url - on)) '#') in
+      let (bpath, bquery) = paging_cut from '?' in
+      let (rpath, rquery) = paging_cut link '?' in
+      let (path, query) =
+        if rpath = "" then (bpath, (match rquery with Some _ -> rquery | None -> bquery))
+        else if rpath.[0] = '/' then (paging_remove_dots rpath, rquery)
+        else begin
+          let dir = match String.rindex_opt bpath '/' with
+            | Some k -> String.sub bpath 0 (k + 1)
+            | None -> "" in
+          (paging_remove_dots (dir ^ rpath), rquery)
+        end in
+      let path = if String.length path > 0 && path.[0] = '/' then path else "/" ^ path in
+      match query with Some q -> path ^ "?" ^ q | None -> path
+    end
+  end
+
+(* The request goes to the link's path and query, on the SDK's own origin. *)
+let paging_follow (spec : spec) (next : string) : unit =
+  let skip = paging_origin_len next in
+  let rest = String.sub next skip (String.length next - skip) in
+  let rest = match String.index_opt rest '#' with Some i -> String.sub rest 0 i | None -> rest in
+  let path, rawquery = match String.index_opt rest '?' with
+    | Some i -> String.sub rest 0 i, String.sub rest (i + 1) (String.length rest - i - 1)
+    | None -> rest, "" in
+  let query = empty_map () in
+  List.iter (fun pair ->
+      if pair <> "" then
+        match String.index_opt pair '=' with
+        | Some i ->
+          setp query (paging_unescape (String.sub pair 0 i))
+            (Str (paging_unescape (String.sub pair (i + 1) (String.length pair - i - 1))))
+        | None -> setp query (paging_unescape pair) (Str ""))
+    (String.split_on_char '&' rawquery);
+  List.iter (fun k -> setp query k (getp spec.sp_query k)) spec.sp_authquery;
+  spec.sp_base <- String.sub spec.sp_base 0 (paging_origin_len spec.sp_base);
+  spec.sp_prefix <- "";
+  spec.sp_path <- path;
+  spec.sp_suffix <- "";
+  spec.sp_query <- query
 
 let paging_feature () : feature =
   let options = ref (empty_map ()) in
@@ -1154,6 +1700,10 @@ let paging_feature () : feature =
                graphql_pre_request !options spec ctx.c_point paging
              else begin
                (match getp paging "cursor" with
+                | Noval | Null when (match getp paging "next" with
+                    | Str l -> not (paging_foreign l spec.sp_base)
+                    | _ -> false) ->
+                  paging_follow spec (vstr_of (getp paging "next"))
                 | Noval | Null ->
                   (match getp q page_param with
                    | Noval ->
@@ -1171,7 +1721,10 @@ let paging_feature () : feature =
                 | c -> setp q cursor_param c);
                (match getp !options "limit" with
                 | Noval | Null -> ()
-                | lim -> (match getp q limit_param with Noval -> setp q limit_param lim | _ -> ()))
+                | lim ->
+                  (match getp spec.sp_query limit_param with
+                   | Noval -> setp spec.sp_query limit_param lim
+                   | _ -> ()))
              end)
         | "PreResult" ->
           (match ctx.c_result with
@@ -1217,7 +1770,12 @@ let paging_feature () : feature =
               | _ -> ());
              (match body with
               | Map _ ->
-                (match getp body "next" with Noval | Null -> () | n -> if is_nullish (getp paging "next") then setp paging "next" n);
+                (match getp body "next" with
+                 | Noval | Null -> ()
+                 | n ->
+                   if not (paging_is_link n (opt_str !options "next" ~default:"auto")) then
+                     setp paging "cursor" n
+                   else if is_nullish (getp paging "next") then setp paging "next" n);
                 (* Both spellings, camelCase last so it wins when a body
                  * carries the two. *)
                 (match getp body "next_cursor" with Noval | Null -> () | c -> setp paging "cursor" c);
@@ -1233,6 +1791,20 @@ let paging_feature () : feature =
                     | Bool b -> setp paging "hasMore" (Bool b); explicit_more := true
                     | _ -> ()) ["has_more"; "hasMore"]
               | _ -> ());
+             (* A link to another origin is recorded, never followed, and
+              * ends the walk. *)
+             let base = match ctx.c_spec with
+               | Some sp -> sp.sp_base
+               | None -> (match Sdk_option.option ctx (Sdk_option.entry "base") with
+                   | Str s -> s
+                   | _ -> "") in
+             (match ctx.c_spec, getp paging "next" with
+              | Some sp, Str l -> setp paging "next" (Str (paging_resolve l sp.sp_url))
+              | _ -> ());
+             (match getp paging "next" with
+              | Str l when paging_foreign l base ->
+                setp paging "foreign" (Str l); setp paging "next" Noval
+              | _ -> ());
              (* Cursor presence only INFERS another page. When the server
               * stated the answer outright — relay's `hasNextPage: false`, or
               * a body `hasMore` — that wins: a final page normally carries
@@ -1246,6 +1818,9 @@ let paging_feature () : feature =
                         || not (is_nullish (getp paging "nextPage")) in
                setp paging "hasMore" (Bool hm)
              end;
+             if not (is_nullish (getp paging "foreign")) && is_nullish (getp paging "cursor")
+                && is_nullish (getp paging "nextPage") then
+               setp paging "hasMore" (Bool false);
              result.rt_paging <- paging;
              (* The record reached the caller through ctrl in every other typed
               * port and through nothing here, so a caller who asked for paging
@@ -1255,7 +1830,7 @@ let paging_feature () : feature =
                 (* The caller holds this map: refill it in place. Every key of
                  * the record is written, so no key of an earlier page lives on. *)
                 List.iter (fun k -> setp held k (getp paging k))
-                  ["page"; "totalCount"; "nextPage"; "next"; "cursor"; "hasMore"]
+                  ["page"; "totalCount"; "nextPage"; "next"; "cursor"; "foreign"; "hasMore"]
               | _ -> ctx.c_ctrl.ctrl_paging <- paging);
              track_set (cc ctx) "paging" (jo [("last", paging)]))
         | _ -> ());
@@ -1269,6 +1844,7 @@ let streaming_feature () : feature =
   let options = ref (empty_map ()) in
   let f = { f_name = "streaming"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let streamable ctx = List.mem ctx.c_op.op_name (opt_str_list !options "ops" ~default:["list"]) in
   let iterate (result : result) : value list =
     let chunk_delay = opt_num !options "chunkDelay" ~default:0. in
@@ -1288,13 +1864,15 @@ let streaming_feature () : feature =
       f.f_active <- opt_active opts);
   f.f_hook <- (fun name ctx ->
       if name = "PreResult" && f.f_active && streamable ctx then
+        (* A failed result keeps no stream, so the entity's stream raises its error. *)
         match ctx.c_result with
         | None -> ()
+        | Some { rt_err = Some _; _ } -> ()
         | Some result ->
           result.rt_streaming <- true;
           result.rt_stream <- Some (fun () -> iterate result);
           let bucket = track_bucket (cc ctx) "streaming" (fun () -> jo [("opened", Num 0.)]) in
-          bump_num bucket "opened" 1.);
+          locked lock (fun () -> bump_num bucket "opened" 1.));
   f
 
 (* ------------------------------------------------------------------ *)
@@ -1332,6 +1910,7 @@ let proxy_feature () : feature =
   let clean_url = ref Noval in
   let f = { f_name = "proxy"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let env k = match Sys.getenv_opt k with Some v when v <> "" -> Some v | _ -> None in
   let bypass url =
     if !noproxy = [] then false
@@ -1342,7 +1921,7 @@ let proxy_feature () : feature =
   let track ctx =
     let cl = cc ctx in
     let bucket = track_bucket cl "proxy" (fun () -> jo [("routed", Num 0.); ("url", !clean_url)]) in
-    bump_num bucket "routed" 1. in
+    locked lock (fun () -> bump_num bucket "routed" 1.) in
   let route ctx url fetchdef =
     if is_nullish !purl || bypass url then fetchdef
     else begin
@@ -1395,11 +1974,14 @@ let proxy_feature () : feature =
 let netsim_feature () : feature =
   let options = ref (empty_map ()) in
   let calls = ref 0 and seed = ref 1 in
+  let faults = ref (fun _ res -> res) in
   let f = { f_name = "netsim"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  let lock = Atomic.make false in
   let rand () =
-    seed := (!seed * 1103515245 + 12345) land 0x7fffffff;
-    float_of_int !seed /. float_of_int 0x7fffffff in
+    locked lock (fun () ->
+        seed := (!seed * 1103515245 + 12345) land 0x7fffffff;
+        float_of_int !seed /. float_of_int 0x7fffffff) in
   let pick_latency () =
     match getp !options "latency" with
     | Noval | Null -> 0.
@@ -1413,12 +1995,19 @@ let netsim_feature () : feature =
   let track ctx applied =
     let cl = cc ctx in
     let bucket = track_bucket cl "netsim" (fun () -> jo [("calls", Num 0.); ("applied", empty_list ())]) in
-    bump_num bucket "calls" 1.;
-    (match getp bucket "applied" with List r -> r := !r @ [applied] | _ -> ());
-    (match ctx.c_ctrl.ctrl_explain with Map _ -> setp ctx.c_ctrl.ctrl_explain "netsim" bucket | _ -> ()) in
+    (* A call's explain record gets the bucket as this call left it. An append
+       replaces the list, so the record can share it. *)
+    locked lock (fun () ->
+        bump_num bucket "calls" 1.;
+        let seen = match getp bucket "applied" with
+          | List r -> r := !r @ [applied]; List (ref !r)
+          | v -> v in
+        match ctx.c_ctrl.ctrl_explain with
+        | Map _ as ex -> setp ex "netsim" (jo [("calls", getp bucket "calls"); ("applied", seen)])
+        | _ -> ()) in
   let respond ctx status data extra =
     ignore ctx;
-    let out = jo [("status", vint_of status); ("statusText", Str "OK"); ("json", json_thunk data); ("body", Str "not-used")] in
+    let out = jo [("status", vint_of status); ("statusText", Str "OK"); ("json", json_thunk data); ("body", ja [Str "not-used"])] in
     (match extra with Map _ -> List.iter (fun k -> setp out k (getp extra k)) (keysof extra) | _ -> ());
     let headers = match getp out "headers" with Map _ as h -> h | _ -> empty_map () in
     let lower = empty_map () in
@@ -1427,18 +2016,22 @@ let netsim_feature () : feature =
     (out, None) in
   let simulate ctx url fetchdef inner =
     let opts = !options in
-    incr calls; let call = !calls in
+    let call = locked lock (fun () -> incr calls; !calls) in
     let applied = empty_map () in
+    let aborted () = (Noval, Some (ctx_make_error ctx "request_aborted" "request aborted")) in
     if getp opts "offline" = Bool true then begin
-      sleep_of opts (pick_latency ()); setp applied "offline" (Bool true); track ctx applied;
+      let cancelled = wait_of opts fetchdef (pick_latency ()) in setp applied "offline" (Bool true); track ctx applied;
+      if cancelled then aborted () else
       (Noval, Some (ctx_make_error ctx "netsim_offline" ("Simulated network offline (URL was: \"" ^ url ^ "\")")))
     end
     else if call <= opt_int opts "errorTimes" ~default:0 then begin
-      sleep_of opts (pick_latency ()); setp applied "error" (Bool true); track ctx applied;
+      let cancelled = wait_of opts fetchdef (pick_latency ()) in setp applied "error" (Bool true); track ctx applied;
+      if cancelled then aborted () else
       (Noval, Some (ctx_make_error ctx "netsim_conn" ("Simulated connection error (call " ^ string_of_int call ^ ")")))
     end
     else if call <= opt_int opts "rateLimitTimes" ~default:0 then begin
-      sleep_of opts (pick_latency ()); setp applied "rateLimited" (Bool true); track ctx applied;
+      let cancelled = wait_of opts fetchdef (pick_latency ()) in setp applied "rateLimited" (Bool true); track ctx applied;
+      if cancelled then aborted () else
       let retry_after = match getp opts "retryAfter" with Noval | Null -> 0 | Num n -> int_of_float n | _ -> 0 in
       respond ctx 429 Noval (jo [("statusText", Str "Too Many Requests"); ("headers", jo [("retry-after", Str (string_of_int retry_after))])])
     end
@@ -1450,19 +2043,24 @@ let netsim_feature () : feature =
       let fail_by_every = fail_every > 0 && call mod fail_every = 0 in
       let fail_by_rate = fail_rate > 0. && rand () < fail_rate in
       if fail_by_count || fail_by_every || fail_by_rate then begin
-        sleep_of opts (pick_latency ()); setp applied "failStatus" (vint_of fail_status); track ctx applied;
+        let cancelled = wait_of opts fetchdef (pick_latency ()) in setp applied "failStatus" (vint_of fail_status); track ctx applied;
+        if cancelled then aborted () else
         respond ctx fail_status Noval (jo [("statusText", Str "Simulated Failure")])
       end else begin
         let latency = pick_latency () in
         setp applied "latency" (Num latency); track ctx applied;
-        sleep_of opts latency;
-        inner ctx url fetchdef
+        if wait_of opts fetchdef latency then aborted ()
+        else match inner ctx url fetchdef with
+          | (Map _ as res, None) -> (!faults fetchdef res, None)
+          | other -> other
       end
     end in
   f.f_init <- (fun ctx opts ->
       options := (match to_map opts with Map _ -> opts | _ -> empty_map ());
       f.f_active <- opt_active opts;
       seed := (match getp !options "seed" with Num n when int_of_float n <> 0 -> int_of_float n | _ -> 1);
+      let sopts = !options in
+      faults := Sdk_binary.body_faults (getp sopts "body") (sleep_of sopts);
       if f.f_active then begin
         let u = cu ctx in
         let inner = u.u_fetcher in
@@ -1474,9 +2072,244 @@ let netsim_feature () : feature =
 (* test feature (in-memory mock transport + optional net simulation)   *)
 (* ------------------------------------------------------------------ *)
 
+(* ---- the test feature's byte store ---- *)
+
+(* A slot's bytes live outside the value union, in a native string, beside
+ * the record store and never in it. *)
+type stored_slot = {
+  sd_data : string;
+  sd_type : string;
+  (* Seeded with no type: answered as the type the point declares. *)
+  sd_untyped : bool;
+  mutable sd_etag : string option;
+  mutable sd_digest : string option;
+}
+
+let slot_chunk = 65536
+
+(* What a point moves: bytes out of a slot, bytes into one, or a multipart
+ * body whose binary fields each fill a slot. A raw body of bytes is a
+ * slot's only when named, or beside the entity's own unnamed read; else it
+ * is the operation's body, and the operation answers as for any record. *)
+let slot_kind (config : value) (entname : string) (point : value) (opname : string) : string option =
+  let writes = opname = "create" || opname = "update" || opname = "patch" in
+  let res = getp point "response" and body = getp point "body" in
+  let raw side = getp side "kind" = Str "raw" && getp side "binary" = Bool true in
+  let unnamed p = match getp (getp p "select") "$action" with Str _ -> false | _ -> true in
+  let unnamed_read () =
+    match getpath_s config ("entity." ^ entname ^ ".op.load.points") with
+    | List r -> List.exists (fun p -> raw (getp p "response") && unnamed p) !r
+    | _ -> false in
+  if opname = "load" && raw res then Some "read"
+  else if writes && raw body && (not (unnamed point) || unnamed_read ()) then Some "write"
+  else if writes && getp body "kind" = Str "multipart"
+          && (match getp body "fields" with
+              | List r -> List.exists (fun f -> getp f "binary" = Bool true) !r | _ -> false)
+  then Some "parts"
+  else None
+
+let path_params (point : value) : string list =
+  match getp point "parts" with
+  | List r -> List.filter_map (function
+      | Str p when String.length p > 2 && p.[0] = '{' && p.[String.length p - 1] = '}'
+                   && not (String.contains (String.sub p 1 (String.length p - 2)) '/') ->
+        Some (String.sub p 1 (String.length p - 2))
+      | _ -> None) !r
+  | _ -> []
+
+let seed_bytes (v : value) : string =
+  match v with
+  | Str s -> s
+  | List r -> String.concat "" (List.map (function
+      | Num n -> String.make 1 (Char.chr (int_of_float n land 255)) | _ -> "") !r)
+  | _ -> ""
+
+(* Raised by a mock answer that needs the request body it was not given. *)
+exception Body_needed
+
+let body_given (data : string option) : string =
+  match data with Some d -> d | None -> raise Body_needed
+
+(* The whole request body, as the server reads it: a string, or a reader
+ * pulled to its end. *)
+let body_bytes (body : value) : string =
+  match body with
+  | Str s -> s
+  | Func _ ->
+    let b = Buffer.create 1024 in
+    let rec go () = match call_vfn body Noval with Str c -> Buffer.add_string b c; go () | _ -> () in
+    go (); Buffer.contents b
+  | Noval | Null -> ""
+  | v -> js_string v
+
+let find_from (hay : string) (needle : string) (from : int) : int option =
+  let n = String.length needle in
+  let rec go i =
+    if i + n > String.length hay then None
+    else if String.sub hay i n = needle then Some i else go (i + 1) in
+  if from < 0 then None else go from
+
+let header_line (head : string) (name : string) : string option =
+  List.find_map (fun line ->
+      match String.index_opt line ':' with
+      | Some i when String.lowercase_ascii (String.trim (String.sub line 0 i)) = name ->
+        Some (String.trim (String.sub line (i + 1) (String.length line - i - 1)))
+      | _ -> None) (String.split_on_char '\n' (String.concat "" (String.split_on_char '\r' head)))
+
+(* The parts of a multipart body: name, declared content type, bytes. *)
+let multipart_parts (data : string) (ctype : string) : (string * string option * string) list option =
+  let bnd = match find_from (String.lowercase_ascii ctype) "boundary=" 0 with
+    | Some i ->
+      let v = String.sub ctype (i + 9) (String.length ctype - i - 9) in
+      let v = String.trim (List.hd (String.split_on_char ';' v)) in
+      let n = String.length v in
+      Some (if n >= 2 && v.[0] = '"' && v.[n - 1] = '"' then String.sub v 1 (n - 2) else v)
+    | None -> None in
+  match bnd with
+  | None -> None
+  | Some b ->
+    let delim = "--" ^ b in
+    let rec parts at acc =
+      match at with
+      | None -> None
+      | Some at ->
+        let start = at + String.length delim in
+        if start + 2 <= String.length data && String.sub data start 2 = "--" then Some (List.rev acc)
+        else
+          match find_from data ("\r\n" ^ delim) start with
+          | None -> None
+          | Some next ->
+            let part = String.sub data (start + 2) (next - start - 2) in
+            match find_from part "\r\n\r\n" 0 with
+            | None -> None
+            | Some split ->
+              let head = String.sub part 0 split in
+              let name = match header_line head "content-disposition" with
+                | Some d ->
+                  (match find_from d "name=\"" 0 with
+                   | Some i -> (match String.index_from_opt d (i + 6) '"' with
+                       | Some j -> Some (String.sub d (i + 6) (j - i - 6)) | None -> None)
+                   | None -> None)
+                | None -> None in
+              let acc = match name with
+                | Some n -> (n, header_line head "content-type",
+                             String.sub part (split + 4) (String.length part - split - 4)) :: acc
+                | None -> acc in
+              parts (Some (next + 2)) acc in
+    parts (find_from data delim 0) []
+
+let etag_list (h : string) : string list =
+  List.filter (( <> ) "") (List.map String.trim (String.split_on_char ',' h))
+
+let weak_eq a b =
+  let strip t = if String.length t > 2 && String.sub t 0 2 = "W/" then String.sub t 2 (String.length t - 2) else t in
+  strip a = strip b
+
+(* The 412 or 304 a request's conditions call for (RFC 9110 13.2.2). *)
+let precondition (stored : stored_slot option) (headers : value) (read : bool) : int option =
+  let hv k = String.trim (vstr_of (header_ci headers k)) in
+  let etag = match stored with Some s -> Option.value s.sd_etag ~default:"" | None -> "" in
+  let if_match = hv "if-match" in
+  if if_match <> "" && (stored = None || (if_match <> "*" && not (List.mem etag (etag_list if_match))))
+  then Some 412
+  else begin
+    let if_none = hv "if-none-match" in
+    if if_none <> "" && stored <> None
+       && (if_none = "*" || List.exists (fun t -> weak_eq t etag) (etag_list if_none))
+    then Some (if read then 304 else 412)
+    else None
+  end
+
+(* One range of `bytes=a-b`, `bytes=a-` or `bytes=-n`; anything else is
+ * ignored, as a server may: the whole answers. `Error ()` is unsatisfiable. *)
+let range_of (header : string) (size : int) : (int * int, unit) Stdlib.result option =
+  let h = String.trim header in
+  let lower = String.lowercase_ascii h in
+  if String.length lower < 6 || String.sub lower 0 5 <> "bytes" then None
+  else
+    let rest = String.trim (String.sub h 5 (String.length h - 5)) in
+    if String.length rest = 0 || rest.[0] <> '=' then None
+    else
+      let spec = String.trim (String.sub rest 1 (String.length rest - 1)) in
+      let digits s = s <> "" && String.for_all (fun c -> c >= '0' && c <= '9') s in
+      match String.split_on_char '-' spec with
+      | [a; b] ->
+        let a = String.trim a and b = String.trim b in
+        if a = "" && b = "" then None
+        else if a = "" then
+          (if not (digits b) then None
+           else let last = int_of_string b in
+             if last = 0 || size = 0 then Some (Error ())
+             else Some (Ok (max 0 (size - last), size - 1)))
+        else if not (digits a) || (b <> "" && not (digits b)) then None
+        else
+          let start = int_of_string a in
+          let stop = if b = "" then size - 1 else int_of_string b in
+          if size <= start then Some (Error ())
+          else if stop < start then None
+          else Some (Ok (start, min stop (size - 1)))
+      | _ -> None
+
+let describe_slot (s : stored_slot) : value =
+  jo [("size", vint_of (String.length s.sd_data)); ("type", Str s.sd_type);
+      ("etag", match s.sd_etag with Some e -> Str e | None -> Noval)]
+
+let tagged (s : stored_slot) : stored_slot =
+  if s.sd_etag = None then begin
+    let sum = Sdk_sha2.digest "sha-256" s.sd_data in
+    if s.sd_digest = None then s.sd_digest <- Some ("sha-256=:" ^ base64_encode sum ^ ":");
+    s.sd_etag <- Some ("\"" ^ String.concat "" (List.init 16 (fun i -> Printf.sprintf "%02x" (Char.code sum.[i]))) ^ "\"")
+  end;
+  s
+
+(* An upload's Repr-Digest in SHA-256 or SHA-512, where it sends one, must
+ * match what arrived. *)
+let digest_holds (header : string) (data : string) : bool =
+  let items = List.map String.trim (String.split_on_char ',' header) in
+  let found = List.find_map (fun item ->
+      match String.index_opt item '=' with
+      | Some i ->
+        let alg = String.lowercase_ascii (String.trim (String.sub item 0 i)) in
+        let v = String.trim (String.sub item (i + 1) (String.length item - i - 1)) in
+        let n = String.length v in
+        if (alg = "sha-256" || alg = "sha-512") && n >= 2 && v.[0] = ':' && v.[n - 1] = ':'
+        then Some (alg, String.sub v 1 (n - 2)) else None
+      | None -> None) items in
+  match found with
+  | Some (alg, v) -> v = base64_encode (Sdk_sha2.digest alg data)
+  | None -> true
+
+let chunked (data : string) : value =
+  let at = ref 0 in
+  Func (fun _ _ _ _ ->
+      if !at >= String.length data then Noval
+      else begin
+        let n = min slot_chunk (String.length data - !at) in
+        let c = String.sub data !at n in
+        at := !at + n; Str c
+      end)
+
+(* An answer of bytes, as a transport that streams gives one. *)
+let bytes_answer (status : int) (text : string) (headers : (string * value) list) (data : string option) : value =
+  let out = jo [("status", vint_of status); ("statusText", Str text); ("headers", jo headers);
+                ("json", json_thunk Noval)] in
+  (match data with Some d -> setp out "stream" (chunked d) | None -> ());
+  out
+
+(* The store a test client holds, for a suite to read or seed: described,
+ * never its bytes. *)
+let test_slots (client : sdk_client) : value =
+  match track_get client "testslots" with Func _ as f -> call_vfn f Noval | _ -> empty_map ()
+
+let test_seed_slots (client : sdk_client) (seeds : value) : unit =
+  match track_get client "testseed" with Func _ as f -> ignore (call_vfn f seeds) | _ -> ()
+
 let test_feature () : feature =
   let f = { f_name = "test"; f_version = "0.0.1"; f_active = true; f_options = Noval;
             f_init = (fun _ _ -> ()); f_hook = (fun _ _ -> ()) } in
+  (* Requests at once read and write the records, the slots and the call
+     count one at a time. *)
+  let lock = Atomic.make false in
   (* The key a list's response transform
      ["`$EACH`", "body", {"`$MERGE`": "`.<key>`"}] reads each item's record
      under. *)
@@ -1519,8 +2352,10 @@ let test_feature () : feature =
               (List.rev (String.split_on_char '.' inner))
         else data
       | _ -> data in
+  (* Chunks, not text: the mock offers no text. *)
   let respond ctx status data extra =
-    let out = jo [("status", vint_of status); ("statusText", Str "OK"); ("json", json_thunk (envelope ctx data)); ("body", Str "not-used")] in
+    let out = jo [("status", vint_of status); ("statusText", Str "OK"); ("json", json_thunk (envelope ctx data));
+                  ("body", ja [Str "not-used"])] in
     (match extra with Some (Map _ as e) -> List.iter (fun k -> setp out k (getp e k)) (keysof e) | _ -> ());
     (out, None) in
   let point_terminal p =
@@ -1541,8 +2376,9 @@ let test_feature () : feature =
              else if point_depth cand < point_depth point then cand
              else point) first rest)
     | _ -> Noval in
+  (* select marks each child it reads, and the point is the shared config's. *)
   let reqd_names point kind =
-    let reqd_args = select (getpath_s point ("args." ^ kind)) (jo [("reqd", Bool true)]) in
+    let reqd_args = select (clone (getpath_s point ("args." ^ kind))) (jo [("reqd", Bool true)]) in
     transform reqd_args (ja [Str "`$EACH`"; Str ""; Str "`$KEY.name`"]) in
   (* The entity's declared identity field (`entity.id.field`), where it names
      one other than the `id` every record already carries. *)
@@ -1560,39 +2396,177 @@ let test_feature () : feature =
     let reqd_params = reqd_names point "params" in
     let reqd_query = reqd_names point "query" in
     let qand = ref [] in
-    (match args with
-     | Map _ ->
-       List.iter (fun key ->
-           let is_id = key = "id" in
-           let is_reqd = not (isempty (select reqd_params (Str key)))
-                         || not (isempty (select reqd_query (Str key))) in
-           if is_id || is_reqd then begin
-             let v = (cu ctx).u_param ctx (Str key) in
-             let ka = (match op.op_alias with Map _ -> (match getp op.op_alias key with Str s -> Some s | _ -> None) | _ -> None) in
-             let qor = ref [jo [(key, v)]] in
-             (match ka with Some k -> qor := !qor @ [jo [(k, v)]] | None -> ());
-             qand := !qand @ [jo [("`$OR`", ja !qor)]]
-           end) (keysof args)
-     | _ -> ());
+    let idfrom = getpath_s ctx.c_config ("entity." ^ entname ^ ".id.from") in
+    let held src key = match src with
+      | Map _ -> (match getp src key with Noval | Null | Str "__UNDEFINED__" -> false | _ -> true)
+      | _ -> false in
+    let given = match args with Map _ -> keysof args | _ -> [] in
+    (* With no id in the call, the entity's held id (or composite parts) stands in. *)
+    let names =
+      if held args "id" then given
+      else begin
+        let parts = match getpath_s ctx.c_config ("entity." ^ entname ^ ".id.parts") with
+          | List r -> List.filter_map (function Str s -> Some s | _ -> None) !r
+          | _ -> if opname = "list" then [] else ["id"] in
+        List.fold_left (fun acc p ->
+            if not (List.mem p acc) && (held ctx.c_match p || held ctx.c_data p) then acc @ [p] else acc)
+          given parts
+      end in
+    List.iter (fun key ->
+        let is_id = key = "id" in
+        let is_reqd = not (isempty (select reqd_params (Str key)))
+                      || not (isempty (select reqd_query (Str key))) in
+        if is_id || is_reqd then begin
+          let v = param_value ctx ctx.c_point key in
+          let ka = (match op.op_alias with Map _ -> (match getp op.op_alias key with Str s -> Some s | _ -> None) | _ -> None) in
+          let qor = ref [jo [(key, v)]] in
+          (match ka with Some k -> qor := !qor @ [jo [(k, v)]] | None -> ());
+          (* An alternative, never a replacement: a seed keeping the parameter
+             flat is still found. *)
+          (match (match idfrom with Map _ -> getp idfrom key | _ -> Noval) with
+           | Str kf when kf <> key ->
+             qor := !qor @ [List.fold_right (fun seg acc -> jo [(seg, acc)]) (String.split_on_char '.' kf) v]
+           | _ -> ());
+          qand := !qand @ [jo [("`$OR`", ja !qor)]]
+        end) names;
     let q = jo [("`$AND`", ja !qand)] in
     (match ctx.c_ctrl.ctrl_explain with Map _ -> setp ctx.c_ctrl.ctrl_explain "test" (jo [("query", q)]) | _ -> ());
     q in
+  let store : (string * string * string, stored_slot) Hashtbl.t = Hashtbl.create 8 in
+  (* `binary: { <entity>: { <id>: { <slot>: content | { data, type, digest } } } }`;
+   * the entity's unnamed slot is seeded as `$body`. A seeded digest is
+   * answered as given. *)
+  let seed_slots seeds =
+    let seed_slot key st = locked lock (fun () -> Hashtbl.replace store key st) in
+    List.iter (fun ename ->
+        let ids = getp seeds ename in
+        List.iter (fun id ->
+            let slots = getp ids id in
+            List.iter (fun slot ->
+                let seed = getp slots slot in
+                let plain = match seed with Map _ -> true | _ -> false in
+                seed_slot (ename, id, if slot = "$body" then "" else slot)
+                  { sd_data = seed_bytes (if plain then getp seed "data" else seed);
+                    sd_type = (match getp seed "type" with Str t when plain -> t | _ -> "application/octet-stream");
+                    sd_untyped = (match getp seed "type" with Str _ when plain -> false | _ -> true);
+                    sd_etag = None;
+                    sd_digest = (match getp seed "digest" with Str d when plain -> Some d | _ -> None) })
+              (keysof slots)) (keysof ids)) (keysof seeds) in
+  let describe_store () =
+    let out = empty_map () in
+    locked lock (fun () ->
+        Hashtbl.iter (fun (e, id, slot) st ->
+            let em = match getp out e with Map _ as m -> m | _ -> let m = empty_map () in setp out e m; m in
+            let im = match getp em id with Map _ as m -> m | _ -> let m = empty_map () in setp em id m; m in
+            (* An empty key does not survive a value map: the unnamed slot is
+               described under `$body`, as it is seeded. *)
+            setp im (if slot = "" then "$body" else slot) (describe_slot (tagged st))) store);
+    out in
+  let explain_slot ctx st =
+    match ctx.c_ctrl.ctrl_explain with
+    | Map _ as ex ->
+      let t = match getp ex "test" with Map _ as m -> m | _ -> let m = empty_map () in setp ex "test" m; m in
+      setp t "slot" (describe_slot st)
+    | _ -> () in
+  (* The record a slot point names by its path parameters. A point with none
+     names the entity's one record: the first by key, where more are held. *)
+  let slot_record fctx op entmap =
+    match path_params fctx.c_point with
+    | [] -> (match keysof entmap with first :: _ -> getp entmap first | [] -> Noval)
+    | names ->
+      let args = jo (List.map (fun n -> (n, param_value fctx fctx.c_point n)) names) in
+      let ent = getelem (select entmap (build_args fctx op args)) (Num 0.0) in
+      (match ent with Map _ -> ignore (delprop ent (Str "$KEY")) | _ -> ());
+      ent in
+  let slot_answer fctx op entmap fetchdef way data =
+    let ent = slot_record fctx op entmap in
+    if is_nullish ent then respond fctx 404 Noval (Some (jo [("statusText", Str "Not found")]))
+    else begin
+      let slot = match getp (getp fctx.c_point "select") "$action" with Str a -> a | _ -> "" in
+      let key = (op.op_entity, vstr_of (getp ent "id"), slot) in
+      let headers = getp fetchdef "headers" in
+      let stored = Option.map tagged (Hashtbl.find_opt store key) in
+      if way = "write" then begin
+        let data = body_given data in
+        if precondition stored headers false <> None then
+          respond fctx 412 Noval (Some (jo [("statusText", Str "Precondition Failed")]))
+        else if not (digest_holds (vstr_of (header_ci headers "repr-digest")) data) then
+          respond fctx 400 Noval (Some (jo [("statusText", Str "Digest Mismatch")]))
+        else begin
+          let st = tagged { sd_data = data; sd_etag = None; sd_digest = None; sd_untyped = false;
+                            sd_type = (match String.trim (vstr_of (header_ci headers "content-type")) with
+                                | "" -> "application/octet-stream" | t -> t) } in
+          Hashtbl.replace store key st;
+          explain_slot fctx st;
+          respond fctx 200 (clone ent)
+            (Some (jo [("headers", jo [("etag", Str (Option.get st.sd_etag))])]))
+        end
+      end
+      else match stored with
+        | None -> respond fctx 404 Noval (Some (jo [("statusText", Str "Not found")]))
+        | Some st ->
+          explain_slot fctx st;
+          let st = match getp (getp fctx.c_point "response") "media" with
+            | Str m when st.sd_untyped -> { st with sd_type = m }
+            | _ -> st in
+          let size = String.length st.sd_data in
+          let etag = Option.get st.sd_etag in
+          let tags = [("etag", Str etag); ("accept-ranges", Str "bytes");
+                      ("repr-digest", Str (Option.value st.sd_digest ~default:""))] in
+          match precondition stored headers true with
+          | Some 412 -> (bytes_answer 412 "Precondition Failed" [] None, None)
+          | Some _ -> (bytes_answer 304 "Not Modified" [("etag", Str etag)] None, None)
+          | None ->
+            let if_range = String.trim (vstr_of (header_ci headers "if-range")) in
+            let range = if if_range = "" || if_range = etag
+              then range_of (vstr_of (header_ci headers "range")) size else None in
+            match range with
+            | Some (Error ()) ->
+              (bytes_answer 416 "Range Not Satisfiable" [("content-range", Str ("bytes */" ^ string_of_int size))] None, None)
+            | Some (Ok (a, b)) ->
+              (bytes_answer 206 "Partial Content"
+                 (tags @ [("content-type", Str st.sd_type);
+                          ("content-length", Str (string_of_int (b - a + 1)));
+                          ("content-range", Str (Printf.sprintf "bytes %d-%d/%d" a b size))])
+                 (Some (String.sub st.sd_data a (b - a + 1))), None)
+            | None ->
+              (bytes_answer 200 "OK"
+                 (tags @ [("content-type", Str st.sd_type); ("content-length", Str (string_of_int size))])
+                 (Some st.sd_data), None)
+    end in
+  (* A multipart write fills a slot per binary field, named for the field. *)
+  let parts_answer fctx entity id fetchdef data answer =
+    let data = body_given data in
+    let binary = match getp (getp fctx.c_point "body") "fields" with
+      | List r -> List.filter_map (fun f -> if getp f "binary" = Bool true then Some (vstr_of (getp f "name")) else None) !r
+      | _ -> [] in
+    match multipart_parts data (vstr_of (header_ci (getp fetchdef "headers") "content-type")) with
+    | None -> (jo [("status", vint_of 400); ("statusText", Str "Bad Request"); ("json", json_thunk Noval);
+                   ("headers", empty_map ())], None)
+    | Some parts ->
+      List.iter (fun (name, ctype, data) ->
+          if List.mem name binary then
+            Hashtbl.replace store (entity, vstr_of id, name)
+              (tagged { sd_data = data; sd_type = Option.value ctype ~default:"application/octet-stream"; sd_untyped = false;
+                        sd_etag = None; sd_digest = None })) parts;
+      answer () in
   let make_mock entity =
-    let resolve_match fctx explicit =
-      if (match explicit with Map _ -> size explicit > 0 | _ -> false) then explicit
-      else begin
-        let try_src src = match src with
-          | Map _ -> (match getp src "id" with Noval -> None | Str "__UNDEFINED__" -> None | v -> Some v)
-          | _ -> None in
-        match try_src fctx.c_match with Some v -> jo [("id", v)]
-        | None -> (match try_src fctx.c_data with Some v -> jo [("id", v)] | None -> empty_map ())
-      end in
-    fun fctx _url _fetchdef ->
+    let answer fctx fetchdef data =
       let op = fctx.c_op in
-      let entmap = match getp entity op.op_entity with Map _ as m -> m | _ -> empty_map () in
+      (* A record created for an entity nothing seeded is kept for the next call. *)
+      let entmap = match getp entity op.op_entity with
+        | Map _ as m -> m
+        | _ -> let m = empty_map () in setp entity op.op_entity m; m in
+      let slotkind = slot_kind fctx.c_config op.op_entity fctx.c_point op.op_name in
+      match slotkind with
+      | Some ("read" | "write" as way) -> slot_answer fctx op entmap fetchdef way data
+      | _ ->
+      let parts out_ent answer = match slotkind with
+        | Some "parts" -> parts_answer fctx op.op_entity (getp out_ent "id") fetchdef data answer
+        | _ -> answer () in
       (match op.op_name with
        | "load" ->
-         let args = build_args fctx op (resolve_match fctx fctx.c_reqmatch) in
+         let args = build_args fctx op fctx.c_reqmatch in
          let ent = getelem (select entmap args) (Num 0.0) in
          if is_nullish ent then respond fctx 404 Noval (Some (jo [("statusText", Str "Not found")]))
          else (ignore (delprop ent (Str "$KEY")); respond fctx 200 (clone ent) None)
@@ -1605,38 +2579,30 @@ let test_feature () : feature =
            respond fctx 200 (clone found) None
          end
        | "update" | "patch" ->
-         let update_match = empty_map () in
-         (match fctx.c_reqdata with
-          | Map _ ->
-            (match getp fctx.c_reqdata "id" with Noval -> () | v -> setp update_match "id" v);
-            (match getp op.op_alias "id" with
-             | Str alias_id -> (match getp fctx.c_reqdata alias_id with Noval -> () | v -> setp update_match alias_id v)
-             | _ -> ())
-          | _ -> ());
-         let update_match = if size update_match > 0 then update_match else resolve_match fctx (empty_map ()) in
-         let args = build_args fctx op update_match in
+         (* `$body` travels on the wire alone; the record is the rest. *)
+         let rest = (match fctx.c_reqdata with Map _ -> clone fctx.c_reqdata | _ -> empty_map ()) in
+         ignore (delprop rest (Str "$body"));
+         let args = build_args fctx op rest in
          let ent = getelem (select entmap args) (Num 0.0) in
          (* update miss: 404, never another record *)
          if is_nullish ent then respond fctx 404 Noval (Some (jo [("statusText", Str "Not found")]))
          else begin
-           (* `$body` travels on the wire alone; the record is the rest. *)
+           if slotkind = Some "parts" then ignore (body_given data);
            (match ent, fctx.c_reqdata with
-            | Map _, Map _ ->
-              let rest = clone fctx.c_reqdata in
-              ignore (delprop rest (Str "$body"));
-              ignore (merge (ja [ent; rest]))
+            | Map _, Map _ -> ignore (merge (ja [ent; rest]))
             | _ -> ());
            ignore (delprop ent (Str "$KEY"));
-           respond fctx 200 (clone ent) None
+           parts ent (fun () -> respond fctx 200 (clone ent) None)
          end
        | "remove" ->
-         let args = build_args fctx op (resolve_match fctx fctx.c_reqmatch) in
+         let args = build_args fctx op fctx.c_reqmatch in
          let ent = getelem (select entmap args) (Num 0.0) in
          (match ent with Map _ -> ignore (delprop entmap (getp ent "id")) | _ -> ());
          respond fctx 200 Noval None
        | "create" ->
          ignore (build_args fctx op fctx.c_reqdata);
-         let eid = let v = (cu fctx).u_param fctx (Str "id") in if is_nullish v then Str (random_id16 ()) else v in
+         if slotkind = Some "parts" then ignore (body_given data);
+         let eid = let v = param_value fctx fctx.c_point "id" in if is_nullish v then Str (random_id16 ()) else v in
          let ent = clone fctx.c_reqdata in
          (match ent with
           | Map _ ->
@@ -1647,9 +2613,16 @@ let test_feature () : feature =
              | _ -> ());
             (match eid with Str s -> setp entmap s ent | _ -> ());
             ignore (delprop ent (Str "$KEY"));
-            respond fctx 200 (clone ent) None
+            parts ent (fun () -> respond fctx 200 (clone ent) None)
           | _ -> respond fctx 200 ent None)
        | _ -> respond fctx 404 Noval (Some (jo [("statusText", Str "Unknown operation")]))) in
+    (* A body is read only for a record that is there, and outside the lock,
+     * as a caller's reader can block; the answer then looks the record up again. *)
+    fun fctx _url fetchdef ->
+      try locked lock (fun () -> answer fctx fetchdef None)
+      with Body_needed ->
+        let data = body_bytes (getp fetchdef "body") in
+        locked lock (fun () -> answer fctx fetchdef (Some data)) in
   let make_netsim net inner =
     let netcalls = ref 0 in
     let pick_latency () =
@@ -1661,19 +2634,24 @@ let test_feature () : feature =
         let mx = match getp lat "max" with Num n -> int_of_float n | _ -> mn in
         if mx <= mn then float_of_int mn else float_of_int (mn + ((mx - mn) asr 1))
       | _ -> 0. in
-    let sleep ms = if ms > 0. then (match getp net "sleep" with Func _ as fn -> ignore (call_vfn fn (Num ms)) | _ -> ()) in
+    let faults = Sdk_binary.body_faults (getp net "body") (sleep_of net) in
     fun fctx url fetchdef ->
-      incr netcalls; let call = !netcalls in
+      let call = locked lock (fun () -> incr netcalls; !netcalls) in
+      let aborted () = (Noval, Some (ctx_make_error fctx "request_aborted" "request aborted")) in
+      let sleep ms = wait_of net fetchdef ms in
       if getp net "offline" = Bool true then
-        (sleep (pick_latency ()); (Noval, Some (ctx_make_error fctx "netsim_offline" ("Simulated network offline (URL was: \"" ^ url ^ "\")"))))
+        (if sleep (pick_latency ()) then aborted () else (Noval, Some (ctx_make_error fctx "netsim_offline" ("Simulated network offline (URL was: \"" ^ url ^ "\")"))))
       else if call <= (match getp net "errorTimes" with Num n -> int_of_float n | _ -> 0) then
-        (sleep (pick_latency ()); (Noval, Some (ctx_make_error fctx "netsim_conn" ("Simulated connection error (call " ^ string_of_int call ^ ")"))))
+        (if sleep (pick_latency ()) then aborted () else (Noval, Some (ctx_make_error fctx "netsim_conn" ("Simulated connection error (call " ^ string_of_int call ^ ")"))))
       else if call <= (match getp net "failTimes" with Num n -> int_of_float n | _ -> 0) then begin
-        sleep (pick_latency ());
+        if sleep (pick_latency ()) then aborted () else
         let status = match getp net "failStatus" with Num n -> int_of_float n | _ -> 503 in
-        (jo [("status", vint_of status); ("statusText", Str "Simulated Failure"); ("body", Str "not-used"); ("json", json_thunk Noval); ("headers", empty_map ())], None)
+        (jo [("status", vint_of status); ("statusText", Str "Simulated Failure"); ("body", ja [Str "not-used"]); ("json", json_thunk Noval); ("headers", empty_map ())], None)
       end
-      else (sleep (pick_latency ()); inner fctx url fetchdef) in
+      else if sleep (pick_latency ()) then aborted ()
+      else match inner fctx url fetchdef with
+        | (Map _ as res, None) -> (faults fetchdef res, None)
+        | other -> other in
   f.f_init <- (fun ctx opts ->
       let entity = match getp opts "entity" with Map _ as m -> m | _ -> empty_map () in
       (cc ctx).cl_mode <- "test";
@@ -1689,6 +2667,9 @@ let test_feature () : feature =
            end);
           v) entity);
       let mock = make_mock entity in
+      seed_slots (getp opts "binary");
+      track_set (cc ctx) "testslots" (Func (fun _ _ _ _ -> describe_store ()));
+      track_set (cc ctx) "testseed" (Func (fun _ seeds _ _ -> seed_slots seeds; Noval));
       let u = cu ctx in
       (match getp opts "net" with
        | Map _ as net -> u.u_fetcher <- make_netsim net mock
@@ -1702,34 +2683,45 @@ let test_feature () : feature =
 let make_client_base ~(config : value) ~(make_feature : string -> feature) (options : value) : sdk_client =
   let utility = new_utility () in
   register utility;
-  let client = { cl_mode = "live"; cl_features = []; cl_options = Noval;
-                 cl_utility = utility; cl_rootctx = None; cl_track = empty_map () } in
+  let client = { cl_mode = "live"; cl_features = []; cl_held = empty_map ();
+                 cl_utility = utility; cl_rootctx = None; cl_track = empty_map (); cl_binary = None;
+                 cl_signer = None } in
   let rootopts = if is_noval options then empty_map () else options in
-  let rootctx = utility.u_make_context
+  let given = utility.u_make_context
       { (default_ctxspec ()) with cs_client = Some client; cs_utility = Some utility;
                                   cs_config = Some config; cs_options = Some rootopts;
                                   cs_shared = Some (empty_map ()) } None in
+  client.cl_rootctx <- Some given;
+  let opts = utility.u_make_options given in
+  (* Filled in place: the root context holds the client before its options are validated. *)
+  (match opts with Map o -> List.iter (fun (k, v) -> setp client.cl_held k v) o.entries | _ -> ());
+  (* A copy: the pipeline reads the table, so a write inside it changes no request. *)
+  let rootctx = { given with c_options = clone opts } in
   client.cl_rootctx <- Some rootctx;
-  let opts = utility.u_make_options rootctx in
-  client.cl_options <- opts;
-  if getpath_s opts "feature.test.active" = Bool true then client.cl_mode <- "test";
-  rootctx.c_options <- opts;
+  if is_true (Sdk_option.feature_option rootctx "test" "active") then client.cl_mode <- "test";
   (* Add features in the resolved order (make_options records an explicit
      array order, else defaults to test-first). Ordering matters: the `test`
      feature installs the base mock transport and the features whose model
      declares `transport: 'wrap'` wrap whatever is current, so `test` must be
      added before them to sit at the base of the wrapper chain. *)
-  let feature_opts = match to_map (getp opts "feature") with Map _ as m -> m | _ -> empty_map () in
-  let feature_order = match getpath_s opts "__derived__.featureorder" with List r -> !r | _ -> [] in
+  let feature_order =
+    match Sdk_option.option rootctx Sdk_option.derived_featureorder with List r -> !r | _ -> [] in
   List.iter (fun fname_v ->
       match fname_v with
-      | Str fname ->
-        (match to_map (getp feature_opts fname) with
-         | Map _ as fopts -> if getp fopts "active" = Bool true then utility.u_feature_add rootctx (make_feature fname)
-         | _ -> ())
+      | Str fname when is_true (Sdk_option.feature_option rootctx fname "active") ->
+        utility.u_feature_add rootctx (make_feature fname)
       | _ -> ())
     feature_order;
-  List.iter (fun ftr -> utility.u_feature_init rootctx ftr) client.cl_features;
+  (* A signer wraps the base transport wherever it sits in the order: it
+     inits after the last base feature and before every wrapping one. *)
+  let role ftr =
+    match getpath_s config ("feature." ^ ftr.f_name ^ ".transport") with Str r -> r | _ -> "" in
+  let signers, rest = List.partition (fun ftr -> role ftr = "sign") client.cl_features in
+  let at = snd (List.fold_left (fun (i, at) ftr ->
+      (i + 1, if role ftr = "base" then i + 1 else at)) (0, 0) rest) in
+  let before = List.filteri (fun i _ -> i < at) rest in
+  let after = List.filteri (fun i _ -> i >= at) rest in
+  List.iter (fun ftr -> utility.u_feature_init rootctx ftr) (before @ signers @ after);
   utility.u_feature_hook rootctx "PostConstruct";
   client
 
@@ -1738,21 +2730,20 @@ let prepare (client : sdk_client) (fetchargs : value) : value =
   let fetchargs = if is_noval fetchargs then empty_map () else fetchargs in
   let ctrl = match to_map (getp fetchargs "ctrl") with Map _ as m -> m | _ -> empty_map () in
   let ctx = u.u_make_context { (default_ctxspec ()) with cs_opname = Some "prepare"; cs_ctrl = Some ctrl } client.cl_rootctx in
-  let options = client.cl_options in
+  let text id = match Sdk_option.option ctx (Sdk_option.entry id) with Str s -> s | _ -> "" in
   let path = match getp fetchargs "path" with Str s -> s | _ -> "" in
   let method_ = String.uppercase_ascii
       (match getp fetchargs "method" with Str s when s <> "" -> s | _ -> "GET") in
-  let allow_method = getpath_s options "allow.method" in
-  if not (allow_list_has allow_method method_) then
+  if not (Sdk_option.allows (Sdk_option.option ctx Sdk_option.derived_allowmethod) method_) then
     raise (Sdk_error_exc (ctx_make_error ctx "spec_method_allow"
-      ("Method \"" ^ method_ ^ "\" not allowed by SDK option allow.method value: \"" ^
-       (match allow_method with Str s -> s | _ -> "") ^ "\"")));
-  let params = match to_map (getp fetchargs "params") with Map _ as m -> m | _ -> empty_map () in
+      ("Method \"" ^ method_ ^ "\" not allowed by SDK option " ^ Sdk_option.path "allow.method"
+       ^ " value: \"" ^ Sdk_option.listed (Sdk_option.option ctx (Sdk_option.entry "allow.method")) ^ "\"")));
+  let params = direct_params ctx path (to_map (getp fetchargs "params")) in
   let query = match to_map (getp fetchargs "query") with Map _ as m -> m | _ -> empty_map () in
   let headers = u.u_prepare_headers ctx in
-  let base = match getp options "base" with Str s -> s | _ -> "" in
-  let prefix = match getp options "prefix" with Str s -> s | _ -> "" in
-  let suffix = match getp options "suffix" with Str s -> s | _ -> "" in
+  let base = text "base" in
+  let prefix = text "path.prefix" in
+  let suffix = text "path.suffix" in
   let sp = new_spec (jo [("base", Str base); ("prefix", Str prefix); ("suffix", Str suffix);
                          ("path", Str path); ("method", Str method_); ("params", params);
                          ("query", query); ("headers", headers); ("body", getp fetchargs "body");
@@ -1772,14 +2763,17 @@ let prepare (client : sdk_client) (fetchargs : value) : value =
 
 (* Is this raw-access op permitted by the SDK's allow.op option? *)
 let op_allowed (client : sdk_client) (op : string) : bool =
-  allow_list_has (getpath_s client.cl_options "allow.op") op
+  match client.cl_rootctx with
+  | Some root -> Sdk_option.allows (Sdk_option.option root Sdk_option.derived_allowop) op
+  | None -> false
 
 let op_denied (client : sdk_client) (op : string) : value =
-  let allow = match getpath_s client.cl_options "allow.op" with
-    | Str s -> s | _ -> "" in
+  let allow = match client.cl_rootctx with
+    | Some root -> Sdk_option.listed (Sdk_option.option root (Sdk_option.entry "allow.op"))
+    | None -> "" in
   jo [("ok", Bool false);
       ("err", Str ("VoxgigSolardemoSDK: " ^ op ^ ": operation not allowed by" ^
-                   " SDK option allow.op value: \"" ^ allow ^ "\""))]
+                   " SDK option " ^ Sdk_option.path "allow.op" ^ " value: \"" ^ allow ^ "\""))]
 
 (* Ungated request path shared by direct and graphql, each of which checks its
  * own allow.op token first. Separate, rather than a flag on fetchargs: a
@@ -1815,13 +2809,18 @@ let raw_request (client : sdk_client) (fetchargs : value) : value =
                               ("request: " ^ string_of_int status ^ ": " ^ vstring (getp fetched "statusText"))) in
                Some (unreadable_body ctx status headers (getp fetched "body") (getp fetchdef "headers") failed)
              end else None in
+           (* Bytes are not text: decoding them would invent characters. *)
+           let text =
+             if is_binary_response Noval (vstring (header_ci headers "content-type")) then []
+             else if no_body then [("text", Str "")]
+             else match getp fetched "body" with Str _ as t -> [("text", t)] | _ -> [] in
            (match body_err with
             | Some e ->
-              jo [("ok", Bool false); ("status", vint_of status); ("headers", headers);
-                  ("data", json_data); ("err", u.u_clean ctx (err_to_value e))]
+              jo ([("ok", Bool false); ("status", vint_of status); ("headers", headers);
+                   ("data", json_data)] @ text @ [("err", u.u_clean ctx (err_to_value e))])
             | None ->
-              jo [("ok", Bool (status >= 200 && status < 300)); ("status", vint_of status);
-                  ("headers", headers); ("data", json_data)])
+              jo ([("ok", Bool (status >= 200 && status < 300)); ("status", vint_of status);
+                   ("headers", headers); ("data", json_data)] @ text))
          | _ -> jo [("ok", Bool false); ("err", err_to_value (ctx_make_error ctx "direct_invalid" "invalid response type"))]))
 
 (* Raw endpoint access is operator-controllable, like every entity op.
@@ -1878,7 +2877,11 @@ let sdk_test ~(config : value) ~(make_feature : string -> feature) (testopts : v
   let sdkopts = match clone (if is_noval sdkopts then empty_map () else sdkopts) with Map _ as m -> m | _ -> empty_map () in
   let testopts = match clone (if is_noval testopts then empty_map () else testopts) with Map _ as m -> m | _ -> empty_map () in
   setp testopts "active" (Bool true);
-  ignore (setpath sdkopts (Str "feature.test") testopts);
+  (* Each test option at its own path, wherever the model places it. *)
+  ignore (setpath sdkopts (Str (Sdk_option.path "feature" ^ ".test")) (empty_map ()));
+  List.iter (fun key ->
+      ignore (setpath sdkopts (Str (Sdk_option.feature_path "test" key)) (getprop_raw testopts key)))
+    (keysof testopts);
   let sdk = make_client_base ~config ~make_feature sdkopts in
   sdk.cl_mode <- "test";
   sdk

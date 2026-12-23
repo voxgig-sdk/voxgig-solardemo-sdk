@@ -28,12 +28,13 @@ pub fn make_config() Value {
                         h.vstr("x-api-key"),
                         h.vstr("idempotency-key"),
                     }) },
+                    .{ "trace", h.vbool(false) },
                 }) },
                 .{ "optspec", h.jo(&.{
                     .{ "now", h.vstr("`$FUNCTION`") },
                     .{ "onEntry", h.vstr("`$FUNCTION`") },
                 }) },
-                .{ "strict", h.vbool(false) },
+                .{ "strict", h.vbool(true) },
                 .{ "transport", h.vstr("none") },
             }) },
             .{ "idempotency", h.jo(&.{
@@ -55,7 +56,7 @@ pub fn make_config() Value {
                 .{ "optspec", h.jo(&.{
                     .{ "keygen", h.vstr("`$FUNCTION`") },
                 }) },
-                .{ "strict", h.vbool(false) },
+                .{ "strict", h.vbool(true) },
                 .{ "transport", h.vstr("none") },
             }) },
             .{ "metrics", h.jo(&.{
@@ -64,47 +65,50 @@ pub fn make_config() Value {
                 }) },
                 .{ "optspec", h.jo(&.{
                     .{ "now", h.vstr("`$FUNCTION`") },
+                    .{ "sink", h.vstr("`$FUNCTION`") },
                 }) },
-                .{ "strict", h.vbool(false) },
+                .{ "strict", h.vbool(true) },
                 .{ "transport", h.vstr("none") },
             }) },
             .{ "paging", h.jo(&.{
                 .{ "options", h.jo(&.{
                     .{ "active", h.vbool(false) },
-                    .{ "afterVar", h.vstr("after") },
-                    .{ "cursorParam", h.vstr("cursor") },
-                    .{ "firstVar", h.vstr("first") },
-                    .{ "limitParam", h.vstr("limit") },
-                    .{ "pageParam", h.vstr("page") },
-                    .{ "startPage", h.vnum(1) },
+                    .{ "next", h.vstr("auto") },
+                    .{ "variable", h.jo(&.{
+                        .{ "after", h.vstr("after") },
+                        .{ "first", h.vstr("first") },
+                    }) },
+                    .{ "param", h.jo(&.{
+                        .{ "cursor", h.vstr("cursor") },
+                        .{ "limit", h.vstr("limit") },
+                        .{ "page", h.vstr("page") },
+                    }) },
+                    .{ "start", h.vnum(1) },
                 }) },
                 .{ "optspec", h.jo(&.{
                     .{ "limit", h.vstr("`$NUMBER`") },
                     .{ "ops", h.vstr("`$LIST`") },
                 }) },
-                .{ "strict", h.vbool(false) },
+                .{ "strict", h.vbool(true) },
                 .{ "transport", h.vstr("none") },
             }) },
             .{ "ratelimit", h.jo(&.{
                 .{ "options", h.jo(&.{
                     .{ "active", h.vbool(false) },
-                    .{ "burst", h.vnum(5) },
                     .{ "rate", h.vnum(5) },
                 }) },
                 .{ "optspec", h.jo(&.{
+                    .{ "burst", h.vstr("`$NUMBER`") },
                     .{ "now", h.vstr("`$FUNCTION`") },
                     .{ "sleep", h.vstr("`$FUNCTION`") },
                 }) },
-                .{ "strict", h.vbool(false) },
+                .{ "strict", h.vbool(true) },
                 .{ "transport", h.vstr("wrap") },
             }) },
             .{ "retry", h.jo(&.{
                 .{ "options", h.jo(&.{
                     .{ "active", h.vbool(false) },
                     .{ "factor", h.vnum(2) },
-                    .{ "maxDelay", h.vnum(2000) },
-                    .{ "minDelay", h.vnum(50) },
-                    .{ "retries", h.vnum(2) },
                     .{ "statuses", h.ja(&.{
                         h.vnum(408),
                         h.vnum(425),
@@ -114,12 +118,17 @@ pub fn make_config() Value {
                         h.vnum(503),
                         h.vnum(504),
                     }) },
+                    .{ "delay", h.jo(&.{
+                        .{ "max", h.vnum(2000) },
+                        .{ "min", h.vnum(50) },
+                    }) },
+                    .{ "count", h.vnum(2) },
                 }) },
                 .{ "optspec", h.jo(&.{
                     .{ "jitter", h.vstr("`$BOOLEAN`") },
                     .{ "sleep", h.vstr("`$FUNCTION`") },
                 }) },
-                .{ "strict", h.vbool(false) },
+                .{ "strict", h.vbool(true) },
                 .{ "transport", h.vstr("wrap") },
             }) },
             .{ "secrets", h.jo(&.{
@@ -128,22 +137,41 @@ pub fn make_config() Value {
                     .{ "cache", h.vbool(true) },
                     .{ "exchange", h.jo(&.{
                         .{ "active", h.vbool(false) },
+                        .{ "grant", h.vstr("refresh_token") },
                         .{ "method", h.vstr("POST") },
                         .{ "path", h.vstr("auth/token") },
                         .{ "redirect", h.vstr("refuse") },
-                        .{ "refresh", h.vstr("") },
                         .{ "request", h.vstr("refresh_token") },
                         .{ "response", h.vstr("access_token") },
                         .{ "retries", h.vnum(1) },
                         .{ "statuses", h.ja(&.{
                             h.vnum(401),
                         }) },
+                        .{ "url", h.vstr("") },
                     }) },
-                    .{ "name", h.vstr("apikey") },
+                    .{ "name", h.vstr("") },
                     .{ "providers", h.olist() },
                 }) },
-                .{ "optspec", h.omap() },
-                .{ "strict", h.vbool(false) },
+                .{ "optspec", h.jo(&.{
+                    .{ "exchange", h.jo(&.{
+                        .{ "url", h.ja(&.{
+                            h.vstr("`$NOF`"),
+                            h.jo(&.{
+                                .{ "min", h.vnum(1) },
+                            }),
+                            h.ja(&.{
+                                h.vstr("`$EXACT`"),
+                                h.vstr(""),
+                            }),
+                            h.ja(&.{
+                                h.vstr("`$LIKE`"),
+                                h.vstr("^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]"),
+                            }),
+                            h.vstr("`$NIL`"),
+                        }) },
+                    }) },
+                }) },
+                .{ "strict", h.vbool(true) },
                 .{ "transport", h.vstr("wrap") },
             }) },
             .{ "test", h.jo(&.{
@@ -151,10 +179,22 @@ pub fn make_config() Value {
                     .{ "active", h.vbool(false) },
                 }) },
                 .{ "optspec", h.jo(&.{
+                    .{ "binary", h.vstr("`$MAP`") },
                     .{ "entity", h.vstr("`$MAP`") },
-                    .{ "net", h.vstr("`$MAP`") },
+                    .{ "net", h.jo(&.{
+                        .{ "body", h.vstr("`$MAP`") },
+                        .{ "errorTimes", h.vstr("`$NUMBER`") },
+                        .{ "failStatus", h.vstr("`$NUMBER`") },
+                        .{ "failTimes", h.vstr("`$NUMBER`") },
+                        .{ "latency", h.jo(&.{
+                            .{ "max", h.vstr("`$NUMBER`") },
+                            .{ "min", h.vstr("`$NUMBER`") },
+                        }) },
+                        .{ "offline", h.vstr("`$BOOLEAN`") },
+                        .{ "sleep", h.vstr("`$FUNCTION`") },
+                    }) },
                 }) },
-                .{ "strict", h.vbool(false) },
+                .{ "strict", h.vbool(true) },
                 .{ "transport", h.vstr("base") },
             }) },
             .{ "timeout", h.jo(&.{
@@ -167,7 +207,7 @@ pub fn make_config() Value {
                     .{ "now", h.vstr("`$FUNCTION`") },
                     .{ "setTimer", h.vstr("`$FUNCTION`") },
                 }) },
-                .{ "strict", h.vbool(false) },
+                .{ "strict", h.vbool(true) },
                 .{ "transport", h.vstr("wrap") },
             }) },
         }) },
@@ -175,10 +215,6 @@ pub fn make_config() Value {
             .{ "base", h.vstr("http://localhost:8901") },
             .{ "headers", h.jo(&.{
                 .{ "content-type", h.vstr("application/json") },
-            }) },
-            .{ "entity", h.jo(&.{
-                .{ "moon", h.omap() },
-                .{ "planet", h.omap() },
             }) },
         }) },
         .{ "entity", h.jo(&.{
@@ -271,6 +307,7 @@ pub fn make_config() Value {
                                         h.vstr("planet_id"),
                                     }) },
                                 }) },
+                                .{ "credential", h.vstr("none") },
                                 .{ "response", h.jo(&.{
                                     .{ "kind", h.vstr("json") },
                                     .{ "media", h.vstr("application/json") },
@@ -327,6 +364,7 @@ pub fn make_config() Value {
                                         h.vstr("planet_id"),
                                     }) },
                                 }) },
+                                .{ "credential", h.vstr("none") },
                                 .{ "response", h.jo(&.{
                                     .{ "kind", h.vstr("json") },
                                     .{ "media", h.vstr("application/json") },
@@ -399,6 +437,7 @@ pub fn make_config() Value {
                                         h.vstr("planet_id"),
                                     }) },
                                 }) },
+                                .{ "credential", h.vstr("none") },
                                 .{ "response", h.jo(&.{
                                     .{ "kind", h.vstr("json") },
                                     .{ "media", h.vstr("application/json") },
@@ -471,6 +510,7 @@ pub fn make_config() Value {
                                         h.vstr("planet_id"),
                                     }) },
                                 }) },
+                                .{ "credential", h.vstr("none") },
                             }),
                         }) },
                     }) },
@@ -539,6 +579,7 @@ pub fn make_config() Value {
                                         h.vstr("planet_id"),
                                     }) },
                                 }) },
+                                .{ "credential", h.vstr("none") },
                                 .{ "response", h.jo(&.{
                                     .{ "kind", h.vstr("json") },
                                     .{ "media", h.vstr("application/json") },
@@ -550,7 +591,10 @@ pub fn make_config() Value {
                 .{ "relations", h.jo(&.{
                     .{ "ancestors", h.ja(&.{
                         h.ja(&.{
-                            h.vstr("$.main.kit.entity.planet"),
+                            h.jo(&.{
+                                .{ "entity", h.vstr("$.main.kit.entity.planet") },
+                                .{ "kind", h.vstr("param") },
+                            }),
                         }),
                     }) },
                 }) },
@@ -664,6 +708,7 @@ pub fn make_config() Value {
                                         h.vstr("id"),
                                     }) },
                                 }) },
+                                .{ "credential", h.vstr("none") },
                                 .{ "response", h.jo(&.{
                                     .{ "kind", h.vstr("json") },
                                     .{ "media", h.vstr("application/json") },
@@ -719,6 +764,7 @@ pub fn make_config() Value {
                                         h.vstr("id"),
                                     }) },
                                 }) },
+                                .{ "credential", h.vstr("none") },
                                 .{ "response", h.jo(&.{
                                     .{ "kind", h.vstr("json") },
                                     .{ "media", h.vstr("application/json") },
@@ -747,6 +793,7 @@ pub fn make_config() Value {
                                 }) },
                                 .{ "args", h.omap() },
                                 .{ "select", h.omap() },
+                                .{ "credential", h.vstr("none") },
                                 .{ "response", h.jo(&.{
                                     .{ "kind", h.vstr("json") },
                                     .{ "media", h.vstr("application/json") },
@@ -781,6 +828,7 @@ pub fn make_config() Value {
                                 }) },
                                 .{ "args", h.omap() },
                                 .{ "select", h.omap() },
+                                .{ "credential", h.vstr("none") },
                                 .{ "response", h.jo(&.{
                                     .{ "kind", h.vstr("json") },
                                     .{ "media", h.vstr("application/json") },
@@ -837,6 +885,7 @@ pub fn make_config() Value {
                                         h.vstr("id"),
                                     }) },
                                 }) },
+                                .{ "credential", h.vstr("none") },
                                 .{ "response", h.jo(&.{
                                     .{ "kind", h.vstr("json") },
                                     .{ "media", h.vstr("application/json") },
@@ -893,6 +942,7 @@ pub fn make_config() Value {
                                         h.vstr("id"),
                                     }) },
                                 }) },
+                                .{ "credential", h.vstr("none") },
                             }),
                         }) },
                     }) },
@@ -945,6 +995,7 @@ pub fn make_config() Value {
                                         h.vstr("id"),
                                     }) },
                                 }) },
+                                .{ "credential", h.vstr("none") },
                                 .{ "response", h.jo(&.{
                                     .{ "kind", h.vstr("json") },
                                     .{ "media", h.vstr("application/json") },
@@ -957,6 +1008,12 @@ pub fn make_config() Value {
                     .{ "ancestors", h.olist() },
                 }) },
             }) },
+        }) },
+        .{ "servers", h.ja(&.{
+            h.jo(&.{
+                .{ "name", h.vstr("0") },
+                .{ "url", h.vstr("http://localhost:8901") },
+            }),
         }) },
     });
 }

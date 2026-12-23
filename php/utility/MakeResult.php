@@ -5,6 +5,10 @@ declare(strict_types=1);
 
 class VoxgigSolardemoMakeResult
 {
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @return array{0: ?VoxgigSolardemoResult, 1: ?VoxgigSolardemoError}
+     */
     public static function call(VoxgigSolardemoContext $ctx): array
     {
         if (isset($ctx->out['result'])) {

@@ -68,6 +68,27 @@ FH bool fh_present(const char* csv) {
   return true;
 }
 
+// ---- a client that signs -----------------------------------------------------
+
+// A client that would sign is refused while the signer is off, so where this
+// SDK carries the signer these options switch it on, as a caller would.
+FH voxgig_value* fh_signed(voxgig_value* opts) {
+  voxgig_value* given = voxgig_is_map(opts) ? voxgig_clone(opts) : v_map();
+  if (!fh_has_feature("hmac") || !signs(given)) return given;
+  voxgig_value* feature = getp(given, "feature");
+  if (!voxgig_is_map(feature)) {
+    feature = v_map();
+    setp(given, "feature", feature);
+  }
+  voxgig_value* hmac = getp(feature, "hmac");
+  if (!voxgig_is_map(hmac)) {
+    hmac = v_map();
+    setp(feature, "hmac", hmac);
+  }
+  setp(hmac, "active", v_bool(true));
+  return given;
+}
+
 // ---- deterministic virtual clock -------------------------------------------
 // now() advances only when sleep(ms) is called, so timing-based features can
 // be asserted without real delays. Exposed as voxgig FUNC injectables.
@@ -186,8 +207,11 @@ typedef struct {
 // fh_make: a real (test-mode) client, an isolated utility whose fetcher is the
 // mock server, and the requested features initialised (in order) against it.
 // Fires PostConstruct once wiring is complete.
-FH FhHarness fh_make(Fetcher* server, FhFeat* feats, size_t nfeats) {
-  VoxgigSolardemoSDK* client = test_sdk(NULL, NULL);
+// fh_make_opts: fh_make with the client's own options (sdkopts), so a test can
+// reach what make_options does with them, such as registering a secret.
+FH FhHarness fh_make_opts(voxgig_value* sdkopts, Fetcher* server, FhFeat* feats,
+                          size_t nfeats) {
+  VoxgigSolardemoSDK* client = test_sdk(NULL, at_path(sdkopts));
   client->features_len = 0; // clear the config-driven features
 
   Utility* utility = sdk_get_utility(client);
@@ -222,6 +246,10 @@ FH FhHarness fh_make(Fetcher* server, FhFeat* feats, size_t nfeats) {
   return h;
 }
 
+FH FhHarness fh_make(Fetcher* server, FhFeat* feats, size_t nfeats) {
+  return fh_make_opts(NULL, server, feats, nfeats);
+}
+
 typedef struct {
   const char* entity; // NULL/"" -> "widget"
   const char* op;     // NULL/"" -> "load"
@@ -231,6 +259,12 @@ typedef struct {
   voxgig_value* headers;
   voxgig_value* body;
   voxgig_value* ctrl;
+  voxgig_value* reqmatch; // the call's request argument (match ops)
+  voxgig_value* reqdata;  // the call's request argument (data ops)
+  voxgig_value* reopen;   // the fetch definition's reopen, for a body function
+  const BinaryField* given; // the call's sources beside the data
+  size_t ngiven;
+  voxgig_value* lifted;   // the binary values lifted out of the data
 } FhOpSpec;
 
 typedef struct {
@@ -246,6 +280,13 @@ FH const char* fh_default_method(const char* op) {
   if (strcmp(op, "update") == 0 || strcmp(op, "patch") == 0) return "PATCH";
   if (strcmp(op, "remove") == 0) return "DELETE";
   return "GET";
+}
+
+// Which request argument an operation reads, as the generated Context decides.
+FH const char* fh_op_input(const char* op) {
+  return (strcmp(op, "create") == 0 || strcmp(op, "update") == 0 || strcmp(op, "patch") == 0)
+             ? "data"
+             : "match";
 }
 
 FH char* fh_scalar_str(voxgig_value* v) {
@@ -307,11 +348,12 @@ FH char* fh_build_url(Spec* spec) {
   }
   free((void*)keys);
 
-  char* url = (char*)malloc(strlen(base) + strlen(path) + strlen(qs) + 2);
+  size_t n = strlen(base) + strlen(path) + strlen(qs) + 2;
+  char* url = (char*)malloc(n);
   if (qs[0])
-    sprintf(url, "%s%s?%s", base, path, qs);
+    snprintf(url, n, "%s%s?%s", base, path, qs);
   else
-    sprintf(url, "%s%s", base, path);
+    snprintf(url, n, "%s%s", base, path);
   return url;
 }
 
@@ -371,8 +413,18 @@ FH FhOpResult fh_op(FhHarness* h, FhOpSpec o) {
   memset(&cs, 0, sizeof(cs));
   cs.opname = opname;
   cs.ctrl = ctrl;
+  cs.reqmatch = o.reqmatch;
+  cs.reqdata = o.reqdata;
   Context* ctx = make_context_util(cs, h->rootctx);
-  ctx->op = operation_new(cmap(2, "entity", v_str(entity), "name", v_str(opname)));
+  ctx->op = operation_new(cmap(3, "entity", v_str(entity), "name", v_str(opname), "input",
+                               v_str(fh_op_input(opname))));
+
+  ctx->given = o.given;
+  ctx->ngiven = o.ngiven;
+  if (voxgig_is_map(o.lifted)) {
+    ctx->lifted = o.lifted;
+    ctx->sources_lifted = true;
+  }
 
   Utility* util = context_util(ctx);
 
@@ -384,6 +436,9 @@ FH FhOpResult fh_op(FhHarness* h, FhOpSpec o) {
   }
 
   feature_hook_util(ctx, "PreSpec");
+  if (NULL != ctx->out_spec_err) {
+    return fh_fail(h, ctx, ctx->out_spec_err);
+  }
 
   char pathbuf[256];
   const char* path = (o.path && o.path[0]) ? o.path : NULL;
@@ -417,7 +472,20 @@ FH FhOpResult fh_op(FhHarness* h, FhOpSpec o) {
 
   voxgig_value* fetchdef = cmap(3, "url", v_str(url), "method", v_str(spec->method),
                                 "headers", v_share(spec->headers));
-  if (spec->body && !v_is_noval(spec->body)) setp(fetchdef, "body", v_share(spec->body));
+  // Serialised, as make_fetch_def serialises a structured body.
+  if (spec->body && voxgig_is_node(spec->body)) {
+    voxgig_value* flags = cmap(1, "indent", v_int(0));
+    char* js = voxgig_jsonify(spec->body, flags);
+    voxgig_release(flags);
+    setp(fetchdef, "body", v_str(js ? js : ""));
+    free(js);
+  }
+  else if (spec->body && !v_is_noval(spec->body)) {
+    setp(fetchdef, "body", v_share(spec->body));
+  }
+  if (voxgig_is_func(ctx->ctrl->signal)) setp(fetchdef, "signal", v_share(ctx->ctrl->signal));
+  if (voxgig_is_func(o.reopen)) setp(fetchdef, "reopen", o.reopen);
+  ctx_out_extra_set(ctx, "fetchdef", v_share(fetchdef));
 
   PNError* ferr = NULL;
   voxgig_value* fetched = utility_fetch(util, ctx, url, fetchdef, &ferr);

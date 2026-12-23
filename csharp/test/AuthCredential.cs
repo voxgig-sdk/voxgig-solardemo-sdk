@@ -13,15 +13,15 @@ internal record AuthCredential(string Bag, string Name, string Pair)
 {
     internal Dictionary<string, object?> Container(Spec spec) => Bag == "query" ? spec.Query : spec.Headers;
 
-    // Null is a public API, a legitimate shape.
-    internal static AuthCredential? Probe(bool basic)
+    // Null is a public API, a legitimate shape. A `scheme` given is the one
+    // the caller's own client was pinned to.
+    internal static AuthCredential? Probe(bool both, object? scheme = null)
     {
-        var client = VoxgigSolardemoSDK.TestSDK(null, new Dictionary<string, object?>
-        {
-            ["apikey"] = "K",
-            ["secret"] = basic ? "S" : "",
-            ["auth"] = new Dictionary<string, object?> { ["prefix"] = "Bearer", ["basic"] = basic },
-        });
+        var auth = new Dictionary<string, object?> { ["prefix"] = "Bearer" };
+        if (scheme != null) auth["scheme"] = scheme;
+        var opts = TestRunner.Credential("K", both ? "S" : null, TestRunner.SchemeNamed(scheme));
+        opts["auth"] = auth;
+        var client = VoxgigSolardemoSDK.TestSDK(null, TestRunner.AtPath(opts));
         var utility = client.GetUtility();
         var ctx = utility.MakeContext(new Dictionary<string, object?>
         {
@@ -43,13 +43,17 @@ internal record AuthCredential(string Bag, string Name, string Pair)
         return null;
     }
 
-    // The second probe switches Basic on: an HTTP Basic API's config carries
-    // `auth.basic: true`, whose branch writes nothing without a secret, so a
-    // probe left on that branch would read an auth-active SDK as public.
-    internal static AuthCredential? Discover()
+    // The second probe sets every slot the scheme binds, so something lands
+    // unless the API is public, and always where the scheme takes a
+    // credential it does not sign with.
+    internal static AuthCredential? Discover(object? scheme = null)
     {
-        var cred = Probe(false);
-        Assert.True((cred == null) == (Probe(true) == null), "credential probe missed Basic auth");
+        var cred = Probe(false, scheme);
+        Assert.True((cred == null) == (Probe(true, scheme) == null), "credential probe missed Basic auth");
+        var chosen = TestRunner.SchemeNamed(scheme) ?? TestRunner.SchemeOf();
+        var takes = !"hmac".Equals(Voxgig.Struct.StructUtils.GetProp(chosen, "kind"))
+            && Voxgig.Struct.StructUtils.GetProp(chosen, "needs") is System.Collections.IList { Count: > 0 };
+        Assert.True(cred != null || !takes, "the probe found no credential, where this SDK's scheme takes one");
         return cred;
     }
 

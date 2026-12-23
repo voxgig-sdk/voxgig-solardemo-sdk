@@ -28,7 +28,7 @@ describe("MoonEntity", function()
       pending("feature not present in this SDK: validate")
       return
     end
-    local client = sdk.test(nil, { feature = { validate = { active = true } } })
+    local client = sdk.test(nil, runner.at_path({ feature = { validate = { active = true } } }))
     local _, err = client:Moon(nil):list({ ["planet_id"] = 1 }, nil)
     assert.are.equal("validate_failed", type(err) == "table" and err.code or nil)
   end)
@@ -203,8 +203,17 @@ describe("MoonEntity", function()
       id = moon_ref01_data["id"],
     }
     moon_ref01_match_rm0["planet_id"] = setup.idmap["planet_id"] or setup.idmap["planet01"]
+    if not setup.live then
+      local moon_ref01_match_rm0_found, moon_ref01_match_rm0_err = moon_ref01_ent:load(moon_ref01_match_rm0, nil)
+      assert.is_nil(moon_ref01_match_rm0_err)
+      assert.are.equal(moon_ref01_data["id"], helpers.to_map(moon_ref01_match_rm0_found:data_get())["id"])
+    end
     local _, err = moon_ref01_ent:remove(moon_ref01_match_rm0, nil)
     assert.is_nil(err)
+    if not setup.live then
+      local _, moon_ref01_match_rm0_gone = moon_ref01_ent:load(moon_ref01_match_rm0, nil)
+      assert.is_true(type(moon_ref01_match_rm0_gone) == 'table' and nil ~= moon_ref01_match_rm0_gone.not_found and moon_ref01_match_rm0_gone:not_found(), "the removed record must not load")
+    end
 
     if setup.live then
       runner.live_pace()
@@ -242,7 +251,7 @@ function moon_basic_setup(extra)
   local options = {}
   options["entity"] = entity_data["existing"]
 
-  local client = sdk.test(options, extra)
+  local client = sdk.test(options, runner.at_path(extra))
 
   -- Generate idmap via transform.
   local idmap = vs.transform(
@@ -284,7 +293,7 @@ function moon_basic_setup(extra)
       },
       extra or {},
     })
-    client = sdk.new(helpers.to_map(merged_opts))
+    client = sdk.new(runner.at_path(helpers.to_map(merged_opts)))
   end
 
   local live = env["VOXGIG_SOLARDEMO_TEST_LIVE"] == "TRUE"

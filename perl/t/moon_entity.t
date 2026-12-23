@@ -23,13 +23,61 @@ use constant LIVE_STRICT => 1;
   ok(defined $ent, 'moon: create instance');
 }
 
+{
+  my $client = VoxgigSolardemoSDK->test({ entity => { 'moon' => { f1 => { id => 'f1' }, f2 => { id => 'f2' } } } },
+    undef);
+  my $made;
+  {
+    my $ent = $client->Moon(undef);
+    $made = $ent;
+    Scalar::Util::weaken($made);
+  }
+  ok(!defined $made, 'moon: an entity the caller lets go is freed');
+
+  my ($ran, @items);
+  {
+    my $ent = $client->Moon(undef);
+    $ran = $ent;
+    Scalar::Util::weaken($ran);
+    my $out = eval { $ent->list({ 'planet_id' => 'route101' }, undef) };
+    @items = ref $out eq 'ARRAY' ? @$out : ();
+    Scalar::Util::weaken($_) for @items;
+  }
+  ok(!defined $ran, 'moon: an entity that ran list is freed');
+  ok(!grep({ defined } @items), 'moon: each entity list made is freed');
+}
+
 SKIP: {
   skip('feature not present in this SDK: validate', 1)
     unless VoxgigSolardemoConfig::shared_config()->{feature}{validate};
-  my $client = VoxgigSolardemoSDK->test(undef, { feature => { validate => { active => 1 } } });
+  my $client = VoxgigSolardemoSDK->test(undef, VoxgigSolardemoTestRunner::at_path({ feature => { validate => { active => 1 } } }));
   my $err = eval { $client->Moon(undef)->list({ 'planet_id' => 1 }, undef); undef } // $@;
   is(ref $err ? $err->{code} : undef, 'validate_failed',
     'moon: an invalid request fails with validate_failed');
+}
+
+{
+  my $client = VoxgigSolardemoSDK->test(undef, undef);
+  my $dflt = VoxgigSolardemoSDK->test(undef, VoxgigSolardemoTestRunner::at_path({ 'params' => { 'planet_id' => 'route101' } }));
+  for my $call ([$client->Moon({ 'planet_id' => 'route101' }), {}], [$client->Moon(undef), { 'planet_id' => 'route101' }],
+    [$dflt->Moon(undef), {}]) {
+    my ($ent, $data) = @$call;
+    my $explain = {};
+    is($ent->create($data, { explain => $explain }), $ent,
+      'moon: create takes its route parameters from the entity, the data or the params option');
+    my $url = $explain->{fetchdef}{url} // '';
+    my @missing = grep { index($url, "$_") < 0 } values %{{ 'planet_id' => 'route101' }};
+    ok(!@missing, 'moon: create reaches the route its parameters fill') or diag($url);
+  }
+}
+
+{
+  my $given = { 'planet_id' => 'route101' };
+  my $url = (eval { VoxgigSolardemoSDK->test(undef, VoxgigSolardemoTestRunner::at_path({ 'params' => $given }))
+    ->prepare({ 'path' => '/api/planet/{planet_id}/moon', 'method' => 'GET' }) } || {})->{url} // '';
+  my @missing = grep { index($url, "$_") < 0 } values %$given;
+  ok(!@missing, 'moon: direct() takes its route parameters from the params option')
+    or diag("$url $@");
 }
 
 BASIC_FLOW: {
@@ -169,8 +217,15 @@ BASIC_FLOW: {
     'id' => $V{moon_ref01_data}{id},
   };
   $V{moon_ref01_match_rm0}{'planet_id'} = $setup->{idmap}{'planet_id'} // $setup->{idmap}{'planet01'};
+  if (!$setup->{live}) {
+    is(VoxgigSolardemoHelpers::to_map($V{moon_ref01_ent}->load($V{moon_ref01_match_rm0}, undef)->data_get)->{id}, $V{moon_ref01_data}{id}, 'moon remove: the record loads before');
+  }
   $V{moon_ref01_ent}->remove($V{moon_ref01_match_rm0}, undef);
   pass('moon remove: completed');
+  if (!$setup->{live}) {
+    eval { $V{moon_ref01_ent}->load($V{moon_ref01_match_rm0}, undef); 1 };
+    ok(Scalar::Util::blessed($@) && $@->can('not_found') && $@->not_found, 'moon remove: the removed record must not load');
+  }
 
   VoxgigSolardemoTestRunner::live_pace() if $setup->{live};
   # LIST
@@ -203,7 +258,7 @@ sub moon_basic_setup {
   my $options = {};
   $options->{entity} = $entity_data->{existing};
 
-  my $client = VoxgigSolardemoSDK->test($options, $extra);
+  my $client = VoxgigSolardemoSDK->test($options, VoxgigSolardemoTestRunner::at_path($extra));
 
   # Generate idmap via transform.
   my $idmap = Voxgig::Struct::transform(
@@ -244,7 +299,7 @@ sub moon_basic_setup {
       },
       (Voxgig::Struct::ismap($extra) ? $extra : {}),
     ]);
-    $client = VoxgigSolardemoSDK->new(VoxgigSolardemoHelpers::to_map($merged_opts));
+    $client = VoxgigSolardemoSDK->new(VoxgigSolardemoTestRunner::at_path(VoxgigSolardemoHelpers::to_map($merged_opts)));
   }
 
   my $live = ((($env->{'VOXGIG_SOLARDEMO_TEST_LIVE'}) || '') eq 'TRUE') ? 1 : 0;

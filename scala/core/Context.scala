@@ -9,15 +9,21 @@ class Context(ctxmap: JMap[String, Object], basectx: Context) {
 
   var id: String = "C" + (ThreadLocalRandom.current().nextInt(90000000) + 10000000)
   var out: JMap[String, Object] = new LinkedHashMap[String, Object]()
-  var ctrl: Control = new Control()
-  var meta: JMap[String, Object] = new LinkedHashMap[String, Object]()
+  var ctrl: Control = null
+  var meta: JMap[String, Object] = null
   var client: SdkClient = null
   var utility: Utility = null
   var op: Operation = null
   var point: JMap[String, Object] = null
   var config: JMap[String, Object] = null
   var entopts: JMap[String, Object] = null
+  // Open, as the tests build contexts by hand outside the SDK's package: the
+  // root context's is a copy, and neither a write nor a new map reaches a request.
   var options: JMap[String, Object] = null
+  // The option table makeOptions builds; read it through utility/Option.scala.
+  var optable: Array[Object] = null
+  // The clean registry, beside the options rather than in them.
+  var cleancfg: Object = null
   var opmap: JMap[String, Operation] = null
   var response: Response = null
   var result: Result = null
@@ -26,6 +32,10 @@ class Context(ctxmap: JMap[String, Object], basectx: Context) {
   var reqdata: JMap[String, Object] = null
   var matchData: JMap[String, Object] = null
   var reqmatch: JMap[String, Object] = null
+  // The values of the point's binary fields, lifted out of reqdata.
+  var sources: JMap[String, Object] = null
+  // A binary handle's transfer: the control's own record, counted in place.
+  var transfer: JMap[String, Object] = null
   var entity: Entity = null
   var shared: JMap[String, Object] = null
 
@@ -38,28 +48,38 @@ class Context(ctxmap: JMap[String, Object], basectx: Context) {
     Helpers.getCtxProp(ctxmap, "utility") match { case u: Utility => utility = u; case _ => }
     if (utility == null && basectx != null) utility = basectx.utility
 
-    // Ctrl
+    // A control or meta is made only where the base's is not taken: an
+    // entity's context, made for every listed record, takes both.
     val cv = Helpers.getCtxProp(ctxmap, "ctrl")
     if (cv != null) {
       cv match {
         case cm: JMap[_, _] =>
+          ctrl = new Control()
           val m = cm.asInstanceOf[JMap[String, Object]]
           m.get("throw") match { case t: java.lang.Boolean => ctrl.throwing = t; case _ => }
           m.get("explain") match { case e: JMap[_, _] => ctrl.explain = e.asInstanceOf[JMap[String, Object]]; case _ => }
           m.get("actor") match { case a: String => ctrl.actor = a; case _ => }
+          m.get("accept") match { case a: String => ctrl.accept = a; case _ => }
+          m.get("headers") match { case h: JMap[_, _] => ctrl.headers = h.asInstanceOf[JMap[String, Object]]; case _ => }
           m.get("paging") match { case p: JMap[_, _] => ctrl.paging = p.asInstanceOf[JMap[String, Object]]; case _ => }
+          m.get("transfer") match { case t: JMap[_, _] => ctrl.transfer = t.asInstanceOf[JMap[String, Object]]; case _ => }
+          ctrl.progress = m.get("progress")
+          m.get("signal") match { case s: java.util.concurrent.Future[_] => ctrl.signal = s; case _ => }
         case c: Control => ctrl = c
-        case _ =>
+        case _ => ctrl = new Control()
       }
     } else if (basectx != null && basectx.ctrl != null
         && Helpers.getCtxProp(ctxmap, "opname") == null) {
       ctrl = basectx.ctrl
+    } else {
+      ctrl = new Control()
     }
 
     // Meta
     Helpers.getCtxProp(ctxmap, "meta") match {
       case m: JMap[_, _] => meta = m.asInstanceOf[JMap[String, Object]]
-      case _ => if (basectx != null && basectx.meta != null) meta = basectx.meta
+      case _ =>
+        meta = if (basectx != null && basectx.meta != null) basectx.meta else new LinkedHashMap[String, Object]()
     }
 
     // Config
@@ -73,6 +93,10 @@ class Context(ctxmap: JMap[String, Object], basectx: Context) {
     // Options
     Helpers.getCtxProp(ctxmap, "options") match { case o: JMap[_, _] => options = o.asInstanceOf[JMap[String, Object]]; case _ => }
     if (options == null && basectx != null) options = basectx.options
+    Helpers.getCtxProp(ctxmap, "optable") match { case t: Array[Object] => optable = t; case _ => }
+    if (optable == null && basectx != null) optable = basectx.optable
+    cleancfg = Helpers.getCtxProp(ctxmap, "cleancfg")
+    if (cleancfg == null && basectx != null) cleancfg = basectx.cleancfg
 
     // Entity
     Helpers.getCtxProp(ctxmap, "entity") match { case e: Entity => entity = e; case _ => }
@@ -116,6 +140,8 @@ class Context(ctxmap: JMap[String, Object], basectx: Context) {
     // Resolve operation
     val opname = Helpers.getCtxProp(ctxmap, "opname") match { case s: String => s; case _ => "" }
     op = resolveOp(opname)
+
+    transfer = ctrl.transfer
   }
 
   private def resolveOp(opname: String): Operation = {

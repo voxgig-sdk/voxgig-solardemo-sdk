@@ -63,4 +63,20 @@ defmodule VoxgigSolardemo.Helpers do
 
   def str_or(v, d) when is_binary(v), do: if(v == "", do: d, else: v)
   def str_or(_, d), do: d
+
+  def strv(v), do: if(is_binary(v), do: v, else: "")
+
+  def without(node, key) do
+    if S.ismap(node) do
+      out = S.jm([])
+      Enum.each(entries(node), fn {k, v} -> if k != key, do: S.setprop(out, k, v) end)
+      out
+    else
+      node
+    end
+  end
+
+  defdelegate op_action(ctx), to: VoxgigSolardemo.OpKey
+  defdelegate op_keys(ctx), to: VoxgigSolardemo.OpKey
+  defdelegate op_file_key(ctx), to: VoxgigSolardemo.OpKey
 end

@@ -6,6 +6,7 @@
 
 local json = require("dkjson")
 local media = require("utility.media")
+local binary = require("utility.binary")
 
 local MAXDEPTH = 32
 local CIRCULAR = "[circular]"
@@ -15,7 +16,10 @@ local BINARY = "binary$"
 
 -- The schema's own default, for a context that reaches clean before any
 -- options exist (the raw template tree has no generated schema to read).
-local DEFAULT_KEYS = "key,secret,token,password,passwd,authorization,cookie,credential,signature"
+local DEFAULT_KEYS = {
+  "key", "secret", "token", "refresh", "password", "passwd", "authorization", "cookie",
+  "credential", "signature",
+}
 
 local B64_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -71,23 +75,29 @@ local function json_escape(text)
 end
 
 
-local function trim(s)
-  return (string.match(s, "^%s*(.-)%s*$"))
-end
-
-
 local function normkey(key)
   return (string.gsub(string.lower(tostring(key)), "[-_]", ""))
 end
 
 
-local function splitkeys(keys)
+local function clean_values(values)
   local out = {}
-  if keys == nil then
-    return out
+  if type(values) == "table" then
+    for _, v in ipairs(values) do
+      if type(v) == "string" then
+        out[#out + 1] = v
+      end
+    end
   end
-  for part in string.gmatch(tostring(keys), "[^,]+") do
-    local k = normkey(trim(part))
+  return out
+end
+
+
+-- The names a list of keys gives, each as a key is compared.
+local function clean_keys(keys)
+  local out = {}
+  for _, key in ipairs(clean_values(keys)) do
+    local k = normkey(key)
     if k ~= "" then
       out[#out + 1] = k
     end
@@ -96,43 +106,44 @@ local function splitkeys(keys)
 end
 
 
-local function splitvalues(values)
+local function count(val, dflt)
+  if type(val) ~= "number" or val ~= math.floor(val) or val < 0 or val == math.huge then
+    return dflt
+  end
+  return math.tointeger(val) or dflt
+end
+
+
+-- Each clean setting's default: the table's where the spec holds a type, else the spec's.
+local function clean_defaults()
+  local ok, schema = pcall(require, "schema")
+  if not (ok and type(schema) == "table" and type(schema.OPTION) == "table") then
+    return { keys = DEFAULT_KEYS }
+  end
   local out = {}
-  if type(values) == "table" then
-    for _, v in ipairs(values) do
-      if type(v) == "string" then
-        out[#out + 1] = v
+  for _, key in ipairs({ "active", "keys", "values", "mask", "hint", "min" }) do
+    local entry = schema.OPTION["clean." .. key]
+    if entry ~= nil and entry.default ~= nil then
+      out[key] = entry.default
+    else
+      local node = schema.OPTSPEC
+      for part in string.gmatch(entry ~= nil and entry.path or "clean." .. key, "[^.]+") do
+        node = type(node) == "table" and node[part] or nil
       end
-    end
-    return out
-  end
-  if values == nil then
-    return out
-  end
-  for part in string.gmatch(tostring(values), "[^,]+") do
-    local v = trim(part)
-    if v ~= "" then
-      out[#out + 1] = v
+      out[key] = node
     end
   end
   return out
 end
 
 
-local function count(val, dflt)
-  local n = tonumber(val)
-  if n == nil or n < 0 then
-    return dflt
-  end
-  return math.floor(n)
-end
-
-
+---@param cleanopts table?
+---@return table
 local function make_clean_config(cleanopts)
   local opts = type(cleanopts) == "table" and cleanopts or {}
   return {
     active = opts.active ~= false,
-    keys = splitkeys(opts.keys == nil and DEFAULT_KEYS or opts.keys),
+    keys = clean_keys(opts.keys),
     values = {},
     mask = type(opts.mask) == "string" and opts.mask or "[redacted]",
     hint = count(opts.hint, 0),
@@ -141,24 +152,15 @@ local function make_clean_config(cleanopts)
 end
 
 
--- A context without options (make_error accepts a bare one) still masks by
--- the schema defaults.
+-- A context without a registry (make_error accepts a bare one) still masks
+-- by the defaults.
 local function clean_config(ctx)
-  if type(ctx) == "table" and type(ctx.options) == "table" then
-    local derived = ctx.options["__derived__"]
-    if type(derived) == "table" and type(derived.clean) == "table"
-      and type(derived.clean.values) == "table"
-    then
-      return derived.clean
-    end
+  if type(ctx) == "table" and type(ctx.cleancfg) == "table"
+    and type(ctx.cleancfg.values) == "table"
+  then
+    return ctx.cleancfg
   end
-
-  local ok, schema = pcall(require, "schema")
-  local spec = nil
-  if ok and type(schema) == "table" and type(schema.OPTSPEC) == "table" then
-    spec = schema.OPTSPEC.clean
-  end
-  return make_clean_config(spec)
+  return make_clean_config(clean_defaults())
 end
 
 
@@ -184,6 +186,8 @@ local function forms(value)
 end
 
 
+---@param ctx VoxgigSolardemoContext?
+---@param value any
 local function clean_add_util(ctx, value)
   local cfg = clean_config(ctx)
   if type(value) ~= "string" or #value < cfg.min then
@@ -315,17 +319,36 @@ local function binary_bodies(ctx, cfg)
   end
 
   local body = type(ctx.point) == "table" and ctx.point.body or nil
+  local spec_body = type(ctx.spec) == "table" and ctx.spec.body or nil
   if type(body) == "table" and body.kind == "raw" and body.binary == true then
-    add(type(body.media) == "string" and body.media or nil, true,
-      type(ctx.spec) == "table" and ctx.spec.body or nil,
-      type(ctx.reqdata) == "table" and ctx.reqdata[media.RAW_BODY] or nil)
+    local raw = type(ctx.sources) == "table" and ctx.sources[media.RAW_BODY] or nil
+    if raw == nil and type(ctx.reqdata) == "table" then
+      raw = ctx.reqdata[media.RAW_BODY]
+    end
+    add(type(body.media) == "string" and body.media or nil, true, spec_body,
+      type(raw) == "string" and raw or nil, binary.in_memory(raw) and raw.data or nil)
+  end
+
+  -- An encoded multipart body, and a form body that carries a file: a string
+  -- either way, told from text by the point's kind alone.
+  local files = false
+  if type(body) == "table" and type(body.fields) == "table" then
+    for _, field in ipairs(body.fields) do
+      files = files or (type(field) == "table" and field.binary == true)
+    end
+  end
+  if type(body) == "table" and (body.kind == "multipart" or (body.kind == "form" and files)) then
+    local ctype = media.header_value(type(ctx.spec) == "table" and ctx.spec.headers or nil,
+      "content-type")
+    add(ctype ~= "" and ctype or nil, true, spec_body)
   end
 
   local response = ctx.response
   if type(response) == "table" then
     local ctype = media.header_value(response.headers, "content-type")
     if media.is_binary_response(ctx.point, ctype) then
-      add(ctype ~= "" and ctype or nil, false, response.body)
+      local text = type(ctx.result) == "table" and ctx.result.text or nil
+      add(ctype ~= "" and ctype or nil, false, response.body, text)
     end
   end
 
@@ -408,6 +431,9 @@ end
 
 
 -- An SDK error is cleaned in place, since it is about to be returned.
+---@param ctx VoxgigSolardemoContext?
+---@param val any
+---@return any
 local function clean_util(ctx, val)
   local cfg = clean_config(ctx)
 
@@ -447,6 +473,9 @@ local function clean_util(ctx, val)
 end
 
 
+---@param ctx VoxgigSolardemoContext?
+---@param key any
+---@return boolean
 local function clean_key_util(ctx, key)
   return sensitive_key(clean_config(ctx), key)
 end
@@ -455,7 +484,13 @@ end
 -- Every scalar under a sensitive name, at any depth and of any shape: a
 -- credential mistyped as a table or a number is still a credential, and
 -- the validation error that rejects it quotes it.
-local function clean_add_sensitive_util(ctx, val, under, depth, seen)
+---@param ctx VoxgigSolardemoContext?
+---@param val any
+---@param under string?
+---@param depth integer?
+---@param seen table?
+---@param parent any
+local function clean_add_sensitive_util(ctx, val, under, depth, seen, parent)
   depth = depth or 0
   seen = seen or {}
   local t = type(val)
@@ -476,14 +511,20 @@ local function clean_add_sensitive_util(ctx, val, under, depth, seen)
     return
   end
   seen[val] = true
+  -- The keys under `feature` name features, not fields: `secrets` is no secret.
+  local named = not (depth == 1 and parent == "feature")
   for k, v in pairs(val) do
-    clean_add_sensitive_util(ctx, v, under or clean_key_util(ctx, k), depth + 1, seen)
+    clean_add_sensitive_util(ctx, v, under or (named and clean_key_util(ctx, k)), depth + 1, seen, k)
   end
 end
 
 
 -- Whether a named value is a secret: by its name, or by a registered value
 -- it holds. Answered with clean off too: a redirect asks, not a diagnostic.
+---@param ctx VoxgigSolardemoContext?
+---@param key any
+---@param value any
+---@return boolean
 local function clean_secret_util(ctx, key, value)
   local cfg = clean_config(ctx)
   if sensitive_key(cfg, key) then
@@ -505,8 +546,9 @@ return {
   clean = clean_util,
   clean_add = clean_add_util,
   clean_add_sensitive = clean_add_sensitive_util,
+  clean_defaults = clean_defaults,
   clean_key = clean_key_util,
   clean_secret = clean_secret_util,
+  clean_values = clean_values,
   make_clean_config = make_clean_config,
-  splitvalues = splitvalues,
 }

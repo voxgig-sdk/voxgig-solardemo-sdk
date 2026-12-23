@@ -41,12 +41,17 @@ require(Cwd::abs_path("$__dir/result_body.pm"));
 require(Cwd::abs_path("$__dir/result_headers.pm"));
 require(Cwd::abs_path("$__dir/transform_request.pm"));
 require(Cwd::abs_path("$__dir/transform_response.pm"));
+require(Cwd::abs_path("$__dir/codec/index.pm"));
 
 $VoxgigSolardemoUtility::REGISTRAR = sub {
   my ($u) = @_;
   for my $k (keys %VoxgigSolardemoUtilities::REGISTRY) {
     $u->{$k} = $VoxgigSolardemoUtilities::REGISTRY{$k};
   }
+  # The body codecs this SDK was generated with; see codec/index.pm.
+  $u->{codec} = { %VoxgigSolardemoUtilities::CODEC };
+  $u->{multipart_boundary} = $VoxgigSolardemoUtilities::CODEC{multipart_boundary}
+    if exists $VoxgigSolardemoUtilities::CODEC{multipart_boundary};
   # The vendored struct utility, reachable as $utility->{struct}{<fn>}.
   $u->{struct} = VoxgigSolardemoHelpers::struct_facade();
 };

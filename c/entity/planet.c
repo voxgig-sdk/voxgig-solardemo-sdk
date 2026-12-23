@@ -16,6 +16,8 @@ typedef struct planet_entity {
   Context* entctx;
   // Set when a remove marks this instance deleted.
   bool deleted;
+  // The binary feature's record of this instance, where it is a session.
+  BinarySessionState* session;
 } planet_entity;
 
 typedef void (*planet_postdone_fn)(planet_entity* self, Context* ctx);
@@ -33,6 +35,14 @@ static Entity* planet_create(Entity* e, voxgig_value* reqdata, voxgig_value* ctr
 static Entity* planet_update(Entity* e, voxgig_value* reqdata, voxgig_value* ctrl, PNError** err);
 static Entity* planet_patch(Entity* e, voxgig_value* reqdata, voxgig_value* ctrl, PNError** err);
 static Entity* planet_remove(Entity* e, voxgig_value* reqmatch, voxgig_value* ctrl, PNError** err);
+static Entity* planet_create_with(Entity* e, voxgig_value* reqdata, const BinaryField* sources,
+                                   size_t nsources, voxgig_value* ctrl, PNError** err);
+static Entity* planet_update_with(Entity* e, voxgig_value* reqdata, const BinaryField* sources,
+                                   size_t nsources, voxgig_value* ctrl, PNError** err);
+static Entity* planet_patch_with(Entity* e, voxgig_value* reqdata, const BinaryField* sources,
+                                  size_t nsources, voxgig_value* ctrl, PNError** err);
+static const BinarySlotDef* planet_binary_slots(Entity* e, size_t* n);
+static VoxgigSolardemoSDK* planet_client(Entity* e);
 static void planet_mark_deleted(Entity* e);
 static bool planet_deleted(Entity* e);
 
@@ -40,8 +50,18 @@ static Context* planet_ent_ctx(planet_entity* self) {
   return self->entctx;
 }
 
-Entity* planet_entity_new(VoxgigSolardemoSDK* client, voxgig_value* entopts) {
-  entopts = voxgig_is_map(entopts) ? entopts : voxgig_new_map();
+// `active` is the one entity option; any other member of the accessor's
+// argument starts the match, so an argument holding `planet_id` names the parent.
+Entity* planet_entity_new(VoxgigSolardemoSDK* client, voxgig_value* entarg) {
+  voxgig_value* entopts = voxgig_new_map();
+  voxgig_value* mtch = voxgig_new_map();
+  if (voxgig_is_map(entarg)) {
+    voxgig_map* m = voxgig_as_map(entarg);
+    for (size_t i = 0; i < m->len; i++) {
+      const char* key = m->entries[i].key;
+      setp(0 == strcmp(key, "active") ? entopts : mtch, key, voxgig_clone(m->entries[i].value));
+    }
+  }
 
   bool act;
   if (!get_bool(entopts, "active", &act)) {
@@ -57,7 +77,7 @@ Entity* planet_entity_new(VoxgigSolardemoSDK* client, voxgig_value* entopts) {
   self->utility = sdk_get_utility(client);
   self->entopts = entopts;
   self->data = voxgig_new_map();
-  self->mtch = voxgig_new_map();
+  self->mtch = mtch;
   self->entctx = NULL;
 
   CtxSpec cs;
@@ -72,6 +92,13 @@ Entity* planet_entity_new(VoxgigSolardemoSDK* client, voxgig_value* entopts) {
   return (Entity*)self;
 }
 
+// A failed step leaves through make_error, then PreDone, which it skipped.
+static voxgig_value* planet_failed(Context* ctx, PNError* e, PNError** err) {
+  voxgig_value* out = make_error_util(ctx, e, err);
+  feature_hook_util(ctx, "PreDone");
+  return out;
+}
+
 // Pipeline: make_point -> make_spec -> make_request -> make_response ->
 // make_result -> post_done -> done. Feature hooks fire between stages.
 static voxgig_value* planet_run_op(planet_entity* self, Context* ctx,
@@ -82,27 +109,27 @@ static voxgig_value* planet_run_op(planet_entity* self, Context* ctx,
 
   feature_hook_util(ctx, "PrePoint");
   voxgig_value* point = make_point_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return planet_failed(ctx, e, err);
   ctx_out_set_point_val(ctx, point);
 
   feature_hook_util(ctx, "PreSpec");
   Spec* spec = make_spec_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return planet_failed(ctx, e, err);
   ctx->out_spec = spec;
 
   feature_hook_util(ctx, "PreRequest");
   Response* resp = make_request_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return planet_failed(ctx, e, err);
   ctx->out_request = resp;
 
   feature_hook_util(ctx, "PreResponse");
   Response* resp2 = make_response_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return planet_failed(ctx, e, err);
   ctx->out_response = resp2;
 
   feature_hook_util(ctx, "PreResult");
   SdkResult* result = make_result_util(ctx, &e);
-  if (e) return make_error_util(ctx, e, err);
+  if (e) return planet_failed(ctx, e, err);
   ctx->out_result = result;
 
   feature_hook_util(ctx, "PreDone");
@@ -170,27 +197,27 @@ voxgig_value* planet_stream(Entity* e, const char* action, voxgig_value* args,
 
   feature_hook_util(ctx, "PrePoint");
   voxgig_value* point = make_point_util(ctx, &pe);
-  if (pe) return planet_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return planet_stream_items(planet_failed(ctx, pe, err), err);
   ctx_out_set_point_val(ctx, point);
 
   feature_hook_util(ctx, "PreSpec");
   Spec* spec = make_spec_util(ctx, &pe);
-  if (pe) return planet_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return planet_stream_items(planet_failed(ctx, pe, err), err);
   ctx->out_spec = spec;
 
   feature_hook_util(ctx, "PreRequest");
   Response* resp = make_request_util(ctx, &pe);
-  if (pe) return planet_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return planet_stream_items(planet_failed(ctx, pe, err), err);
   ctx->out_request = resp;
 
   feature_hook_util(ctx, "PreResponse");
   Response* resp2 = make_response_util(ctx, &pe);
-  if (pe) return planet_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return planet_stream_items(planet_failed(ctx, pe, err), err);
   ctx->out_response = resp2;
 
   feature_hook_util(ctx, "PreResult");
   SdkResult* result = make_result_util(ctx, &pe);
-  if (pe) return planet_stream_items(make_error_util(ctx, pe, err), err);
+  if (pe) return planet_stream_items(planet_failed(ctx, pe, err), err);
   ctx->out_result = result;
 
   feature_hook_util(ctx, "PreDone");
@@ -205,6 +232,10 @@ voxgig_value* planet_stream(Entity* e, const char* action, voxgig_value* args,
   }
 
   return planet_stream_items(done_util(ctx, err), err);
+}
+
+static VoxgigSolardemoSDK* planet_client(Entity* e) {
+  return ((planet_entity*)e)->client;
 }
 
 static const char* planet_get_name(Entity* e) {
@@ -330,7 +361,8 @@ static void planet_create_postdone(planet_entity* self, Context* ctx) {
   }
 }
 
-static Entity* planet_create(Entity* e, voxgig_value* reqdata, voxgig_value* ctrl, PNError** err) {
+static Entity* planet_create_with(Entity* e, voxgig_value* reqdata, const BinaryField* sources,
+                                 size_t nsources, voxgig_value* ctrl, PNError** err) {
   planet_entity* self = (planet_entity*)e;
   CtxSpec cs;
   memset(&cs, 0, sizeof(cs));
@@ -339,6 +371,8 @@ static Entity* planet_create(Entity* e, voxgig_value* reqdata, voxgig_value* ctr
   cs.mtch = self->mtch;
   cs.data = self->data;
   cs.reqdata = reqdata;
+  cs.sources = sources;
+  cs.nsources = nsources;
   Context* ctx = make_context_util(cs, planet_ent_ctx(self));
   planet_run_op(self, ctx, planet_create_postdone, err);
   if (*err) return NULL;
@@ -347,6 +381,10 @@ static Entity* planet_create(Entity* e, voxgig_value* reqdata, voxgig_value* ctr
   // result into it, and the caller reaches the record through vt->data.
 
   return e;
+}
+
+static Entity* planet_create(Entity* e, voxgig_value* reqdata, voxgig_value* ctrl, PNError** err) {
+  return planet_create_with(e, reqdata, NULL, 0, ctrl, err);
 }
 
 
@@ -364,7 +402,8 @@ static void planet_update_postdone(planet_entity* self, Context* ctx) {
   }
 }
 
-static Entity* planet_update(Entity* e, voxgig_value* reqdata, voxgig_value* ctrl, PNError** err) {
+static Entity* planet_update_with(Entity* e, voxgig_value* reqdata, const BinaryField* sources,
+                                 size_t nsources, voxgig_value* ctrl, PNError** err) {
   planet_entity* self = (planet_entity*)e;
   CtxSpec cs;
   memset(&cs, 0, sizeof(cs));
@@ -373,6 +412,8 @@ static Entity* planet_update(Entity* e, voxgig_value* reqdata, voxgig_value* ctr
   cs.mtch = self->mtch;
   cs.data = self->data;
   cs.reqdata = reqdata;
+  cs.sources = sources;
+  cs.nsources = nsources;
   Context* ctx = make_context_util(cs, planet_ent_ctx(self));
   planet_run_op(self, ctx, planet_update_postdone, err);
   if (*err) return NULL;
@@ -383,11 +424,21 @@ static Entity* planet_update(Entity* e, voxgig_value* reqdata, voxgig_value* ctr
   return e;
 }
 
+static Entity* planet_update(Entity* e, voxgig_value* reqdata, voxgig_value* ctrl, PNError** err) {
+  return planet_update_with(e, reqdata, NULL, 0, ctrl, err);
+}
+
 
 static Entity* planet_patch(Entity* e, voxgig_value* reqarg, voxgig_value* ctrl, PNError** err) {
   (void)e; (void)reqarg; (void)ctrl;
   *err = unsupported_op("patch", "planet");
   return NULL;
+}
+
+static Entity* planet_patch_with(Entity* e, voxgig_value* reqarg, const BinaryField* sources,
+                                 size_t nsources, voxgig_value* ctrl, PNError** err) {
+  (void)sources; (void)nsources;
+  return planet_patch(e, reqarg, ctrl, err);
 }
 
 
@@ -427,6 +478,18 @@ static Entity* planet_remove(Entity* e, voxgig_value* reqmatch, voxgig_value* ct
 }
 
 
+
+static const BinarySlotDef* planet_binary_slots(Entity* e, size_t* n) {
+  (void)e;
+  *n = 0;
+  return NULL;
+}
+
+
+static BinarySessionState** planet_session_state(Entity* e) {
+  return &((planet_entity*)e)->session;
+}
+
 // A remove resolves to the entity, marked deleted. The instance KEEPS the
 // data it held - a caller can still read what was deleted - but it is no
 // longer a live record.
@@ -451,4 +514,11 @@ static const EntityVT planet_VT = {
   planet_update,
   planet_patch,
   planet_remove,
+  planet_create_with,
+  planet_update_with,
+  planet_patch_with,
+  planet_binary_slots,
+  planet_client,
+  NULL,
+  planet_session_state,
 };

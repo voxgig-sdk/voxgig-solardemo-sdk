@@ -1,5 +1,5 @@
-// VENDORED: @voxgig/sekreto sdk-20261125-1959-0 (scala/src/Support.scala)
-// Source: https://github.com/voxgig/sekreto @ ee837130bf444ca46a5a46181bdd6743e118898c  [tag: sdk-20261125-1959-0]
+// VENDORED: @voxgig/sekreto sdk-20261216-1154-0 (scala/src/Support.scala)
+// Source: https://github.com/voxgig/sekreto @ 42ade41e66683dafdc0527339b9e89ae98f60c16  [tag: sdk-20261216-1154-0]
 // License: MIT (c) voxgig - see repository LICENSE. Do not edit: resync from upstream.
 // How a provider kind becomes a voxgig/plugin definition.
 //
@@ -162,6 +162,7 @@ def optionsof(spec: ProviderSpec): Value =
       "vaultkey" -> str(spec.vaultkey),
       "iterations" -> spec.iterations.map(value => VNum(value.toDouble)),
       "create" -> spec.create.map(VBool.apply),
+      "refuse" -> spec.refuse.map(VOpaque(_)),
     ),
   )
 
@@ -222,4 +223,5 @@ def specof(options: Value): ProviderSpec =
     vaultkey = optstr(options, "vaultkey"),
     iterations = options.get("iterations").flatMap(_.asDouble).map(_.toInt),
     create = options.get("create").collect { case VBool(value) => value },
+    refuse = options.get("refuse").collect { case VOpaque(found: Refuse) => found },
   )

@@ -7,12 +7,15 @@
 // suite is API-agnostic. C# twin of tm/go/test/pipeline_test.go. Reuses
 // the Fh* helpers from FeatureTest.cs (same namespace).
 
+using System.Reflection;
+
 using Xunit;
 
 using Voxgig.Struct;
 
 using VoxgigSolardemoSdk;
 using VoxgigSolardemoSdk.Feature;
+using VoxgigSolardemoSdk.Util;
 
 namespace VoxgigSolardemoSdk.Test;
 
@@ -21,7 +24,7 @@ public class PipelineTest
     // PlClient builds a client + isolated utility for pipeline utility tests.
     private static (VoxgigSolardemoSDK, Utility) PlClient(Dictionary<string, object?>? sdkopts)
     {
-        var client = VoxgigSolardemoSDK.TestSDK(null, sdkopts);
+        var client = VoxgigSolardemoSDK.TestSDK(null, TestRunner.AtPath(sdkopts));
         return (client, client.GetUtility());
     }
 
@@ -86,33 +89,103 @@ public class PipelineTest
         }
     }
 
+    // --- makePoint allow list ----------------------------------------------
+
+    [Fact]
+    public void AllowListEntryMayNameAnAction()
+    {
+        var (client, utility) = PlClient(null);
+        var plain = new Dictionary<string, object?>
+        {
+            ["method"] = "GET",
+            ["parts"] = new List<object?> { "episode", "{id}" },
+            ["select"] = new Dictionary<string, object?> { ["exist"] = new List<object?> { "id" } },
+        };
+        var audio = new Dictionary<string, object?>
+        {
+            ["method"] = "GET",
+            ["parts"] = new List<object?> { "episode", "{id}", "audio" },
+            ["select"] = new Dictionary<string, object?>
+            {
+                ["exist"] = new List<object?> { "id" },
+                ["$action"] = "audio",
+            },
+        };
+
+        object? Point(string allow, Dictionary<string, object?> reqmatch)
+        {
+            var ctx = PlCtx(client, utility, null);
+            ctx.Op = new Operation(new Dictionary<string, object?>
+            {
+                ["name"] = "load",
+                ["entity"] = "episode",
+                ["input"] = "match",
+                ["points"] = new List<object?> { plain, audio },
+            });
+            // Options of its own, read as given: a context with no table.
+            ctx.Optable = null;
+            ctx.Options = TestRunner.AtPath(new Dictionary<string, object?>
+            {
+                ["allow"] = new Dictionary<string, object?> { ["op"] = new List<object?> { allow } },
+            });
+            ctx.Reqmatch = reqmatch;
+            ctx.Match = new Dictionary<string, object?>();
+            try
+            {
+                return utility.MakePoint(ctx);
+            }
+            catch (VoxgigSolardemoError err)
+            {
+                return err.Code;
+            }
+        }
+
+        Dictionary<string, object?> Audio() => new() { ["$action"] = "audio", ["id"] = "e1" };
+        Dictionary<string, object?> Record() => new() { ["id"] = "e1" };
+
+        Assert.Same(audio, Point("episode.load:audio", Audio()));
+        Assert.Equal("point_op_allow", Point("episode.load:audio", Record()));
+        Assert.Same(audio, Point("Episode.Load:AUDIO", Audio()));
+        Assert.Equal("point_op_allow", Point("episode.load:video", Audio()));
+        Assert.Same(audio, Point("episode.load", Audio()));
+        Assert.Same(audio, Point("load", Audio()));
+        Assert.Same(plain, Point("load", Record()));
+        Assert.Equal("point_op_allow", Point("list", Record()));
+    }
+
     // --- feature order ------------------------------------------------------
 
     // ResolveOpts runs makeOptions over an options.feature value (map or list)
-    // and returns the derived options so __derived__.featureorder can be
-    // asserted.
-    private static Dictionary<string, object?> ResolveOpts(object? feature)
+    // and returns the options it resolves, and the context whose table holds
+    // the order it derives. The config declares each feature named here:
+    // makeOptions refuses any other.
+    private static (Dictionary<string, object?> Opts, Context Ctx) ResolveOpts(object? feature)
     {
         var (client, utility) = PlClient(null);
+        var generated = new Dictionary<string, object?>();
+        foreach (var name in new[] { "cache", "metrics", "retry", "test" })
+        {
+            generated[name] = new Dictionary<string, object?>();
+        }
         var ctx = utility.MakeContext(new Dictionary<string, object?>
         {
             ["client"] = client,
             ["utility"] = utility,
-            ["options"] = new Dictionary<string, object?> { ["feature"] = feature },
+            ["options"] = TestRunner.AtPath(new Dictionary<string, object?> { ["feature"] = feature }),
             ["config"] = new Dictionary<string, object?>
             {
                 ["options"] = new Dictionary<string, object?>(),
+                ["feature"] = generated,
             },
         }, client.GetRootCtx());
-        return utility.MakeOptions(ctx);
+        return (utility.MakeOptions(ctx), ctx);
     }
 
-    private static string FeatureOrder(Dictionary<string, object?> opts)
+    private static string FeatureOrder((Dictionary<string, object?> Opts, Context Ctx) resolved)
     {
-        var raw = StructUtils.GetPath(opts,
-            StructUtils.Jt("__derived__", "featureorder")) as List<object?>
-            ?? new List<object?>();
-        return string.Join(",", raw.Select(x => x as string ?? ""));
+        var raw = SdkOption.Option(resolved.Ctx, SdkOption.DERIVED.FeatureOrder) as List<string>
+            ?? new List<string>();
+        return string.Join(",", raw);
     }
 
     [Fact]
@@ -136,9 +209,9 @@ public class PipelineTest
         });
         Assert.Equal("metrics,test", FeatureOrder(o));
         // The list is normalized to a map for merge/init; opts are preserved.
-        Assert.True(Equals(StructUtils.GetPath(o,
+        Assert.True(Equals(StructUtils.GetPath(TestRunner.AtHome(o.Opts),
             StructUtils.Jt("feature", "metrics", "active")), true));
-        Assert.True(Equals(StructUtils.GetPath(o,
+        Assert.True(Equals(StructUtils.GetPath(TestRunner.AtHome(o.Opts),
             StructUtils.Jt("feature", "test", "active")), true));
     }
 
@@ -338,6 +411,146 @@ public class PipelineTest
             $"expected empty resdata list, got {result.Resdata}");
     }
 
+    // The first entity the client makes, whatever this API names it.
+    private static IEntity? PlAnEntity(VoxgigSolardemoSDK client)
+    {
+        foreach (var accessor in typeof(VoxgigSolardemoSDK).GetMethods(BindingFlags.Public | BindingFlags.Instance))
+        {
+            var args = accessor.GetParameters();
+            if (1 != args.Length || typeof(Dictionary<string, object?>) != args[0].ParameterType
+                || !typeof(IEntity).IsAssignableFrom(accessor.ReturnType))
+            {
+                continue;
+            }
+            if (accessor.Invoke(client, new object?[] { null }) is IEntity ent)
+            {
+                return ent;
+            }
+        }
+        return null;
+    }
+
+    // A hook that records each name it fires, in front of the utility's own.
+    private static List<string> PlRecording(Utility utility)
+    {
+        var fired = new List<string>();
+        var hook = utility.FeatureHook;
+        utility.FeatureHook = (ctx, name) =>
+        {
+            fired.Add(name);
+            hook(ctx, name);
+        };
+        return fired;
+    }
+
+    // These records as a list operation's result, shaped by MakeResult.
+    private static List<object?> PlListed(VoxgigSolardemoSDK client, IEntity ent, List<object?> records)
+    {
+        var utility = client.GetRootCtx().Utility!;
+        var ctx = utility.MakeContext(new Dictionary<string, object?>
+        {
+            ["opname"] = "list",
+            ["entity"] = ent,
+        }, client.GetRootCtx());
+        ctx.Spec = new Spec(new Dictionary<string, object?> { ["step"] = "" });
+        ctx.Result = new Result(new Dictionary<string, object?> { ["resdata"] = records });
+        return utility.MakeResult(ctx).Resdata as List<object?> ?? new List<object?>();
+    }
+
+    // Whether an entity holds this utility, read off the entity.
+    private static bool PlHolds(object ent, Utility utility)
+    {
+        var held = typeof(VoxgigSolardemoEntityBase).GetField("utility",
+            BindingFlags.NonPublic | BindingFlags.Instance);
+        Assert.True(held != null, ent.GetType().Name + " holds no utility");
+        return ReferenceEquals(utility, held!.GetValue(ent));
+    }
+
+    private static List<object?> PlItems() => new()
+    {
+        new Dictionary<string, object?> { ["id"] = "item0" },
+        new Dictionary<string, object?> { ["id"] = "item1" },
+        new Dictionary<string, object?> { ["id"] = "item2" },
+    };
+
+    [Fact]
+    public void ListedRecordIsOneEntityOnTheClientUtilityWithEachHookOnce()
+    {
+        var client = VoxgigSolardemoSDK.TestSDK(null, null);
+        var ent = PlAnEntity(client);
+        if (ent == null)
+        {
+            return;
+        }
+        var utility = client.GetRootCtx().Utility!;
+        var fired = PlRecording(utility);
+        var listed = PlListed(client, ent, PlItems());
+        var counts = new[] { "PostConstructEntity", "SetData", "GetData" }
+            .Select(name => fired.Count(f => f == name)).ToArray();
+        Assert.True(counts.SequenceEqual(new[] { 3, 3, 3 }), "PostConstructEntity, SetData and GetData fired " +
+            string.Join(" ", counts) + " times for 3 records");
+        Assert.Equal(3, listed.Count);
+        for (var i = 0; i < listed.Count; i++)
+        {
+            Assert.True(PlHolds(listed[i]!, utility), $"listed record {i} holds a utility of its own, not the client's");
+            Assert.Equal(StructUtils.Jsonify(PlItems()[i]), StructUtils.Jsonify(((IEntity)listed[i]!).Data()));
+        }
+    }
+
+    [Fact]
+    public void EntitySeesAUtilityMemberTheClientSetsAfterTheEntityWasMade()
+    {
+        var client = VoxgigSolardemoSDK.TestSDK(null, null);
+        var ent = PlAnEntity(client);
+        if (ent == null)
+        {
+            return;
+        }
+        var fired = PlRecording(client.GetRootCtx().Utility!);
+        ent.Data(new Dictionary<string, object?> { ["id"] = "item0" });
+        Assert.True(fired.SequenceEqual(new[] { "SetData", "GetData" }),
+            "expected SetData and GetData through the client's hook, got [" + string.Join(" ", fired) + "]");
+    }
+
+    // Counted against a base lacking one of the three, so that only what
+    // differs between the runs is compared.
+    [Fact]
+    public void ContextMakesNoControlMetaOrOpmapItTakesFromItsBase()
+    {
+        var client = VoxgigSolardemoSDK.TestSDK(null, null);
+        var ent = PlAnEntity(client);
+        if (ent == null)
+        {
+            return;
+        }
+        var utility = client.GetRootCtx().Utility!;
+        var ctxmap = new Dictionary<string, object?> { ["entity"] = ent };
+        long Made(Context basectx)
+        {
+            utility.MakeContext(ctxmap, basectx);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < 100; i++)
+            {
+                utility.MakeContext(ctxmap, basectx);
+            }
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+        Context BaseCtx() => utility.MakeContext(new Dictionary<string, object?>(), client.GetRootCtx());
+        var noctrl = BaseCtx();
+        noctrl.Ctrl = null!;
+        var nometa = BaseCtx();
+        nometa.Meta = null!;
+        var noopmap = BaseCtx();
+        noopmap.Opmap = null!;
+        var taken = Made(BaseCtx());
+        var ctrl = Made(noctrl);
+        var meta = Made(nometa);
+        var opmap = Made(noopmap);
+        Assert.True(taken < ctrl && taken < meta && taken < opmap,
+            $"a context taking its base's control, meta and op map allocated {taken} bytes, " +
+            $"one making its control {ctrl}, its meta {meta}, its op map {opmap}");
+    }
+
     // --- MakeRequest ----------------------------------------------------------
 
     private static Utility UtilWith(VoxgigSolardemoSDK client, FetcherFunc fetcher)
@@ -417,6 +630,39 @@ public class PipelineTest
         utility.MakeRequest(ctx);
         Assert.True(ctx.Ctrl.Explain!.ContainsKey("fetchdef"),
             "expected explain.fetchdef recorded");
+    }
+
+    [Fact]
+    public void DoneCleanedExplainKeepsTheBodySizeNeverASensitiveField()
+    {
+        const string field = "CANARY-PW-j4k8m2n6p0";
+        object? sent = null;
+        var (client, _) = PlClient(null);
+        var utility = UtilWith(client, (_, _, fd) =>
+        {
+            sent = fd.TryGetValue("body", out var b) ? b : null;
+            return Fh.Response(200, null, null);
+        });
+        var ctx = PlCtx(client, utility, new Dictionary<string, object?>
+        {
+            ["explain"] = new Dictionary<string, object?>(),
+        });
+        var spec = ReqSpec();
+        spec.Method = "POST";
+        spec.Body = new Dictionary<string, object?> { ["password"] = field, ["title"] = "t" };
+        ctx.Spec = spec;
+        utility.MakeRequest(ctx);
+        var explain = ctx.Ctrl.Explain!;
+        explain["spec"] = spec;
+        ctx.Result = new Result(new Dictionary<string, object?> { ["ok"] = true });
+        utility.Done(ctx);
+        var body = Assert.IsType<string>(sent);
+        Assert.Contains(field, body);
+        Assert.DoesNotContain(field, StructUtils.Jsonify(explain));
+        var fetchdef = (Dictionary<string, object?>)explain["fetchdef"]!;
+        Assert.Equal(body.Length, fetchdef["bodySize"]);
+        Assert.False(fetchdef.ContainsKey("body"), "expected no body in the fetch definition");
+        Assert.Equal("POST", fetchdef["method"]);
     }
 
     // --- Done / MakeError -------------------------------------------------------
@@ -541,57 +787,81 @@ public class PipelineTest
         });
     }
 
+    // A client that signs leaves the credential to the hmac feature, so these
+    // cases run on the scheme TestRunner.Keyed pins. xunit 2 has no runtime
+    // skip, so where the API declares none the skip is a printed reason.
+    private static Dictionary<string, object?>? AuthKeyed(Dictionary<string, object?> sdkopts,
+        [System.Runtime.CompilerServices.CallerMemberName] string test = "")
+    {
+        var pinned = TestRunner.Keyed(sdkopts);
+        if (null == pinned) Console.WriteLine("SKIP " + test + ": " + TestRunner.Unkeyed);
+        return pinned;
+    }
+
+    private static object? AuthScheme(Dictionary<string, object?> sdkopts) =>
+        (sdkopts.GetValueOrDefault("auth") as Dictionary<string, object?>)?.GetValueOrDefault("scheme");
+
+    // The scheme decides what goes out: a key or a token as it is, HTTP
+    // Basic the user and password joined and base64-encoded (RFC 7617).
+    private static bool Basic(Dictionary<string, object?>? sdkopts) =>
+        "basic".Equals(StructUtils.GetProp(TestRunner.SchemeOf(TestRunner.AtPath(sdkopts)), "kind"));
+
+    private static string Sent(Dictionary<string, object?>? sdkopts, string key, string? pass = null) =>
+        Basic(sdkopts) ? Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(key + ":" + (pass ?? ""))) : key;
+
+    // The credential the first scheme binds, with auth options of the test's own.
+    private static Dictionary<string, object?> AuthOpts(object? key, Dictionary<string, object?> auth,
+        object? pass = null)
+    {
+        var opts = TestRunner.Credential(key, pass);
+        opts["auth"] = auth;
+        return opts;
+    }
+
     [Fact]
     public void PrepareAuthGuardsMissingSpec()
     {
-        var (client, utility) = PlClient(new Dictionary<string, object?>
-        {
-            ["apikey"] = "K",
-        });
+        var (client, utility) = PlClient(TestRunner.Credential("K"));
         var ctx = PlCtx(client, utility, null);
         ctx.Spec = null;
         Assert.Equal("auth_no_spec", ErrCode(() => utility.PrepareAuth(ctx)));
     }
 
     [Fact]
-    public void PrepareAuthApikeyWithPrefixSpaceJoined()
+    public void PrepareAuthCredentialWithPrefixSpaceJoined()
     {
-        var cred = AuthCredential.Discover();
-        var (client, utility) = PlClient(new Dictionary<string, object?>
-        {
-            ["apikey"] = "K",
-            ["auth"] = new Dictionary<string, object?> { ["prefix"] = "Bearer", ["basic"] = false },
-        });
+        var sdkopts = AuthKeyed(AuthOpts("K", new Dictionary<string, object?> { ["prefix"] = "Bearer" }));
+        if (null == sdkopts) return;
+        var cred = AuthCredential.Discover(AuthScheme(sdkopts));
+        var (client, utility) = PlClient(sdkopts);
         var ctx = PlCtx(client, utility, null);
         ctx.Spec = AuthSpec(null);
         utility.PrepareAuth(ctx);
-        Assert.Equal(AuthCredential.Expected(cred, "Bearer", "K"), AuthCredential.Actual(ctx.Spec!, cred));
+        Assert.Equal(AuthCredential.Expected(cred, "Bearer", Sent(sdkopts, "K")),
+            AuthCredential.Actual(ctx.Spec!, cred));
     }
 
     [Fact]
-    public void PrepareAuthRawApikeyEmptyPrefixAsIs()
+    public void PrepareAuthRawCredentialEmptyPrefixAsIs()
     {
-        var cred = AuthCredential.Discover();
-        var (client, utility) = PlClient(new Dictionary<string, object?>
-        {
-            ["apikey"] = "K",
-            ["auth"] = new Dictionary<string, object?> { ["prefix"] = "", ["basic"] = false },
-        });
+        var sdkopts = AuthKeyed(AuthOpts("K", new Dictionary<string, object?> { ["prefix"] = "" }));
+        if (null == sdkopts) return;
+        var cred = AuthCredential.Discover(AuthScheme(sdkopts));
+        var (client, utility) = PlClient(sdkopts);
         var ctx = PlCtx(client, utility, null);
         ctx.Spec = AuthSpec(null);
         utility.PrepareAuth(ctx);
-        Assert.Equal(AuthCredential.Expected(cred, "", "K"), AuthCredential.Actual(ctx.Spec!, cred));
+        Assert.Equal(AuthCredential.Expected(cred, "", Sent(sdkopts, "K")),
+            AuthCredential.Actual(ctx.Spec!, cred));
     }
 
     [Fact]
-    public void PrepareAuthEmptyApikeyDropsHeader()
+    public void PrepareAuthEmptyCredentialDropsHeader()
     {
-        var cred = AuthCredential.Discover();
-        var (client, utility) = PlClient(new Dictionary<string, object?>
-        {
-            ["apikey"] = "",
-            ["auth"] = new Dictionary<string, object?> { ["prefix"] = "Bearer", ["basic"] = false },
-        });
+        var sdkopts = AuthKeyed(AuthOpts("", new Dictionary<string, object?> { ["prefix"] = "Bearer" }));
+        if (null == sdkopts) return;
+        var cred = AuthCredential.Discover(AuthScheme(sdkopts));
+        var (client, utility) = PlClient(sdkopts);
         var ctx = PlCtx(client, utility, null);
         ctx.Spec = AuthCredential.Seed(cred);
         utility.PrepareAuth(ctx);
@@ -600,38 +870,20 @@ public class PipelineTest
     }
 
     [Fact]
-    public void PrepareAuthMissingApikeyDropsHeader()
+    public void PrepareAuthMissingCredentialDropsHeader()
     {
-        var cred = AuthCredential.Discover();
-        var (client, utility) = PlClient(new Dictionary<string, object?>
+        var sdkopts = AuthKeyed(new Dictionary<string, object?>
         {
-            ["apikey"] = "",
-            ["auth"] = new Dictionary<string, object?> { ["prefix"] = "Bearer", ["basic"] = false },
+            ["auth"] = new Dictionary<string, object?> { ["prefix"] = "Bearer" },
         });
-        // Removed after the constructor has validated the options, so the
-        // case runs whatever the SDK's own configuration supplies.
-        client.GetRootCtx().Options!.Remove("apikey");
-        Assert.False(client.OptionsMap().ContainsKey("apikey"));
-        var ctx = PlCtx(client, utility, null);
-        ctx.Spec = AuthCredential.Seed(cred);
-        utility.PrepareAuth(ctx);
-        Assert.False(AuthCredential.Contains(ctx.Spec!, cred),
-            "expected credential dropped");
-    }
-
-    [Fact]
-    public void PrepareAuthPublicApiNoAuthBlockDropsHeader()
-    {
-        var cred = AuthCredential.Discover();
-        var (client, utility) = PlClient(new Dictionary<string, object?>
+        if (null == sdkopts) return;
+        var cred = AuthCredential.Discover(AuthScheme(sdkopts));
+        var (client, utility) = PlClient(sdkopts);
+        var options = client.Options();
+        if (TestRunner.SlotIds(TestRunner.SchemeOf(TestRunner.AtPath(sdkopts)))
+            .Any(id => SdkOption.Walk(options, SdkOption.Path(id)) is string v && "" != v))
         {
-            ["apikey"] = "K",
-        });
-        var options = client.OptionsMap();
-        if (options.TryGetValue("auth", out var auth) && auth != null)
-        {
-            // Option validation supplies an auth shape for this SDK, so a
-            // truly auth-less client cannot be constructed here.
+            // SDK options carry a configured credential; case not reproducible here.
             return;
         }
         var ctx = PlCtx(client, utility, null);
@@ -639,5 +891,42 @@ public class PipelineTest
         utility.PrepareAuth(ctx);
         Assert.False(AuthCredential.Contains(ctx.Spec!, cred),
             "expected credential dropped");
+    }
+
+    [Fact]
+    public void PrepareAuthAuthOffDropsHeader()
+    {
+        var sdkopts = AuthKeyed(AuthOpts("K", new Dictionary<string, object?> { ["active"] = false }));
+        if (null == sdkopts) return;
+        var cred = AuthCredential.Discover(AuthScheme(sdkopts));
+        var (client, utility) = PlClient(sdkopts);
+        var ctx = PlCtx(client, utility, null);
+        ctx.Spec = AuthCredential.Seed(cred);
+        utility.PrepareAuth(ctx);
+        Assert.False(AuthCredential.Contains(ctx.Spec!, cred),
+            "expected credential dropped");
+    }
+
+    // HTTP Basic joins the user with a password, which may be empty (RFC 7617):
+    // Lob documents its key as the user with a blank password.
+    [Fact]
+    public void PrepareAuthBasicSendsTheUserWithABlankPassword()
+    {
+        if (!Basic(null)) return;
+        var cred = AuthCredential.Discover(null);
+        Assert.True(null != cred && "headers" == cred.Bag && "" == cred.Pair,
+            "the probe found no HTTP Basic credential in a header, where this SDK's first scheme is HTTP Basic: " + cred);
+        string? Placed(string key, string? pass, bool seed)
+        {
+            var (client, utility) = PlClient(AuthOpts(key, new Dictionary<string, object?> { ["prefix"] = "Basic" }, pass));
+            var ctx = PlCtx(client, utility, null);
+            ctx.Spec = seed ? AuthCredential.Seed(cred) : AuthSpec(null);
+            utility.PrepareAuth(ctx);
+            return AuthCredential.Actual(ctx.Spec!, cred) as string;
+        }
+        Assert.Equal("Basic " + Sent(null, "K", "S"), Placed("K", "S", false));
+        Assert.Equal("Basic " + Sent(null, "K"), Placed("K", null, false));
+        Assert.Equal("Basic " + Sent(null, "K"), Placed("K", "", false));
+        Assert.Null(Placed("", "S", true));
     }
 }

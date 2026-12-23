@@ -14,6 +14,10 @@ class VoxgigSolardemoPrepareMethod
         'patch' => 'PATCH',
     ];
 
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @return ?string
+     */
     public static function call(VoxgigSolardemoContext $ctx): ?string
     {
         // The API definition is authoritative: a POST-only or PATCH-based API
@@ -35,6 +39,11 @@ class VoxgigSolardemoPrepareMethod
     }
 
     // Whether a comma-separated allow option names the item: whole names, any case.
+    /**
+     * @param mixed $names
+     * @param mixed $item
+     * @return bool
+     */
     public static function allowed(mixed $names, mixed $item): bool
     {
         $want = is_string($item) ? strtoupper($item) : '';

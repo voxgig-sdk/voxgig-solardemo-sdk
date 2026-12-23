@@ -39,6 +39,9 @@ class VoxgigSolardemoUtility
     public mixed $result_headers = null;
     public mixed $transform_request = null;
     public mixed $transform_response = null;
+    // The body codecs this SDK was generated with; see codec/Index.php.
+    public mixed $codec = null;
+    public mixed $multipart_boundary = null;
     public array $custom = [];
 
     private static mixed $registrar = null;
@@ -58,40 +61,6 @@ class VoxgigSolardemoUtility
 
     public static function copy(VoxgigSolardemoUtility $src): VoxgigSolardemoUtility
     {
-        $u = new VoxgigSolardemoUtility();
-        $u->clean = $src->clean;
-        $u->clean_add = $src->clean_add;
-        $u->clean_secret = $src->clean_secret;
-        $u->clean_explain = $src->clean_explain;
-        $u->done = $src->done;
-        $u->make_error = $src->make_error;
-        $u->feature_add = $src->feature_add;
-        $u->feature_hook = $src->feature_hook;
-        $u->feature_init = $src->feature_init;
-        $u->fetcher = $src->fetcher;
-        $u->make_fetch_def = $src->make_fetch_def;
-        $u->make_context = $src->make_context;
-        $u->make_options = $src->make_options;
-        $u->make_request = $src->make_request;
-        $u->make_response = $src->make_response;
-        $u->make_result = $src->make_result;
-        $u->make_point = $src->make_point;
-        $u->make_spec = $src->make_spec;
-        $u->make_url = $src->make_url;
-        $u->param = $src->param;
-        $u->prepare_auth = $src->prepare_auth;
-        $u->prepare_body = $src->prepare_body;
-        $u->prepare_headers = $src->prepare_headers;
-        $u->prepare_method = $src->prepare_method;
-        $u->prepare_params = $src->prepare_params;
-        $u->prepare_path = $src->prepare_path;
-        $u->prepare_query = $src->prepare_query;
-        $u->result_basic = $src->result_basic;
-        $u->result_body = $src->result_body;
-        $u->result_headers = $src->result_headers;
-        $u->transform_request = $src->transform_request;
-        $u->transform_response = $src->transform_response;
-        $u->custom = $src->custom;
-        return $u;
+        return clone $src;
     }
 }

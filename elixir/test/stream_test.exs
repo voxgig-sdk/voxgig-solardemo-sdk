@@ -100,16 +100,16 @@ defmodule VoxgigSolardemo.StreamTest do
         ssdk =
           VoxgigSolardemo.test(
             S.jm(["entity", seed(name)]),
-            S.jm(["feature", S.jm(["streaming", S.jm(["active", true])])])
+            VoxgigSolardemo.Omni.at_path(S.jm(["feature", S.jm(["streaming", S.jm(["active", true])])]))
           )
 
         assert length(do_stream(ssdk, name, nil)) == 3
 
-        # chunkSize groups items into batches: 3 items / 2 -> 2 batches.
+        # chunk.size groups items into batches: 3 items / 2 -> 2 batches.
         csdk =
           VoxgigSolardemo.test(
             S.jm(["entity", seed(name)]),
-            S.jm(["feature", S.jm(["streaming", S.jm(["active", true, "chunkSize", 2])])])
+            VoxgigSolardemo.Omni.at_path(S.jm(["feature", S.jm(["streaming", S.jm(["active", true, "chunk", S.jm(["size", 2])])])]))
           )
 
         assert length(do_stream(csdk, name, nil)) == 2

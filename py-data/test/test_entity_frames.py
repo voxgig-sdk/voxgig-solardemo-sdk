@@ -11,6 +11,7 @@ import pytest
 
 from voxgigsolardemo_sdk import VoxgigSolardemoSDK
 from voxgigsolardemo_data.entity_frames import EntityFrames
+from voxgigsolardemo_data.options import feature_path, option_at, with_option
 
 FRAME_ACCESSORS = [
     "moons",
@@ -79,6 +80,7 @@ class TestFramesAgainstTestMode:
 # data() switches the SDK's paging feature on when the SDK has one, so that an
 # accessor drains every page, and leaves one the caller sets alone.
 PAGING = True
+ACTIVE = feature_path("paging", "active")
 
 
 class TestPagingOption:
@@ -91,9 +93,8 @@ class TestPagingOption:
         return seen[0]
 
     def test_paging_is_on_exactly_when_the_sdk_has_it(self, monkeypatch):
-        feature = self._options(monkeypatch).get("feature") or {}
-        assert feature.get("paging") == ({"active": True} if PAGING else None)
+        assert option_at(self._options(monkeypatch), ACTIVE) is (True if PAGING else None)
 
     def test_a_paging_option_given_is_kept(self, monkeypatch):
-        opts = self._options(monkeypatch, feature={"paging": {"active": False}})
-        assert opts["feature"]["paging"] == {"active": False}
+        opts = self._options(monkeypatch, **with_option({}, ACTIVE, False))
+        assert option_at(opts, ACTIVE) is False

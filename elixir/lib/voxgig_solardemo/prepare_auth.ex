@@ -11,11 +11,13 @@
 defmodule VoxgigSolardemo.PrepareAuth do
   alias Voxgig.Struct, as: S
   alias VoxgigSolardemo.Context
+  alias VoxgigSolardemo.Option, as: O
 
   # This SDK is configured with authentication off, so there is no
   # credential to place. The function stays in the pipeline because
   # make_spec calls it unconditionally and Utility registers it
   # unconditionally.
+  @spec prepare_auth_impl(VoxgigSolardemo.Utility.vmap()) :: VoxgigSolardemo.Utility.pair(VoxgigSolardemo.Utility.vmap())
   def prepare_auth_impl(ctx) do
     spec = S.getprop(ctx, "spec")
 

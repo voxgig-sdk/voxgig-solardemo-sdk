@@ -22,6 +22,7 @@ require "socket"
 require "json"
 require_relative "../VoxgigSolardemo_sdk"
 require_relative "omni"
+require_relative "runner"
 
 class PrimaryUtilityTest < Minitest::Test
 
@@ -41,7 +42,7 @@ class PrimaryUtilityTest < Minitest::Test
     @runner = VoxgigSolardemoOmni.make_runner(TEST_JSON_FILE, VoxgigSolardemoSDK.test(nil, nil))
     @run = @runner.call("primary")
 
-    @spec = @run[:spec]
+    @spec = translated_corpus(@run[:spec])
     @runset = @run[:runset]
     @runsetflags = @run[:runsetflags]
 
@@ -69,6 +70,39 @@ class PrimaryUtilityTest < Minitest::Test
             "add cases, or mark the fixture PENDING in .sdk/test/primary/"
     end
     @runset.call(basic, subject)
+  end
+
+  TRANSLATED = {}
+
+  # The options a case gives, by id or by a former path, where this SDK sets
+  # them, with what make_options returns; an error naming an option by a
+  # former name names it by today's. The corpus is frozen and shared, so this
+  # is a copy of it, made once.
+  def translated_corpus(corpus)
+    TRANSLATED[corpus.object_id] ||= begin
+      out = JSON.parse(JSON.generate(corpus))
+      at = ->(node, keys) { keys.reduce(node) { |n, key| n.is_a?(Hash) ? n[key] : nil } }
+      (out.is_a?(Hash) ? out : {}).each do |name, section|
+        next unless section.is_a?(Hash)
+        setup = at.call(section, %w[DEF setup])
+        setup.each_key { |key| setup[key] = VoxgigSolardemoTestRunner.translated(setup[key]) } if setup.is_a?(Hash)
+        section.each_value do |group|
+          cases = group.is_a?(Hash) ? group["set"] : nil
+          (cases.is_a?(Array) ? cases : []).each do |kase|
+            [["ctx"], ["in"], %w[in config]].each do |keys|
+              holder = at.call(kase, keys)
+              if holder.is_a?(Hash) && holder["options"].is_a?(Hash)
+                holder["options"] = VoxgigSolardemoTestRunner.translated(holder["options"])
+              end
+            end
+            matched = at.call(kase, %w[match out])
+            kase["match"]["out"] = VoxgigSolardemoTestRunner.translated(matched) if name == "makeOptions" && !matched.nil?
+            kase["err"] = VoxgigSolardemoTestRunner.renamed_text(kase["err"]) if kase["err"].is_a?(String)
+          end
+        end
+      end
+      out
+    end
   end
 
   # `return value, err` tuple convention -> value-or-raise, omni's shape.
@@ -202,9 +236,9 @@ class PrimaryUtilityTest < Minitest::Test
     init_client = VoxgigSolardemoSDK.test(nil, nil)
     init_utility = init_client.get_utility
     ctx = make_test_ctx(init_client, init_utility, nil)
-    ctx.options["feature"] = {
-      "initfeat" => { "active" => true },
-    }
+    # The context reads the options it holds, not its client's table.
+    ctx.optable = nil
+    ctx.options = { "feature" => { "initfeat" => { "active" => true } } }
 
     called = false
     feature = TestInitFeature.new("initfeat", true) { called = true }
@@ -216,9 +250,9 @@ class PrimaryUtilityTest < Minitest::Test
     init_client = VoxgigSolardemoSDK.test(nil, nil)
     init_utility = init_client.get_utility
     ctx = make_test_ctx(init_client, init_utility, nil)
-    ctx.options["feature"] = {
-      "nofeat" => { "active" => false },
-    }
+    # The context reads the options it holds, not its client's table.
+    ctx.optable = nil
+    ctx.options = { "feature" => { "nofeat" => { "active" => false } } }
 
     called = false
     feature = TestInitFeature.new("nofeat", false) { called = true }
@@ -231,7 +265,8 @@ class PrimaryUtilityTest < Minitest::Test
 
   def test_fetcher_live
     calls = []
-    live_client = VoxgigSolardemoSDK.new({
+    live_client = VoxgigSolardemoSDK.new(VoxgigSolardemoTestRunner.at_path({
+      "auth" => { "active" => false },
       # Concrete base: a live construction must satisfy any server
       # variables a templated base URL declares; a literal base sidesteps
       # the requirement.
@@ -242,7 +277,7 @@ class PrimaryUtilityTest < Minitest::Test
           [{ "status" => 200, "statusText" => "OK" }, nil]
         },
       },
-    })
+    }))
     live_utility = live_client.get_utility
     ctx = live_utility.make_context.call({
       "opname" => "load",
@@ -258,12 +293,13 @@ class PrimaryUtilityTest < Minitest::Test
   end
 
   def test_fetcher_blocked_test_mode
-    blocked_client = VoxgigSolardemoSDK.new({
+    blocked_client = VoxgigSolardemoSDK.new(VoxgigSolardemoTestRunner.at_path({
+      "auth" => { "active" => false },
       "base" => "http://localhost:8080",
       "system" => {
         "fetch" => lambda { |_url, _fetchdef| [{}, nil] },
       },
-    })
+    }))
     blocked_client.mode = "test"
 
     blocked_utility = blocked_client.get_utility
@@ -301,7 +337,7 @@ class PrimaryUtilityTest < Minitest::Test
       end
     end
     base = "http://127.0.0.1:#{server.addr[1]}"
-    live_client = VoxgigSolardemoSDK.new({ "base" => base })
+    live_client = VoxgigSolardemoSDK.new(VoxgigSolardemoTestRunner.at_path({ "base" => base, "auth" => { "active" => false } }))
     live_utility = live_client.get_utility
     ctx = live_utility.make_context.call({
       "opname" => "load",
@@ -365,7 +401,8 @@ class PrimaryUtilityTest < Minitest::Test
   end
 
   # The API's origin redirects; the other origin, another port, records what
-  # reaches it. The secret is registered as a caller's is: as the apikey.
+  # reaches it. The secret is registered as a caller's is: as the client's
+  # credential, or, where the client takes none, as a value to clean.
   def with_redirect_origins(options = {})
     arrived = Queue.new
     other, otherthread = redirect_listener(arrived, "other", {})
@@ -376,7 +413,11 @@ class PrimaryUtilityTest < Minitest::Test
       "/in" => [302, "/landed"],
     })
     apibase = "http://127.0.0.1:#{api.addr[1]}"
-    client = VoxgigSolardemoSDK.new({ "base" => apibase, "apikey" => REDIRECT_SECRET }.merge(options))
+    keys = VoxgigSolardemoTestRunner.credential(REDIRECT_SECRET)
+    clean = (options["clean"] || {}).merge(keys.empty? ? { "values" => [REDIRECT_SECRET] } : {})
+    client = VoxgigSolardemoSDK.new(VoxgigSolardemoTestRunner.at_path(
+      { "base" => apibase, "auth" => { "active" => false } }.merge(keys).merge(options)
+        .merge(clean.empty? ? {} : { "clean" => clean })))
     utility = client.get_utility
     ctx = utility.make_context.call({ "opname" => "load" }, client.get_root_ctx)
     fetch = lambda do |path, fetchdef|
@@ -440,7 +481,7 @@ class PrimaryUtilityTest < Minitest::Test
 
   # Nothing listens on port 9: a request the guard let through fails there.
   def test_fetcher_getonly_guard
-    live_client = VoxgigSolardemoSDK.new({ "base" => "http://127.0.0.1:9" })
+    live_client = VoxgigSolardemoSDK.new(VoxgigSolardemoTestRunner.at_path({ "base" => "http://127.0.0.1:9", "auth" => { "active" => false } }))
     live_utility = live_client.get_utility
     ctx = live_utility.make_context.call({
       "opname" => "create",
@@ -537,6 +578,46 @@ class PrimaryUtilityTest < Minitest::Test
     assert_includes body_str, "\"name\""
   end
 
+  def test_make_fetch_def_compact_body
+    ctx = make_test_full_ctx(@client, @utility)
+    body = { "thing" => { "items" => [1, true, { "box" => "a  b" }] } }
+    ctx.spec = VoxgigSolardemoSpec.new({
+      "base" => "http://localhost:8080", "prefix" => "", "path" => "items", "suffix" => "",
+      "params" => {}, "query" => {}, "headers" => {}, "method" => "POST", "step" => "start",
+      "body" => body,
+    })
+    ctx.result = VoxgigSolardemoResult.new({})
+
+    fetchdef, err = @utility.make_fetch_def.call(ctx)
+    assert_nil err, "should not be error: #{err}"
+    assert_equal '{"thing":{"items":[1,true,{"box":"a  b"}]}}', fetchdef["body"]
+    assert_equal body, JSON.parse(fetchdef["body"])
+
+    # A string or bytes on a point that declares no JSON body go as given.
+    ["{\n  \"box\": 1\n}", "{\n  }".b].each do |given|
+      ctx.spec.body = given
+      fetchdef, err = @utility.make_fetch_def.call(ctx)
+      assert_nil err, "should not be error: #{err}"
+      assert_same given, fetchdef["body"]
+    end
+  end
+
+  def test_make_fetch_def_number_digits
+    ctx = make_test_full_ctx(@client, @utility)
+    body = { "n" => [1234567.89, 0.1234567890123456, 9007199254740993] }
+    ctx.spec = VoxgigSolardemoSpec.new({
+      "base" => "http://localhost:8080", "prefix" => "", "path" => "items", "suffix" => "",
+      "params" => {}, "query" => {}, "headers" => {}, "method" => "POST", "step" => "start",
+      "body" => body,
+    })
+    ctx.result = VoxgigSolardemoResult.new({})
+
+    fetchdef, err = @utility.make_fetch_def.call(ctx)
+    assert_nil err, "should not be error: #{err}"
+    assert_equal '{"n":[1234567.89,0.1234567890123456,9007199254740993]}', fetchdef["body"]
+    assert_equal body, JSON.parse(fetchdef["body"])
+  end
+
 
   # === makeOptions ===
 
@@ -626,11 +707,11 @@ class PrimaryUtilityTest < Minitest::Test
 
   def test_make_spec_basic
     setup_opts = @spec.dig("makeSpec", "DEF", "setup", "a")
-    spec_client = VoxgigSolardemoSDK.test(nil, setup_opts)
+    spec_client = VoxgigSolardemoSDK.test(nil, setup_opts || {})
 
     subject = lambda do |ctx|
       ctx.client = spec_client
-      ctx.options = spec_client.options_map
+      ctx.options = spec_client.options
       unwrap(@utility.make_spec.call(ctx))
     end
 
@@ -705,7 +786,10 @@ class PrimaryUtilityTest < Minitest::Test
   # === param ===
 
   def test_param_basic
-    runsection("param", ->(ctx, name = nil) { @utility.param.call(ctx, name) })
+    # The corpus names the parameter; param takes its record.
+    runsection("param", ->(ctx, name = nil) {
+      @utility.param.call(ctx, name.is_a?(String) ? { "name" => name } : name)
+    })
   end
 
 
@@ -714,15 +798,25 @@ class PrimaryUtilityTest < Minitest::Test
   def test_prepare_auth_basic
     # Read from the config, never from a probe: a probe that finds no
     # credential is the regression this section exists to catch.
-    unless VoxgigSolardemoConfig.shared_config["options"].key?("auth")
+    unless VoxgigSolardemoTestRunner.at_home(VoxgigSolardemoConfig.shared_config["options"] || {}).key?("auth")
       skip("this SDK's config declares no auth, so it places no credential")
     end
 
-    setup_opts = @spec.dig("prepareAuth", "DEF", "setup", "a")
+    # The case sends its key as given: a scheme that encodes or signs it cannot.
+    setup = @spec.dig("prepareAuth", "DEF", "setup", "a") || {}
+    setup_opts = VoxgigSolardemoTestRunner.keyed(setup, VoxgigSolardemoTestRunner::RAW)
+    if setup_opts.nil?
+      skip(VoxgigSolardemoTestRunner.keyed(setup).nil? ? VoxgigSolardemoTestRunner::UNKEYED : VoxgigSolardemoTestRunner::UNRAW)
+    end
     auth_client = VoxgigSolardemoSDK.test(nil, setup_opts)
 
+    # The client's own option table, scheme and all: the case's context
+    # copied the suite client's table when it was made, so it drops that and
+    # reads its client's.
     subject = lambda do |ctx|
       ctx.client = auth_client
+      ctx.options = nil
+      ctx.optable = nil
       unwrap(@utility.prepare_auth.call(ctx))
     end
 
@@ -734,16 +828,15 @@ class PrimaryUtilityTest < Minitest::Test
 
     # An absent section is runsection's report to make.
     section = @spec.is_a?(Hash) ? @spec["prepareAuth"] : nil
-    swap = section.is_a?(Hash) &&
-      !("headers" == cred["where"] && "authorization" == cred["name"])
-    original = swap ? section["basic"] : nil
-    section["basic"] = retarget_auth(original, cred) if swap
-
-    begin
-      runsection("prepareAuth", subject)
-    ensure
-      section["basic"] = original if swap
+    if section.is_a?(Hash) &&
+       !("headers" == cred["where"] && "authorization" == cred["name"])
+      # The corpus is shared by every test and frozen, so the retargeted
+      # cases go into this test's own copy of the spec.
+      @spec = @spec.merge(
+        "prepareAuth" => section.merge("basic" => retarget_auth(section["basic"], cred)))
     end
+
+    runsection("prepareAuth", subject)
   end
 
 
@@ -821,6 +914,95 @@ class PrimaryUtilityTest < Minitest::Test
 
   def test_result_body_basic
     runsection("resultBody", ->(ctx) { @utility.result_body.call(ctx) })
+  end
+
+
+  # === body codecs ===
+
+  # A codec section a project's corpus has not pulled yet is skipped, as is
+  # one for a codec this SDK was generated without: its model has no such point.
+  def runcodec(name, kind, codec, subject)
+    section = @spec.is_a?(Hash) && @spec[name].is_a?(Hash) ? @spec[name][kind] : nil
+    skip "this project's test.json has no #{name}.#{kind} section" if section.nil?
+    unless codec.nil? || (@utility.codec.is_a?(Hash) && @utility.codec[codec].respond_to?(:call))
+      skip "this SDK was generated without a #{codec} codec"
+    end
+    assert section["set"].is_a?(Array) && !section["set"].empty?,
+      "test corpus section '#{name}.#{kind}' is EMPTY"
+    @runset.call(section, subject)
+  end
+
+  def unlatin1(text)
+    text.encode(Encoding::ISO_8859_1).b
+  end
+
+  # `source$` is a source built by binary.bytes, `bytes$` bytes; both latin1.
+  # Ruby has no platform blob, so a `blob` source is built from its bytes.
+  def sourced(val)
+    return val.map { |item| sourced(item) } if val.is_a?(Array)
+    return val unless val.is_a?(Hash)
+    if val["source$"].is_a?(String)
+      return @client.binary.bytes(unlatin1(val["source$"]), { "name" => val["name"], "type" => val["type"] })
+    end
+    return unlatin1(val["bytes$"]) if val["bytes$"].is_a?(String)
+    val.each_with_object({}) { |(k, v), out| out[k] = sourced(v) }
+  end
+
+  def latin1(body)
+    return body unless body.is_a?(String) && body.encoding == Encoding::BINARY
+    body.dup.force_encoding(Encoding::ISO_8859_1).encode(Encoding::UTF_8)
+  end
+
+  %w[form multipart raw].each do |kind|
+    define_method("test_prepare_body_#{kind}") do
+      subject = lambda do |ctx|
+        ctx.utility = VoxgigSolardemoUtility.copy(ctx.utility)
+        ctx.utility.multipart_boundary = ->(_ctx) { "BOUNDARY" }
+        ctx.reqdata = sourced(ctx.reqdata)
+        ctx.reqmatch = sourced(ctx.reqmatch)
+        ctx.spec = VoxgigSolardemoSpec.new({ "headers" => {} })
+        body = @utility.prepare_body.call(ctx)
+        raise body if body.is_a?(VoxgigSolardemoError)
+        type = ctx.spec.headers["content-type"]
+        type.nil? ? { "body" => latin1(body) } : { "type" => type, "body" => latin1(body) }
+      end
+      runcodec("prepareBody", kind, "raw" == kind ? nil : kind, subject)
+    end
+  end
+
+  def test_result_body_raw
+    subject = lambda do |ctx|
+      ctx.response.body = sourced(ctx.response.body)
+      @utility.result_body.call(ctx)
+      raise ctx.result.err if ctx.result.err.is_a?(Exception)
+      transfer = ctx.ctrl.transfer
+      transfer["bytes"] = latin1(transfer["bytes"]) if transfer.is_a?(Hash) && transfer.key?("bytes")
+      ctx.result
+    end
+    runcodec("resultBody", "raw", "raw", subject)
+  end
+
+  def test_make_fetch_def_encoded
+    subject = lambda do |ctx|
+      ctx.spec.body = sourced(ctx.spec.body)
+      utility = VoxgigSolardemoUtility.copy(@utility)
+      utility.make_url = ->(c) { [c.spec.url, nil] }
+      ctx.utility = utility
+      fetchdef = unwrap(utility.make_fetch_def.call(ctx))
+      fetchdef.merge("body" => latin1(fetchdef["body"]))
+    end
+    runcodec("makeFetchDef", "encoded", nil, subject)
+  end
+
+  # `spec$` names the context's spec by the fields the corpus gives it: the
+  # rest of a spec object is its defaults, which the corpus does not write.
+  def test_clean_binary
+    subject = lambda do |ctx, val|
+      ctx.spec.body = sourced(ctx.spec.body) unless ctx.spec.nil?
+      target = "spec$" == val ? { "headers" => ctx.spec.headers, "body" => ctx.spec.body } : sourced(val)
+      ctx.utility.clean.call(ctx, target)
+    end
+    runcodec("clean", "binary", nil, subject)
   end
 
 

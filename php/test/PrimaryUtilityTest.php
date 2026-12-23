@@ -54,8 +54,60 @@ class PrimaryUtilityTest extends TestCase
             $runner = VoxgigSolardemoOmni::makeRunner(
                 self::TEST_JSON_FILE, VoxgigSolardemoSDK::test(null, null));
             self::$run = $runner('primary');
+            self::$run['spec'] = self::translatedCorpus(self::$run['spec']);
         }
         return self::$run;
+    }
+
+    /**
+     * The options a case gives, by id or by a former path, where this SDK
+     * sets them, with what make_options returns; an error naming an option by
+     * a former name names it by today's.
+     */
+    private static function translatedCorpus(mixed $corpus): mixed
+    {
+        if (!is_array($corpus)) {
+            return $corpus;
+        }
+        foreach ($corpus as $name => &$section) {
+            if (!is_array($section)) {
+                continue;
+            }
+            if (is_array($section['DEF']['setup'] ?? null)) {
+                foreach ($section['DEF']['setup'] as $key => $setup) {
+                    $section['DEF']['setup'][$key] = Runner::translated($setup);
+                }
+            }
+            foreach ($section as &$group) {
+                if (!is_array($group) || !is_array($group['set'] ?? null)) {
+                    continue;
+                }
+                foreach ($group['set'] as &$kase) {
+                    if (!is_array($kase)) {
+                        continue;
+                    }
+                    if (is_array($kase['ctx']['options'] ?? null)) {
+                        $kase['ctx']['options'] = Runner::translated($kase['ctx']['options']);
+                    }
+                    if (is_array($kase['in']['options'] ?? null)) {
+                        $kase['in']['options'] = Runner::translated($kase['in']['options']);
+                    }
+                    if (is_array($kase['in']['config']['options'] ?? null)) {
+                        $kase['in']['config']['options'] = Runner::translated($kase['in']['config']['options']);
+                    }
+                    if ('makeOptions' === $name && null !== ($kase['match']['out'] ?? null)) {
+                        $kase['match']['out'] = Runner::translated($kase['match']['out']);
+                    }
+                    if (is_string($kase['err'] ?? null)) {
+                        $kase['err'] = Runner::renamedText($kase['err']);
+                    }
+                }
+                unset($kase);
+            }
+            unset($group);
+        }
+        unset($section);
+        return $corpus;
     }
 
     /** The live SDK behind the runpack's provider client. */
@@ -130,8 +182,7 @@ class PrimaryUtilityTest extends TestCase
         $ctx = self::make_test_ctx($client, $utility);
         $ctx->spec = new VoxgigSolardemoSpec(['headers' => [], 'query' => []]);
         [, $err] = ($utility->prepare_auth)($ctx);
-        // The DEF setup this client is built from carries `auth.basic: false`,
-        // so the single-token branch runs and there is a credential to find.
+        // The client this probes sends a key as given, so there is a credential to find.
         if ($err !== null) {
             return null;
         }
@@ -353,6 +404,8 @@ class PrimaryUtilityTest extends TestCase
         $init_client = VoxgigSolardemoSDK::test(null, null);
         $init_utility = $init_client->get_utility();
         $ctx = self::make_test_ctx($init_client, $init_utility);
+        // The context reads the options it holds, not its client's table.
+        $ctx->optable = null;
         $ctx->options['feature'] = [
             'initfeat' => ['active' => true],
         ];
@@ -387,6 +440,7 @@ class PrimaryUtilityTest extends TestCase
         $init_client = VoxgigSolardemoSDK::test(null, null);
         $init_utility = $init_client->get_utility();
         $ctx = self::make_test_ctx($init_client, $init_utility);
+        $ctx->optable = null;
         $ctx->options['feature'] = [
             'nofeat' => ['active' => false],
         ];
@@ -419,7 +473,8 @@ class PrimaryUtilityTest extends TestCase
     public function test_fetcher_live(): void
     {
         $calls = [];
-        $live_client = new VoxgigSolardemoSDK([
+        $live_client = new VoxgigSolardemoSDK(Runner::atPath([
+            'auth' => ['active' => false],
             // Concrete base: a live construction must satisfy any server
             // variables a templated base URL declares; a literal base
             // sidesteps the requirement.
@@ -430,7 +485,7 @@ class PrimaryUtilityTest extends TestCase
                     return [['status' => 200, 'statusText' => 'OK'], null];
                 },
             ],
-        ]);
+        ]));
         $live_utility = $live_client->get_utility();
         $ctx = ($live_utility->make_context)([
             'opname' => 'load',
@@ -450,14 +505,15 @@ class PrimaryUtilityTest extends TestCase
 
     public function test_fetcher_blocked_test_mode(): void
     {
-        $blocked_client = new VoxgigSolardemoSDK([
+        $blocked_client = new VoxgigSolardemoSDK(Runner::atPath([
+            'auth' => ['active' => false],
             'base' => 'http://localhost:8080',
             'system' => [
                 'fetch' => function (string $url, array $fetchdef) {
                     return [[], null];
                 },
             ],
-        ]);
+        ]));
         $blocked_client->mode = 'test';
 
         $blocked_utility = $blocked_client->get_utility();
@@ -564,6 +620,51 @@ class PrimaryUtilityTest extends TestCase
         $this->assertTrue(str_contains($body_str, '"name"'), "expected body to contain name, got {$body_str}");
     }
 
+    public function test_make_fetch_def_compact_body(): void
+    {
+        $client = VoxgigSolardemoSDK::test(null, null);
+        $utility = $client->get_utility();
+        $ctx = self::make_test_full_ctx($client, $utility);
+        $body = ['thing' => ['items' => [1, true, ['box' => 'a  b']]]];
+        $ctx->spec = new VoxgigSolardemoSpec([
+            'base' => 'http://localhost:8080', 'prefix' => '', 'path' => 'items', 'suffix' => '',
+            'params' => [], 'query' => [], 'headers' => [], 'method' => 'POST', 'step' => 'start',
+            'body' => $body,
+        ]);
+        $ctx->result = new VoxgigSolardemoResult([]);
+
+        [$fetchdef, $err] = ($utility->make_fetch_def)($ctx);
+        $this->assertNull($err, 'should not be error');
+        $this->assertSame('{"thing":{"items":[1,true,{"box":"a  b"}]}}', $fetchdef['body']);
+        $this->assertSame($body, json_decode($fetchdef['body'], true));
+
+        // A string on a point that declares no JSON body goes as given.
+        $given = "{\n  \"box\": 1\n}";
+        $ctx->spec->body = $given;
+        [$fetchdef, $err] = ($utility->make_fetch_def)($ctx);
+        $this->assertNull($err, 'should not be error');
+        $this->assertSame($given, $fetchdef['body']);
+    }
+
+    public function test_make_fetch_def_number_digits(): void
+    {
+        $client = VoxgigSolardemoSDK::test(null, null);
+        $utility = $client->get_utility();
+        $ctx = self::make_test_full_ctx($client, $utility);
+        $body = ['n' => [1234567.89, 0.1234567890123456, 9007199254740993]];
+        $ctx->spec = new VoxgigSolardemoSpec([
+            'base' => 'http://localhost:8080', 'prefix' => '', 'path' => 'items', 'suffix' => '',
+            'params' => [], 'query' => [], 'headers' => [], 'method' => 'POST', 'step' => 'start',
+            'body' => $body,
+        ]);
+        $ctx->result = new VoxgigSolardemoResult([]);
+
+        [$fetchdef, $err] = ($utility->make_fetch_def)($ctx);
+        $this->assertNull($err, 'should not be error');
+        $this->assertSame('{"n":[1234567.89,0.1234567890123456,9007199254740993]}', $fetchdef['body']);
+        $this->assertSame($body, json_decode($fetchdef['body'], true));
+    }
+
 
     // === Test: makeOptions-basic ===
 
@@ -596,7 +697,7 @@ class PrimaryUtilityTest extends TestCase
 
         $this->runsection('makeRequest', function (array $ctxmap) use ($client, $utility) {
             $ctx = VoxgigSolardemoOmni::ctx_from_map($ctxmap, $client, $utility);
-            $ctx->options = $client->options_map();
+            $ctx->options = $client->options;
 
             [$_, $err] = ($utility->make_request)($ctx);
 
@@ -710,7 +811,7 @@ class PrimaryUtilityTest extends TestCase
 
         $this->runsection('makeSpec', function (array $ctxmap) use ($spec_client, $spec_utility, $utility) {
             $ctx = VoxgigSolardemoOmni::ctx_from_map($ctxmap, $spec_client, $spec_utility);
-            $ctx->options = $spec_client->options_map();
+            $ctx->options = $spec_client->options;
 
             [$_, $err] = ($utility->make_spec)($ctx);
 
@@ -744,6 +845,31 @@ class PrimaryUtilityTest extends TestCase
         [$_, $err] = ($utility->make_point)($ctx);
         $this->assertNull($err, 'expected no error');
         $this->assertNotNull($ctx->point, 'expected point to be set');
+    }
+
+
+    // === Test: makePoint-corpus ===
+
+    // makePoint answers a refusal as its second value; the corpus reads its code.
+    public function test_make_point_corpus(): void
+    {
+        $client = self::client();
+        $utility = $client->get_utility();
+
+        $this->runsection('makePoint', function (array $ctxmap) use ($client, $utility) {
+            $ctx = VoxgigSolardemoOmni::ctx_from_map($ctxmap, $client, $utility);
+            // The case names its entity by a map, which the context cannot resolve an op from.
+            $ent = (string) \Voxgig\Struct\Struct::getpath($ctxmap, 'entity.name');
+            $opname = (string) ($ctxmap['opname'] ?? '');
+            $ctx->op = new VoxgigSolardemoOperation([
+                'entity' => $ent,
+                'name' => $opname,
+                'input' => in_array($opname, ['create', 'update', 'patch'], true) ? 'data' : 'match',
+                'points' => \Voxgig\Struct\Struct::getpath($ctx->config, "entity.{$ent}.op.{$opname}.points") ?? [],
+            ]);
+            [$point, $err] = ($utility->make_point)($ctx);
+            return null === $err ? $point : ['code' => $err->sdk_code];
+        });
     }
 
 
@@ -794,7 +920,7 @@ class PrimaryUtilityTest extends TestCase
             $ctx = VoxgigSolardemoOmni::ctx_from_map(
                 is_array($ctxmap) ? $ctxmap : [], $client, $utility);
 
-            $result = ($utility->param)($ctx, $name);
+            $result = ($utility->param)($ctx, is_string($name) ? ['name' => $name] : $name);
 
             if (is_array($ctxmap)) {
                 VoxgigSolardemoOmni::sync_ctx($ctxmap, $ctx);
@@ -806,17 +932,31 @@ class PrimaryUtilityTest extends TestCase
 
     // === Test: prepareAuth-basic ===
 
+    // phpunit shows a skip's reason only under a flag its versions spell differently.
+    private function skipPrepareAuth(string $why): never
+    {
+        fwrite(STDERR, 'SKIP prepareAuth: ' . $why . "\n");
+        $this->markTestSkipped($why);
+    }
+
     public function test_prepare_auth_basic(): void
     {
         // Read from the config, never from a probe: a probe that finds no
         // credential is the regression this section exists to catch.
-        if (!array_key_exists('auth', VoxgigSolardemoConfig::shared_config()['options'] ?? [])) {
-            $this->markTestSkipped("this SDK's config declares no auth, so it places no credential");
+        if (!array_key_exists('auth', Runner::atHome(VoxgigSolardemoConfig::shared_config()['options'] ?? []))) {
+            $this->skipPrepareAuth("this SDK's config declares no auth, so it places no credential");
         }
 
         $R = self::runpack();
-        $setup = $R['spec']['prepareAuth']['DEF']['setup']['a'] ?? null;
-        $auth_client = VoxgigSolardemoSDK::test(null, is_array($setup) ? $setup : null);
+        // The case sends its key as given: a scheme that encodes or signs it cannot.
+        $given = $R['spec']['prepareAuth']['DEF']['setup']['a'] ?? null;
+        $given = is_array($given) ? $given : [];
+        $setup = VoxgigSolardemoTestRunner::keyed($given, VoxgigSolardemoTestRunner::RAW);
+        if (null === $setup) {
+            $this->skipPrepareAuth(null === VoxgigSolardemoTestRunner::keyed($given)
+                ? VoxgigSolardemoTestRunner::UNKEYED : VoxgigSolardemoTestRunner::UNRAW);
+        }
+        $auth_client = VoxgigSolardemoSDK::test(null, $setup);
         $auth_utility = $auth_client->get_utility();
         $utility = self::client()->get_utility();
 
@@ -833,8 +973,13 @@ class PrimaryUtilityTest extends TestCase
                 return self::retarget_auth($basic, $cred);
             };
 
+        // The client's own option table, scheme and all: the case's context
+        // read its client's options map when it was made, so it drops that and
+        // reads its client's table.
         $this->runsection('prepareAuth', function (array $ctxmap) use ($auth_client, $auth_utility, $utility) {
             $ctx = VoxgigSolardemoOmni::ctx_from_map($ctxmap, $auth_client, $auth_utility);
+            $ctx->options = null;
+            $ctx->optable = null;
 
             [$_, $err] = ($utility->prepare_auth)($ctx);
 
@@ -989,6 +1134,139 @@ class PrimaryUtilityTest extends TestCase
 
             VoxgigSolardemoOmni::sync_ctx($ctxmap, $ctx);
             return null;
+        });
+    }
+
+
+    // === Test: body codecs ===
+
+    // A codec section a project's corpus has not pulled yet is skipped, as is
+    // one for a codec this SDK was generated without: its model has no such point.
+    private function runcodec(string $name, string $kind, ?string $codec, callable $subject): void
+    {
+        $R = self::runpack();
+        $section = is_array($R['spec']) ? ($R['spec'][$name][$kind] ?? null) : null;
+        if (null === $section) {
+            $this->markTestSkipped("this project's test.json has no {$name}.{$kind} section");
+        }
+        $utility = self::client()->get_utility();
+        if (null !== $codec && !is_callable(is_array($utility->codec) ? ($utility->codec[$codec] ?? null) : null)) {
+            $this->markTestSkipped("this SDK was generated without a {$codec} codec");
+        }
+        $this->assertTrue(is_array($section['set'] ?? null) && 0 < count($section['set']),
+            "test corpus section '{$name}.{$kind}' is EMPTY");
+        $R['runset']($section, $subject);
+        $this->assertTrue(true, "corpus section '{$name}.{$kind}' completed");
+    }
+
+    private static function unlatin1(string $text): string
+    {
+        return mb_convert_encoding($text, 'ISO-8859-1', 'UTF-8');
+    }
+
+    // `source$` is a source built by binary()->bytes, `bytes$` bytes; both
+    // latin1. PHP has no platform blob, so a `blob` source is built from its bytes.
+    private static function sourced(mixed $val): mixed
+    {
+        if (!is_array($val)) {
+            return $val;
+        }
+        if (is_string($val['source$'] ?? null)) {
+            return self::client()->binary()->bytes(self::unlatin1($val['source$']),
+                ['name' => $val['name'] ?? null, 'type' => $val['type'] ?? null]);
+        }
+        if (is_string($val['bytes$'] ?? null)) {
+            return self::unlatin1($val['bytes$']);
+        }
+        return array_map([self::class, 'sourced'], $val);
+    }
+
+    private static function latin1(mixed $body): mixed
+    {
+        return is_string($body) ? mb_convert_encoding($body, 'UTF-8', 'ISO-8859-1') : $body;
+    }
+
+    public static function codecKinds(): array
+    {
+        return ['form' => ['form'], 'multipart' => ['multipart'], 'raw' => ['raw']];
+    }
+
+    /** @dataProvider codecKinds */
+    #[\PHPUnit\Framework\Attributes\DataProvider('codecKinds')]
+    public function test_prepare_body_codec(string $kind): void
+    {
+        $client = self::client();
+        $utility = $client->get_utility();
+        $utility->multipart_boundary = fn ($ctx) => 'BOUNDARY';
+
+        $this->runcodec('prepareBody', $kind, 'raw' === $kind ? null : $kind,
+            function (array $ctxmap) use ($client, $utility) {
+                $ctx = VoxgigSolardemoOmni::ctx_from_map($ctxmap, $client, $utility);
+                $ctx->reqdata = self::sourced($ctx->reqdata);
+                $ctx->reqmatch = self::sourced($ctx->reqmatch);
+                $ctx->spec = new VoxgigSolardemoSpec(['headers' => []]);
+                $body = ($utility->prepare_body)($ctx);
+                if ($body instanceof VoxgigSolardemoError) {
+                    throw $body;
+                }
+                $type = $ctx->spec->headers['content-type'] ?? null;
+                return null === $type ? ['body' => self::latin1($body)] :
+                    ['type' => $type, 'body' => self::latin1($body)];
+            });
+    }
+
+    public function test_result_body_raw(): void
+    {
+        $client = self::client();
+        $utility = $client->get_utility();
+
+        $this->runcodec('resultBody', 'raw', 'raw', function (array $ctxmap) use ($client, $utility) {
+            $ctx = VoxgigSolardemoOmni::ctx_from_map($ctxmap, $client, $utility);
+            $ctx->response->body = self::sourced($ctx->response->body);
+            ($utility->result_body)($ctx);
+            if ($ctx->result->err instanceof \Throwable) {
+                throw $ctx->result->err;
+            }
+            VoxgigSolardemoOmni::sync_ctx($ctxmap, $ctx);
+            if (isset($ctx->ctrl->transfer['bytes'])) {
+                $ctxmap['ctrl']['transfer']['bytes'] = self::latin1($ctx->ctrl->transfer['bytes']);
+            }
+            return null;
+        });
+    }
+
+    public function test_make_fetch_def_encoded(): void
+    {
+        $client = self::client();
+        $utility = $client->get_utility();
+
+        $this->runcodec('makeFetchDef', 'encoded', null, function (array $ctxmap) use ($client, $utility) {
+            $ctx = VoxgigSolardemoOmni::ctx_from_map($ctxmap, $client, $utility);
+            $ctx->spec->body = self::sourced($ctx->spec->body);
+            $own = VoxgigSolardemoUtility::copy($utility);
+            $own->make_url = fn ($c) => [$c->spec->url, null];
+            $ctx->utility = $own;
+            $fetchdef = VoxgigSolardemoOmni::unwrap(($own->make_fetch_def)($ctx));
+            $fetchdef['body'] = self::latin1($fetchdef['body'] ?? null);
+            return $fetchdef;
+        });
+    }
+
+    // `spec$` names the context's spec by the fields the corpus gives it:
+    // the rest of a spec object is its defaults, which the corpus does not write.
+    public function test_clean_binary(): void
+    {
+        $client = self::client();
+        $utility = $client->get_utility();
+
+        $this->runcodec('clean', 'binary', null, function ($ctxmap, $val) use ($client, $utility) {
+            $ctx = VoxgigSolardemoOmni::ctx_from_map(is_array($ctxmap) ? $ctxmap : [], $client, $utility);
+            if (null !== $ctx->spec) {
+                $ctx->spec->body = self::sourced($ctx->spec->body);
+            }
+            $target = 'spec$' === $val ? ['headers' => $ctx->spec->headers, 'body' => $ctx->spec->body] :
+                self::sourced($val);
+            return ($utility->clean)($ctx, $target);
         });
     }
 

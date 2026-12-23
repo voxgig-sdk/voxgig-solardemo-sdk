@@ -5,7 +5,7 @@ require "json"
 require_relative "../VoxgigSolardemo_sdk"
 require_relative "runner"
 
-class MoonEntityTest < Minitest::Test
+class VoxgigSolardemo::MoonEntityTest < Minitest::Test
   # main.kit.test.live.strict is true (the default is true): a live
   # request that fails, or a live test missing an input it needs,
   # fails the test.
@@ -23,11 +23,30 @@ class MoonEntityTest < Minitest::Test
     unless cfg["feature"].is_a?(Hash) && cfg["feature"].key?("validate")
       skip("feature not present in this SDK: validate")
     end
-    client = VoxgigSolardemoSDK.test(nil, { "feature" => { "validate" => { "active" => true } } })
+    client = VoxgigSolardemoSDK.test(nil, Runner.at_path({ "feature" => { "validate" => { "active" => true } } }))
     err = assert_raises(StandardError) do
       client.Moon(nil).list({ "planet_id" => 1 }, nil)
     end
     assert_equal "validate_failed", err.code
+  end
+
+  def test_create_route
+    client = VoxgigSolardemoSDK.test(nil, nil)
+    dflt = VoxgigSolardemoSDK.test(nil, Runner.at_path({ "params" => { "planet_id" => "route101" } }))
+    [[client.Moon({ "planet_id" => "route101" }), {}], [client.Moon(nil), { "planet_id" => "route101" }],
+     [dflt.Moon(nil), {}]].each do |ent, data|
+      explain = {}
+      assert_same ent, ent.create(data, { "explain" => explain })
+      url = explain["fetchdef"]["url"].to_s
+      { "planet_id" => "route101" }.each_value { |val| assert_includes url, val.to_s }
+    end
+  end
+
+  def test_direct_route
+    given = { "planet_id" => "route101" }
+    fetchdef = VoxgigSolardemoSDK.test(nil, Runner.at_path({ "params" => given }))
+      .prepare({ "path" => "/api/planet/{planet_id}/moon", "method" => "GET" })
+    given.each_value { |val| assert_includes fetchdef["url"], val.to_s }
   end
 
   def test_basic_flow
@@ -163,7 +182,19 @@ class MoonEntityTest < Minitest::Test
       "id" => moon_ref01_data["id"],
     }
     moon_ref01_match_rm0["planet_id"] = setup[:idmap]["planet_id"] || setup[:idmap]["planet01"]
+    unless setup[:live]
+      assert_equal moon_ref01_data["id"], Helpers.to_map(moon_ref01_ent.load(moon_ref01_match_rm0, nil).data_get)["id"]
+    end
     moon_ref01_ent.remove(moon_ref01_match_rm0, nil)
+    unless setup[:live]
+      moon_ref01_match_rm0_gone = begin
+        moon_ref01_ent.load(moon_ref01_match_rm0, nil)
+        false
+      rescue => err
+        err.respond_to?(:not_found?) && err.not_found?
+      end
+      assert moon_ref01_match_rm0_gone, "the removed record must not load"
+    end
 
     Runner.live_pace if setup[:live]
     # LIST
@@ -192,7 +223,7 @@ def moon_basic_setup(extra)
   options = {}
   options["entity"] = entity_data["existing"]
 
-  client = VoxgigSolardemoSDK.test(options, extra)
+  client = VoxgigSolardemoSDK.test(options, Runner.at_path(extra))
 
   # Generate idmap via transform.
   idmap = Vs.transform(
@@ -234,7 +265,7 @@ def moon_basic_setup(extra)
       },
       extra || {},
     ])
-    client = VoxgigSolardemoSDK.new(Helpers.to_map(merged_opts))
+    client = VoxgigSolardemoSDK.new(Runner.at_path(Helpers.to_map(merged_opts)))
   end
 
   live = env["VOXGIG_SOLARDEMO_TEST_LIVE"] == "TRUE"

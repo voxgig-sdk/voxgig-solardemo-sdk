@@ -54,6 +54,9 @@ let getpath_s (store : value) (dotpath : string) : value =
 let call_vfn (fn : value) (arg : value) : value =
   match fn with Func f -> f (Obj.magic 0 : inj) arg "" Noval | _ -> Noval
 
+let signal_cancelled (signal : value) : bool =
+  match signal with Func _ -> (match call_vfn signal Noval with Bool b -> b | _ -> false) | _ -> false
+
 let vfunc0 (f : unit -> value) : value = Func (fun _ _ _ _ -> f ())
 let vfunc1 (f : value -> value) : value = Func (fun _ v _ _ -> f v)
 let json_thunk (data : value) : value = Func (fun _ _ _ _ -> data)
@@ -90,7 +93,7 @@ let base64_encode (text : string) : string =
 (* ----- errors ----- *)
 
 let mk_error (code : string) (msg : string) : sdk_error =
-  { err_code = code; err_msg = msg; err_result = Noval; err_spec = Noval }
+  { err_code = code; err_msg = msg; err_result = Noval; err_spec = Noval; err_resume = None }
 
 let ctx_make_error (_ctx : ctx) (code : string) (msg : string) : sdk_error =
   mk_error code msg
@@ -106,19 +109,12 @@ let cc (ctx : ctx) : sdk_client =
   match ctx.c_client with Some c -> c | None -> failwith "context client not set"
 
 (* ----- client options -----
- * A CLONE of the client's options, so a utility that writes into the map it
- * is handed cannot mutate the client's own (the secrets feature relies on
- * that: it rewrites the credential in the fetchdef, never in the shared
- * options).
- *
- * Lives HERE, beside the other client accessors, rather than in Sdk_runtime
- * where it began: the generated sdk_prepare_auth.ml reads it and is compiled
- * BEFORE Sdk_runtime (ocamlc compiles a module before anything that uses it
- * and has no link-time reordering), so a definition in Sdk_runtime is out of
- * reach. Sdk_runtime opens this module, so its own call sites are unchanged.
- *)
-let client_options_map (client : sdk_client) : value =
-  match clone client.cl_options with Map _ as m -> m | _ -> empty_map ()
+ * A copy of the options as construction validated them, keyed by path: a
+ * write into it changes no request. Here, beside the other client
+ * accessors, since Sdk_option and the generated sdk_prepare_auth.ml compile
+ * before Sdk_runtime. *)
+let client_options (client : sdk_client) : value =
+  match clone client.cl_held with Map _ as m -> m | _ -> empty_map ()
 
 (* ----- per-op feature scratch ----- *)
 
@@ -133,15 +129,33 @@ let scratch_del (ctx : ctx) (key : string) : unit =
 
 (* ----- client feature-tracking sink (py client._retry / _cache / ...) ----- *)
 
+(* Runs fn holding lock, which is not reentrant. Requests on several threads
+ * or domains at once take turns this way: the stdlib this SDK links has no
+ * mutex without the threads library. A waiter sleeps between tries, from
+ * 50us doubling to 1ms, so a holder on its domain can run. *)
+let locked (lock : bool Atomic.t) (fn : unit -> 'a) : 'a =
+  let rec take pause =
+    if Atomic.get lock || not (Atomic.compare_and_set lock false true) then begin
+      Unix.sleepf pause;
+      take (Float.min (2. *. pause) 0.001)
+    end in
+  take 0.00005;
+  Fun.protect ~finally:(fun () -> Atomic.set lock false) fn
+
+(* A write to a client's map of records replaces its entries whole. *)
+let track_lock = Atomic.make false
+
 let track_get (client : sdk_client) (name : string) : value =
   getp client.cl_track name
 
 let track_set (client : sdk_client) (name : string) (v : value) : unit =
-  setp client.cl_track name v
+  locked track_lock (fun () -> setp client.cl_track name v)
 
-(* ----- default clock (no Unix dep) ----- *)
+(* ----- default clock ----- *)
 
-let default_now_ms () : float = Sys.time () *. 1000.0
+(* The wall clock: Sys.time counts processor time, which a call blocked on
+ * the network does not spend. *)
+let default_now_ms () : float = Unix.gettimeofday () *. 1000.0
 
 (* ----- number coercion for option reads ----- *)
 
@@ -159,3 +173,142 @@ let cookie_keep (header : string) (names : string list) : string list =
       let name = String.trim (List.hd (String.split_on_char '=' cookie)) in
       if cookie = "" || List.mem name names then None else Some cookie)
     (String.split_on_char ';' header)
+
+(* ----- strings ----- *)
+
+let substr_contains (hay : string) (needle : string) : bool =
+  let hl = String.length hay and nl = String.length needle in
+  if nl = 0 then true
+  else
+    let rec go i =
+      if i + nl > hl then false
+      else if String.sub hay i nl = needle then true
+      else go (i + 1)
+    in
+    go 0
+
+let str_replace_all (s : string) (find : string) (repl : string) : string =
+  if find = "" then s
+  else begin
+    let flen = String.length find and n = String.length s in
+    let buf = Buffer.create n in
+    let i = ref 0 in
+    while !i < n do
+      if !i + flen <= n && String.sub s !i flen = find then
+        (Buffer.add_string buf repl; i := !i + flen)
+      else (Buffer.add_char buf s.[!i]; incr i)
+    done;
+    Buffer.contents buf
+  end
+
+let escurl_s (s : string) : string = match escurl (Str s) with Str x -> x | _ -> s
+let escre_s (s : string) : string = match escre (Str s) with Str x -> x | _ -> s
+
+let random_hex4 () = Printf.sprintf "%04x" (Random.int 0x10000)
+let random_id16 () =
+  random_hex4 () ^ random_hex4 () ^ random_hex4 () ^ random_hex4 ()
+
+(* val-as-string coercion (JS String(v)) *)
+let vstring (v : value) : string =
+  match v with Str s -> s | Noval | Null -> "" | _ -> js_string v
+
+(* ----- pipeline objects ----- *)
+
+let new_control () : control =
+  { ctrl_throw = None; ctrl_err = None; ctrl_explain = Noval;
+    ctrl_actor = Noval; ctrl_paging = Noval; ctrl_transfer = Noval;
+    ctrl_signal = Noval; ctrl_accept = None; ctrl_headers = Noval }
+
+let new_operation (opmap : value) : operation =
+  let gstr k d = match getp opmap k with Str s when s <> "" -> s | _ -> d in
+  let points =
+    match getp opmap "points" with
+    | List r -> lst (List.filter (fun t -> match t with Map _ -> true | _ -> false) !r)
+    | _ -> empty_list ()
+  in
+  { op_entity = gstr "entity" "_"; op_name = gstr "name" "_";
+    op_input = gstr "input" "_"; op_points = points;
+    op_alias = to_map (getp opmap "alias") }
+
+let new_spec (m : value) : spec =
+  let gs k d = match getp m k with Str s -> s | _ -> d in
+  let gv k d = match getp m k with Noval -> d | v -> v in
+  { sp_parts = gv "parts" (empty_list ());
+    sp_headers = gv "headers" (empty_map ());
+    sp_alias = gv "alias" (empty_map ());
+    sp_base = gs "base" ""; sp_prefix = gs "prefix" ""; sp_suffix = gs "suffix" "";
+    sp_params = gv "params" (empty_map ());
+    sp_query = gv "query" (empty_map ());
+    sp_step = gs "step" ""; sp_method = gs "method" "GET";
+    sp_body = getp m "body";
+    sp_url = gs "url" ""; sp_path = gs "path" "";
+    sp_authquery = []; sp_plan = None }
+
+let new_response (m : value) : response =
+  { rs_status = (match getp m "status" with Num n -> int_of_float n | _ -> -1);
+    rs_status_text = (match getp m "statusText" with Str s -> s | _ -> "");
+    rs_headers = getp m "headers";
+    rs_json = (match getp m "json" with Func _ as f -> f | _ -> Noval);
+    rs_body = getp m "body";
+    rs_err = None;
+    rs_unreadable = (getp m "unreadable" = Bool true);
+    rs_stream = (match getp m "stream", getp m "body" with
+        | (Func _ as f), _ | _, (Func _ as f) -> f
+        | _ -> Noval);
+    rs_cancel = (match getp m "cancel" with
+        | Func _ as f ->
+          let done_ = ref false in
+          Func (fun _ _ _ _ -> if !done_ then Noval else (done_ := true; call_vfn f Noval))
+        | _ -> Noval) }
+
+let new_result (m : value) : result =
+  { rt_ok = (getp m "ok" = Bool true);
+    rt_status = (match getp m "status" with Num n -> int_of_float n | _ -> -1);
+    rt_status_text = (match getp m "statusText" with Str s -> s | _ -> "");
+    rt_headers = (match getp m "headers" with Map _ as h -> h | _ -> empty_map ());
+    rt_body = getp m "body";
+    rt_text = (match getp m "text" with Str _ as t -> t | _ -> Noval);
+    rt_err = None;
+    rt_resdata = getp m "resdata";
+    rt_resmatch = (match getp m "resmatch" with Map _ as h -> h | _ -> Noval);
+    rt_paging = Noval; rt_streaming = false; rt_stream = None }
+
+(* A body plan is the binary utility's, but the spec describes it: ocaml
+ * links in order, and Sdk_binary comes after this module. *)
+let plan_size (plan : body_plan) : int option =
+  List.fold_left (fun acc part -> match acc, part with
+      | None, _ -> None
+      | Some n, PBytes b -> Some (n + String.length b)
+      | Some n, PSource s -> Option.map (( + ) n) s.bs_size) (Some 0) plan.bp_parts
+
+let describe_plan (plan : body_plan) : value =
+  let desc = jo [("binary$", Str "stream")] in
+  (match plan_size plan with Some n -> setp desc "size" (vint_of n) | None -> ());
+  (match plan.bp_type with Some t -> setp desc "type" (Str t) | None -> ());
+  desc
+
+let spec_to_value (sp : spec) : value =
+  let out = jo [
+    ("base", Str sp.sp_base); ("prefix", Str sp.sp_prefix); ("suffix", Str sp.sp_suffix);
+    ("path", Str sp.sp_path); ("method", Str sp.sp_method);
+    ("params", sp.sp_params); ("query", sp.sp_query); ("headers", sp.sp_headers);
+    ("step", Str sp.sp_step); ("alias", sp.sp_alias) ] in
+  if not (is_noval sp.sp_body) then setp out "body" sp.sp_body;
+  (match sp.sp_plan with Some plan -> setp out "body" (describe_plan plan) | None -> ());
+  if sp.sp_url <> "" then setp out "url" (Str sp.sp_url);
+  out
+
+let result_to_value (rt : result) : value =
+  let out = jo [
+    ("ok", Bool rt.rt_ok); ("status", vint_of rt.rt_status);
+    ("statusText", Str rt.rt_status_text); ("headers", rt.rt_headers) ] in
+  if not (is_noval rt.rt_body) then setp out "body" rt.rt_body;
+  (match rt.rt_text with Str _ -> setp out "text" rt.rt_text | _ -> ());
+  (match rt.rt_err with Some e -> setp out "err" (jo [("message", Str e.err_msg)]) | None -> ());
+  if not (is_noval rt.rt_resdata) then setp out "resdata" rt.rt_resdata;
+  if not (is_noval rt.rt_resmatch) then setp out "resmatch" rt.rt_resmatch;
+  if not (is_noval rt.rt_paging) then setp out "paging" rt.rt_paging;
+  out
+
+let err_to_value (e : sdk_error) : value =
+  jo [("code", Str e.err_code); ("message", Str e.err_msg)]

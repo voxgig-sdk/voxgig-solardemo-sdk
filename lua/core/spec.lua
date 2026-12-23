@@ -1,5 +1,6 @@
 -- VoxgigSolardemo SDK spec
 
+---@class VoxgigSolardemoSpec
 local Spec = {}
 Spec.__index = Spec
 

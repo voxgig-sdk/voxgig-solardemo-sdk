@@ -5,21 +5,25 @@ pub mod sekreto;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use crate::core::context::Context;
 use crate::core::error::VoxgigSolardemoError;
 use crate::core::helpers::{
-    call_json, call_vfn, get_str, getp, getpath, ja, jo, json_thunk, setp, to_int, vfn,
+    call_json, call_vfn, get_str, getp, jo, setp, to_int, vfn,
 };
 use crate::core::types::{Feature, FetcherFn};
 use crate::feature::support::{fopt_bool, fopt_int, fopt_list, fopt_map, fopt_str, fres_status};
+use crate::utility::fetcher::getonly_refusal;
+use crate::utility::option::{auth_scheme, config_option, entry, feature_path, option, slot_id, slot_option};
+use crate::utility::prepare_headers::cookie_keep;
 use crate::utility::voxgigstruct as vs;
 use crate::utility::voxgigstruct::{JsonFlags, Value};
 
 use self::plugin::value::Value as PluginValue;
 use self::sekreto::{
-    envkey, specof, Answer, Options, Provider, ProviderSpec, Sekreto, SekretoError,
+    envkey, specof, Answer, Options, Provider, ProviderSpec, Refuse, Sekreto, SekretoError,
 };
 
 // Every refusal this feature raises carries the same error code, so a
@@ -41,14 +45,23 @@ fn errval(msg: &str) -> Value {
 /// every later decision is an Option check.
 #[derive(Clone)]
 struct SecretsExchange {
+    grant: String,
     path: String,
+    url: String,
     method: String,
     request: String,
     response: String,
+    scope: String,
     statuses: Vec<i64>,
     retries: i64,
     redirect: String,
 }
+
+const GRANT_CLIENT: &str = "client_credentials";
+
+// An env store holds these as CLIENT_ID and CLIENT_SECRET.
+const CLIENT_ID: &str = "client.id";
+const CLIENT_SECRET: &str = "client.secret";
 
 /// Everything the transport closure needs, behind one RefCell.
 ///
@@ -62,46 +75,63 @@ pub struct SecretsState {
     cache: bool,
     exchange: Option<SecretsExchange>,
 
-    /// The client's options, READ-ONLY. This feature never writes them -
-    /// see the header note.
-    options: Value,
+    /// The client's clean registry, which a resolved value joins.
+    cleancfg: Value,
     mode: String,
+    rootctx: Weak<Context>,
 
     /// What prepare_auth was generated from: the config declares auth only
-    /// where it places a credential, and Basic only where it composes one.
+    /// where it places a credential, and composes Basic where the primary or a
+    /// scheme the caller may choose is Basic.
     declared: bool,
     basic: bool,
+    credin: String,
+    credname: String,
 
     cred: String,
     refresh: String,
+    clientid: String,
+    clientsecret: String,
 
-    /// A settled SUCCESSFUL resolution. Kept only while caching is on
-    /// (`cache: false` means every request asks the chain again), and
-    /// never set by a FAILURE - a transient vault outage must not poison
-    /// the client permanently.
+    /// When a token that stated its life is bought again; None when it
+    /// stated none.
+    renewat: Option<Instant>,
+
+    /// A settled SUCCESSFUL resolution, kept only while caching is on and
+    /// never set by a FAILURE, so a vault outage cannot poison the client.
     resolved: bool,
 
     /// A chain that could not be built. The transport gate refuses to send
     /// while this stands, which keeps a misconfigured chain fail-closed
     /// rather than silently unauthenticated.
     initerr: Option<String>,
+
+    /// The guard's refusal of a provider's request, outside the lookup's borrow.
+    refused: Rc<RefCell<Option<VoxgigSolardemoError>>>,
 }
 
 impl SecretsState {
     fn empty() -> SecretsState {
         SecretsState {
             sek: None,
-            secretname: "apikey".to_string(),
+            secretname: String::new(),
             cache: true,
             exchange: None,
-            options: Value::Noval,
+            cleancfg: Value::Noval,
             mode: "live".to_string(),
+            rootctx: Weak::new(),
             declared: false,
             basic: false,
+            credin: "header".to_string(),
+            credname: "Authorization".to_string(),
             cred: String::new(),
             refresh: String::new(),
+            clientid: String::new(),
+            clientsecret: String::new(),
+            renewat: None,
             resolved: false,
             initerr: None,
+            refused: Rc::new(RefCell::new(None)),
         }
     }
 }
@@ -217,21 +247,33 @@ impl Feature for SecretsFeature {
         }
 
         let mut state = SecretsState::empty();
+        state.rootctx = Rc::downgrade(ctx);
 
         state.mode = ctx
-            .client
-            .borrow()
-            .clone()
+            .client()
             .map(|c| c.mode.borrow().clone())
             .unwrap_or_else(|| "live".to_string());
-        state.options = ctx.options.borrow().clone();
+        state.cleancfg = ctx.cleancfg.borrow().clone();
 
-        let config = ctx.config.borrow().clone();
-        let declared = getpath(&["options", "auth"], &config);
-        state.declared = matches!(declared, Value::Map(_));
-        state.basic = matches!(getp(&declared, "basic"), Value::Bool(true));
+        // What prepare_auth places: the config declares auth only where it
+        // places a credential, and the client's scheme gives its kind and placement.
+        let scheme = auth_scheme(ctx);
+        state.declared = matches!(config_option(ctx, entry("auth")), Value::Map(_));
+        state.basic = Value::str("basic") == getp(&scheme, "kind");
+        state.credin = match getp(&getp(&scheme, "auth"), "in") {
+            Value::Str(s) if "query" == s || "cookie" == s => s,
+            _ => "header".to_string(),
+        };
+        state.credname = match config_option(ctx, entry("auth.name")) {
+            Value::Str(s) if !s.is_empty() => s,
+            _ => "Authorization".to_string(),
+        };
 
-        state.secretname = fopt_str(options, "name", "apikey");
+        // The provider chain is asked for the credential by its option's id.
+        state.secretname = match fopt_str(options, "name", "") {
+            name if !name.is_empty() => name,
+            _ => slot_id(&scheme, None).unwrap_or_default(),
+        };
         state.cache = fopt_bool(options, "cache", true);
 
         let xopts = fopt_map(options, "exchange");
@@ -246,10 +288,17 @@ impl Feature for SecretsFeature {
                 statuses.push(401);
             }
             state.exchange = Some(SecretsExchange {
+                grant: if GRANT_CLIENT == fopt_str(&xopts, "grant", "") {
+                    GRANT_CLIENT.to_string()
+                } else {
+                    "refresh_token".to_string()
+                },
                 path: fopt_str(&xopts, "path", "auth/token"),
+                url: fopt_str(&xopts, "url", ""),
                 method: fopt_str(&xopts, "method", "POST"),
                 request: fopt_str(&xopts, "request", "refresh_token"),
                 response: fopt_str(&xopts, "response", "access_token"),
+                scope: fopt_str(&xopts, "scope", ""),
                 statuses,
                 retries: fopt_int(&xopts, "retries", 1),
                 redirect: if "same-origin" == fopt_str(&xopts, "redirect", "refuse") {
@@ -260,32 +309,45 @@ impl Feature for SecretsFeature {
             });
         }
 
-        let explicit = if state.exchange.is_none() {
-            match getp(&state.options, "apikey") {
-                Value::Str(s) => s,
-                _ => String::new(),
-            }
-        } else {
-            fopt_str(&xopts, "refresh", "")
+        // The client grant seats its client id and secret where the
+        // refresh grant seats `exchange.refresh`.
+        let seated: Vec<(String, String)> = match &state.exchange {
+            None => vec![(
+                state.secretname.clone(),
+                match slot_option(ctx, &scheme, None) {
+                    Value::Str(s) => s,
+                    _ => String::new(),
+                },
+            )],
+            Some(x) if GRANT_CLIENT == x.grant => vec![
+                (CLIENT_ID.to_string(), fopt_str(&xopts, "clientid", "")),
+                (CLIENT_SECRET.to_string(), fopt_str(&xopts, "clientsecret", "")),
+            ],
+            Some(_) => vec![(state.secretname.clone(), fopt_str(&xopts, "refresh", ""))],
         };
 
         let mut specs: Vec<ProviderSpec> = Vec::new();
 
-        if !explicit.is_empty() {
-            register(&state.options, &explicit);
-            match envkey(&state.secretname, "") {
+        let mut values: BTreeMap<String, String> = BTreeMap::new();
+        for (name, explicit) in seated {
+            if explicit.is_empty() {
+                continue;
+            }
+            register(&state.cleancfg, &explicit);
+            match envkey(&name, "") {
                 Ok(key) => {
-                    let mut values: BTreeMap<String, String> = BTreeMap::new();
                     values.insert(key, explicit);
-                    specs.push(ProviderSpec {
-                        kind: "memory".to_string(),
-                        name: "options".to_string(),
-                        values,
-                        ..Default::default()
-                    });
                 }
                 Err(err) => state.initerr = Some(format!("{}", err)),
             }
+        }
+        if !values.is_empty() {
+            specs.push(ProviderSpec {
+                kind: "memory".to_string(),
+                name: "options".to_string(),
+                values,
+                ..Default::default()
+            });
         }
 
         if let Value::List(l) = fopt_list(options, "providers") {
@@ -322,10 +384,22 @@ impl Feature for SecretsFeature {
             // contract since the registry was retired: a kind not passed
             // in is unknown to this Sekreto, so the model's choice of
             // plugin groups IS the SDK's provider vocabulary.
+            let refused = state.refused.clone();
+            let refuse: Refuse = Rc::new(move |method: &str, url: &str| -> Answer<()> {
+                match getonly_refusal(url, method) {
+                    Some(err) => {
+                        let msg = err.msg.clone();
+                        *refused.borrow_mut() = Some(err);
+                        Err(SekretoError::new(msg))
+                    }
+                    None => Ok(()),
+                }
+            });
             match Sekreto::new(Options {
                 plugins: plugins::definitions(),
                 providers: specs,
                 nocache: !state.cache,
+                refuse: Some(refuse),
             }) {
                 Ok(sek) => state.sek = Some(sek),
                 // Init cannot fail construction the way ts's throwing init
@@ -443,30 +517,29 @@ fn resolve(state: &Rc<RefCell<SecretsState>>) -> Result<(), VoxgigSolardemoError
 // the whole of what resolve needs to tell a cacheable HIT from a miss it
 // must not keep.
 fn resolve_once(state: &Rc<RefCell<SecretsState>>) -> Result<bool, VoxgigSolardemoError> {
-    let name = {
+    let (name, client) = {
         let s = state.borrow();
         if s.sek.is_none() || !authon(&s) {
             return Ok(false);
         }
-        s.secretname.clone()
+        let client = s.exchange.as_ref().map_or(false, |x| GRANT_CLIENT == x.grant);
+        (s.secretname.clone(), client)
     };
 
-    // The chain lookup runs under a mutable borrow (Sekreto::trysecret
-    // takes &mut self for its cache), so nothing here may re-enter the
-    // feature. The borrow ends before anything else is touched.
-    let found = {
-        let mut s = state.borrow_mut();
-        let sek = s.sek.as_mut().expect("chain checked above");
-        sek.trysecret(&name)
-    };
-
-    // A provider ERROR fails the op (via the transport gate); only a MISS
-    // falls through.
-    let found = found.map_err(|err| fail(&format!("{}", err)))?;
-
-    if let Some(value) = &found {
-        register(&state.borrow().options, value);
+    // The client-credentials grant asks the chain for the client's pair, not
+    // for `name`.
+    if client {
+        let id = secret(state, CLIENT_ID)?.unwrap_or_default();
+        let clientsecret = secret(state, CLIENT_SECRET)?.unwrap_or_default();
+        {
+            let mut s = state.borrow_mut();
+            s.clientid = id;
+            s.clientsecret = clientsecret;
+        }
+        return hold(state);
     }
+
+    let found = secret(state, &name)?;
 
     {
         let mut s = state.borrow_mut();
@@ -478,14 +551,47 @@ fn resolve_once(state: &Rc<RefCell<SecretsState>>) -> Result<bool, VoxgigSolarde
         }
 
         // Exchanging: what the chain resolved is the REFRESH token, kept
-        // for every later purchase. A miss is not fatal here - an explicit
-        // `apikey` may already hold a usable access token, and the API is
+        // for every later purchase. A miss is not fatal here - the credential
+        // the caller set may already be a usable access token, and the API is
         // what gets to say whether it does.
         s.refresh = found.unwrap_or_default();
+    }
+
+    hold(state)
+}
+
+// The chain lookup runs under a mutable borrow (Sekreto::trysecret takes
+// &mut self for its cache), so nothing here may re-enter the feature. The
+// borrow ends before anything else is touched.
+fn secret(state: &Rc<RefCell<SecretsState>>, name: &str) -> Result<Option<String>, VoxgigSolardemoError> {
+    let refused = state.borrow().refused.clone();
+    refused.borrow_mut().take();
+    let found = {
+        let mut s = state.borrow_mut();
+        let sek = s.sek.as_mut().expect("chain checked above");
+        sek.trysecret(name)
+    };
+
+    // A provider ERROR fails the op (via the transport gate); only a MISS
+    // falls through.
+    let found = found.map_err(|err| {
+        refused.borrow_mut().take().unwrap_or_else(|| fail(&format!("{}", err)))
+    })?;
+
+    if let Some(value) = &found {
+        register(&state.borrow().cleancfg, value);
+    }
+
+    Ok(found)
+}
+
+fn hold(state: &Rc<RefCell<SecretsState>>) -> Result<bool, VoxgigSolardemoError> {
+    {
+        let mut s = state.borrow_mut();
 
         if s.cred.is_empty() {
-            s.cred = match getp(&s.options, "apikey") {
-                Value::Str(v) => v,
+            s.cred = match s.rootctx.upgrade().map(|ctx| slot_option(&ctx, &auth_scheme(&ctx), None)) {
+                Some(Value::Str(v)) => v,
                 _ => String::new(),
             };
         }
@@ -501,6 +607,16 @@ fn resolve_once(state: &Rc<RefCell<SecretsState>>) -> Result<bool, VoxgigSolarde
     buy(state).map(|_| true)
 }
 
+// A token past the life its purchase stated is replaced before it is sent.
+// A failed purchase leaves it held for the API to judge, as a failed
+// purchase on a refusal does.
+fn renew(state: &Rc<RefCell<SecretsState>>) {
+    let due = state.borrow().renewat.map_or(false, |at| Instant::now() >= at);
+    if due {
+        let _ = buy(state);
+    }
+}
+
 
 fn transport(
     state: &Rc<RefCell<SecretsState>>,
@@ -510,21 +626,24 @@ fn transport(
     inner: &FetcherFn,
 ) -> Result<Value, VoxgigSolardemoError> {
     resolve(state)?;
+    renew(state);
 
     let (token, exchanging) = {
         let s = state.borrow();
         (s.cred.clone(), s.exchange.is_some())
     };
 
-    if !token.is_empty() {
-        reauth(state, fetchdef, &token);
-    }
+    let sent = if token.is_empty() {
+        url.to_string()
+    } else {
+        reauth(state, url, fetchdef, &token)
+    };
 
     if !exchanging {
-        return inner(ctx, url, fetchdef);
+        return inner(ctx, &sent, fetchdef);
     }
 
-    with_refresh(state, ctx, url, fetchdef, inner)
+    with_refresh(state, ctx, &sent, fetchdef, inner)
 }
 
 fn with_refresh(
@@ -547,13 +666,14 @@ fn with_refresh(
     }
 
     let mut attempt: i64 = 0;
+    let mut sent = url.to_string();
 
     loop {
         // The credential THIS attempt goes out with, captured before it
         // leaves: it is what tells a stale refusal apart from a fresh one.
         let used = state.borrow().cred.clone();
 
-        let out = inner(ctx, url, fetchdef);
+        let out = inner(ctx, &sent, fetchdef);
 
         let res = match &out {
             Ok(res) => res.clone(),
@@ -565,10 +685,8 @@ fn with_refresh(
         }
 
         // Another request may have bought a token while this one was in
-        // flight. Spend what is current before buying: a second exchange
-        // for a token that is already fresh is wasted, and on a provider
-        // that invalidates the previous credential on issuance it breaks
-        // the first request's own retry.
+        // flight: spend what is current rather than buy a second, which a
+        // provider invalidating on issuance would break this retry with.
         let current = state.borrow().cred.clone();
 
         let token = if !current.is_empty() && current != used {
@@ -576,15 +694,13 @@ fn with_refresh(
         } else {
             match buy(state) {
                 Ok(token) => token,
-                // The purchase failed: answer with the API's own refusal
-                // rather than this one. The caller asked for data, and the
-                // refusal is the more useful of the two - the exchange
-                // error is a symptom.
+                // The purchase failed: answer with the API's own refusal,
+                // the more useful of the two.
                 Err(_) => return out,
             }
         };
 
-        reauth(state, fetchdef, &token);
+        sent = reauth(state, &sent, fetchdef, &token);
 
         attempt += 1;
     }
@@ -603,35 +719,109 @@ fn spent(state: &Rc<RefCell<SecretsState>>, res: &Value) -> bool {
         .unwrap_or(false)
 }
 
-// Is auth ACTIVE? Read the map directly rather than through get_prop,
-// which applies the Group A rule and returns the alt for a stored null -
-// so it cannot tell an absent auth from a suppressed one, and only the
-// latter is a suppression. Same reading make_options uses.
-fn authactive(options: &Value) -> bool {
-    match options {
-        Value::Map(m) => matches!(m.borrow().get("auth"), Some(Value::Map(_))),
-        _ => false,
+// An option of the client, as its table holds it.
+fn client_option(rootctx: &Weak<Context>, id: &str) -> Value {
+    match rootctx.upgrade() {
+        Some(ctx) => option(&ctx, entry(id)),
+        None => Value::Noval,
     }
 }
 
-// prepare_auth's decision: auth the config declares, not suppressed by
-// `auth: null`.
+// prepare_auth's decision: auth the config declares, not switched off by the caller.
 fn authon(s: &SecretsState) -> bool {
-    s.declared && authactive(&s.options)
+    s.declared && Value::Bool(false) != client_option(&s.rootctx, "auth.active")
 }
 
-fn reauth(state: &Rc<RefCell<SecretsState>>, fetchdef: &Value, token: &str) {
+// Place the credential where prepare_auth places it for the declared scheme:
+// a header, the query of the URL sent, or the cookie. Answers the URL to send.
+fn reauth(state: &Rc<RefCell<SecretsState>>, url: &str, fetchdef: &Value, token: &str) -> String {
+    let (credin, credname, rootctx, on) = {
+        let s = state.borrow();
+        (s.credin.clone(), s.credname.clone(), s.rootctx.clone(), authon(&s))
+    };
+
+    if "header" == credin {
+        reheader(state, fetchdef, token);
+        return url.to_string();
+    }
+
+    let name = match client_option(&rootctx, "auth.name") {
+        Value::Str(s) if !s.is_empty() => s,
+        _ => credname,
+    };
+
+    // Suppressed auth removes it, as it removes a header.
+    let token = if on { Some(token) } else { None };
+
+    if "query" == credin {
+        return requery(url, &name, token);
+    }
+
+    let headers = getp(fetchdef, "headers");
+    if matches!(headers, Value::Map(_)) {
+        recookie(&headers, &name, token);
+    }
+    url.to_string()
+}
+
+// The URL with the credential's pair in its query, as make_url writes one:
+// the token in place of the first pair of that name, any repeat dropped, and
+// appended when absent. No token leaves no pair of that name, and no `?`
+// before nothing.
+fn requery(url: &str, name: &str, token: Option<&str>) -> String {
+    let key = vs::esc_url(&Value::str(name));
+    let (base, query) = match url.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (url, None),
+    };
+    let mut fresh = token.map(|t| format!("{}={}", key, vs::esc_url(&Value::str(t))));
+    let mut kept: Vec<String> = Vec::new();
+    for pair in query.into_iter().flat_map(|q| q.split('&')) {
+        if key != pair.split('=').next().unwrap_or("") {
+            kept.push(pair.to_string());
+        } else if let Some(fresh) = fresh.take() {
+            kept.push(fresh);
+        }
+    }
+    kept.extend(fresh);
+    if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{}?{}", base, kept.join("&"))
+    }
+}
+
+// The cookie header with the credential's cookie holding the token, every
+// other cookie kept. No token leaves no cookie of that name, and no header
+// when no cookie is left.
+fn recookie(headers: &Value, name: &str, token: Option<&str>) {
+    let existing = match getp(headers, "cookie") {
+        Value::Str(s) => s,
+        _ => String::new(),
+    };
+    let mut kept = cookie_keep(&existing, &[name.to_string()]);
+    if let Some(token) = token {
+        kept.push(format!("{}={}", name, token));
+    }
+    if kept.is_empty() {
+        vs::del_prop(headers.clone(), &Value::str("cookie"));
+    } else {
+        setp(headers, "cookie", Value::str(kept.join("; ")));
+    }
+}
+
+fn reheader(state: &Rc<RefCell<SecretsState>>, fetchdef: &Value, token: &str) {
     let headers = getp(fetchdef, "headers");
     if !matches!(headers, Value::Map(_)) {
         return;
     }
 
-    let (options, on, basic) = {
+    let (rootctx, cleancfg, on, basic) = {
         let s = state.borrow();
-        (s.options.clone(), authon(&s), s.basic)
+        (s.rootctx.clone(), s.cleancfg.clone(), authon(&s), s.basic)
     };
 
-    let name = match getpath(&["auth", "name"], &options) {
+    let name = match client_option(&rootctx, "auth.name") {
         Value::Str(s) if !s.is_empty() => s.to_ascii_lowercase(),
         _ => "authorization".to_string(),
     };
@@ -642,13 +832,13 @@ fn reauth(state: &Rc<RefCell<SecretsState>>, fetchdef: &Value, token: &str) {
         return;
     }
 
-    let value = if basic && matches!(getpath(&["auth", "basic"], &options), Value::Bool(true)) {
-        pair(&options, token)
+    let value = if basic {
+        pair(&rootctx, &cleancfg, token)
     } else {
         token.to_string()
     };
 
-    let prefix = match getpath(&["auth", "prefix"], &options) {
+    let prefix = match client_option(&rootctx, "auth.prefix") {
         Value::Str(s) => s,
         _ => String::new(),
     };
@@ -661,14 +851,14 @@ fn reauth(state: &Rc<RefCell<SecretsState>>, fetchdef: &Value, token: &str) {
     }
 }
 
-// Under Basic the token is the key half, as apikey is: prepare_auth's pair.
-fn pair(options: &Value, token: &str) -> String {
-    let secret = match getp(options, "secret") {
-        Value::Str(s) => s,
+// Under Basic the token is the user half: prepare_auth's pair.
+fn pair(rootctx: &Weak<Context>, cleancfg: &Value, token: &str) -> String {
+    let pass = match rootctx.upgrade().map(|ctx| slot_option(&ctx, &auth_scheme(&ctx), Some("pass"))) {
+        Some(Value::Str(s)) => s,
         _ => String::new(),
     };
-    let pair = crate::utility::clean::base64_encode(format!("{}:{}", token, secret).as_bytes());
-    register(options, &pair);
+    let pair = crate::utility::clean::base64_encode(format!("{}:{}", token, pass).as_bytes());
+    register(cleancfg, &pair);
     pair
 }
 
@@ -693,25 +883,28 @@ fn buy(state: &Rc<RefCell<SecretsState>>) -> Result<String, VoxgigSolardemoError
 
     let token = buy_once(state)?;
     state.borrow_mut().cred = token.clone();
-    register(&state.borrow().options, &token);
+    register(&state.borrow().cleancfg, &token);
 
     Ok(token)
 }
 
 // A resolved or bought value arrives under no option key the intake
-// registration saw; the options map is the client's own, Rc-shared.
-fn register(options: &Value, value: &str) {
-    crate::utility::clean::clean_add_opts(options, value);
+// registration saw; the registry is the client's own, Rc-shared.
+fn register(cleancfg: &Value, value: &str) {
+    crate::utility::clean::clean_add_cfg(cleancfg, value);
 }
 
 fn buy_once(state: &Rc<RefCell<SecretsState>>) -> Result<String, VoxgigSolardemoError> {
-    let (refresh, exchange, options, secretname) = {
+    let (refresh, exchange, secretname, rootctx, clientid, clientsecret, cleancfg) = {
         let s = state.borrow();
         (
             s.refresh.clone(),
             s.exchange.clone(),
-            s.options.clone(),
             s.secretname.clone(),
+            s.rootctx.upgrade(),
+            s.clientid.clone(),
+            s.clientsecret.clone(),
+            s.cleancfg.clone(),
         )
     };
 
@@ -720,55 +913,85 @@ fn buy_once(state: &Rc<RefCell<SecretsState>>) -> Result<String, VoxgigSolardemo
         None => return Err(fail("secrets: no exchange configured")),
     };
 
-    if refresh.is_empty() {
+    let client = GRANT_CLIENT == x.grant;
+
+    if client {
+        for (held, name, key) in [
+            (&clientid, CLIENT_ID, "exchange.clientid"),
+            (&clientsecret, CLIENT_SECRET, "exchange.clientsecret"),
+        ] {
+            if held.is_empty() {
+                return Err(fail(&format!(
+                    "secrets: no client credentials: the provider chain has no '{}', \
+                     and {} is unset",
+                    name, feature_path("secrets", key)
+                )));
+            }
+        }
+    } else if refresh.is_empty() {
         return Err(fail(&format!(
             "secrets: no refresh token: the provider chain has no '{}', \
-             and feature.secrets.exchange.refresh is unset",
-            secretname
+             and {} is unset",
+            secretname, feature_path("secrets", "exchange.refresh")
         )));
     }
 
-    let base = match getp(&options, "base") {
-        Value::Str(s) => s,
+    let base = match rootctx.as_ref().map(|ctx| option(ctx, entry("base"))) {
+        Some(Value::Str(s)) => s,
         _ => String::new(),
     };
-    let url = format!(
-        "{}/{}",
-        base.trim_end_matches('/'),
-        x.path.trim_start_matches('/')
-    );
+    let url = if x.url.is_empty() {
+        format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            x.path.trim_start_matches('/')
+        )
+    } else {
+        x.url.clone()
+    };
 
-    let body = vs::jsonify(
-        &jo(vec![(x.request.as_str(), Value::str(refresh))]),
-        Some(&JsonFlags {
-            indent: 0,
-            offset: 0,
-        }),
-    );
+    let (headers, body) = if client {
+        // RFC 6749 section 2.3.1: each half form-encoded before the pair is joined.
+        let basic = crate::utility::clean::base64_encode(
+            format!("{}:{}", form_part(&clientid), form_part(&clientsecret)).as_bytes(),
+        );
+        register(&cleancfg, &basic);
+        let mut body = format!("grant_type={}", GRANT_CLIENT);
+        if !x.scope.is_empty() {
+            body.push_str(&format!("&scope={}", form_part(&x.scope)));
+        }
+        (
+            jo(vec![
+                ("content-type", Value::str("application/x-www-form-urlencoded")),
+                ("authorization", Value::str(format!("Basic {}", basic))),
+            ]),
+            body,
+        )
+    } else {
+        (
+            jo(vec![("content-type", Value::str("application/json"))]),
+            vs::jsonify(
+                &jo(vec![(x.request.as_str(), Value::str(refresh))]),
+                Some(&JsonFlags {
+                    indent: 0,
+                    offset: 0,
+                }),
+            ),
+        )
+    };
 
     let fetchdef = jo(vec![
         ("method", Value::str(x.method.clone())),
-        (
-            "headers",
-            jo(vec![("content-type", Value::str("application/json"))]),
-        ),
+        ("headers", headers),
         ("body", Value::str(body)),
         ("redirect", Value::str("manual")),
+        // Its own bound, in milliseconds: the timeout feature's wrapper is above it.
+        ("timeout", Value::Num(30000.0)),
     ]);
 
-    let sys_fetch = getpath(&["system", "fetch"], &options);
-
-    let fetch = |at: &str| -> Result<Value, VoxgigSolardemoError> {
-        if let Value::Func(_) = sys_fetch {
-            let out = call_vfn(&sys_fetch, &ja(vec![Value::str(at), fetchdef.clone()]));
-            if let Some(msg) = get_str(&out, "__err__") {
-                return Err(fail(&msg));
-            }
-            Ok(out)
-        } else {
-            raw_exchange_fetch(at, &fetchdef)
-        }
-    };
+    // The SDK's own transport beneath every wrapper: the test block and GET-only guard.
+    let rootctx = rootctx.ok_or_else(|| fail("secrets: the client is gone"))?;
+    let fetch = |at: &str| crate::utility::fetcher::fetcher_util(&rootctx, at, &fetchdef);
 
     let mut res = fetch(&url)?;
 
@@ -811,10 +1034,50 @@ fn buy_once(state: &Rc<RefCell<SecretsState>>) -> Result<String, VoxgigSolardemo
         )));
     }
 
+    state.borrow_mut().renewat = expiry(&getp(&body, "expires_in"));
+
     Ok(token)
 }
 
+// Renewed a minute early, as sekreto renews its own tokens, and never within
+// a second of the purchase. No expires_in sets no expiry.
+fn expiry(expires: &Value) -> Option<Instant> {
+    let seconds = match expires {
+        Value::Num(n) => *n,
+        Value::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    if !(0.0 < seconds) {
+        return None;
+    }
+    Some(Instant::now() + Duration::from_secs_f64((seconds - 60.0).max(1.0)))
+}
+
+// The form codec's serialisation, repeated: that codec ships only with a
+// model whose points send a form body, and the grant is chosen at run time.
+fn form_part(value: &str) -> String {
+    let mut out = String::new();
+    for b in value.bytes() {
+        match b {
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'*' | b'-' | b'.' | b'_' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
 const REDIRECT_MAX: usize = 5;
+
+// An agent that follows nothing, for reading URLs the way ureq sends them.
+fn exchange_agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| ureq::AgentBuilder::new().redirects(0).build())
+        .clone()
+}
 
 // The URL a body-keeping redirect names, while it stays on the exchange's own
 // origin. Any other redirect would drop the body or leave the origin.
@@ -833,68 +1096,4 @@ fn moved(url: &str, at: &str, res: &Value) -> Option<String> {
     } else {
         None
     }
-}
-
-// One pooled agent for every exchange; a followed redirect would carry the token.
-fn exchange_agent() -> ureq::Agent {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT
-        .get_or_init(|| ureq::AgentBuilder::new().redirects(0).build())
-        .clone()
-}
-
-fn raw_exchange_fetch(fullurl: &str, fetchdef: &Value) -> Result<Value, VoxgigSolardemoError> {
-    let method = get_str(fetchdef, "method")
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| "POST".to_string());
-
-    let agent = exchange_agent();
-    let mut req = agent.request(&method, fullurl);
-
-    if let Value::Map(m) = getp(fetchdef, "headers") {
-        for (k, v) in m.borrow().iter() {
-            if let Value::Str(sv) = v {
-                req = req.set(k, sv);
-            }
-        }
-    }
-
-    let body = get_str(fetchdef, "body").unwrap_or_default();
-
-    let sent = if body.is_empty() {
-        req.call()
-    } else {
-        req.send_string(&body)
-    };
-
-    let resp = match sent {
-        Ok(resp) => resp,
-        Err(ureq::Error::Status(_code, resp)) => resp,
-        Err(err) => return Err(fail(&format!("secrets: token exchange: {}", err))),
-    };
-
-    let status = resp.status() as i64;
-
-    let headers = Value::empty_map();
-    for name in resp.headers_names() {
-        if let Some(val) = resp.header(&name) {
-            setp(&headers, &name.to_lowercase(), Value::str(val));
-        }
-    }
-
-    let text = resp
-        .into_string()
-        .map_err(|err| fail(&format!("secrets: token exchange body: {}", err)))?;
-
-    let parsed = if text.is_empty() {
-        Value::Noval
-    } else {
-        crate::utility::jsonparse::json_parse(&text).unwrap_or(Value::Noval)
-    };
-
-    Ok(jo(vec![
-        ("status", Value::Num(status as f64)),
-        ("headers", headers),
-        ("json", json_thunk(parsed)),
-    ]))
 }

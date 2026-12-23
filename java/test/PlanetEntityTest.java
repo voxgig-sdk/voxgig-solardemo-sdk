@@ -168,7 +168,19 @@ public class PlanetEntityTest {
     // REMOVE
     Map<String, Object> planetRef01MatchRm0 = new LinkedHashMap<>();
     planetRef01MatchRm0.put("id", planetRef01Data.get("id"));
+    if (!setup.live) {
+      assertTrue(RunnerSupport.liveSameId(Helpers.toMapAny(((SdkEntity) planetRef01Ent.load(planetRef01MatchRm0, null)).data()).get("id"), planetRef01Data.get("id")), "the record loads before remove");
+    }
     planetRef01Ent.remove(planetRef01MatchRm0, null);
+    if (!setup.live) {
+      boolean planetRef01MatchRm0Gone = false;
+      try {
+        planetRef01Ent.load(planetRef01MatchRm0, null);
+      } catch (RuntimeException err) {
+        planetRef01MatchRm0Gone = err instanceof SdkError && ((SdkError) err).notFound();
+      }
+      assertTrue(planetRef01MatchRm0Gone, "the removed record must not load");
+    }
 
     if (setup.live) {
       RunnerSupport.livePace();
@@ -197,7 +209,8 @@ public class PlanetEntityTest {
     featureOpts.put("streaming", streamingOpts);
     streamingActive.put("feature", featureOpts);
 
-    RunnerSupport.EntityTestSetup setup = planetBasicSetup(streamingActive);
+    RunnerSupport.EntityTestSetup setup =
+        planetBasicSetup(hasFeature("streaming") ? streamingActive : null);
     Assumptions.assumeFalse(setup.live,
         "stream test streams the seeded fixture data (unit mode only)");
 
@@ -227,7 +240,7 @@ public class PlanetEntityTest {
   }
 
   static boolean hasFeature(String name) {
-    Map<String, Object> fm = Helpers.toMapAny(Config.makeConfig().get("feature"));
+    Map<String, Object> fm = Helpers.toMapAny(Config.sharedConfig().get("feature"));
     return fm != null && fm.get(name) != null;
   }
 
@@ -262,8 +275,8 @@ public class PlanetEntityTest {
         .collect(Collectors.toList());
 
     if (hasFeature("rbac")) {
-      VoxgigSolardemoSDK denied = VoxgigSolardemoSDK.testSDK(null,
-          Struct.jm("feature", Struct.jm("rbac", Struct.jm("active", true, "deny", true))));
+      VoxgigSolardemoSDK denied = VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(
+          Struct.jm("feature", Struct.jm("rbac", Struct.jm("active", true, "deny", true)))));
       SdkError denyerr = assertThrows(SdkError.class, () ->
           denied.planet(null).stream("list", null, null).collect(Collectors.toList()));
       assertEquals("rbac_denied", denyerr.code);
@@ -284,7 +297,7 @@ public class PlanetEntityTest {
   @Test
   public void unexpected() {
     FailHook hook = new FailHook();
-    VoxgigSolardemoSDK client = new VoxgigSolardemoSDK(Struct.jm(
+    VoxgigSolardemoSDK client = RunnerSupport.extendedClient(Struct.jm(
         "feature", Struct.jm("test", Struct.jm("active", true)),
         "extend", Struct.jt(hook)));
 
@@ -301,8 +314,8 @@ public class PlanetEntityTest {
   @Test
   public void validate() {
     Assumptions.assumeTrue(hasFeature("validate"), "feature not present in this SDK: validate");
-    VoxgigSolardemoSDK client = VoxgigSolardemoSDK.testSDK(null,
-        Struct.jm("feature", Struct.jm("validate", Struct.jm("active", true))));
+    VoxgigSolardemoSDK client = VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(
+        Struct.jm("feature", Struct.jm("validate", Struct.jm("active", true)))));
     SdkError err = assertThrows(SdkError.class, () ->
         client.planet(null).list(Struct.jm("diameter", "x"), null));
     assertEquals("validate_failed", err.code);
@@ -324,7 +337,7 @@ public class PlanetEntityTest {
     Map<String, Object> options = new LinkedHashMap<>();
     options.put("entity", entityData.get("existing"));
 
-    VoxgigSolardemoSDK client = VoxgigSolardemoSDK.testSDK(options, extra);
+    VoxgigSolardemoSDK client = VoxgigSolardemoSDK.testSDK(options, RunnerSupport.atPath(extra));
 
     // Generate idmap via transform, matching TS pattern.
     List<Object> idnames = new ArrayList<>();
@@ -362,12 +375,12 @@ public class PlanetEntityTest {
           new LinkedHashMap<>(RunnerSupport.liveClientOptions());
       // An empty map, not a null one: merge answers null when its last
       // entry is null, and basicSetup is normally called with no extras -
-      // so a bare null silently discarded the apikey and server values
+      // so a bare null silently discarded the credential and server values
       // above.
       Map<String, Object> extraOpts =
           extra == null ? new LinkedHashMap<>() : extra;
       Object mergedOpts = Struct.merge(Struct.jt(liveOpts, extraOpts));
-      client = new VoxgigSolardemoSDK(Helpers.toMapAny(mergedOpts));
+      client = new VoxgigSolardemoSDK(RunnerSupport.atPath(Helpers.toMapAny(mergedOpts)));
     }
 
     RunnerSupport.EntityTestSetup setup = new RunnerSupport.EntityTestSetup();

@@ -81,7 +81,7 @@ Any option the `VoxgigSolardemoSDK` constructor accepts:
 | Key | Effect |
 | --- | ------ |
 | `base` | Base URL for API requests. The SDK's own default is `http://localhost:8901`, the server the API definition declares. |
-| `prefix` / `suffix` | URL fragments placed around the path. |
+| `path.prefix` / `path.suffix` | URL fragments placed around the path. |
 | `headers` | Headers sent on every request. These win over the `authorization` header the provider adds from a configured key. |
 | `system` | System overrides, e.g. a custom `fetch`. |
 

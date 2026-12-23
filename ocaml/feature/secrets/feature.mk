@@ -9,9 +9,9 @@
 # MODULE ORDER IS THE DEPENDENCY ORDER: the voxgig/plugin host, the sekreto
 # core, the shared helpers the selected kinds open, the kinds, the feature.
 
-FEATURE_INC = -I +unix -I feature -I feature/secrets/plugin \
+FEATURE_INC += -I +unix -I feature -I feature/secrets/plugin \
   -I feature/secrets/sekreto -I feature/secrets/plugins
-FEATURE_LIB = unix.cma
+FEATURE_LIB := $(filter-out unix.cma,$(FEATURE_LIB)) unix.cma
 
 SECRETS_PLUGIN = feature/secrets/plugin/value.ml \
   feature/secrets/plugin/types.ml \
@@ -39,12 +39,10 @@ SECRETS_HELPERS =
 
 SECRETS_KINDS =
 
-FEATURE_SRC = $(SECRETS_PLUGIN) $(SECRETS_CORE) $(SECRETS_HELPERS) $(SECRETS_KINDS) \
+FEATURE_SRC += $(SECRETS_PLUGIN) $(SECRETS_CORE) $(SECRETS_HELPERS) $(SECRETS_KINDS) \
   feature/secrets_feature.ml
 
-FEATURE_TESTS = test/feature/secrets/t_secrets.ml
+FEATURE_TESTS += test/feature/secrets/t_secrets.ml
 
 # No active plugin group needs a transport or a C stub, so nothing is
 # compiled and nothing is linked beyond the OCaml distribution.
-FEATURE_OBJ =
-FEATURE_LINK =

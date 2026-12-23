@@ -73,7 +73,7 @@ class PlanetEntityTest extends TestCase
         // Inbound: streaming active -> yields each item from the feature.
         $cfg = VoxgigSolardemoConfig::shared_config();
         if (isset($cfg["feature"]) && is_array($cfg["feature"]) && isset($cfg["feature"]["streaming"])) {
-            $sdk = VoxgigSolardemoSDK::test($seed, ["feature" => ["streaming" => ["active" => true]]]);
+            $sdk = VoxgigSolardemoSDK::test($seed, Runner::atPath(["feature" => ["streaming" => ["active" => true]]]));
             $got = [];
             foreach ($sdk->Planet(null)->stream("list", null, null) as $item) {
                 if (is_array($item) && array_is_list($item)) {
@@ -106,7 +106,7 @@ class PlanetEntityTest extends TestCase
 
         $cfg = VoxgigSolardemoConfig::shared_config();
         if (isset($cfg["feature"]["rbac"])) {
-            $denied = VoxgigSolardemoSDK::test(null, ["feature" => ["rbac" => ["active" => true, "deny" => true]]]);
+            $denied = VoxgigSolardemoSDK::test(null, Runner::atPath(["feature" => ["rbac" => ["active" => true, "deny" => true]]]));
             $denyerr = null;
             try {
                 iterator_to_array($denied->Planet(null)->stream("list", null, null), false);
@@ -128,7 +128,7 @@ class PlanetEntityTest extends TestCase
     public function test_unexpected(): void
     {
         $hook = new PlanetEntityTestFailHook();
-        $client = new VoxgigSolardemoSDK(["feature" => ["test" => ["active" => true]], "extend" => [$hook]]);
+        $client = Runner::extendedClient(["feature" => ["test" => ["active" => true]], "extend" => [$hook]]);
 
         $err = null;
         try {
@@ -151,13 +151,14 @@ class PlanetEntityTest extends TestCase
         if (!isset($cfg["feature"]["cost"])) {
             $this->markTestSkipped('feature not present in this SDK: cost');
         }
-        $client = new VoxgigSolardemoSDK([
+        // Test mode with the mock transport off, so the caller's fetcher answers.
+        $client = new VoxgigSolardemoSDK(Runner::atPath([
             "test" => ["active" => true],
-            "feature" => ["cost" => ["active" => true, "unit" => 1]],
+            "feature" => ["test" => ["active" => false], "cost" => ["active" => true, "unit" => 1]],
             "utility" => ["fetcher" => function ($ctx, $url, $fetchdef) {
                 throw new \RuntimeException('planet transport failed');
             }],
-        ]);
+        ]));
 
         $err = null;
         try {
@@ -179,7 +180,7 @@ class PlanetEntityTest extends TestCase
         if (!isset($cfg["feature"]["validate"])) {
             $this->markTestSkipped('feature not present in this SDK: validate');
         }
-        $opts = ["feature" => ["validate" => ["active" => true, "request" => false, "response" => true]]];
+        $opts = Runner::atPath(["feature" => ["validate" => ["active" => true, "request" => false, "response" => true]]]);
         $listed = VoxgigSolardemoSDK::test(['entity' => ['planet' => ['v1' => ['diameter' => 1, 'kind' => 'x', 'name' => 'x']]]], $opts)->Planet(null)->list(null, null);
         $this->assertSame(['v1'], array_map(fn($ent) => $ent->data_get()['id'] ?? null, $listed));
         $err = null;
@@ -197,7 +198,7 @@ class PlanetEntityTest extends TestCase
         if (!isset($cfg["feature"]["validate"])) {
             $this->markTestSkipped('feature not present in this SDK: validate');
         }
-        $client = VoxgigSolardemoSDK::test(null, ["feature" => ["validate" => ["active" => true]]]);
+        $client = VoxgigSolardemoSDK::test(null, Runner::atPath(["feature" => ["validate" => ["active" => true]]]));
         $err = null;
         try {
             $client->Planet(null)->list(["diameter" => 'x'], null);
@@ -213,7 +214,7 @@ class PlanetEntityTest extends TestCase
         if (!isset($cfg["feature"]["validate"])) {
             $this->markTestSkipped('feature not present in this SDK: validate');
         }
-        $client = VoxgigSolardemoSDK::test(null, ["feature" => ["validate" => ["active" => true]]]);
+        $client = VoxgigSolardemoSDK::test(null, Runner::atPath(["feature" => ["validate" => ["active" => true]]]));
         $this->assertIsArray($client->Planet(null)->list(null, null));
     }
 
@@ -341,7 +342,19 @@ class PlanetEntityTest extends TestCase
         $planet_ref01_match_rm0 = [
             "id" => $planet_ref01_data["id"],
         ];
+        if (empty($setup["live"])) {
+            $this->assertSame($planet_ref01_data["id"], Helpers::to_map($planet_ref01_ent->load($planet_ref01_match_rm0, null)->data_get())["id"] ?? null);
+        }
         $planet_ref01_ent->remove($planet_ref01_match_rm0, null);
+        if (empty($setup["live"])) {
+            $planet_ref01_match_rm0_gone = false;
+            try {
+                $planet_ref01_ent->load($planet_ref01_match_rm0, null);
+            } catch (\Throwable $err) {
+                $planet_ref01_match_rm0_gone = method_exists($err, 'notFound') && $err->notFound();
+            }
+            $this->assertTrue($planet_ref01_match_rm0_gone, "the removed record must not load");
+        }
 
         if (!empty($setup["live"])) {
             Runner::live_pace();
@@ -371,7 +384,7 @@ function planet_basic_setup($extra)
     $options = [];
     $options["entity"] = $entity_data["existing"];
 
-    $client = VoxgigSolardemoSDK::test($options, $extra);
+    $client = VoxgigSolardemoSDK::test($options, Runner::atPath($extra));
 
     // Generate idmap.
     $idmap = [];
@@ -417,7 +430,7 @@ function planet_basic_setup($extra)
         // fallback every such SDK died on "must be of type array, null given"
         // the moment live mode was switched on. Offline mode never reaches this
         // branch, which is why the offline suite stayed green.
-        $client = new VoxgigSolardemoSDK(Helpers::to_map($merged_opts) ?? []);
+        $client = new VoxgigSolardemoSDK(Runner::atPath(Helpers::to_map($merged_opts) ?? []));
     }
 
     $live = $env["VOXGIG_SOLARDEMO_TEST_LIVE"] === "TRUE";

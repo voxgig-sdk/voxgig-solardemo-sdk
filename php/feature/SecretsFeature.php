@@ -5,6 +5,8 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/BaseFeature.php';
 require_once __DIR__ . '/../utility/Fetcher.php';
+require_once __DIR__ . '/../utility/Option.php';
+require_once __DIR__ . '/../utility/PrepareHeaders.php';
 require_once __DIR__ . '/secrets/sekreto/src/Sekreto.php';
 
 // A custom provider given as a MAP of callables, adapted to the object
@@ -74,8 +76,8 @@ class VoxgigSolardemoSecretsMapProvider implements \Voxgig\Sekreto\Provider
 // no way to refuse them when the chain is broken. The transport is the ONE
 // seam every wire path crosses (utility/MakeRequest.php and Main's
 // raw_request both call `$utility->fetcher`), so the wrapper installed in
-// init() resolves there, rewrites the credential header prepare_auth
-// built, and refuses the request outright when a provider errors.
+// init() resolves there, rewrites the credential prepare_auth placed,
+// and refuses the request outright when a provider errors.
 //
 // MISS vs ERROR (sekreto's invariant): a provider MISS falls through - the
 // op proceeds, unauthenticated if nothing else supplies a credential. A
@@ -96,32 +98,38 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
 {
     private const REDIRECT_MAX = 5;
 
+    private const GRANT_CLIENT = 'client_credentials';
+
+    // An env store holds these as CLIENT_ID and CLIENT_SECRET.
+    private const CLIENT_ID = 'client.id';
+    private const CLIENT_SECRET = 'client.secret';
+
     private mixed $client = null;
 
     /** @var array<string,mixed> */
     private array $options = [];
 
-    // The processed options as they stood at construction, for the values
-    // that cannot change afterwards: `auth` (including a suppressing null)
-    // and a starting access token. Held rather than re-cloned per request -
-    // options_map() is a deep clone, and this runs on every send.
-    /** @var array<string,mixed> */
-    private array $liveopts = [];
-
-    // What prepare_auth was generated from: the config declares auth only
-    // where it places a credential, and Basic only where it composes one.
+    // What prepare_auth places: the config declares auth only where it places
+    // a credential, and the client's scheme gives its kind and placement.
     private bool $declared = false;
     private bool $basic = false;
+    private string $where = 'header';
+    private string $credname = 'Authorization';
 
-    private string $secretname = 'apikey';
+    private string $secretname = '';
     private bool $cache = true;
     private ?\Voxgig\Sekreto\Sekreto $sekreto = null;
     private ?\Throwable $initerr = null;
 
     // Exchange state: null config when off, so every later decision is a
-    // null check; `$refresh` is the credential the chain resolved.
+    // null check; `$refresh` is the credential the chain resolved, and the
+    // client grant holds the client's pair instead. `$renewat` is when a
+    // token that stated its life is bought again, in epoch seconds.
     private ?array $exchange = null;
     private ?string $refresh = null;
+    private ?string $clientid = null;
+    private ?string $clientsecret = null;
+    private ?float $renewat = null;
 
     // The RESOLVED credential, held in FEATURE STATE and injected into each
     // request at the transport seam - NEVER written into the client's
@@ -135,7 +143,7 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
     // `prepare(...)` then hands back a request with no credential AND no
     // error, the silent authenticate-as-nobody shape this feature exists to
     // prevent. What it does deliver is the cost: the vault secret parked in
-    // a map every consumer can read and `options_map()` hands out, even
+    // a map every consumer can read and `$client->options` hands out, even
     // when `auth: null` says no credential may be sent at all.
     //
     // So `prepare(...)` reflects the OPTIONS, as it always has: an explicit
@@ -164,20 +172,25 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
     {
         $this->client = $ctx->client;
         $this->options = $options;
-        $this->liveopts = is_array($ctx->options) ? $ctx->options : [];
         $this->active = ($options['active'] ?? null) === true;
         $this->rootctx = $ctx;
 
-        $declared = \Voxgig\Struct\Struct::getpath($ctx->config, 'options.auth');
-        $this->declared = is_array($declared);
-        $this->basic = $this->declared && true === ($declared['basic'] ?? null);
+        $scheme = VoxgigSolardemoOption::authSchemeOf($ctx);
+        $this->declared = is_array(VoxgigSolardemoOption::configOption($ctx, VoxgigSolardemoOption::entry('auth')));
+        $this->basic = 'basic' === ($scheme['kind'] ?? null);
+        $where = $scheme['auth']['in'] ?? null;
+        $this->where = 'query' === $where || 'cookie' === $where ? $where : 'header';
+        $this->credname = self::str(
+            VoxgigSolardemoOption::configOption($ctx, VoxgigSolardemoOption::entry('auth.name')), 'Authorization');
 
         if (!$this->active) {
             return;
         }
 
+        // The provider chain is asked for the credential by its option's id.
         $name = $options['name'] ?? null;
-        $this->secretname = (is_string($name) && '' !== $name) ? $name : 'apikey';
+        $this->secretname = (is_string($name) && '' !== $name) ? $name
+            : (VoxgigSolardemoOption::slotId($scheme) ?? '');
         $this->cache = ($options['cache'] ?? null) !== false;
 
         $xopts = is_array($options['exchange'] ?? null) ? $options['exchange'] : [];
@@ -196,10 +209,14 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
                 $statuses = [401];
             }
             $this->exchange = [
+                'grant' => self::GRANT_CLIENT === ($xopts['grant'] ?? null)
+                    ? self::GRANT_CLIENT : 'refresh_token',
                 'path' => self::str($xopts['path'] ?? null, 'auth/token'),
+                'url' => self::str($xopts['url'] ?? null, ''),
                 'method' => self::str($xopts['method'] ?? null, 'POST'),
                 'request' => self::str($xopts['request'] ?? null, 'refresh_token'),
                 'response' => self::str($xopts['response'] ?? null, 'access_token'),
+                'scope' => is_string($xopts['scope'] ?? null) ? $xopts['scope'] : '',
                 'statuses' => $statuses,
                 'retries' => is_numeric($xopts['retries'] ?? null) ? (int)$xopts['retries'] : 1,
                 'redirect' => 'same-origin' === ($xopts['redirect'] ?? null) ? 'same-origin' : 'refuse',
@@ -210,27 +227,40 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
         // chain.
         //
         // WHICH option that is depends on the exchange. Without one, the
-        // secret being resolved IS the credential the transport sends, so
-        // `apikey` is it. With one, the secret is a REFRESH token and
-        // `apikey` means the opposite thing - an access token the caller
-        // already holds - so the explicit seat belongs to
-        // `exchange.refresh`, and apikey is left alone to serve as the
-        // starting access token (see resolve_once).
-        $explicit = null === $this->exchange
-            ? ($this->liveopts['apikey'] ?? null)
-            : ($xopts['refresh'] ?? null);
+        // secret being resolved IS the credential the transport sends, so the
+        // scheme's credential option is it. With one, the secret is a REFRESH
+        // token and that option means the opposite thing - an access token
+        // the caller already holds - so the explicit seat belongs to
+        // `refresh`, and the credential option is left alone to serve as the
+        // starting access token (see resolve_once). The client grant seats
+        // its client id and secret there instead.
+        if (null === $this->exchange) {
+            $given = [$this->secretname => VoxgigSolardemoOption::slotOption($ctx, $scheme)];
+        } elseif (self::GRANT_CLIENT === $this->exchange['grant']) {
+            $given = [
+                self::CLIENT_ID => $xopts['clientid'] ?? null,
+                self::CLIENT_SECRET => $xopts['clientsecret'] ?? null,
+            ];
+        } else {
+            $given = [$this->secretname => $xopts['refresh'] ?? null];
+        }
 
         try {
             $specs = [];
 
-            if (is_string($explicit) && '' !== $explicit) {
-                $this->_register($explicit);
+            $values = [];
+            foreach ($given as $name => $explicit) {
+                if (is_string($explicit) && '' !== $explicit) {
+                    $this->_register($explicit);
+                    $values[\Voxgig\Sekreto\Name::envkey($name)] = $explicit;
+                }
+            }
+
+            if (0 < count($values)) {
                 $specs[] = [
                     'kind' => 'memory',
                     'name' => 'options',
-                    'values' => [
-                        \Voxgig\Sekreto\Name::envkey($this->secretname) => $explicit,
-                    ],
+                    'values' => $values,
                 ];
             }
 
@@ -245,6 +275,9 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
                 'providers' => $specs,
                 'plugins' => $this->plugins(),
                 'cache' => $this->cache,
+                // A vault provider's own requests meet the GET-only guard too.
+                'refuse' => static fn (string $method, string $url): ?VoxgigSolardemoError =>
+                    VoxgigSolardemoFetcher::getOnlyRefusal($url, $method),
             ]);
         } catch (\Throwable $e) {
             // A misconfigured chain must not degrade into unauthenticated
@@ -313,17 +346,22 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
         // gets. A provider ERROR refuses the request with the provider's
         // own message; never an unauthenticated send.
         $err = $this->resolve();
+        if ($err instanceof VoxgigSolardemoError) {
+            return [null, $err];
+        }
         if (null !== $err) {
             return [null, $ctx->make_error('secrets_provider', $err->getMessage())];
         }
 
-        // Inject the resolved credential into THIS request's header, the
-        // way prepare_auth built it, from the same options auth.prefix so
-        // the two cannot drift. An EMPTY credential removes the header:
-        // with the feature active the chain is the authority, and an
-        // uncached miss after an earlier hit (a revoked secret) must stop
-        // transmitting the value the previous hit put there.
-        $this->inject($fetchdef, $this->cred);
+        $this->renew();
+
+        // Inject the resolved credential into THIS request, where
+        // prepare_auth placed it, from the same options auth.prefix so the
+        // two cannot drift. An EMPTY credential removes it: with the feature
+        // active the chain is the authority, and an uncached miss after an
+        // earlier hit (a revoked secret) must stop transmitting the value the
+        // previous hit put there.
+        $url = $this->inject($url, $fetchdef, $this->cred);
 
         if (null === $this->exchange) {
             return $inner($ctx, $url, $fetchdef);
@@ -378,6 +416,14 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
             return false;
         }
 
+        // The client-credentials grant asks the chain for the client's pair,
+        // not for `name`.
+        if (null !== $this->exchange && self::GRANT_CLIENT === $this->exchange['grant']) {
+            $this->clientid = $this->secret(self::CLIENT_ID);
+            $this->clientsecret = $this->secret(self::CLIENT_SECRET);
+            return $this->hold();
+        }
+
         // Miss-vs-error: `try` answers null for "no store has it" and
         // THROWS for "a store could not answer" - only the miss falls
         // through.
@@ -404,16 +450,32 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
         // what gets to say whether it does.
         $this->refresh = $found;
 
-        $apikey = $this->cred;
-        if ('' === $apikey) {
-            $starting = $this->liveopts['apikey'] ?? null;
-            $apikey = is_string($starting) ? $starting : '';
-            if ('' !== $apikey) {
-                $this->setcred($apikey);
+        return $this->hold();
+    }
+
+    private function secret(string $name): ?string
+    {
+        $found = $this->sekreto->try($name);
+        if (!is_string($found)) {
+            $found = null;
+        }
+        $this->_register($found);
+        return $found;
+    }
+
+    private function hold(): bool
+    {
+        $cred = $this->cred;
+        if ('' === $cred) {
+            $starting = VoxgigSolardemoOption::slotOption($this->rootctx,
+                VoxgigSolardemoOption::authSchemeOf($this->rootctx));
+            $cred = is_string($starting) ? $starting : '';
+            if ('' !== $cred) {
+                $this->setcred($cred);
             }
         }
 
-        if ('' !== $apikey) {
+        if ('' !== $cred) {
             // A starting access token was supplied. Spend it: if it is
             // stale the API answers with an expiry status and the wrapper
             // buys another, which is the same path expiry takes anyway.
@@ -425,12 +487,26 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
         return true;
     }
 
+    // A token past the life its purchase stated is replaced before it is
+    // sent. A failed purchase leaves it held for the API to judge, as a
+    // failed purchase on a refusal does.
+    private function renew(): void
+    {
+        if (null === $this->renewat || microtime(true) < $this->renewat) {
+            return;
+        }
+        try {
+            $this->buy();
+        } catch (\Throwable $e) {
+        }
+    }
+
     // Buy a token and try the request again when the API says the current
     // one is spent.
     //
-    // The retry rewrites the credential header IN PLACE on the fetchdef,
-    // because the header was built by the synchronous prepare_auth before
-    // this request left, and it carries the token that just failed.
+    // The retry places the credential again, because the synchronous
+    // prepare_auth placed it before this request left, and it carries the
+    // token that just failed.
     private function with_refresh(VoxgigSolardemoContext $ctx, string $url, array $fetchdef, mixed $inner): array
     {
         // A refusal of an unauthenticated request is not an expired token,
@@ -475,7 +551,7 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
                 }
             }
 
-            $this->inject($fetchdef, $token);
+            $url = $this->inject($url, $fetchdef, $token);
 
             $attempt++;
         }
@@ -493,7 +569,7 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
         return in_array((int)$status, $this->exchange['statuses'], true);
     }
 
-    // Buy an access token with the refresh token.
+    // Buy an access token by the exchange's grant.
     private function buy(): string
     {
         // TEST MODE BUYS NOTHING.
@@ -519,52 +595,61 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
     private function buy_once(): string
     {
         $x = $this->exchange;
+        $client = self::GRANT_CLIENT === $x['grant'];
 
-        if (null === $this->refresh || '' === $this->refresh) {
+        if ($client) {
+            foreach ([
+                [$this->clientid, self::CLIENT_ID, 'exchange.clientid'],
+                [$this->clientsecret, self::CLIENT_SECRET, 'exchange.clientsecret'],
+            ] as [$value, $name, $key]) {
+                if (null === $value || '' === $value) {
+                    throw new \Voxgig\Sekreto\SekretoError(
+                        "secrets: no client credentials: the provider chain has no '" .
+                        $name . "', and " . VoxgigSolardemoOption::featurePath('secrets', $key) . ' is unset');
+                }
+            }
+        } elseif (null === $this->refresh || '' === $this->refresh) {
             throw new \Voxgig\Sekreto\SekretoError(
                 "secrets: no refresh token: the provider chain has no '" .
-                $this->secretname . "', and feature.secrets.exchange.refresh is unset");
+                $this->secretname . "', and " .
+                VoxgigSolardemoOption::featurePath('secrets', 'exchange.refresh') . ' is unset');
         }
 
-        $options = $this->client->options_map();
-
-        // The token endpoint is RELATIVE to the base, which already carries
-        // whatever account or tenant segment the server URL declares.
-        $base = $options['base'] ?? '';
+        // Without exchange.url the token endpoint is RELATIVE to the base, which
+        // already carries whatever account or tenant segment the server URL declares.
+        $base = $this->opt('base');
         $base = is_string($base) ? rtrim($base, '/') : '';
-        $url = $base . '/' . ltrim($x['path'], '/');
+        $url = '' !== $x['url'] ? $x['url'] : $base . '/' . ltrim($x['path'], '/');
 
-        $fetch = \Voxgig\Struct\Struct::getpath($options, 'system.fetch');
-
-        if (!is_callable($fetch)) {
-            // No custom transport supplied - the ordinary case.
-            // make_options leaves system.fetch unset, so the exchange gets
-            // the SDK's own default HTTP path. That static consults neither
-            // system.fetch nor the wrapper chain, so there is no recursion,
-            // and it already answers the ['status' => .., 'json' => ..]
-            // shape read below.
-            $fetch = [VoxgigSolardemoFetcher::class, 'defaultHttpFetch'];
-        }
+        // The SDK's own transport, beneath every feature's wrapper: it holds
+        // the test feature's block and the GET-only guard.
+        $rootctx = $this->rootctx;
+        $fetch = static fn (string $at, array $fd): array => VoxgigSolardemoFetcher::call($rootctx, $at, $fd);
 
         // The body is ENCODED, never concatenated: a refresh token (or a
         // configured request-field name) carrying a quote, backslash or
         // newline must arrive as that literal value, not as malformed JSON.
-        $body = json_encode([$x['request'] => $this->refresh]);
+        $body = $client ? $this->grantbody() : json_encode([$x['request'] => $this->refresh]);
         if (false === $body) {
             throw new \Voxgig\Sekreto\SekretoError(
                 'secrets: token exchange request could not be encoded');
         }
 
-        // Deliberately NOT the SDK transport. The transport is what this
-        // feature wraps, and sending the token request back through it
-        // would recurse on the first expiry - and would route the exchange
-        // through the test mock, which knows nothing about it.
+        // Deliberately NOT the wrapped transport: sending the token request
+        // back through it would recurse on the first expiry - and would
+        // route the exchange through the test mock, which knows nothing
+        // about it.
         $fetchdef = [
             'method' => $x['method'],
-            'headers' => ['content-type' => 'application/json'],
+            'headers' => $client ? [
+                'content-type' => 'application/x-www-form-urlencoded',
+                'authorization' => 'Basic ' . $this->clientpair(),
+            ] : ['content-type' => 'application/json'],
             'body' => $body,
             // Never followed by the client: a redirect would carry the refresh token on.
             'redirect' => 'manual',
+            // Its own bound, in milliseconds: the timeout feature's wrapper is above it.
+            'timeout' => 30000,
         ];
 
         [$res, $err] = $fetch($url, $fetchdef);
@@ -580,6 +665,11 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
             [$res, $err] = $fetch($at, $fetchdef);
         }
 
+        // The transport's own refusal, the GET-only guard's among them, is
+        // the operation's error.
+        if ($err instanceof VoxgigSolardemoError) {
+            throw $err;
+        }
         if (null !== $err) {
             throw new \Voxgig\Sekreto\SekretoError(
                 'secrets: token exchange failed: ' . self::errtext($err) . ' from ' . $url);
@@ -611,7 +701,42 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
                 "' field from " . $url);
         }
 
+        $this->renewat = self::expiry($payload['expires_in'] ?? null);
+
         return $token;
+    }
+
+    // RFC 6749 section 2.3.1: each half form-encoded before the pair is joined.
+    private function clientpair(): string
+    {
+        $pair = base64_encode(self::formpart((string)$this->clientid) . ':' .
+            self::formpart((string)$this->clientsecret));
+        $this->_register($pair);
+        return $pair;
+    }
+
+    private function grantbody(): string
+    {
+        $scope = $this->exchange['scope'];
+        return 'grant_type=' . self::GRANT_CLIENT .
+            ('' === $scope ? '' : '&scope=' . self::formpart($scope));
+    }
+
+    // Renewed a minute early, as sekreto renews its own tokens, and never
+    // within a second of the purchase. No expires_in sets no expiry.
+    private static function expiry(mixed $expires): ?float
+    {
+        if (!is_numeric($expires) || 0 >= (float)$expires) {
+            return null;
+        }
+        return microtime(true) + max((float)$expires - 60, 1);
+    }
+
+    // The form codec's serialisation, repeated: that codec ships only with a
+    // model whose points send a form body, and the grant is chosen at run time.
+    private static function formpart(string $value): string
+    {
+        return str_replace('%2A', '*', urlencode($value));
     }
 
     // The resolved credential goes to FEATURE STATE and nowhere else - see
@@ -623,16 +748,40 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
         $this->cred = is_string($value) ? $value : '';
     }
 
-    // Rebuild the credential header from the credential, exactly as
-    // prepare_auth builds it.
-    private function inject(array &$fetchdef, string $token): void
+    // Rebuild the credential from the token where prepare_auth places it,
+    // and exactly as it builds it: a header, the query of the URL it
+    // returns, or the cookie.
+    private function inject(string $url, array &$fetchdef, string $token): string
     {
+        if ('header' !== $this->where) {
+            $name = self::str($this->opt('auth.name'), $this->credname);
+            $value = $this->authon() && '' !== $token ? $token : null;
+            if ('query' === $this->where) {
+                return self::requery($url, $name, $value);
+            }
+            if (is_array($fetchdef['headers'] ?? null)) {
+                // As prepare_auth's applyCookie: another cookie the caller set survives.
+                $existing = $fetchdef['headers']['cookie'] ?? '';
+                $kept = is_string($existing)
+                    ? VoxgigSolardemoPrepareHeaders::cookieKeep($existing, [$name]) : [];
+                if (null !== $value) {
+                    $kept[] = $name . '=' . $value;
+                }
+                if ([] === $kept) {
+                    unset($fetchdef['headers']['cookie']);
+                } else {
+                    $fetchdef['headers']['cookie'] = implode('; ', $kept);
+                }
+            }
+            return $url;
+        }
+
         if (!is_array($fetchdef['headers'] ?? null)) {
-            return;
+            return $url;
         }
 
         // The header prepare_auth writes: auth.name, lower-cased.
-        $name = \Voxgig\Struct\Struct::getpath($this->liveopts, 'auth.name');
+        $name = $this->opt('auth.name');
         $name = is_string($name) && '' !== $name
             ? strtolower($name) : 'authorization';
 
@@ -640,14 +789,12 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
         // gives - and so does an empty credential.
         if (!$this->authon() || '' === $token) {
             unset($fetchdef['headers'][$name]);
-            return;
+            return $url;
         }
 
-        $value = $this->basic
-            && true === (\Voxgig\Struct\Struct::getpath($this->liveopts, 'auth.basic') ?? null)
-            ? $this->pair($token) : $token;
+        $value = $this->basic ? $this->pair($token) : $token;
 
-        $prefix = \Voxgig\Struct\Struct::getpath($this->liveopts, 'auth.prefix');
+        $prefix = $this->opt('auth.prefix');
         if (!is_string($prefix)) {
             $prefix = '';
         }
@@ -655,19 +802,26 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
         // Empty prefix (raw apiKey credential) must not add a leading space.
         $fetchdef['headers'][$name] = '' === $prefix
             ? $value : $prefix . ' ' . $value;
+        return $url;
     }
 
-    // prepare_auth's decision: auth the config declares, not suppressed by
-    // `auth: null`.
+    // prepare_auth's decision: auth the config declares, not switched off by the caller.
     private function authon(): bool
     {
-        return $this->declared && null !== ($this->liveopts['auth'] ?? null);
+        return $this->declared && false !== $this->opt('auth.active');
     }
 
-    // Under Basic the token is the key half, as apikey is: prepare_auth's pair.
+    // A client option as make_options read it, by id.
+    private function opt(string $id): mixed
+    {
+        return VoxgigSolardemoOption::option($this->rootctx, VoxgigSolardemoOption::entry($id));
+    }
+
+    // Under Basic the token is the user half: prepare_auth's pair.
     private function pair(string $token): string
     {
-        $secret = $this->liveopts['secret'] ?? null;
+        $secret = VoxgigSolardemoOption::slotOption($this->rootctx,
+            VoxgigSolardemoOption::authSchemeOf($this->rootctx), 'pass');
         $pair = base64_encode($token . ':' . (is_string($secret) ? $secret : ''));
         $this->_register($pair);
         return $pair;
@@ -758,6 +912,29 @@ class VoxgigSolardemoSecretsFeature extends VoxgigSolardemoBaseFeature
         };
         $here = $origin($url);
         return null !== $here && $here === $origin($next) ? $next : null;
+    }
+
+    // The URL with the credential's pair in its query, as MakeUrl writes one,
+    // holding the token in place of the one the API refused; with no token
+    // the pair is taken out.
+    private static function requery(string $url, string $name, ?string $token): string
+    {
+        $key = \Voxgig\Struct\Struct::escurl($name);
+        $at = strpos($url, '?');
+        $first = null;
+        $kept = [];
+        foreach (false === $at ? [] : explode('&', substr($url, $at + 1)) as $pair) {
+            if ($key === explode('=', $pair, 2)[0]) {
+                $first ??= count($kept);
+            } else {
+                $kept[] = $pair;
+            }
+        }
+        if (null !== $token) {
+            array_splice($kept, $first ?? count($kept), 0, [$key . '=' . \Voxgig\Struct\Struct::escurl($token)]);
+        }
+        $base = false === $at ? $url : substr($url, 0, $at);
+        return [] === $kept ? $base : $base . '?' . implode('&', $kept);
     }
 
     private static function str(mixed $value, string $dflt): string

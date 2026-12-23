@@ -4,16 +4,455 @@
 -- non-zero on any failure.
 
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE PatternSynonyms #-}
 
 module Testutil where
 
 import Control.Exception (SomeException, evaluate, fromException, try)
+import Control.Monad (foldM, forM, forM_, unless, when)
+import Data.Char (isAlphaNum, isSpace, isUpper)
 import Data.IORef
+import Data.List (dropWhileEnd, elemIndex, isPrefixOf, maximumBy, sortBy, sortOn)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe)
+import Data.Ord (Down (..), comparing)
 import System.Exit (exitFailure)
 import System.IO (IOMode (ReadMode), hGetContents, hSetEncoding, utf8, withFile)
+import System.IO.Unsafe (unsafePerformIO)
+import Text.Read (readMaybe)
 
-import SdkHelpers (errCode, errMsg)
-import SdkTypes (SdkException (..))
+import VoxgigStruct (Value (..), pattern Str, clone, delprop, emptyMap, getpropRaw, isNoval, keysof, listItems, mkList)
+import SdkHelpers (CV (..), OptionEarlier (..), OptionEntry (..), errCode, errMsg, getp, getpathS, jo, setp, vstring)
+import SdkTypes (Client (..), Context (..), Feature (..), SdkException (..))
+import SdkConfig (makeConfig)
+import SdkOption (kindOf, optionEntries, optionEntry, placeAt, splitPath, walkKeys)
+import SdkRuntime (options, featureAddUtil)
+import SdkSchema (optSpec)
+import qualified SdkClient as C
+
+-- The options given, plus each option the config's credential list names
+-- that they leave out, set to `value`; where the generator sets them.
+withCredential :: String -> [(String, Value)] -> IO [(String, Value)]
+withCredential value opts = do
+  credV <- flip getp "credential" =<< makeConfig
+  names <- case credV of VList _ -> listItems credV; _ -> pure []
+  pure (opts ++ [(at, Str value) | Str n <- names, let at = homeOf n, at `notElem` map fst opts])
+
+-- ---- options where this SDK's model sets them ----
+
+-- Each option the model sets elsewhere than the generator: from where to
+-- where, or back; deepest first.
+moves :: Bool -> [(String, String)]
+moves toPath = sortBy (comparing (Down . length . splitPath . fst))
+  [ if toPath then (home, oePath e) else (oePath e, home) | e <- optionEntries, Just home <- [oeHome e] ]
+
+renamed :: String -> [(String, String)] -> String
+renamed path ms = case [m | m@(from, _) <- ms, path == from || (from ++ ".") `isPrefixOf` path] of
+  [] -> path
+  found -> let (from, to) = maximumBy (comparing (length . fst)) (reverse found)
+           in to ++ drop (length from) path
+
+-- ---- the schemes of this SDK, and the options each binds ----
+
+-- The slots a scheme binds, a key or user before a secret.
+slotOrder :: [String]
+slotOrder = ["key", "token", "user", "id", "pass", "secret"]
+
+-- A scheme's options by slot, the credential's slot first.
+slotIds :: Value -> IO [String]
+slotIds scheme = do
+  slot <- case scheme of VMap _ -> getp scheme "slot"; _ -> pure VNoval
+  case slot of
+    VMap _ -> do
+      ks <- keysof slot
+      vals <- mapM (getp slot) (sortOn (\k -> fromMaybe (length slotOrder) (elemIndex k slotOrder)) ks)
+      pure [oid | Str oid <- vals]
+    _ -> pure []
+
+configSchemes :: IO [Value]
+configSchemes = do
+  schemes <- flip getp "schemes" =<< makeConfig
+  case schemes of VList _ -> listItems schemes; _ -> pure []
+
+-- The first scheme of this SDK, which places every credential.
+firstScheme :: IO Value
+firstScheme = do
+  schemes <- configSchemes
+  pure (case schemes of (first : _) -> first; [] -> VNoval)
+
+-- The options the first scheme binds, read once.
+{-# NOINLINE boundIds #-}
+boundIds :: [String]
+boundIds = unsafePerformIO (slotIds =<< firstScheme)
+
+-- The options giving a scheme (the first by default) `value` and `second` by
+-- slot, where the generator sets them.
+credentialOf :: Maybe Value -> Value -> Value -> IO Value
+credentialOf mscheme value second = do
+  ids <- maybe (pure boundIds) slotIds mscheme
+  out <- emptyMap
+  forM_ (zip [0 :: Int ..] ids) $ \(i, oid) -> do
+    let v = case i of 0 -> value; 1 -> second; _ -> VNoval
+    unless (isNoval v) (placeAt out (splitPath oid) v)
+  pure out
+
+-- The same as pairs, to sit beside a test's own.
+credentialPairs :: Maybe Value -> Value -> Value -> IO [(String, Value)]
+credentialPairs mscheme value second = do
+  m <- credentialOf mscheme value second
+  ks <- keysof m
+  mapM (\k -> (,) k <$> getp m k) ks
+
+-- The auth option of a client that sends no credential.
+authOff :: IO Value
+authOff = jo [("active", VBool False)]
+
+-- Options making `value` a secret: the credential where this SDK takes one,
+-- else a value to clean.
+secretPairs :: String -> IO [(String, Value)]
+secretPairs value = do
+  keys <- credentialPairs Nothing (Str value) VNoval
+  if not (null keys) then pure keys else do
+    values <- mkList [Str value]
+    clean <- jo [("values", values)]
+    pure [("clean", clean)]
+
+-- The scheme a client of these options, at this SDK's paths, uses.
+schemeOf :: Value -> IO Value
+schemeOf opts = do
+  scope <- emptyMap
+  forM_ ["auth.active", "auth.scheme", "server.name", "base"] $ \oid -> do
+    let keys = splitPath (pathOf oid)
+    v <- walkKeys opts keys
+    unless (isNoval v) (placeAt scope keys v)
+  held <- options =<< C.testSdk VNoval scope
+  name <- walkKeys held (splitPath (pathOf "auth.scheme"))
+  schemes <- configSchemes
+  found <- filterM' (\s -> do n <- getp s "name"; pure (isStr name && vstring n == vstring name)) schemes
+  pure (case found of (s : _) -> s; [] -> VNoval)
+  where isStr v = case v of Str _ -> True; _ -> False
+
+filterM' :: (a -> IO Bool) -> [a] -> IO [a]
+filterM' p = foldM (\acc x -> do yes <- p x; pure (if yes then acc ++ [x] else acc)) []
+
+-- The kinds of scheme that place a credential, and those that send it as given.
+placingKinds, rawKinds :: [String]
+placingKinds = ["apikey", "bearer", "basic"]
+rawKinds = ["apikey", "bearer"]
+
+-- A test of where the credential goes needs a scheme of one of `kinds`:
+-- options (at this SDK's paths) whose client would use another are pinned to
+-- the first such scheme placing it where the primary does, each credential
+-- at the option of its slot; Nothing where none.
+keyed :: Value -> [String] -> IO (Maybe Value)
+keyed opts kinds = do
+  chosen <- schemeOf opts
+  chosenKind <- vstring <$> getp chosen "kind"
+  if isNoval chosen || chosenKind `elem` kinds then Just <$> clone opts else do
+    schemes <- configSchemes
+    let whereOf s = do v <- getpathS s "auth.in"; pure (case v of Str w -> w; _ -> "header")
+    primary <- maybe (pure "header") whereOf (case schemes of (s : _) -> Just s; [] -> Nothing)
+    candidates <- filterM' (\s -> do
+        k <- vstring <$> getp s "kind"
+        w <- whereOf s
+        pure (k `elem` kinds && w == primary)) schemes
+    case candidates of
+      [] -> pure Nothing
+      (scheme : _) -> do
+        out <- clone opts
+        from <- slotIds chosen
+        to <- slotIds scheme
+        values <- mapM (\oid -> takeAt out (oeKeys (optionEntry oid))) from
+        sname <- getp scheme "name"
+        placeAt out (splitPath (pathOf "auth.scheme")) sname
+        forM_ (zip values to) $ \(mv, oid) -> forM_ mv (placeAt out (oeKeys (optionEntry oid)))
+        pure (Just out)
+
+-- Why a test of where the credential goes skips: no scheme places one where
+-- the client signs, or each that does encodes the key a raw case sends as given.
+unkeyedReason, unrawReason :: String
+unkeyedReason = "a client of these options signs, and this SDK declares no scheme placing a credential where its primary does"
+unrawReason = "this SDK declares no scheme sending a key as given where its primary places one"
+
+-- Each option by its id, and each active one by each path it was set at. A
+-- former path several options list names the one the first scheme binds,
+-- else the first.
+byName :: Map.Map String String
+byName = foldl claim (Map.fromList [(oeId e, oeId e) | e <- optionEntries]) ordered
+  where
+    claims e = if oeId e `elem` boundIds then 0 else 1 :: Int
+    ordered = sortBy (comparing (\e -> (claims e, oeSlot e))) optionEntries
+    claim m e = foldl (\acc was -> if held acc was then acc else Map.insert was (oeId e) acc) m
+      (if oeActive e then oeWas e else [])
+    held acc was = maybe False (oeActive . optionEntry) (Map.lookup was acc)
+
+-- Where this SDK sets an option a test names by its id or by a path it was
+-- set at, and back. A name no option has, beneath one that has, follows it.
+pathOf, homeOf :: String -> String
+pathOf name = case [n | n <- Map.keys byName, name == n || (n ++ ".") `isPrefixOf` name] of
+  [] -> renamed name (moves True)
+  heads -> let top = maximumBy (comparing length) heads
+           in oePath (optionEntry (byName Map.! top)) ++ drop (length top) name
+homeOf path = renamed path (moves False)
+
+-- The earlier names a message can quote: camel-cased or dotted, never a word.
+quotedNames :: [String]
+quotedNames = sortOn (Down . length)
+  [n | (n, oid) <- Map.toList byName, n /= oid, any (\ch -> isUpper ch || '.' == ch) n]
+
+-- A feature's option by the key its source reads, where no id or former path
+-- names it.
+byKey :: Map.Map String String
+byKey = Map.fromList
+  [ (k, oeId e) | e <- optionEntries, oeActive e, Just f <- [oeFeature e], Just key <- [oeKey e]
+  , let k = "feature." ++ f ++ "." ++ key, Map.notMember k byName ]
+
+-- A corpus value in a former form, given to `into` in today's; True where it
+-- was one. A map holding keys no option has replaced a scalar: a number sets
+-- each leaf; a string sets a list of its comma-separated parts, or a number;
+-- null switches it off.
+formerOption :: String -> Value -> (String -> Value -> IO ()) -> IO Bool
+formerOption name value into = do
+  let kind = kindOf value
+      known key = any (\n -> n == name ++ "." ++ key || (name ++ "." ++ key ++ ".") `isPrefixOf` n) (Map.keys byName)
+  current <- case value of
+    VMap _ -> all known <$> keysof value
+    _ -> pure False
+  let at = [name, pathOf name]
+      found = [(e, ea) | e <- optionEntries, Just ea <- [oeEarlier e], eaAt ea `elem` at, kind == eaFrom ea]
+  case (current, found) of
+    (False, (e, ea) : _) -> do
+      if "option_moved" == eaCode ea then into (oeId e) value
+      else if "null" == kind then into (name ++ ".active") (VBool False)
+      else if oeId e /= name then
+        forM_ [o | o <- optionEntries, oeActive o, (name ++ ".") `isPrefixOf` oeId o] $ \o -> into (oeId o) value
+      else case oeDefault e of
+        Just (CVList _) -> into (oeId e) =<< mkList [Str part | part <- commaParts (vstring value)]
+        _ -> into (oeId e) (VNum (fromMaybe (0 / 0) (readMaybe (vstring value))))
+      pure True
+    _ -> pure False
+  where
+    commaParts text = filter (not . null) (map trim (splitOn ',' text))
+    trim = dropWhileEnd isSpace . dropWhile isSpace
+    splitOn sep text = case break (== sep) text of
+      (part, []) -> [part]
+      (part, _ : rest) -> part : splitOn sep rest
+
+-- Sets a value at a dotted path; a map merges over a map already there,
+-- unless `replace`.
+place :: Value -> String -> Value -> Bool -> IO ()
+place node path value replace = do
+  let keys = splitPath path
+  parent <- foldM (\at key -> do
+      cur <- getpropRaw at key
+      case cur of
+        VMap _ -> pure cur
+        _ -> do m <- emptyMap; setp at key m; pure m) node (init keys)
+  here <- getpropRaw parent (last keys)
+  merged <- case (here, value) of
+    (VMap _, VMap _) | not replace -> do
+      m <- emptyMap
+      forM_ [here, value] (\src -> keysof src >>= mapM_ (\k -> getpropRaw src k >>= setp m k))
+      pure m
+    _ -> pure value
+  setp parent (last keys) merged
+
+-- The options a corpus case writes, where this SDK sets them: by id or former
+-- path, in today's form, less any it does not take, a retired one among them.
+-- A feature's options in the list form of `feature` stay in its entry.
+translated :: Value -> IO Value
+translated opts = do
+  out <- emptyMap
+  let visit node prefix into = do
+        ks <- keysof node
+        forM_ ks $ \key -> do
+          let name = if null prefix then key else prefix ++ "." ++ key
+          value <- getpropRaw node key
+          was <- formerOption name value into
+          unless was $ do
+            filled <- case value of VMap _ -> not . null <$> keysof value; _ -> pure False
+            if filled && any ((name ++ ".") `isPrefixOf`) (Map.keys byName)
+              then visit value name into
+              else when (maybe True (oeActive . optionEntry) (Map.lookup name byName)) (into name value)
+      at name = pathOf (Map.findWithDefault name name byKey)
+  feature <- case opts of VMap _ -> getpropRaw opts "feature"; _ -> pure VNoval
+  let listed = case feature of VList _ -> True; _ -> False
+  given <- emptyMap
+  case opts of
+    VMap _ -> keysof opts >>= mapM_ (\k -> unless (listed && "feature" == k) (getpropRaw opts k >>= setp given k))
+    _ -> pure ()
+  visit given "" (\name value -> place out (at name) value False)
+  when listed $ do
+    let block = pathOf "feature" ++ "."
+    items <- listItems feature
+    entries <- forM items $ \item -> do
+      n <- case item of VMap _ -> getpropRaw item "name"; _ -> pure VNoval
+      case n of
+        Str fname -> do
+          entry <- jo [("name", Str fname)]
+          rest <- emptyMap
+          keysof item >>= mapM_ (\k -> unless ("name" == k) (getpropRaw item k >>= setp rest k))
+          let own = block ++ fname ++ "."
+          visit rest ("feature." ++ fname) $ \key value -> do
+            let path = at key
+            if own `isPrefixOf` path
+              then place entry (drop (length own) path) value False
+              else place out path value False
+          pure entry
+        _ -> pure item
+    lst <- mkList entries
+    place out (pathOf "feature") lst True
+  pure out
+
+-- A message naming an option by a former name, renamed as this SDK sets it.
+renamedText :: String -> String
+renamedText text = foldl rename text quotedNames
+  where
+    rename s name = swap name (oePath (optionEntry (byName Map.! name))) Nothing s
+    word ch = isAlphaNum ch || '_' == ch || '$' == ch
+    swap from to prev s = case s of
+      [] -> []
+      (ch : rest)
+        | from `isPrefixOf` s && maybe True (\p -> not (word p || '.' == p)) prev
+            && maybe True (not . word) (listToMaybe (drop (length from) s))
+          -> to ++ swap from to (Just (last from)) (drop (length from) s)
+        | otherwise -> ch : swap from to (Just ch) rest
+
+-- The value at a path, removed with every map that held only it; null is a value.
+takeAt :: Value -> [String] -> IO (Maybe Value)
+takeAt node@(VMap _) [key] = do
+  v <- getpropRaw node key
+  case v of
+    VNoval -> pure Nothing
+    _ -> do _ <- delprop node (Str key); pure (Just v)
+takeAt node@(VMap _) (key : rest) = do
+  next <- getpropRaw node key
+  case next of
+    VMap _ -> do
+      found <- takeAt next rest
+      emptied <- null <$> keysof next
+      when (emptied && isJust found) (() <$ delprop node (Str key))
+      pure found
+    _ -> pure Nothing
+takeAt _ _ = pure Nothing
+
+-- Sets a value at a path; a map merges into a map already there, which wins.
+putAt :: Value -> [String] -> Value -> IO ()
+putAt node@(VMap _) [key] v = do
+  here <- getpropRaw node key
+  merged <- case (here, v) of
+    (VMap _, VMap _) -> do
+      m <- emptyMap
+      forM_ [v, here] (\src -> keysof src >>= mapM_ (\k -> getpropRaw src k >>= setp m k))
+      pure m
+    _ -> pure v
+  setp node key merged
+putAt node@(VMap _) (key : rest) v = do
+  cur <- getpropRaw node key
+  next <- case cur of
+    VMap _ -> pure cur
+    _ -> do m <- emptyMap; setp node key m; pure m
+  putAt next rest v
+putAt _ _ _ = pure ()
+
+-- Deepest first, each value leaves the maps it emptied and merges into a map
+-- already at its new path. A feature list is moved as the map it names.
+moved :: Value -> [(String, String)] -> IO Value
+moved opts@(VMap _) ms@(_ : _) = do
+  out <- clone opts
+  listed <- getpropRaw out "feature"
+  items <- case listed of VList _ -> Just <$> listItems listed; _ -> pure Nothing
+  let nameOf item = case item of
+        VMap _ -> do n <- getpropRaw item "name"; pure (case n of Str s -> Just s; _ -> Nothing)
+        _ -> pure Nothing
+  forM_ items $ \list -> do
+    fmap' <- emptyMap
+    forM_ list $ \item -> nameOf item >>= mapM_ (\name -> do
+      rest <- clone item
+      _ <- delprop rest (Str "name")
+      setp fmap' name rest)
+    setp out "feature" fmap'
+  forM_ ms $ \(from, to) -> takeAt out (splitPath from) >>= mapM_ (putAt out (splitPath to))
+  forM_ items $ \list -> do
+    fm <- getpropRaw out "feature"
+    fmap' <- case fm of VMap _ -> pure fm; _ -> emptyMap
+    let held name = do
+          item <- jo [("name", Str name)]
+          given <- getpropRaw fmap' name
+          case given of
+            VMap _ -> keysof given >>= mapM_ (\k -> getpropRaw given k >>= setp item k)
+            _ -> pure ()
+          pure item
+    names <- catMaybes <$> mapM nameOf list
+    kept <- mapM (\item -> nameOf item >>= maybe (pure item) held) list
+    others <- filter (`notElem` names) <$> keysof fmap'
+    rest <- mapM held others
+    setp out "feature" =<< mkList (kept ++ rest)
+  pure out
+moved opts _ = pure opts
+
+-- Options a test writes where the generator sets them, at this SDK's model paths.
+atPath :: Value -> IO Value
+atPath opts = moved opts (moves True)
+
+-- Options this SDK hands back, where the generator sets them.
+atHome :: Value -> IO Value
+atHome opts = moved opts (moves False)
+
+-- Each option the model requires, where these options leave it unset, set to
+-- a value its spec takes: the suite's live clients are not what the refusal
+-- is about, and the construction test pins it. Where the options switch off
+-- the map that holds it, as `auth: null` does, nothing can set it, and the
+-- client is put in test mode instead, which no requirement binds.
+withRequired :: Value -> IO Value
+withRequired opts = do
+  out <- case opts of VMap _ -> clone opts; _ -> emptyMap
+  spec <- optSpec
+  forM_ [e | e <- optionEntries, oeRequired e] $ \e -> do
+    v <- walkKeys out (oeKeys e)
+    let unset = case v of VNoval -> True; VNull -> True; Str "" -> True; _ -> False
+        keys = oeKeys e
+    held <- mapM (\n -> walkKeys out (take n keys)) [1 .. length keys - 1]
+    let switchedOff = not (null [() | VNull <- held])
+    when unset $ if switchedOff
+      then placeAt out (oeKeys (optionEntry "test.active")) (VBool True)
+      else do
+        typed <- walkKeys spec keys
+        placeAt out keys (case typed of
+          VNum _ -> VNum 1
+          VBool _ -> VBool True
+          Str t | "`$NUMBER`" == t || "`$INTEGER`" == t -> VNum 1
+                | "`$BOOLEAN`" == t -> VBool True
+          _ -> Str "required")
+  pure out
+
+-- A live client of options a test writes where the generator sets them.
+newSdkAt :: Value -> IO Client
+newSdkAt opts = C.newSdk =<< withRequired =<< atPath opts
+
+-- A test client of options a test writes where the generator sets them.
+testSdkAt :: Value -> Value -> IO Client
+testSdkAt testopts sdkopts = C.testSdk testopts =<< atPath sdkopts
+
+-- A client with features of a test's own. This SDK has no option that
+-- carries one, so each active one joins after construction, at the end of
+-- its features, as the constructor adds those its options switch on.
+extendedClient :: Value -> [Feature] -> IO Client
+extendedClient opts extra = do
+  sdk <- newSdkAt opts
+  root <- readIORef (clRootctx sdk)
+  forM_ extra $ \f -> do
+    on <- readIORef (fActive f)
+    when on (mapM_ (`featureAddUtil` f) root)
+  pure sdk
+
+-- A context steered by options of a test's own: they replace its options and
+-- its table, so each option it reads comes from them, at this SDK's paths.
+ownOptions :: Context -> Value -> IO ()
+ownOptions ctx given = do
+  placed <- atPath given
+  writeIORef (cOptions ctx) placed
+  writeIORef (cOptable ctx) Nothing
 
 data Counters = Counters
   { npass    :: IORef Int
@@ -59,6 +498,10 @@ runTest c name act = do
     Right True -> recordPass c
     Right False -> recordFail c (name ++ " (assertion false)")
     Left e -> do t <- failureText e; recordFail c (name ++ " (exception: " ++ t ++ ")")
+
+-- A test this SDK cannot run, named with the reason; it counts as neither.
+skipTest :: Counters -> String -> String -> IO ()
+skipTest _ name reason = putStrLn ("skip: " ++ name ++ " (" ++ reason ++ ")")
 
 -- Run an IO action that raises on failure (used for imperative-style checks).
 runAction :: Counters -> String -> IO () -> IO ()

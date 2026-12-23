@@ -23,8 +23,16 @@ abstract class EntityBase(nm: String, clientIn: SdkClient, entoptsIn: MutableMap
   protected var match: MutableMap<String, Any?> = linkedMapOf()
   protected var entctx: Context
 
+  // `active` is the one entity option; any other member of the accessor's
+  // argument starts the match, so `client.Moon(mutableMapOf("planet_id" to ...))`
+  // names the parent.
   init {
-    val entopts = entoptsIn ?: linkedMapOf()
+    val entopts = linkedMapOf<String, Any?>()
+    val start = linkedMapOf<String, Any?>()
+    for ((k, v) in entoptsIn ?: linkedMapOf()) {
+      if ("active" == k) entopts[k] = v else start[k] = v
+    }
+    this.match = Helpers.toMapAny(Struct.clone(start)) ?: start
     if (!entopts.containsKey("active")) {
       entopts["active"] = true
     } else if (entopts["active"] == false) {
@@ -35,7 +43,8 @@ abstract class EntityBase(nm: String, clientIn: SdkClient, entoptsIn: MutableMap
 
     this.name = nm
     this.client = clientIn
-    this.utility = clientIn.getUtility()
+    // The client's own utility, as every context of the client holds it.
+    this.utility = clientIn.getRootCtx().utility!!
     this.entopts = entopts
 
     val ctxmap = linkedMapOf<String, Any?>()
@@ -48,6 +57,12 @@ abstract class EntityBase(nm: String, clientIn: SdkClient, entoptsIn: MutableMap
 
   override fun data(vararg args: Any?): Any? {
     if (args.isNotEmpty() && args[0] != null) {
+      val held = voxgig.voxgigsolardemosdk.utility.Sources.sourceIn(args[0])
+      if (held != null) {
+        throw this.entctx.makeError("binary_source_refused", "A binary source was passed to " +
+          "data() in \"" + held + "\": a record never holds one. Send it with the " +
+          "operation that declares the field, or with entity.binary(slot).put().")
+      }
       val cloned = Struct.clone(args[0])
       this.data = Helpers.toMapAny(cloned) ?: cloned
       this.utility.featureHook(this.entctx, "SetData")
@@ -85,6 +100,7 @@ abstract class EntityBase(nm: String, clientIn: SdkClient, entoptsIn: MutableMap
 
   protected fun runOp(ctx: Context, postDone: () -> Unit): Any? {
     val utility = this.utility
+    var predone = false
 
     try {
 utility.featureHook(ctx, "PrePoint")
@@ -107,6 +123,7 @@ utility.featureHook(ctx, "PreResult")
       val result = utility.makeResult(ctx)
       ctx.out["result"] = result
 
+      predone = true
 utility.featureHook(ctx, "PreDone")
       postDone()
 
@@ -132,6 +149,23 @@ utility.featureHook(ctx, "PreDone")
       return out
     } catch (err: RuntimeException) {
       return unexpected(ctx, err)
+    } finally {
+      // A refusal, a failed step or a throw left before PreDone.
+      if (!predone) {
+        lateDone(ctx)
+      }
+    }
+  }
+
+  // PreDone on an exit that left before it. What the hook throws leaves
+  // cleaned, in place of the error already on its way out.
+  private fun lateDone(ctx: Context) {
+    try {
+      this.utility.featureHook(ctx, "PreDone")
+    } catch (err: RuntimeException) {
+      if (ctx.ctrl.throwing != false) {
+        throw cleanError(ctx, err)
+      }
     }
   }
 

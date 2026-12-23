@@ -1,14 +1,10 @@
 package sdktest
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	sdk "github.com/voxgig-sdk/voxgig-solardemo-sdk/go"
 	"github.com/voxgig-sdk/voxgig-solardemo-sdk/go/core"
@@ -79,9 +75,9 @@ func TestPlanetEntity(t *testing.T) {
 			_, hasStreaming = fm["streaming"]
 		}
 		if hasStreaming {
-			streamSdk := sdk.TestSDK(seed, map[string]any{
+			streamSdk := sdk.TestSDK(seed, atPath(map[string]any{
 				"feature": map[string]any{"streaming": map[string]any{"active": true}},
-			})
+			}))
 			var got []any
 			for si := range streamSdk.Planet(nil).Stream("list", nil, nil) {
 				if si.Err != nil {
@@ -119,9 +115,9 @@ func TestPlanetEntity(t *testing.T) {
 		}
 
 		if fhHasFeature("rbac") {
-			denied := sdk.TestSDK(nil, map[string]any{
+			denied := sdk.TestSDK(nil, atPath(map[string]any{
 				"feature": map[string]any{"rbac": map[string]any{"active": true, "deny": true}},
-			})
+			}))
 			var denyerr error
 			for si := range denied.Planet(nil).Stream("list", nil, nil) {
 				if si.Err != nil {
@@ -150,9 +146,15 @@ func TestPlanetEntity(t *testing.T) {
 	t.Run("unexpected", func(t *testing.T) {
 		hook := &planetFailHook{
 			BaseFeature: sdk.BaseFeature{Version: "0.0.1", Name: "failhook", Active: true}}
-		client := sdk.TestSDK(nil, map[string]any{"extend": []any{hook}})
+		client, err := extendedClient(map[string]any{
+			"feature": map[string]any{"test": map[string]any{"active": true}},
+			"extend":  []any{hook},
+		})
+		if nil != err {
+			t.Fatal(err)
+		}
 
-		_, err := client.Planet(nil).List(nil, nil)
+		_, err = client.Planet(nil).List(nil, nil)
 		if nil == err || !strings.Contains(err.Error(), "hook failed") {
 			t.Fatalf("expected the hook's failure, got %v", err)
 		}
@@ -173,12 +175,17 @@ func TestPlanetEntity(t *testing.T) {
 		if !fhHasFeature("validate") {
 			t.Skip("feature not present in this SDK: validate")
 		}
-		client := sdk.TestSDK(nil, map[string]any{
-			"feature": map[string]any{"validate": map[string]any{"active": true}},
-		})
+		called := 0
+		sink := func(map[string]any) { called++; panic("sink failure") }
+		client := sdk.TestSDK(nil, atPath(map[string]any{
+			"feature": map[string]any{"validate": map[string]any{"active": true, "sink": sink}},
+		}))
 		_, err := client.Planet(nil).List(map[string]any{"diameter": "x"}, nil)
 		if sdkerr, ok := err.(*core.VoxgigSolardemoError); !ok || "validate_failed" != sdkerr.Code {
 			t.Fatalf("expected validate_failed, got %v", err)
+		}
+		if 1 != called {
+			t.Fatalf("expected the sink once, got %d call(s)", called)
 		}
 	})
 
@@ -363,9 +370,21 @@ func TestPlanetEntity(t *testing.T) {
 		planetRef01MatchRm0 := map[string]any{
 			"id": planetRef01Data["id"],
 		}
+		if !setup.live {
+			planetRef01MatchRm0Found, err := planetRef01Ent.Load(planetRef01MatchRm0, nil)
+			if err != nil || !liveSameId(core.ToMapAny(entityData(planetRef01MatchRm0Found))["id"], planetRef01Data["id"]) {
+				t.Fatalf("load before remove failed: %v", err)
+			}
+		}
 		_, err = planetRef01Ent.Remove(planetRef01MatchRm0, nil)
 		if err != nil {
 			t.Fatalf("remove failed: %v", err)
+		}
+		if !setup.live {
+			_, err = planetRef01Ent.Load(planetRef01MatchRm0, nil)
+			if nf, ok := err.(interface{ NotFound() bool }); !ok || !nf.NotFound() {
+				t.Fatalf("expected the removed record to be not found: %v", err)
+			}
 		}
 
 		if setup.live {
@@ -392,85 +411,10 @@ func TestPlanetEntity(t *testing.T) {
 }
 
 func planetBasicSetup(extra map[string]any) *entityTestSetup {
-	loadEnvLocal()
-
-	_, filename, _, _ := runtime.Caller(0)
-	dir := filepath.Dir(filename)
-
-	entityDataFile := filepath.Join(dir, "..", "..", ".sdk", "test", "entity", "planet", "PlanetTestData.json")
-
-	entityDataSource, err := os.ReadFile(entityDataFile)
-	if err != nil {
-		panic("failed to read planet test data: " + err.Error())
-	}
-
-	var entityData map[string]any
-	if err := json.Unmarshal(entityDataSource, &entityData); err != nil {
-		panic("failed to parse planet test data: " + err.Error())
-	}
-
-	options := map[string]any{}
-	options["entity"] = entityData["existing"]
-
-	client := sdk.TestSDK(options, extra)
-
-	// Generate idmap via transform, matching TS pattern.
-	idmap, _ := vs.Transform(
-		[]any{"planet01", "planet02", "planet03"},
-		map[string]any{
-			"`$PACK`": []any{"", map[string]any{
-				"`$KEY`": "`$COPY`",
-				"`$VAL`": []any{"`$FORMAT`", "upper", "`$COPY`"},
-			}},
-		},
-	)
-
-	// Whether *_ENTID supplied the idmap, read before envOverride consumes it:
-	// without it, the ids a live flow binds are the fixture's synthetic ones.
-	entidEnvRaw := os.Getenv("VOXGIG_SOLARDEMO_TEST_PLANET_ENTID")
-	idmapOverridden := entidEnvRaw != "" && strings.HasPrefix(strings.TrimSpace(entidEnvRaw), "{")
-
-	env := envOverride(map[string]any{
-		"VOXGIG_SOLARDEMO_TEST_PLANET_ENTID": idmap,
-		"VOXGIG_SOLARDEMO_TEST_LIVE":      "FALSE",
-		"VOXGIG_SOLARDEMO_TEST_EXPLAIN":   "FALSE",
-	})
-
-	idmapResolved := core.ToMapAny(env["VOXGIG_SOLARDEMO_TEST_PLANET_ENTID"])
-	if idmapResolved == nil {
-		idmapResolved = core.ToMapAny(idmap)
-	}
-
-	if env["VOXGIG_SOLARDEMO_TEST_LIVE"] == "TRUE" {
-		// An empty map, not a nil one: Merge returns nil when its last entry
-		// is nil, and BasicSetup is normally called with no extras - so a
-		// bare nil silently discarded the apikey and server values below.
-		extraOpts := extra
-		if extraOpts == nil {
-			extraOpts = map[string]any{}
-		}
-
-		mergedOpts := vs.Merge([]any{
-			// liveClientOptions() FIRST, so the generated fields below win:
-			// sdk-test-control.json's test.client.options adds to the live
-			// client, it does not redirect it.
-			liveClientOptions(),
-			map[string]any{
-			},
-			extraOpts,
-		})
-		client = newClient(core.ToMapAny(mergedOpts))
-	}
-
-	live := env["VOXGIG_SOLARDEMO_TEST_LIVE"] == "TRUE"
-	return &entityTestSetup{
-		client:        client,
-		data:          entityData,
-		idmap:         idmapResolved,
-		env:           env,
-		explain:       env["VOXGIG_SOLARDEMO_TEST_EXPLAIN"] == "TRUE",
-		live:          live,
-		syntheticOnly: live && !idmapOverridden,
-		now:           time.Now().UnixMilli(),
-	}
+	return setupEntity(entitySetupSpec{
+		name:    "planet",
+		data:    "PlanetTestData.json",
+		entid:   "VOXGIG_SOLARDEMO_TEST_PLANET_ENTID",
+		idnames: []any{"planet01", "planet02", "planet03"},
+	}, extra)
 }

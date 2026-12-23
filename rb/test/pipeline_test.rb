@@ -9,7 +9,10 @@
 
 require "minitest/autorun"
 require "json"
+require "socket"
+require "stringio"
 require_relative "../VoxgigSolardemo_sdk"
+require_relative "runner"
 
 class PipelineTest < Minitest::Test
   def setup
@@ -23,8 +26,8 @@ class PipelineTest < Minitest::Test
       @options = options
     end
 
-    def options_map
-      out = VoxgigStruct.clone(@options)
+    def options
+      out = VoxgigSolardemoStruct.clone(@options)
       out.is_a?(Hash) ? out : {}
     end
   end
@@ -36,7 +39,15 @@ class PipelineTest < Minitest::Test
       "client" => client || @client,
       "utility" => utility,
     }, nil)
-    ctx.options = ctx.client.options_map if ctx.options.nil? && ctx.client.respond_to?(:options_map)
+    ctx.options = ctx.client.options if ctx.options.nil? && ctx.client.respond_to?(:options)
+    ctx
+  end
+
+  # A context with options of its own, read as make_options would read them:
+  # at this SDK's paths, and without the client's table.
+  def own(ctx, options)
+    ctx.options = VoxgigSolardemoTestRunner.at_path(options)
+    ctx.optable = nil
     ctx
   end
 
@@ -67,18 +78,20 @@ class PipelineTest < Minitest::Test
 
   # === feature order ===
   # options["feature"] accepts an ordered ARRAY (developer add-order) or a map
-  # (defaults test-first); make_options records the resolved order in
-  # __derived__.featureorder.
+  # (defaults test-first); make_options records the resolved order in the
+  # option table.
 
+  # The config declares each feature named here: make_options refuses any other.
   def resolve_order(feature)
     ctx = @utility.make_context.call({
       "client" => @client,
       "utility" => @utility,
     }, nil)
-    ctx.options = { "feature" => feature }
-    ctx.config = { "options" => {} }
-    opts = @utility.make_options.call(ctx)
-    (opts["__derived__"]["featureorder"] || []).join(",")
+    ctx.options = VoxgigSolardemoTestRunner.at_path({ "feature" => feature })
+    ctx.config = { "options" => {},
+                   "feature" => { "cache" => {}, "metrics" => {}, "retry" => {}, "test" => {} } }
+    @utility.make_options.call(ctx)
+    (VoxgigSolardemoUtilities.option(ctx, VoxgigSolardemoUtilities::DERIVED["featureorder"]) || []).join(",")
   end
 
   def test_feature_order_map_is_test_first
@@ -145,6 +158,85 @@ class PipelineTest < Minitest::Test
     out, err = @utility.make_point.call(ctx)
     assert_nil out
     assert_equal "rbac_denied", err.code
+  end
+
+
+  def test_make_point_an_allow_list_entry_may_name_an_action
+    plain = { "method" => "GET", "parts" => ["episode", "{id}"], "select" => { "exist" => ["id"] } }
+    audio = { "method" => "GET", "parts" => ["episode", "{id}", "audio"],
+              "select" => { "exist" => ["id"], "$action" => "audio" } }
+    point = ->(allow, reqmatch) {
+      ctx = make_ctx
+      ctx.op = VoxgigSolardemoOperation.new({
+        "name" => "load", "entity" => "episode", "input" => "match", "points" => [plain, audio] })
+      own(ctx, { "allow" => { "op" => [allow] } })
+      ctx.reqmatch = reqmatch
+      ctx.match = {}
+      out, err = @utility.make_point.call(ctx)
+      err.nil? ? out : err.code
+    }
+    audio_req = { "$action" => "audio", "id" => "e1" }
+    record_req = { "id" => "e1" }
+    assert_same audio, point.call("episode.load:audio", audio_req)
+    assert_equal "point_op_allow", point.call("episode.load:audio", record_req)
+    assert_same audio, point.call("Episode.Load:AUDIO", audio_req)
+    assert_equal "point_op_allow", point.call("episode.load:video", audio_req)
+    assert_same audio, point.call("episode.load", audio_req)
+    assert_same audio, point.call("load", audio_req)
+    assert_same plain, point.call("load", record_req)
+    assert_equal "point_op_allow", point.call("list", record_req)
+  end
+
+  def test_make_point_an_action_refusal_names_the_action
+    ctx = make_ctx
+    ctx.op = VoxgigSolardemoOperation.new({ "name" => "load", "entity" => "episode", "input" => "match",
+                                        "points" => [{ "parts" => ["a"] }] })
+    own(ctx, { "allow" => { "op" => ["list"] } })
+    ctx.reqmatch = { "$action" => "audio" }
+    _, err = @utility.make_point.call(ctx)
+    assert_includes err.message, "Operation \"load:audio\""
+  end
+
+  def test_make_point_a_create_reaches_the_route_its_match_or_a_default_fills
+    byid = { "method" => "POST", "parts" => ["pet", "{id}"],
+             "args" => { "params" => [{ "name" => "id", "orig" => "petId" }] },
+             "select" => { "exist" => ["id"] } }
+    plain = { "method" => "POST", "parts" => ["pet"], "args" => { "params" => [] }, "select" => {} }
+    create = ->(params, match, reqdata) {
+      ctx = make_ctx
+      ctx.op = VoxgigSolardemoOperation.new({
+        "name" => "create", "entity" => "pet", "input" => "data", "points" => [byid, plain] })
+      own(ctx, VoxgigSolardemoTestRunner.at_home(ctx.options || {}).merge("params" => params))
+      ctx.match = match
+      ctx.reqmatch = {}
+      ctx.reqdata = reqdata
+      ctx.data = {}
+      out, err = @utility.make_point.call(ctx)
+      assert_nil err
+      out
+    }
+    assert_same byid, create.call({}, { "id" => 101 }, {})
+    assert_same byid, create.call({ "id" => 101 }, {}, {})
+    assert_same byid, create.call({ "petId" => 101 }, {}, {})
+    assert_same byid, create.call({}, {}, { "id" => 101 })
+    assert_same plain, create.call({}, {}, {})
+  end
+
+  def test_make_point_the_route_the_call_names_most_closely_wins
+    header = [{ "name" => "lw_client", "orig" => "Lw-Client" }]
+    users = { "method" => "GET", "parts" => ["v2", "users"],
+              "args" => { "header" => header, "params" => [] }, "select" => { "exist" => ["lw_client"] } }
+    seat = { "method" => "GET", "parts" => ["v2", "seats", "{seat_id}", "users"],
+             "args" => { "header" => header, "params" => [{ "name" => "seat_id", "orig" => "id" }] },
+             "select" => { "exist" => ["seat_id"] } }
+    ctx = make_ctx
+    ctx.op = VoxgigSolardemoOperation.new({
+      "name" => "list", "entity" => "user", "input" => "match", "points" => [users, seat] })
+    ctx.reqmatch = { "seat_id" => "p1", "lw_client" => "h1" }
+    ctx.match = {}
+    out, err = @utility.make_point.call(ctx)
+    assert_nil err
+    assert_same seat, out
   end
 
 
@@ -301,6 +393,69 @@ class PipelineTest < Minitest::Test
     assert_equal preset, out
   end
 
+  ITEMS = [{ "id" => "item0" }, { "id" => "item1" }, { "id" => "item2" }].freeze
+
+  # The first entity the client makes, whatever this API names it.
+  def an_entity(client)
+    client.public_methods(false).sort.each do |m|
+      next unless m.to_s.match?(/\A[A-Z]/)
+      ent = begin
+        client.public_send(m)
+      rescue StandardError, ArgumentError
+        next
+      end
+      return ent if ent.respond_to?(:make)
+    end
+    skip("this SDK has no entity")
+  end
+
+  # A hook that records each name it fires, in front of the client's own.
+  def recording(utility, fired)
+    hook = utility.feature_hook
+    utility.feature_hook = lambda do |ctx, name|
+      fired << name
+      hook.call(ctx, name)
+    end
+  end
+
+  def test_make_result_each_listed_record_is_one_entity_on_the_client_utility
+    ent = an_entity(@client)
+    utility = @client.get_root_ctx.utility
+    fired = []
+    recording(utility, fired)
+
+    ctx = utility.make_context.call({ "opname" => "list" }, ent.instance_variable_get(:@_entctx))
+    ctx.spec = spec_of
+    ctx.result = VoxgigSolardemoResult.new({ "ok" => true, "resdata" => ITEMS.map(&:dup) })
+    result, err = utility.make_result.call(ctx)
+    assert_nil err
+
+    counts = %w[PostConstructEntity SetData GetData].map { |name| fired.count(name) }
+    assert_equal [3, 3, 0], counts
+    result.resdata.each do |listed|
+      assert_same utility, listed.instance_variable_get(:@_utility)
+    end
+    assert_equal ITEMS, result.resdata.map(&:data_get)
+  end
+
+  def test_an_entity_context_makes_its_maps_when_first_read
+    ctx = an_entity(@client).instance_variable_get(:@_entctx)
+    %i[out data reqdata match reqmatch].each do |name|
+      assert_nil ctx.instance_variable_get(:"@#{name}"), "#{name} was made before it was read"
+      made = ctx.public_send(name)
+      assert_equal({}, made)
+      assert_same made, ctx.public_send(name)
+    end
+  end
+
+  def test_an_entity_sees_a_utility_member_the_client_sets_after_the_entity_was_made
+    ent = an_entity(@client)
+    seen = []
+    recording(@client.get_root_ctx.utility, seen)
+    ent.data_set({ "id" => "item0" })
+    assert_equal ["SetData"], seen
+  end
+
 
   # === make_request ===
 
@@ -356,6 +511,31 @@ class PipelineTest < Minitest::Test
     ctx.spec = request_spec
     u.make_request.call(ctx)
     refute_nil ctx.ctrl.explain["fetchdef"]
+  end
+
+  def test_the_cleaned_explain_record_keeps_the_body_size_never_a_sensitive_field
+    field = "CANARY-PW-j4k8m2n6p0"
+    sent = nil
+    u = util_with(->(_c, _u, fetchdef) {
+      sent = fetchdef["body"]
+      [{ "status" => 200, "statusText" => "OK", "headers" => {},
+         "json" => -> { nil }, "body" => "b" }, nil]
+    })
+    ctx = make_ctx(utility: u)
+    ctx.ctrl.explain = {}
+    ctx.spec = spec_of("base" => "http://h", "path" => "a", "method" => "POST",
+                       "body" => { "password" => field, "title" => "t" })
+    u.make_request.call(ctx)
+    ctx.ctrl.explain["spec"] = ctx.spec
+    ctx.result.ok = true
+    u.done.call(ctx)
+    assert_kind_of String, sent
+    assert_includes sent, field
+    refute_includes ctx.ctrl.explain.inspect, field
+    fetchdef = ctx.ctrl.explain["fetchdef"]
+    refute fetchdef.key?("body"), "the explain record keeps the body"
+    assert_equal sent.length, fetchdef["bodySize"]
+    assert_equal "POST", fetchdef["method"]
   end
 
   def test_make_request_a_fetchdef_error_surfaces_as_a_response_error
@@ -534,10 +714,30 @@ class PipelineTest < Minitest::Test
   # key, with no scheme prefix and nothing else in the bag.
   COOKIE_PAIR = /\A[^=;]+=K\z/
 
+  # The first scheme decides what goes out: a key or a token as it is, HTTP
+  # Basic the user and password joined and base64-encoded (RFC 7617).
+  BASIC = "basic" == (((VoxgigSolardemoConfig.shared_config["schemes"] || [])[0]) || {})["kind"]
+
+  # A key, a token or a Basic pair: a static scheme that does not sign, so
+  # prepare_auth places it.
+  STATIC = %w[apikey bearer basic].include?(
+    (((VoxgigSolardemoConfig.shared_config["schemes"] || [])[0]) || {})["kind"])
+
+  def b64(text)
+    [text].pack("m0")
+  end
+
+  def auth_sent(key, password = nil)
+    BASIC ? b64("#{key}:#{password}") : key
+  end
+
+  # A client of these exact options: the context reads its client's, and the
+  # primary scheme from the config, as a client's root context does.
   def auth_ctx(options, spec)
     ctx = VoxgigSolardemoContext.new({
-      "client" => OptClient.new(options),
+      "client" => OptClient.new(VoxgigSolardemoTestRunner.at_path(options)),
       "utility" => @utility,
+      "config" => VoxgigSolardemoConfig.shared_config,
       "opname" => "load",
     }, nil)
     ctx.spec = spec
@@ -553,12 +753,8 @@ class PipelineTest < Minitest::Test
     "query" == where ? spec.query : spec.headers
   end
 
-  # `basic: false` is explicit: an HTTP Basic API's generated config carries
-  # `auth.basic: true`, and a client that merges it in takes a branch that
-  # needs a secret as well. With none supplied that branch deliberately writes
-  # nothing, which the probe would read as a public API.
-  def auth_block(prefix)
-    { "prefix" => prefix, "basic" => false }
+  def cred(value, second = nil)
+    VoxgigSolardemoTestRunner.credential(value, second)
   end
 
   # Run prepare_auth with both containers present and see which one the
@@ -585,30 +781,28 @@ class PipelineTest < Minitest::Test
   end
 
   def auth_credential
-    auth_probe({ "apikey" => "K", "auth" => auth_block("Bearer") })
+    auth_probe(cred("K").merge("auth" => { "prefix" => "Bearer" }))
   end
 
-  # Every credential this SDK could possibly place: both credentials and Basic
-  # switched on, so whichever branch the API has, something lands unless the
-  # API is public.
+  # Every credential this SDK could place: each slot its scheme binds set, so
+  # something lands unless the API is public.
   def auth_any_credential
-    auth_probe({ "apikey" => "K", "secret" => "S",
-                 "auth" => { "prefix" => "Bearer", "basic" => true } })
+    auth_probe(cred("K", "S").merge("auth" => { "prefix" => "Bearer" }))
   end
 
   def auth_placed(options, seed = nil)
-    cred = auth_credential
+    found = auth_credential
     spec = auth_bags
-    # Seed what prepare_auth would have written: cred["pair"] is the
+    # Seed what prepare_auth would have written: found["pair"] is the
     # "<scheme>=" lead-in for a cookie and "" for a header or query.
-    auth_bag(spec, cred["where"])[cred["name"]] = cred["pair"] + seed if !cred.nil? && !seed.nil?
+    auth_bag(spec, found["where"])[found["name"]] = found["pair"] + seed if !found.nil? && !seed.nil?
     ctx = auth_ctx(options, spec)
     @utility.prepare_auth.call(ctx)
-    cred.nil? ? nil : auth_bag(ctx.spec, cred["where"])[cred["name"]]
+    found.nil? ? nil : auth_bag(ctx.spec, found["where"])[found["name"]]
   end
 
   def test_prepare_auth_guards_a_missing_spec
-    ctx = auth_ctx({ "auth" => auth_block(""), "apikey" => "K" }, nil)
+    ctx = auth_ctx({ "auth" => { "prefix" => "" } }.merge(cred("K")), nil)
     _, err = @utility.prepare_auth.call(ctx)
     assert_equal "auth_no_spec", err.code
   end
@@ -616,44 +810,61 @@ class PipelineTest < Minitest::Test
   # Without this the cases below cannot fail for an SDK whose credential the
   # probe misses: every one of them takes the public-API path instead.
   def test_prepare_auth_probe_finds_the_credential_this_sdk_places
-    assert_equal auth_credential.nil?, auth_any_credential.nil?
+    found = auth_credential
+    assert_equal found.nil?, auth_any_credential.nil?
+    assert(!found.nil? || !STATIC, "the probe found nothing where the primary scheme places a credential")
   end
 
-  def test_prepare_auth_places_the_apikey_where_this_api_puts_it
-    cred = auth_credential
-    if cred.nil?
+  def test_prepare_auth_places_the_credential_where_this_api_puts_it
+    found = auth_credential
+    if found.nil?
       # A public API places nothing, and that is the whole assertion.
-      assert_nil auth_placed({ "apikey" => "K", "auth" => auth_block("Bearer") })
+      assert_nil auth_placed(cred("K").merge("auth" => { "prefix" => "Bearer" }))
       return
     end
-    assert_includes ["headers", "query"], cred["where"]
-    if "" != cred["pair"]
+    assert_includes ["headers", "query"], found["where"]
+    if "" != found["pair"]
       # A cookie credential is a `<scheme>=<key>` pair, and the scheme name
       # leaves no room for the option's prefix.
-      assert_match COOKIE_PAIR, cred["value"]
+      assert_match COOKIE_PAIR, found["value"]
       return
     end
     # A header credential is prefix-joined; a query credential is the raw
     # key, because a query parameter has nowhere to put a scheme name.
-    assert_equal("query" == cred["where"] ? "K" : "Bearer K", cred["value"])
+    assert_equal("headers" == found["where"] ? "Bearer #{auth_sent("K")}" : "K", found["value"])
   end
 
-  def test_prepare_auth_a_raw_apikey_goes_in_as_is
-    cred = auth_credential
-    expected = cred.nil? ? nil : cred["pair"] + "K"
-    assert_equal expected, auth_placed({ "apikey" => "K", "auth" => auth_block("") })
+  def test_prepare_auth_a_raw_credential_goes_in_as_is
+    found = auth_credential
+    placed = auth_placed(cred("K").merge("auth" => { "prefix" => "" }))
+    return assert_nil placed if found.nil?
+    assert_equal found["pair"] + auth_sent("K"), placed
   end
 
-  def test_prepare_auth_an_empty_apikey_drops_the_credential
-    assert_nil auth_placed({ "apikey" => "", "auth" => auth_block("Bearer") }, "stale")
+  def test_prepare_auth_an_empty_credential_drops_it
+    assert_nil auth_placed(cred("").merge("auth" => { "prefix" => "Bearer" }), "stale")
   end
 
-  def test_prepare_auth_a_public_api_drops_the_credential
-    assert_nil auth_placed({ "apikey" => "K" }, "stale")
+  def test_prepare_auth_auth_switched_off_drops_the_credential
+    assert_nil auth_placed(cred("K").merge("auth" => { "active" => false }), "stale")
   end
 
-  def test_prepare_auth_a_missing_apikey_option_drops_the_credential
-    assert_nil auth_placed({ "auth" => auth_block("Bearer") }, "stale")
+  def test_prepare_auth_a_missing_credential_option_drops_the_credential
+    assert_nil auth_placed({ "auth" => { "prefix" => "Bearer" } }, "stale")
+  end
+
+  # HTTP Basic joins the user with a password, which may be empty (RFC 7617):
+  # Lob documents its key as the user with a blank password.
+  def test_prepare_auth_http_basic_sends_the_user_with_a_blank_password
+    return unless BASIC
+    found = auth_credential
+    assert(!found.nil? && "headers" == found["where"] && "" == found["pair"],
+      "the probe did not find the Basic credential in the headers: #{found.inspect}")
+    basic = { "auth" => { "prefix" => "Basic" } }
+    assert_equal "Basic #{b64("K:S")}", auth_placed(cred("K", "S").merge(basic))
+    assert_equal "Basic #{b64("K:")}", auth_placed(cred("K").merge(basic))
+    assert_equal "Basic #{b64("K:")}", auth_placed(cred("K", "").merge(basic))
+    assert_nil auth_placed(cred("", "S").merge(basic), "stale")
   end
 
 
@@ -675,5 +886,326 @@ class PipelineTest < Minitest::Test
     ctx.result = VoxgigSolardemoResult.new({})
     @utility.result_body.call(ctx)
     assert_nil ctx.result.body
+  end
+end
+
+
+# A file transfer at the fetcher: other origins (a capability URL, uploads,
+# bodies sent again) and the connect and idle limits, against local
+# listeners. A request that is not a transfer keeps the rule it had.
+class VoxgigSolardemoTransferTest < Minitest::Test
+  SECRET = "XFER-SECRET-a1s2d3f4"
+  CAPABILITY = "CAPSIG-z9x8c7v6"
+  # Seconds a stalled answer holds its connection, past every limit put
+  # against it; nothing waits for it.
+  STALL = 10
+
+  @@arrivals = []
+  @@bases = nil
+
+  def self.http_answer(sock, status, headers, body)
+    sock.write("HTTP/1.1 #{status} X\r\n" + headers.map { |k, v| "#{k}: #{v}\r\n" }.join +
+      "connection: close\r\n\r\n" + body.to_s)
+  end
+
+  def self.request(sock)
+    method, path = sock.gets("\r\n").to_s.split(" ")
+    headers = {}
+    while (line = sock.gets("\r\n")) && line != "\r\n"
+      k, v = line.split(":", 2)
+      headers[k.strip.downcase] = v.to_s.strip
+    end
+    [method, path.to_s, headers]
+  end
+
+  def self.body(sock, headers)
+    length = headers["content-length"].to_i
+    length > 0 ? sock.read(length).to_s : ""
+  end
+
+  def self.listen(host, &serve)
+    server = TCPServer.new(host, 0)
+    Thread.new do
+      loop do
+        sock = server.accept
+        Thread.new(sock) do |s|
+          begin
+            serve.call(s)
+          rescue StandardError
+            nil
+          end
+        end
+      end
+    end
+    server.addr[1]
+  end
+
+  # Two origins and a listener of limits, started once.
+  def self.bases
+    return @@bases unless @@bases.nil?
+    other = listen("127.0.0.1") do |sock|
+      method, path, headers = request(sock)
+      data = body(sock, headers)
+      @@arrivals << { "where" => "other", "method" => method, "path" => path, "headers" => headers, "body" => data }
+      out = method == "GET" ? "BYTES" : "{}"
+      http_answer(sock, 200, { "content-type" => "application/octet-stream", "content-length" => out.bytesize }, out)
+      sock.close
+    end
+    otherbase = "http://localhost:#{other}"
+    api = listen("127.0.0.1") do |sock|
+      method, path, headers = request(sock)
+      data = body(sock, headers)
+      @@arrivals << { "where" => "api", "method" => method, "path" => path, "headers" => headers, "body" => data }
+      route = {
+        "/dl-out" => [302, "#{otherbase}/file?sig=#{CAPABILITY}&x=1"],
+        "/dl-in" => [302, "/file"],
+        "/up-out" => [307, "#{otherbase}/up"],
+        "/up-in" => [307, "/up-landed"],
+      }[path.split("?")[0]]
+      if route.nil?
+        out = method == "GET" ? "BYTES" : "{}"
+        http_answer(sock, 200, { "content-type" => "application/octet-stream", "content-length" => out.bytesize }, out)
+      else
+        http_answer(sock, route[0], { "location" => route[1], "content-length" => 0 }, "")
+      end
+      sock.close
+    end
+    stall = lambda do |sock|
+      sleep STALL
+      sock.close
+    end
+    limits = listen("127.0.0.1") do |sock|
+      _, path, headers = request(sock)
+      case path
+      when "/silent"
+        stall.call(sock)
+      when "/stall-headers"
+        sock.write("HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: 100\r\n\r\n")
+        stall.call(sock)
+      when "/stall-body"
+        sock.write("HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: 100\r\n\r\nabc")
+        stall.call(sock)
+      when "/stall-upload"
+        stall.call(sock)
+      when "/trickle"
+        body(sock, headers)
+        sock.write("HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: 8\r\n\r\n")
+        8.times do
+          sleep 0.08
+          sock.write("x")
+        end
+        sock.close
+      end
+    end
+    @@bases = { "api" => "http://127.0.0.1:#{api}", "other" => otherbase, "limits" => "http://127.0.0.1:#{limits}" }
+  end
+
+  def setup
+    @@arrivals.clear
+  end
+
+  def ctx_for(binary = {}, extra = {})
+    client = VoxgigSolardemoSDK.new(VoxgigSolardemoTestRunner.at_path({ "base" => "http://127.0.0.1:1", "auth" => { "active" => false },
+      "clean" => { "values" => [SECRET] }, "feature" => { "binary" => binary } }.merge(extra)))
+    utility = client.get_utility
+    ctx = utility.make_context.call({ "opname" => "load", "client" => client, "utility" => utility },
+      client.get_root_ctx)
+    [ctx, utility]
+  end
+
+  def fetchdef(method, transfer, body = nil, reopen = nil)
+    defn = { "method" => method, "headers" => { "authorization" => "Bearer #{SECRET}" } }
+    defn["transfer"] = transfer unless transfer.nil?
+    defn["body"] = body unless body.nil?
+    defn["reopen"] = reopen unless reopen.nil?
+    defn
+  end
+
+  def read_all(res)
+    return res["body"].to_s unless res["stream"]
+    out = +""
+    res["stream"].each { |chunk| out << chunk }
+    out
+  end
+
+  def refused(res, err)
+    assert_nil res
+    assert_kind_of VoxgigSolardemoError, err
+    err
+  end
+
+  def where
+    @@arrivals.map { |a| a["where"] }
+  end
+
+  def test_o1_a_download_follows_to_another_origin_bare_and_masks_the_capability
+    ctx, utility = ctx_for
+    res, err = utility.fetcher.call(ctx, self.class.bases["api"] + "/dl-out", fetchdef("GET", { "direction" => "read" }))
+    assert_nil err
+    assert_equal 200, res["status"]
+    assert_equal "BYTES", read_all(res)
+    assert_equal ["api", "other"], where
+    refute_includes JSON.generate(@@arrivals[1]["headers"]), SECRET
+    refute_includes utility.clean.call(ctx, "at #{self.class.bases['other']}/file?sig=#{CAPABILITY}&x=1"), CAPABILITY
+  end
+
+  def test_o2_a_request_that_is_no_transfer_keeps_its_rule
+    ctx, utility = ctx_for
+    res, = utility.fetcher.call(ctx, self.class.bases["api"] + "/dl-out", fetchdef("GET", nil))
+    assert_equal 200, res["status"]
+    assert_includes utility.clean.call(ctx, "sig=#{CAPABILITY}"), CAPABILITY
+    res, = utility.fetcher.call(ctx, self.class.bases["api"] + "/up-out", fetchdef("PUT", nil, "UP"))
+    assert_equal 307, res["status"]
+  end
+
+  def test_o3_an_upload_never_follows_to_another_origin
+    ctx, utility = ctx_for
+    [fetchdef("PUT", { "direction" => "write" }, "UP"),
+      fetchdef("PUT", { "direction" => "write" }, StringIO.new("UP")),
+      fetchdef("PUT", { "direction" => "read" }, "UP")].each do |defn|
+      @@arrivals.clear
+      err = refused(*utility.fetcher.call(ctx, self.class.bases["api"] + "/up-out", defn))
+      assert_equal "binary_redirect_refused", err.code
+      assert_includes err.message, "an upload never follows a redirect to another origin"
+      assert_equal ["api"], where
+    end
+  end
+
+  def test_o4_a_listed_host_takes_the_upload_bare
+    ctx, utility = ctx_for({ "hosts" => ["localhost"] })
+    res, err = utility.fetcher.call(ctx, self.class.bases["api"] + "/up-out", fetchdef("PUT", { "direction" => "write" }, "UP"))
+    assert_nil err
+    assert_equal 200, res["status"]
+    assert_equal "UP", @@arrivals[1]["body"]
+    refute_includes JSON.generate(@@arrivals[1]["headers"]), SECRET
+  end
+
+  def test_o5_a_stream_without_reopen_is_not_sent_again
+    ctx, utility = ctx_for
+    err = refused(*utility.fetcher.call(ctx, self.class.bases["api"] + "/up-in",
+      fetchdef("PUT", { "direction" => "write" }, StringIO.new("UP"))))
+    assert_includes err.message, "cannot be sent again"
+    assert_equal 1, @@arrivals.length
+  end
+
+  def test_o6_a_stream_with_reopen_is_sent_again_from_it
+    ctx, utility = ctx_for
+    reopened = 0
+    reopen = -> { reopened += 1; StringIO.new("UP") }
+    res, err = utility.fetcher.call(ctx, self.class.bases["api"] + "/up-in",
+      fetchdef("PUT", { "direction" => "write" }, StringIO.new("UP"), reopen))
+    assert_nil err
+    assert_equal 200, res["status"]
+    assert_equal 1, reopened
+    assert_equal ["UP", "UP"], @@arrivals.map { |a| a["body"] }
+    assert_includes @@arrivals[1]["headers"]["authorization"].to_s, SECRET
+  end
+
+  def test_o7_a_hosts_list_narrows_a_download
+    ctx, utility = ctx_for({ "hosts" => ["cdn.example.com"] })
+    err = refused(*utility.fetcher.call(ctx, self.class.bases["api"] + "/dl-out", fetchdef("GET", { "direction" => "read" })))
+    assert_equal "binary_redirect_refused", err.code
+    refute_includes err.message, CAPABILITY
+    assert_equal ["api"], where
+  end
+
+  def test_o8_the_hop_rule
+    ctx, = ctx_for
+    hop = lambda do |from, to, way = "read", listed = []|
+      c, = listed.empty? ? [ctx] : ctx_for({ "hosts" => listed })
+      VoxgigSolardemoUtilities.hop_refusal(c, { "direction" => way }, {}, URI.parse(from), URI.parse(to))
+    end
+    assert_nil hop.call("https://a.test/x", "https://b.test/y")
+    refute_nil hop.call("https://a.test/x", "http://b.test/y")
+    refute_nil hop.call("https://a.test/x", "http://a.test/y")
+    refute_nil hop.call("https://127.0.0.1/x", "http://localhost/y")
+    refute_nil hop.call("http://a.test/x", "http://b.test/y")
+    refute_nil hop.call("http://a.test/x", "ftp://a.test/y")
+    assert_nil hop.call("http://127.0.0.1:1/x", "http://localhost:2/y")
+    assert_nil hop.call("http://a.test/x", "http://b.test/y", "read", ["b.test"])
+    refute_nil hop.call("https://a.test/x", "http://b.test/y", "read", ["b.test"])
+    refute_nil hop.call("https://a.test/x", "https://b.test/y", "write")
+  end
+
+  def limited(binary, method, path, transfer, body = nil)
+    ctx, utility = ctx_for(binary)
+    utility.fetcher.call(ctx, self.class.bases["limits"] + path, fetchdef(method, transfer, body))
+  end
+
+  def assert_timeout(err, kind, ms)
+    assert_kind_of VoxgigSolardemoError, err
+    assert_equal "timeout", err.code
+    assert_equal({ "kind" => kind, "ms" => ms }, err.timeout)
+  end
+
+  def test_l1_nothing_answers_within_connect
+    res, err = limited({ "connect" => 60 }, "GET", "/silent", { "direction" => "read" })
+    assert_nil res
+    assert_timeout(err, "connect", 60)
+  end
+
+  def test_l2_l3_a_body_that_stops_fails_idle
+    ["/stall-headers", "/stall-body"].each do |path|
+      res, err = limited({ "idle" => 1000 }, "GET", path, { "direction" => "read" })
+      assert_nil err
+      assert_equal 200, res["status"]
+      failed = begin
+        read_all(res)
+        nil
+      rescue VoxgigSolardemoError => e
+        e
+      end
+      assert_timeout(failed, "idle", 1000)
+    end
+  end
+
+  def test_l4_an_upload_the_server_never_reads_fails_idle
+    endless = Object.new
+    def endless.read(n = 65536, _buf = nil)
+      ("\0" * (n || 65536)).b
+    end
+    res, err = limited({ "idle" => 100 }, "PUT", "/stall-upload", { "direction" => "write" }, endless)
+    assert_nil res
+    assert_timeout(err, "idle", 100)
+  end
+
+  # The limit is many times the gap, for a loaded machine.
+  def test_l5_a_trickle_within_idle_arrives
+    res, err = limited({ "idle" => 1500 }, "GET", "/trickle", { "direction" => "read" })
+    assert_nil err
+    assert_equal "xxxxxxxx", read_all(res)
+  end
+
+  def test_l6_a_record_request_is_not_timed_by_the_limits
+    res, err = limited({ "connect" => 1, "idle" => 1 }, "GET", "/trickle", nil)
+    assert_nil err
+    assert_equal "xxxxxxxx", read_all(res)
+  end
+
+  def test_l7_the_timeout_feature_leaves_a_transfer_to_its_limits
+    # Made by name, so the suite outlives a trim that drops the feature.
+    feature = VoxgigSolardemoFeatures.make_feature("timeout")
+    skip "this SDK was generated without the timeout feature" unless feature.get_name == "timeout"
+    run = lambda do |binary, path, transfer|
+      ctx, utility = ctx_for(binary)
+      feature.init(ctx, { "active" => true, "ms" => 50 })
+      ctx.utility.fetcher.call(ctx, self.class.bases["limits"] + path, fetchdef("GET", transfer))
+    end
+    res, err = run.call({ "idle" => 1500 }, "/trickle", { "direction" => "read" })
+    assert_nil err
+    assert_equal "xxxxxxxx", read_all(res)
+    res, = run.call({ "idle" => 1000 }, "/stall-body", { "direction" => "read" })
+    failed = begin
+      read_all(res)
+      nil
+    rescue VoxgigSolardemoError => e
+      e
+    end
+    assert_timeout(failed, "idle", 1000)
+    _, err = run.call({ "connect" => 200 }, "/silent", { "direction" => "read" })
+    assert_timeout(err, "connect", 200)
+    _, err = run.call({}, "/silent", nil)
+    assert_equal "timeout", err.code
+    assert_nil err.timeout
   end
 end

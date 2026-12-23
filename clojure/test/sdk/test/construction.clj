@@ -1,0 +1,518 @@
+;; VoxgigSolardemo SDK construction test
+;;
+;; make-options over a config that declares a credential, its servers and its
+;; features: a client without the credential is refused unless exempt, a server
+;; is chosen by name, and an option set as an earlier release set it is
+;; refused, naming what to set now. A client built with no credential, outside
+;; test mode, as this SDK's config describes it: created, with its one request
+;; carrying none, unless the project requires the credential, when
+;; construction is refused.
+(ns sdk.test.construction
+  (:require [sdk.core :as core]
+            [sdk.client :as client]
+            [sdk.config :as config]
+            [sdk.testutil :as t]
+            [voxgig.struct :as vs]
+            [clojure.string :as str]))
+
+;; A base of its own, so the client takes the first scheme, not a server's.
+(def ^:private keyless-base "https://keyless.example.test")
+
+(defn- map-or [v alt] (if (vs/ismap v) v alt))
+(defn- listed [v] (when (vs/islist v) (vec v)))
+
+(defn- keyless-opts [sent]
+  (t/at-path
+   (vs/jm "base" keyless-base
+          "utility"
+          (vs/jm "fetcher"
+                 (fn [_ctx url fetchdef]
+                   (let [given (vs/getprop fetchdef "headers")
+                         headers (if (vs/ismap given)
+                                   (into {} (map (fn [k] [(str/lower-case (str k)) (str (vs/getprop given k))])
+                                                 (vs/keysof given)))
+                                   {})]
+                     (swap! sent conj {:url (str url) :headers headers})
+                     [(vs/jm "status" 200 "statusText" "OK" "headers" (vs/jm) "body" "{}"
+                             "json" (fn [] (vs/jm)))
+                      nil]))))))
+
+;; What a caller sets to switch auth off, as a refusal spells it.
+(defn- auth-off [] (str "set " (t/path-of "auth.active") " to false"))
+
+(defn- off [] (vs/jm "auth" (vs/jm "active" false)))
+
+(defn- with-off [opts] (doto (vs/jm) (.putAll ^java.util.Map opts) (.putAll ^java.util.Map (off))))
+
+(defn- probe-config []
+  (vs/jm "main" (vs/jm "name" "Probe")
+         "feature" (vs/jm "secrets" (vs/jm) "test" (vs/jm))
+         "options" (t/at-path (vs/jm "base" "https://{region}.api.example.test"
+                                     "server" (vs/jm "variable" (vs/jm "region" "eu"))))
+         "servers" (vs/jt (vs/jm "name" "production" "url" "https://{region}.api.example.test"
+                                 "variables" (vs/jm "region" "eu"))
+                          (vs/jm "name" "sandbox" "url" "https://sandbox.example.test"))
+         "credential" (apply vs/jt (t/bound))))
+
+;; make-options over a config of the test's own, the options placed where this
+;; SDK sets them, unless given as they stand. Returns [options ctx].
+(defn- construct
+  ([options] (construct options nil false))
+  ([options cfg] (construct options cfg false))
+  ([options cfg given]
+   (let [c (client/test-sdk nil nil)
+         ctx (core/make-context (vs/jm "options" (if given options (t/at-path options))
+                                       "config" (or cfg (probe-config))
+                                       "client" c "utility" (client/get-utility c))
+                                nil)]
+     [(t/at-home (core/u-make-options ctx)) ctx])))
+
+(defn- refusal
+  ([options code label words] (refusal options code label words nil false))
+  ([options code label words cfg given]
+   (let [thrown (try (construct options cfg given) nil (catch Throwable e e))
+         e (when (instance? Throwable thrown) (core/ex->sdk thrown))
+         msg (str (or (:msg e) thrown))]
+     (t/is-true (some? thrown) (str label ": construction fails"))
+     (t/is-eq (:code e) code (str label ": " msg))
+     (doseq [w words] (t/is-true (str/includes? msg w) (str label ": the error names " w ": " msg))))))
+
+(defn- refused [credential]
+  (let [sent (atom [])
+        thrown (try (client/make-sdk (keyless-opts sent)) ::made (catch Throwable e e))
+        e (when (instance? Throwable thrown) (core/ex->sdk thrown))
+        msg (str (or (:msg e) thrown))]
+    (t/is-true (instance? Throwable thrown) "a client built without its credential was refused")
+    (t/is-eq (:code e) "auth_required" msg)
+    (doseq [word (conj credential (auth-off))]
+      (t/is-true (str/includes? msg word) (str word ": " msg)))
+    (t/is-eq (count @sent) 0 "a refused client sent a request")
+    (println (str "keyless: refused without " (str/join ", " credential)))))
+
+(defn- sends [auth]
+  (let [sent (atom [])
+        res (client/direct (client/make-sdk (keyless-opts sent)) (vs/jm "path" "/keyless" "method" "GET"))]
+    (t/is-eq (vs/getprop res "ok") true (str "the request failed: " (core/err-msg (vs/getprop res "err"))))
+    (t/is-eq (count @sent) 1 "one request")
+    (let [req (first @sent)
+          seen (pr-str req)
+          name (let [n (vs/getprop auth "name")] (if (string? n) n ""))
+          where (let [w (vs/getprop auth "in")] (if (and (string? w) (seq w)) w "header"))
+          absent (cond-> ["authorization" "cookie"]
+                   (and (= "header" where) (seq name)) (conj (str/lower-case name)))]
+      (doseq [header absent]
+        (t/is-false (contains? (:headers req) header) (str header " was sent: " seen)))
+      (t/is-false (some #(re-find #"(?i)^(basic|bearer)\b" %) (vals (:headers req)))
+                  (str "a credential header was sent: " seen))
+      (when (and (= "query" where) (seq name))
+        (let [query (or (second (re-find #"\?([^#]*)" (:url req))) "")
+              names (map #(java.net.URLDecoder/decode ^String (first (str/split % #"=" 2)) "UTF-8")
+                         (remove str/blank? (str/split query #"&")))]
+          (t/is-false (some #{name} names) (str "the credential parameter was sent: " seen))))
+      (println "keyless: sent 1 request, no credential"))))
+
+(defn- unauthorized [credential needs auth]
+  (let [point (vs/jm "parts" (java.util.ArrayList.) "args" (vs/jm "params" (java.util.ArrayList.))
+                     "params" (java.util.ArrayList.) "alias" (vs/jm) "transform" (vs/jm))
+        ;; What the transport was given last, by lower-cased name.
+        given (atom {})
+        answer (fn [extra]
+                 (let [opts (vs/jm "base" keyless-base
+                                   "utility"
+                                   (vs/jm "fetcher"
+                                          (fn [_ctx _url fetchdef]
+                                            (let [headers (vs/getprop fetchdef "headers")]
+                                              (reset! given
+                                                      (if (vs/ismap headers)
+                                                        (into {} (map (fn [k] [(str/lower-case (str k))
+                                                                               (str (vs/getprop headers k))])
+                                                                      (vs/keysof headers)))
+                                                        {})))
+                                            [(vs/jm "status" 401 "statusText" "Unauthorized"
+                                                    "headers" (vs/jm "content-type" "application/json")
+                                                    "body" "{}" "json" (fn [] (vs/jm)))
+                                             nil])))
+                       _ (.putAll ^java.util.Map opts ^java.util.Map extra)
+                       cl (client/make-sdk (t/at-path opts))
+                       utility (client/get-utility cl)
+                       ctx ((get (deref utility) :make-context) (vs/jm "opname" "list" "point" point)
+                                                                (client/get-root-ctx cl))]
+                   (doseq [step [:make-spec :make-request :make-response]]
+                     (let [[_ err] ((get (deref utility) step) ctx)]
+                       (when (some? err) (throw (ex-info (str (name step) ": " (core/err-msg err)) {})))))
+                   (let [result (core/oget ctx :result)
+                         err (core/oget result :err)]
+                     (t/is-eq (core/err-code err) "request_status" (core/err-msg err))
+                     (t/is-eq (core/oget result :status) 401 "status")
+                     (core/err-msg err))))
+        bare "request: 401: Unauthorized"
+        named (str/join " and " needs)
+        unset (fn [names] (str ": the " (str/join " and " names)
+                               (if (< 1 (count names)) " options are" " option is") " not set"))]
+    (when (empty? credential)
+      (t/is-eq (answer (vs/jm)) (if (empty? needs) bare (str bare (unset needs)))
+               "the keyless client's 401")
+      (println (str "keyless: 401 names " (if (empty? needs) "no option" named)))
+      (when (< 1 (count needs))
+        (let [others (rest needs)]
+          (t/is-eq (answer (t/holding (map t/home-of others) "k1")) (str bare (unset (take 1 needs)))
+                   "a 401 names only the options not set")
+          (println (str "keyless: 401 with " (str/join " and " others) " set names " (first needs))))))
+    (when (seq needs)
+      (t/is-eq (answer (off)) (str bare ": auth is switched off for this client")
+               "a 401 with auth off")
+      (println "keyless: 401 with auth off says so"))
+    (let [keyed (answer (t/holding (map t/home-of (if (seq needs) needs (t/bound))) "k1"))]
+      (t/is-eq keyed bare "a 401 with a credential")
+      (println (str "keyless: 401 with a credential reads " keyed)))
+    ;; The caller's own header under the scheme's name, its first letter upper
+    ;; case: where it went out, the refusal names no option.
+    (when (empty? credential)
+      ;; The config omits the name where it is the default.
+      (let [lower (let [n (vs/getprop auth "name")]
+                    (cond (string? n) (str/lower-case n) (seq needs) "authorization" :else ""))
+            where (let [w (vs/getprop auth "in")] (if (and (string? w) (seq w)) w "header"))]
+        (if (or (not= "header" where) (empty? lower))
+          (println "keyless: 401 with the caller's own header: none, the scheme places no header")
+          (let [own (str (str/upper-case (subs lower 0 1)) (subs lower 1))
+                tally (reduce
+                       (fn [tally off]
+                         (let [said (answer (if off
+                                              (vs/jm "headers" (vs/jm own "OWN01") "auth" (vs/jm "active" false))
+                                              (vs/jm "headers" (vs/jm own "OWN01"))))]
+                           (if (= "OWN01" (get @given lower))
+                             (do (t/is-eq said bare (str own " went out, yet the refusal reads: " said))
+                                 (cond-> (update tally :sent inc) (= bare said) (update :read inc)))
+                             (do (t/is-true (or (empty? needs)
+                                                (str/starts-with? said (str bare ": ")))
+                                            said)
+                                 (update tally :removed inc)))))
+                       {:sent 0 :read 0 :removed 0}
+                       [false true])]
+            (println (str "keyless: 401 with the caller's own header: sent " (:sent tally) ", bare " (:read tally)
+                          (when (pos? (:removed tally)) (str ", removed " (:removed tally)))))))))))
+
+;; The accessor and load of the first entity whose load takes a path
+;; parameter, or nil.
+(defn- param-load []
+  (first (for [[ename ent] (vs/getprop (config/shared-config) "entity")
+               :let [points (vs/getpath ent "op.load.points")]
+               :when (and (vs/islist points) (some #(vs/islist (vs/getpath % "args.params")) (vec points)))
+               :let [accessor (requiring-resolve (symbol "sdk.api" ename))
+                     load (requiring-resolve (symbol (str "sdk.entity." ename) "load"))]
+               :when (and accessor load)]
+           [ename accessor load])))
+
+(defn run [rec]
+  ;; Every client reads the one config, and each keeps its own options.
+  (t/run-check rec "construction-shared-config"
+    (fn []
+      (let [given {"one" "https://one.example.test" "two" "https://two.example.test"}
+            made (into {} (for [[k base] given]
+                            [k (client/test-sdk nil (t/at-path (vs/jm "base" base "headers" (vs/jm "x-client" k))))]))
+            config-of (fn [c] (core/oget (core/client-root-ctx c) :config))
+            shared (config/shared-config)]
+        (doseq [[k c] made]
+          (t/is-true (identical? shared (config-of c)) (str "client " k " reads the shared config"))
+          (let [held (t/at-home (client/options c))]
+            (t/is-eq (vs/getprop held "base") (get given k) (str "client " k " keeps its base"))
+            (t/is-eq (vs/getpath held "headers.x-client") k (str "client " k " keeps its headers"))))
+        ;; A test-mode load reads its point's parameters from the config.
+        (when-let [[ename accessor load] (param-load)]
+          (let [c (client/test-sdk (vs/jm "entity" (vs/jm ename (vs/jm "L1" (vs/jm "id" "L1")))) nil)]
+            (try (load (accessor c nil) (vs/jm "id" "L1") nil) (catch Throwable _ nil))))
+        (t/is-true (.equals ^Object shared (config/make-config))
+                   "the shared config holds no client's options, and nothing a load wrote"))))
+
+  (t/run-check rec "construction-keyless"
+    (fn []
+      (let [cfg (config/make-config)
+            options (t/at-home (map-or (vs/getprop cfg "options") (vs/jm)))
+            scheme (map-or (first (listed (vs/getprop cfg "schemes"))) (vs/jm))
+            credential (or (listed (vs/getprop scheme "credential")) (listed (vs/getprop cfg "credential")) [])
+            auth (map-or (vs/getprop scheme "auth") (map-or (vs/getprop options "auth") (vs/jm)))]
+        (cond
+          (= "hmac" (vs/getprop scheme "kind"))
+          (println "keyless: skipped, the first scheme signs, which the hmac feature does")
+
+          (some #(let [v (t/walk options %)] (and (string? v) (seq v))) (t/bound-ids))
+          (println "keyless: skipped, this SDK's config sets a credential")
+
+          (seq credential) (refused credential)
+
+          :else (sends auth)))))
+
+  ;; The keyless client's request answered 401, through the steps an operation
+  ;; takes from its point to its response: the error names the options the
+  ;; scheme takes that the client has not set, and only those. With auth
+  ;; switched off it says that, and with a credential it reads as it always has.
+  (t/run-check rec "construction-keyless-401"
+    (fn []
+      (let [cfg (config/make-config)
+            options (t/at-home (map-or (vs/getprop cfg "options") (vs/jm)))
+            scheme (map-or (first (listed (vs/getprop cfg "schemes"))) (vs/jm))
+            credential (or (listed (vs/getprop scheme "credential")) (listed (vs/getprop cfg "credential")) [])
+            needs (mapv str (or (listed (vs/getprop scheme "needs")) (listed (vs/getprop cfg "needs")) []))
+            auth (map-or (vs/getprop scheme "auth") (map-or (vs/getprop options "auth") (vs/jm)))]
+        (cond
+          (= "hmac" (vs/getprop scheme "kind"))
+          (println "keyless: skipped, the first scheme signs, which the hmac feature does")
+
+          (some #(let [v (t/walk options %)] (and (string? v) (seq v))) (t/bound-ids))
+          (println "keyless: skipped, this SDK's config sets a credential")
+
+          :else (unauthorized credential needs auth)))))
+
+  ;; A client without the credential the project requires is refused, unless exempt.
+  (t/run-check rec "construction-refuses-without-the-credential"
+    (fn []
+      (let [bound (t/bound)]
+        (if (empty? bound)
+          (println "construction: auth required skipped, this SDK binds no credential")
+          (let [named (str (str/join " and " bound) (if (< 1 (count bound)) " options" " option"))]
+            (refusal (vs/jm) "auth_required" "no credential" [(str "set the " named) (auth-off)])
+            (when (< 1 (count bound))
+              (refusal (t/holding [(first bound)] "k1") "auth_required" "the first alone"
+                       [(str "set the " (second bound) " option,")]))
+            (refusal (vs/jm "feature" (vs/jm "secrets" (vs/jm "active" false))) "auth_required" "secrets off" [])
+            (doseq [[opts label] [[(t/holding (t/bound-ids) "k1") "the credential"]
+                                  [(off) "auth switched off"]
+                                  [(vs/jm "test" (vs/jm "active" true)) "the test option"]
+                                  [(vs/jm "feature" (vs/jm "test" (vs/jm "active" true))) "the test feature"]
+                                  [(vs/jm "feature" (vs/jm "secrets" (vs/jm "active" true))) "the secrets feature"]]]
+              (t/is-true (map? (try (construct opts) {} (catch Throwable e (t/fail! (str "exempt: " label ": " e)))))
+                         (str "exempt: " label)))
+            (refusal (vs/jm "clean" (vs/jm "values" (vs/jt "credential"))) "auth_required" "a refusal, cleaned"
+                     ["requires a [redacted]"]))))))
+
+  ;; A server named by the caller gives the base, unless the caller gave one.
+  (t/run-check rec "construction-chooses-a-server"
+    (fn []
+      (doseq [[opts base label] [[(vs/jm "server" (vs/jm "name" "sandbox")) "https://sandbox.example.test" "a name"]
+                                 [(vs/jm "server" (vs/jm "name" "production")) "https://eu.api.example.test" "a templated name"]
+                                 [(vs/jm "server" (vs/jm "name" "sandbox") "base" "http://localhost:9000")
+                                  "http://localhost:9000" "base wins"]
+                                 [(vs/jm) "https://eu.api.example.test" "no server"]
+                                 [(vs/jm "server" (vs/jm "variable" (vs/jm "region" "us")))
+                                  "https://us.api.example.test" "its variables"]]]
+        (t/is-eq (vs/getprop (first (construct (with-off opts))) "base") base (str "server: " label)))
+      (refusal (with-off (vs/jm "server" (vs/jm "name" "prod"))) "server_unknown" "an unknown server"
+               ["'prod'" "production, sandbox"])
+      (refusal (with-off (vs/jm "server" (vs/jm "name" 5))) "options_invalid" "a server name of another type"
+               [(t/path-of "server.name")])))
+
+  ;; A variable no one fills is refused, naming where to set it, cleaned; test mode fills it.
+  (t/run-check rec "construction-refuses-an-unfillable-server-variable"
+    (fn []
+      (let [cfg (doto (probe-config)
+                  (.put "servers" (vs/jt (vs/jm "name" "edge" "url" "https://{zone}.edge.example.test"
+                                                "variables" (vs/jm "zone" "")))))]
+        (t/is-eq (vs/getprop (first (construct (with-off (vs/jm "server" (vs/jm "name" "edge")
+                                                                "test" (vs/jm "active" true)))
+                                               cfg))
+                             "base")
+                 "https://test-zone.edge.example.test" "server: test mode fills a variable no one set")
+        (refusal (with-off (vs/jm "server" (vs/jm "name" "edge"))) "server_var_required"
+                 "a variable no one fills"
+                 [(str "Probe: the server variable 'zone' is required: the API base URL is "
+                       "'https://{zone}.edge.example.test' \u2014 pass ")
+                  "{ zone: '...' } } } in the SDK options"]
+                 cfg false)
+        (refusal (with-off (vs/jm "server" (vs/jm "name" "edge") "clean" (vs/jm "values" (vs/jt "zone"))))
+                 "server_var_required" "a variable refusal, cleaned"
+                 ["the server variable '[redacted]' is required"] cfg false))
+      ;; A variable no API declares, so no default fills it.
+      (let [templated "https://{zzvar}.api.example.test"]
+        (t/is-eq (vs/getpath (client/options (client/test-sdk nil (t/at-path (vs/jm "base" templated))))
+                             (t/path-of "base"))
+                 "https://test-zzvar.api.example.test" "the base in test mode"))))
+
+  ;; An option of the wrong type is refused, naming the option and the value
+  ;; given, with a credential in that value masked.
+  (t/run-check rec "construction-refuses-an-invalid-option"
+    (fn []
+      (refusal (with-off (vs/jm "base" (vs/jm "zz" "ZZVALUE1"))) "options_invalid" "an invalid option"
+               [(t/path-of "base") "ZZVALUE1"])
+      (let [given (if (seq (t/bound-ids))
+                    (t/credential "ZZSECRET1")
+                    (vs/jm "clean" (vs/jm "values" (vs/jt "ZZSECRET1"))))
+            thrown (try (construct (doto (with-off given) (.put "base" (vs/jm "zz" "ZZSECRET1")))) nil
+                        (catch Throwable e e))
+            e (when (instance? Throwable thrown) (core/ex->sdk thrown))]
+        (t/is-eq (:code e) "options_invalid" (str thrown))
+        (doseq [form [(str (:msg e)) (str thrown) (pr-str e)]]
+          (t/is-false (str/includes? form "ZZSECRET1") form)))))
+
+  ;; An option set where, or as, an earlier release set it is refused before
+  ;; validation, naming what to set now: each the option table records. The
+  ;; paths are this SDK's own, so the options go as given.
+  (t/run-check rec "construction-refuses-an-option-as-an-earlier-release-set-it"
+    (fn []
+      (let [entries (sort-by key core/OPTION)
+            says (fn [opts code at text label]
+                   (refusal opts code label [(str "Probe: the " at " option " text)] nil true))
+            moved (reduce (fn [m [_ e]] (if (:active e) (reduce #(update %1 %2 (fnil conj []) (:path e)) m (:was e)) m))
+                          (sorted-map) entries)
+            former {"null" nil "string" "one,2" "number" 20 "boolean" true}
+            former-of (fn [from] (case from
+                                   "list" (vs/jt "one")
+                                   "map" (vs/jm "zz" "x1")
+                                   (get former from)))]
+        (doseq [[was now] moved]
+          (says (t/holding [was] "x1") "option_moved" was
+                (str "has moved: set " (str/join " or " (sort now)) " instead") (str "moved: " was)))
+        (println (str "construction: moved: "
+                      (if-let [[was now] (first (filter #(< 1 (count (val %))) moved))]
+                        (str was " names " (str/join " and " (sort now)))
+                        "no earlier path names two options")))
+        (doseq [[_ e] entries :when (some? (:retired e))]
+          (says (t/holding [(:path e)] "x1") "option_retired" (:path e)
+                (str "is retired: " (:retired e)) (str "retired: " (:path e))))
+        ;; A credential no scheme reads, at its path or a former path no active
+        ;; option lists, with the reason of the first such option by id.
+        (let [unused (reduce (fn [m [_ e]]
+                               (reduce (fn [m at] (if (or (contains? moved at) (contains? m at)) m
+                                                      (assoc m at (:unused e))))
+                                       m (cons (:path e) (:was e))))
+                             (sorted-map) (filter #(some? (:unused (val %))) entries))]
+          (doseq [[at why] unused]
+            (says (t/holding [at] "x1") "option_unused" at (str "is not used: " why) (str "unused: " at)))
+          (println (str "construction: unused: "
+                        (if (seq unused) (str/join ", " (keys unused)) "no option goes unread"))))
+        (doseq [[_ e] entries :let [earlier (:earlier e)] :when earlier]
+          (says (t/place (vs/jm) (:at earlier) (former-of (:from earlier))) (:code earlier) (:at earlier)
+                (:text earlier) (str "earlier: " (:at earlier) " as a " (:from earlier)))))))
+
+  ;; Either switch puts the client in test mode, the mock transport included
+  ;; unless the caller switched it off.
+  (t/run-check rec "construction-test-active"
+    (fn []
+      (let [[opts ctx] (construct (with-off (vs/jm "test" (vs/jm "active" true))))]
+        (t/is-true (core/option ctx (core/DERIVED "testmode")) "test.active: test mode")
+        (t/is-eq (t/walk opts "feature.test.active") true "test.active: switches the test feature on"))
+      (let [[opts] (construct (with-off (vs/jm "test" (vs/jm "active" true)
+                                               "feature" (vs/jm "test" (vs/jm "active" false)))))]
+        (t/is-eq (t/walk opts "feature.test.active") false
+                 "test.active: leaves the test feature off where the caller switched it off"))
+      (let [c (client/make-sdk (t/at-path (with-off (vs/jm "test" (vs/jm "active" true)))))]
+        (t/is-true (some #(= "test" (:name (deref %))) (deref (core/client-features c)))
+                   "test.active: the client carries the test feature"))))
+
+  ;; A list replaces its default whole: a merge by index would keep the default's tail.
+  (t/run-check rec "construction-a-list-replaces-its-default"
+    (fn []
+      (let [listed-at (fn [opts path] (vec (t/walk opts path)))
+            cfg (probe-config)]
+        (t/is-eq (listed-at (first (construct (with-off (vs/jm "allow" (vs/jm "method" (vs/jt "get")))))) "allow.method")
+                 ["get"] "a list replaces its default")
+        (t/is-eq (listed-at (first (construct (with-off (vs/jm "clean" (vs/jm "keys" (vs/jt "k")))))) "clean.keys")
+                 ["k"] "a clean list replaces its default")
+        (.putAll ^java.util.Map (vs/getprop cfg "options")
+                 ^java.util.Map (t/at-path (vs/jm "allow" (vs/jm "method" (vs/jt "GET" "POST" "PUT")))))
+        (t/is-eq (listed-at (first (construct (with-off (vs/jm "allow" (vs/jm "method" (vs/jt "DELETE")))) cfg))
+                            "allow.method")
+                 ["DELETE"] "a list replaces the project's own")
+        (t/is-eq (listed-at (first (construct (off) cfg)) "allow.method") ["GET" "POST" "PUT"]
+                 "the project's own list stands where the caller sets none"))))
+
+  ;; Each scheme the client can choose sends its credential through the options
+  ;; its slots bind, and none with auth switched off.
+  (t/run-check rec "construction-a-scheme-binds-its-credential"
+    (fn []
+      (let [cfg (config/make-config)
+            schemes (filterv vs/ismap (or (listed (vs/getprop cfg "schemes")) []))
+            where (fn [s] (let [w (vs/getpath s "auth.in")] (if (and (string? w) (seq w)) w "header")))
+            primary (if (seq schemes) (where (first schemes)) "header")
+            seen (fn [opts]
+                   (let [req (atom nil)
+                         fetcher (fn [_ctx url fetchdef]
+                                   (let [h (vs/getprop fetchdef "headers")]
+                                     (reset! req (str url " " (str/join " " (for [k (if (vs/ismap h) (vs/keysof h) [])]
+                                                                              (str (str/lower-case (str k)) "="
+                                                                                   (vs/getprop h k)))))))
+                                   [(vs/jm "status" 200 "statusText" "OK" "headers" (vs/jm) "body" "{}"
+                                           "json" (fn [] (vs/jm)))
+                                    nil])
+                         c (client/make-sdk (t/at-path (doto (vs/jm "base" "https://binding.example.test"
+                                                                    "utility" (vs/jm "fetcher" fetcher))
+                                                         (.putAll ^java.util.Map opts))))
+                         res (client/direct c (vs/jm "path" "/binding" "method" "GET"))]
+                     (if (true? (vs/getprop res "ok")) @req "no request")))
+            kinds (for [s schemes
+                        :let [kind (str (vs/getprop s "kind"))
+                              slot (vs/getprop s "slot")
+                              user (when (vs/ismap slot)
+                                     (some #(vs/getprop slot %) ["key" "token" "user"]))
+                              pass (when (vs/ismap slot) (vs/getprop slot "pass"))]
+                        :when (and (not= "hmac" kind) (= primary (where s)) (string? user))]
+                    (let [opts (t/place (vs/jm "auth" (vs/jm "scheme" (vs/getprop s "name"))) user "BIND01")
+                          _ (when (string? pass) (t/place opts pass "PASS01"))
+                          value (if (= "basic" kind)
+                                  (.encodeToString (java.util.Base64/getEncoder) (.getBytes "BIND01:PASS01" "UTF-8"))
+                                  "BIND01")
+                          text (seen opts)]
+                      (t/is-true (str/includes? text value)
+                                 (str "binding: the " (vs/getprop s "name") " scheme sends its credential: " text))
+                      (let [offtext (seen (t/place opts "auth.active" false))]
+                        (t/is-false (or (str/includes? offtext "BIND01") (str/includes? offtext value))
+                                    (str "binding: the " (vs/getprop s "name") " scheme sends none with auth off: "
+                                         offtext)))
+                      kind))]
+        (if (seq kinds)
+          (println (str "construction: binding: sent through " (str/join ", " kinds)))
+          (do (println "construction: binding: skipped, no scheme of this SDK places a credential where its primary does")
+              :skipped)))))
+
+  ;; The client reads its options once, from a map of its own that options
+  ;; copies. Its options and its root context's take no write, at any depth,
+  ;; and no other value, and a write into the copy changes no request.
+  (t/run-check rec "construction-a-write-into-the-options-changes-no-request"
+    (fn []
+      (let [sent (atom [])
+            fetcher (fn [_ctx url fetchdef]
+                      (let [given (vs/getprop fetchdef "headers")
+                            probes (if (vs/ismap given)
+                                     (vec (sort (filter #(str/starts-with? % "x-probe-")
+                                                        (map #(str/lower-case (str %)) (vs/keysof given)))))
+                                     [])]
+                        (swap! sent conj [(str/starts-with? (str url) keyless-base) probes])
+                        [(vs/jm "status" 200 "statusText" "OK" "headers" (vs/jm) "body" "{}"
+                                "json" (fn [] (vs/jm)))
+                         nil]))
+            c (client/make-sdk (t/at-path (vs/jm "base" keyless-base "auth" (vs/jm "active" false)
+                                                 "headers" (vs/jm "x-probe-a" "1")
+                                                 "utility" (vs/jm "fetcher" fetcher))))
+            call (fn [] (let [res (client/direct c (vs/jm "path" "/probe" "method" "GET"))]
+                          (t/is-eq (vs/getprop res "ok") true
+                                   (str "the request failed: " (core/err-msg (vs/getprop res "err"))))))
+            written "https://written.example.test"
+            root (client/get-root-ctx c)
+            refused (fn [what write]
+                      (let [thrown (try (write) nil (catch Throwable e e))]
+                        (t/is-true (or (instance? UnsupportedOperationException thrown)
+                                       (and (instance? IllegalStateException thrown)
+                                            (str/includes? (str (.getMessage ^Throwable thrown))
+                                                           "fixed at construction")))
+                                   (str what " took a write: " (or thrown "accepted")))))]
+        (call)
+        (refused "the client options"
+                 #(.put ^java.util.Map (vs/getpath @(:options c) (t/path-of "headers")) "x-probe-b" "2"))
+        (refused "the client options" #(vs/setpath @(:options c) (t/path-of "base") written))
+        (refused "the client options slot"
+                 #(reset! (:options c) (t/at-path (vs/jm "base" written "headers" (vs/jm "x-probe-c" "3")))))
+        (refused "the root context options"
+                 #(.put ^java.util.Map (vs/getpath (core/oget root :options) (t/path-of "headers")) "x-probe-d" "4"))
+        (refused "the root context options" #(vs/setpath (core/oget root :options) (t/path-of "base") written))
+        (refused "the root context options slot"
+                 #(core/oset! root :options (t/at-path (vs/jm "base" written "headers" (vs/jm "x-probe-c" "3")))))
+        (call)
+        (let [copy (client/options c)]
+          (.put ^java.util.Map (vs/getpath copy (t/path-of "headers")) "x-probe-b" "2")
+          (vs/setpath copy (t/path-of "base") written))
+        (call)
+        (t/is-eq @sent (vec (repeat 3 [true ["x-probe-a"]])) "a request after a write")
+        (let [held (client/options c)]
+          (t/is-eq (vec (filter #(str/starts-with? (str %) "x-probe-")
+                                (vs/keysof (vs/getpath held (t/path-of "headers")))))
+                   ["x-probe-a"] "the headers the client holds")
+          (t/is-eq (vs/getpath held (t/path-of "base")) keyless-base "the base the client holds"))))))

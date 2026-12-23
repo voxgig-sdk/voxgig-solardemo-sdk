@@ -50,7 +50,7 @@ listed here: customise that and regenerate.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | `.sdk/tm/csharp/feature/DebugFeature.cs` | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | `.sdk/tm/csharp/feature/DebugFeature.cs` | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | `.sdk/tm/csharp/feature/IdempotencyFeature.cs` | `PreRequest` |
 | **metrics** — Metrics | `.sdk/tm/csharp/feature/MetricsFeature.cs` | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | `.sdk/tm/csharp/feature/PagingFeature.cs` | `PreRequest`, `PreResult` |

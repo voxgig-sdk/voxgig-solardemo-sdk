@@ -35,10 +35,27 @@ class TestMoonEntity:
         if "validate" not in (shared_config().get("feature") or {}):
             pytest.skip("feature not present in this SDK: validate")
         client = VoxgigSolardemoSDK.test(
-            None, {"feature": {"validate": {"active": True}}})
+            None, runner.at_path({"feature": {"validate": {"active": True}}}))
         with pytest.raises(Exception) as err:
             client.Moon(None).list({"planet_id": 1}, None)
         assert "validate_failed" == getattr(err.value, "code", None)
+
+    def test_should_take_create_route_params(self):
+        client = VoxgigSolardemoSDK.test(None, None)
+        dflt = VoxgigSolardemoSDK.test(None, runner.at_path({"params": {"planet_id": "route101"}}))
+        for ent, data in [(client.Moon({"planet_id": "route101"}), {}), (client.Moon(None), {"planet_id": "route101"}),
+                          (dflt.Moon(None), {})]:
+            explain = {}
+            assert ent.create(data, {"explain": explain}) is ent
+            for val in {"planet_id": "route101"}.values():
+                assert str(val) in explain["fetchdef"]["url"], explain["fetchdef"]["url"]
+
+    def test_should_take_direct_route_params(self):
+        given = {"planet_id": "route101"}
+        fetchdef = VoxgigSolardemoSDK.test(None, runner.at_path({"params": given})).prepare(
+            {"path": "/api/planet/{planet_id}/moon", "method": "GET"})
+        for val in given.values():
+            assert str(val) in fetchdef["url"], fetchdef["url"]
 
     def test_should_run_basic_flow(self):
         setup = _moon_basic_setup(None)
@@ -127,7 +144,16 @@ class TestMoonEntity:
             "id": moon_ref01_data["id"],
         }
         moon_ref01_match_rm0["planet_id"] = setup["idmap"].get("planet_id") or setup["idmap"].get("planet01")
+        if not setup["live"]:
+            assert helpers.to_map(runner.entity_data(moon_ref01_ent.load(moon_ref01_match_rm0, None)))["id"] == moon_ref01_data["id"]
         moon_ref01_ent.remove(moon_ref01_match_rm0, None)
+        if not setup["live"]:
+            try:
+                moon_ref01_ent.load(moon_ref01_match_rm0, None)
+                moon_ref01_match_rm0_gone = False
+            except Exception as err:
+                moon_ref01_match_rm0_gone = True is getattr(err, "not_found", False)
+            assert moon_ref01_match_rm0_gone, "the removed record must not load"
 
         if setup["live"]:
             runner.live_pace()
@@ -202,7 +228,7 @@ def _moon_basic_setup(extra):
     options = {}
     options["entity"] = entity_data.get("existing")
 
-    client = VoxgigSolardemoSDK.test(options, extra)
+    client = VoxgigSolardemoSDK.test(options, runner.at_path(extra))
 
     # Generate idmap via transform.
     idmap = vs.transform(
@@ -244,7 +270,7 @@ def _moon_basic_setup(extra):
             },
             extra or {},
         ])
-        client = VoxgigSolardemoSDK(helpers.to_map(merged_opts))
+        client = VoxgigSolardemoSDK(runner.at_path(helpers.to_map(merged_opts)))
 
     _live = env.get("VOXGIG_SOLARDEMO_TEST_LIVE") == "TRUE"
     return {

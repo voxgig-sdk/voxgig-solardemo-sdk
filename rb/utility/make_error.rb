@@ -4,6 +4,9 @@ require_relative '../core/result'
 require_relative '../core/error'
 require_relative 'clean'
 module VoxgigSolardemoUtilities
+  # @param ctx [VoxgigSolardemoContext, nil]
+  # @param err [Exception, String, nil]
+  # @return [Object]
   MakeError = ->(ctx, err) {
     if ctx.nil?
       require_relative '../core/context'
@@ -44,6 +47,8 @@ module VoxgigSolardemoUtilities
     # `err.status` / `err.not_found?` instead of reaching into `err.result`.
     sdk_err.status = result.status.nil? ? -1 : result.status
     sdk_err.code = err.code if err.is_a?(VoxgigSolardemoError)
+    sdk_err.timeout = err.timeout if err.is_a?(VoxgigSolardemoError) && !err.timeout.nil?
+    sdk_err.resume = clean.call(ctx, err.resume) if err.is_a?(VoxgigSolardemoError) && !err.resume.nil?
 
     clean.call(ctx, sdk_err)
 

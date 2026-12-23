@@ -2,6 +2,8 @@ package voxgig.voxgigsolardemosdk.core
 
 import java.util.function.Supplier
 
+import voxgig.voxgigsolardemosdk.utility.Option
+import voxgig.voxgigsolardemosdk.utility.directParams
 import voxgig.voxgigsolardemosdk.utility.struct.Struct
 
 /**
@@ -16,8 +18,17 @@ abstract class SdkClient(sdkopts: MutableMap<String, Any?>?) {
   var mode: String = "live"
   var features: MutableList<Feature> = mutableListOf()
 
+  // Builds the file sources a binary field or a raw body takes.
+  val binary: BinarySources = BinarySources(this)
+
+  // The active binary feature, set by its init; every handle call is its.
+  var binaryFeature: BinaryDelegate? = null
+
+  // Signs a redirect hop the transport follows; set by a signing feature.
+  var signer: ((Context, String, MutableMap<String, Any?>) -> MutableMap<String, Any?>)? = null
+
   protected val util: Utility = Utility()
-  protected var options: MutableMap<String, Any?> = linkedMapOf()
+  private val options: MutableMap<String, Any?>
   protected val rootctx: Context
 
   init {
@@ -38,43 +49,60 @@ abstract class SdkClient(sdkopts: MutableMap<String, Any?>?) {
 
     this.options = this.util.makeOptions(this.rootctx)
 
-    if (Struct.getpath(this.options, listOf("feature", "test", "active")) == true) {
+    if (true == Option.featureOption(this.rootctx, "test", "active")) {
       this.mode = "test"
     }
 
-    this.rootctx.options = this.options
+    // A copy, as the context is the caller's to reach: the client reads its
+    // table, and options() copies the map the table was read from.
+    this.rootctx.options = Struct.clone(this.options) as MutableMap<String, Any?>
 
     // Add features in the resolved order (makeOptions puts an explicit list
     // order first, else defaults to test-first). Ordering matters: the `test`
     // feature installs the base mock transport and the features whose model
     // declares `transport: 'wrap'` wrap whatever is current, so `test`
     // must be added before them to sit at the base of the chain.
-    val featureOpts = Helpers.toMapAny(Struct.getprop(this.options, "feature"))
-      ?: linkedMapOf()
-    val featureOrder = Struct.getpath(this.options, listOf("__derived__", "featureorder"))
+    val extend = (Option.option(this.rootctx, Option.OPTION["extend"]) as? List<*>)
+      ?.filterIsInstance<Feature>() ?: listOf()
+    val placed = mutableListOf<Feature>()
+    val featureOrder = Option.option(this.rootctx, Option.DERIVED.featureorder)
     if (featureOrder is List<*>) {
       for (fnameObj in featureOrder) {
         val fname = fnameObj as? String
-        val fopts = Helpers.toMapAny(Struct.getprop(featureOpts, fname))
-        if (fname != null && fopts != null && fopts["active"] == true) {
-          val f = Config.makeFeature(fname)
+        if (fname == null || true != Option.featureOption(this.rootctx, fname, "active")) {
+          continue
+        }
+        val f = Config.makeFeature(fname)
+        // An active name with no generated class is legal when an
+        // extend-supplied instance carries that name (station's adopt
+        // path): the instance takes the slot the order gives its name.
+        val carried = if (f.name == fname) null else extend.firstOrNull { it.name == fname }
+        if (carried != null) {
+          placed.add(carried)
+          this.util.featureAdd(this.rootctx, carried)
+        } else {
           this.util.featureAdd(this.rootctx, f)
         }
       }
     }
 
-    // Add extension features.
-    val extend = Struct.getprop(this.options, "extend")
-    if (extend is List<*>) {
-      for (f in extend) {
-        if (f is Feature) {
-          this.util.featureAdd(this.rootctx, f)
-        }
+    // An extend feature is active by its option, else by its own flag.
+    for (f in extend) {
+      val fa = Option.featureOption(this.rootctx, f.name, "active")
+      val on = if (fa is Boolean) fa else f.active
+      if (placed.none { it === f } && on) {
+        this.util.featureAdd(this.rootctx, f)
       }
     }
 
-    // Initialize features.
-    for (f in ArrayList(this.features)) {
+    // A signer wraps the base transport wherever it sits in the order: it
+    // inits after the last base feature and before every wrapping one.
+    val cfgfeature = Helpers.toMapAny(config["feature"])
+    fun role(f: Feature): Any? = Helpers.toMapAny(cfgfeature?.get(f.name))?.get("transport")
+    val rest = this.features.filter { "sign" != role(it) }
+    val at = rest.indexOfLast { "base" == role(it) } + 1
+    val signers = this.features.filter { "sign" == role(it) }
+    for (f in rest.subList(0, at) + signers + rest.subList(at, rest.size)) {
       this.util.featureInit(this.rootctx, f)
     }
 
@@ -86,7 +114,7 @@ abstract class SdkClient(sdkopts: MutableMap<String, Any?>?) {
     return this.javaClass.simpleName + "(mode=" + this.mode + ")"
   }
 
-  fun optionsMap(): MutableMap<String, Any?> {
+  fun options(): MutableMap<String, Any?> {
     val out = Struct.clone(this.options)
     if (out is MutableMap<*, *>) {
       return out as MutableMap<String, Any?>
@@ -117,8 +145,6 @@ abstract class SdkClient(sdkopts: MutableMap<String, Any?>?) {
     ctxmap["ctrl"] = ctrl
     val ctx = utility.makeContext(ctxmap, this.rootctx)
 
-    val options = this.options
-
     val pathRaw = Struct.getprop(fetchargs, "path")
     val path = if (pathRaw is String) pathRaw else ""
     val methodRaw = Struct.getprop(fetchargs, "method")
@@ -128,17 +154,14 @@ abstract class SdkClient(sdkopts: MutableMap<String, Any?>?) {
     }
     method = method.uppercase()
 
-    val allowMethod = Struct.getpath(options, listOf("allow", "method"))
-    if (!Helpers.allowed(allowMethod, method)) {
+    if (!Option.allows(Option.option(ctx, Option.DERIVED.allowmethod), method)) {
+      val allowMethod = Option.listText(Option.option(ctx, Option.OPTION["allow.method"]))
       throw ctx.makeError("spec_method_allow",
-        "Method \"" + method + "\" not allowed by SDK option allow.method value: \"" +
-          ((allowMethod as? String) ?: "") + "\"")
+        "Method \"" + method + "\" not allowed by SDK option " + Option.path("allow.method") +
+          " value: \"" + allowMethod + "\"")
     }
 
-    var params = Helpers.toMapAny(Struct.getprop(fetchargs, "params"))
-    if (params == null) {
-      params = linkedMapOf()
-    }
+    val params = directParams(ctx, path, Helpers.toMapAny(Struct.getprop(fetchargs, "params")))
     var query = Helpers.toMapAny(Struct.getprop(fetchargs, "query"))
     if (query == null) {
       query = linkedMapOf()
@@ -146,9 +169,9 @@ abstract class SdkClient(sdkopts: MutableMap<String, Any?>?) {
 
     val headers = utility.prepareHeaders(ctx)
 
-    val base = Struct.getprop(options, "base")
-    val prefix = Struct.getprop(options, "prefix")
-    val suffix = Struct.getprop(options, "suffix")
+    val base = Option.option(ctx, Option.OPTION["base"])
+    val prefix = Option.option(ctx, Option.OPTION["path.prefix"])
+    val suffix = Option.option(ctx, Option.OPTION["path.suffix"])
 
     val specmap = linkedMapOf<String, Any?>()
     specmap["base"] = if (base is String) base else ""
@@ -194,16 +217,16 @@ abstract class SdkClient(sdkopts: MutableMap<String, Any?>?) {
 
   // Is this raw-access op permitted by the SDK's allow.op option?
   private fun opAllowed(op: String): Boolean {
-    return Helpers.allowed(Struct.getpath(this.options, listOf("allow", "op")), op)
+    return Option.allows(Option.option(this.rootctx, Option.DERIVED.allowop), op)
   }
 
   private fun opDenied(op: String): MutableMap<String, Any?> {
-    val allow = Struct.getpath(this.options, listOf("allow", "op")) as? String
+    val allow = Option.listText(Option.option(this.rootctx, Option.OPTION["allow.op"]))
     val out = linkedMapOf<String, Any?>()
     out["ok"] = false
     out["err"] = SdkError(op + "_allow",
       "VoxgigSolardemoSDK: " + op + ": operation not allowed by" +
-        " SDK option allow.op value: \"" + (allow ?: "") + "\"", null)
+        " SDK option " + Option.path("allow.op") + " value: \"" + allow + "\"", null)
     return out
   }
 
@@ -344,6 +367,12 @@ abstract class SdkClient(sdkopts: MutableMap<String, Any?>?) {
       out["status"] = status
       out["headers"] = headers
       out["data"] = jsonData
+      // Bytes are not text: decoding them would invent characters.
+      val text = if (noBody) "" else Struct.getprop(fm, "body")
+      if (text is String &&
+        !Response.isBinaryResponse(null, Response.headerValue(headers, "content-type"))) {
+        out["text"] = text
+      }
       if (bodyErr != null) {
         out["err"] = utility.clean(ctx, bodyErr)
       }
@@ -375,7 +404,10 @@ abstract class SdkClient(sdkopts: MutableMap<String, Any?>?) {
       }
       topts["active"] = true
 
-      Struct.setpath(sopts, listOf("feature", "test"), topts)
+      Struct.setpath(sopts, Option.path("feature") + ".test", linkedMapOf<String, Any?>())
+      for ((key, value) in topts) {
+        Struct.setpath(sopts, Option.featurePath("test", key), value)
+      }
 
       return sopts
     }

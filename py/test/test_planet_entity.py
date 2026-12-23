@@ -72,7 +72,7 @@ class TestPlanetEntity:
         cfg = shared_config()
         if isinstance(cfg.get("feature"), dict) and "streaming" in cfg["feature"]:
             sdk = VoxgigSolardemoSDK.test(
-                seed, {"feature": {"streaming": {"active": True}}})
+                seed, runner.at_path({"feature": {"streaming": {"active": True}}}))
             got = []
             for item in sdk.Planet(None).stream("list", None, None):
                 if isinstance(item, list):
@@ -91,7 +91,7 @@ class TestPlanetEntity:
 
         if "rbac" in (shared_config().get("feature") or {}):
             denied = VoxgigSolardemoSDK.test(
-                None, {"feature": {"rbac": {"active": True, "deny": True}}})
+                None, runner.at_path({"feature": {"rbac": {"active": True, "deny": True}}}))
             with pytest.raises(Exception) as err:
                 list(denied.Planet(None).stream("list", None, None))
             assert "rbac_denied" == getattr(err.value, "code", None)
@@ -105,7 +105,7 @@ class TestPlanetEntity:
 
     def test_should_fire_pre_unexpected(self):
         hook = _FailHook()
-        client = VoxgigSolardemoSDK({"feature": {"test": {"active": True}}, "extend": [hook]})
+        client = runner.extended_client({"feature": {"test": {"active": True}}, "extend": [hook]})
         with pytest.raises(Exception, match="hook failed"):
             client.Planet(None).list(None, None)
         assert 0 < hook.unexpected
@@ -128,7 +128,7 @@ class TestPlanetEntity:
         if "validate" not in (shared_config().get("feature") or {}):
             pytest.skip("feature not present in this SDK: validate")
         client = VoxgigSolardemoSDK.test(
-            None, {"feature": {"validate": {"active": True}}})
+            None, runner.at_path({"feature": {"validate": {"active": True}}}))
         with pytest.raises(Exception) as err:
             client.Planet(None).list({"diameter": "x"}, None)
         assert "validate_failed" == getattr(err.value, "code", None)
@@ -210,7 +210,16 @@ class TestPlanetEntity:
         planet_ref01_match_rm0 = {
             "id": planet_ref01_data["id"],
         }
+        if not setup["live"]:
+            assert helpers.to_map(runner.entity_data(planet_ref01_ent.load(planet_ref01_match_rm0, None)))["id"] == planet_ref01_data["id"]
         planet_ref01_ent.remove(planet_ref01_match_rm0, None)
+        if not setup["live"]:
+            try:
+                planet_ref01_ent.load(planet_ref01_match_rm0, None)
+                planet_ref01_match_rm0_gone = False
+            except Exception as err:
+                planet_ref01_match_rm0_gone = True is getattr(err, "not_found", False)
+            assert planet_ref01_match_rm0_gone, "the removed record must not load"
 
         if setup["live"]:
             runner.live_pace()
@@ -276,7 +285,7 @@ def _planet_basic_setup(extra):
     options = {}
     options["entity"] = entity_data.get("existing")
 
-    client = VoxgigSolardemoSDK.test(options, extra)
+    client = VoxgigSolardemoSDK.test(options, runner.at_path(extra))
 
     # Generate idmap via transform.
     idmap = vs.transform(
@@ -316,7 +325,7 @@ def _planet_basic_setup(extra):
             },
             extra or {},
         ])
-        client = VoxgigSolardemoSDK(helpers.to_map(merged_opts))
+        client = VoxgigSolardemoSDK(runner.at_path(helpers.to_map(merged_opts)))
 
     _live = env.get("VOXGIG_SOLARDEMO_TEST_LIVE") == "TRUE"
     return {

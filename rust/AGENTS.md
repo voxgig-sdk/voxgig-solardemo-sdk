@@ -50,13 +50,13 @@ listed here: customise that and regenerate.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | `.sdk/tm/rust/feature/debug.rs` | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | `.sdk/tm/rust/feature/debug.rs` | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | `.sdk/tm/rust/feature/idempotency.rs` | `PreRequest` |
 | **metrics** — Metrics | `.sdk/tm/rust/feature/metrics.rs` | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | `.sdk/tm/rust/feature/paging.rs` | `PreRequest`, `PreResult` |
 | **ratelimit** — Rate limiting | `.sdk/tm/rust/feature/ratelimit.rs` | — |
 | **retry** — Retry | `.sdk/tm/rust/feature/retry.rs` | — |
-| **secrets** — Secrets | `.sdk/tm/rust/feature/secrets/` | `PreSpec` |
+| **secrets** — Secrets | `.sdk/tm/rust/feature/secrets.rs` | `PreSpec` |
 | **test** — Test transport | `.sdk/tm/rust/feature/test.rs` | `GetData`, `GetMatch`, `PostConstruct`, `PostConstructEntity`, `PrePoint`, `PreRequest`, `PreResponse`, `PreResult`, `PreSpec`, `SetData`, `SetMatch` |
 | **timeout** — Timeout | `.sdk/tm/rust/feature/timeout.rs` | — |
 

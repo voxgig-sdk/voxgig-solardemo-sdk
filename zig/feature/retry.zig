@@ -10,6 +10,7 @@ const h = @import("../core/helpers.zig");
 const err = @import("../core/error.zig");
 const types = @import("../core/types.zig");
 const sup = @import("support.zig");
+const transfer = @import("../core/transfer.zig");
 
 const Value = h.Value;
 const Context = types.Context;
@@ -92,22 +93,49 @@ fn with_retry(track: *RetryTrack, options: Value, ctx: *Context, url: []const u8
     const max_delay = sup.fopt_int(options, "maxDelay", 2000);
     const factor = sup.fopt_num(options, "factor", 2.0);
 
+    // A stream body is sent again only from its reopen, and only where the
+    // method may be repeated; nothing buffers it to make it so.
+    const streamed = h.getp(fetchdef, "body") == .function;
+    const reopen = h.getp(fetchdef, "reopen");
+    var def = fetchdef;
+
     var attempt: i64 = 0;
     while (true) {
-        if (inner.invoke(ctx, url, fetchdef)) |res| {
-            if (!retryable_ok(options, res) or attempt >= max) return res;
+        if (inner.invoke(ctx, url, def)) |res| {
+            if (sup.fcancelled(fetchdef) or !retryable_ok(options, res) or attempt >= max) return res;
+            if (streamed and !transfer.idempotent(ctx, fetchdef)) return res;
+            if (streamed and reopen != .function) {
+                const status = sup.fres_status(res) orelse -1;
+                return ctx.fail_err(spent(std.fmt.allocPrint(h.A(), "status {d}", .{status}) catch "", h.jo(&.{.{ "status", h.vnum(status) }})));
+            }
             const wait = backoff(options, res, attempt, min_delay, max_delay, factor);
             track_attempt_ok(track, attempt + 1, res, wait);
-            if (wait > 0) sup.fopt_sleep(options, wait);
+            if (sup.fwait(options, fetchdef, wait)) return ctx.fail("request_aborted", "request aborted");
             attempt += 1;
         } else |e| {
-            if (attempt >= max) return e;
+            if (sup.fcancelled(fetchdef) or attempt >= max) return e;
+            if (streamed and !transfer.idempotent(ctx, fetchdef)) return e;
+            if (streamed and reopen != .function) {
+                const failed = ctx.pending_err;
+                const cause = if (failed) |f| h.jo(&.{ .{ "code", h.vstr(f.code) }, .{ "message", h.vstr(f.msg) } }) else h.vnull();
+                return ctx.fail_err(spent(if (failed) |f| f.msg else "", cause));
+            }
             const wait = backoff(options, null, attempt, min_delay, max_delay, factor);
             track_attempt_err(track, attempt + 1, ctx.pending_err, wait);
-            if (wait > 0) sup.fopt_sleep(options, wait);
+            if (sup.fwait(options, fetchdef, wait)) return ctx.fail("request_aborted", "request aborted");
             attempt += 1;
         }
+        if (streamed) {
+            def = h.clone(fetchdef);
+            h.setp(def, "body", h.call_vfn(reopen, h.vnull()));
+        }
     }
+}
+
+fn spent(failed: []const u8, cause: Value) *err.VoxgigSolardemoError {
+    const e = err.VoxgigSolardemoError.make("binary_source_spent", std.fmt.allocPrint(h.A(), "The request failed ({s}) and is not retried: its body is a stream, which cannot be sent again.", .{failed}) catch "");
+    e.cause = cause;
+    return e;
 }
 
 fn retryable_ok(options: Value, res: Value) bool {
@@ -143,9 +171,47 @@ fn backoff(options: Value, res_opt: ?Value, attempt: i64, min_delay: i64, max_de
 
 fn retry_after(res: Value) ?i64 {
     const v = sup.fres_header(res, "retry-after") orelse return null;
-    const seconds = sup.fparse_int(v, -1);
-    if (seconds < 0) return null;
-    return seconds * 1000;
+    return retry_after_ms(v, h.now_ms());
+}
+
+fn digits(s: []const u8) ?i64 {
+    if (s.len == 0) return null;
+    var n: i64 = 0;
+    for (s) |c| {
+        if (c < '0' or c > '9') return null;
+        if (n < 1_000_000_000_000) n = n * 10 + @as(i64, c - '0');
+    }
+    return n;
+}
+
+// RFC 9110 Retry-After: delay-seconds or an IMF-fixdate, else null.
+pub fn retry_after_ms(value: []const u8, now: i64) ?i64 {
+    const s = std.mem.trim(u8, value, " \t");
+    if (digits(s)) |seconds| return seconds * 1000;
+    if (s.len != 29 or !std.mem.eql(u8, s[3..5], ", ") or s[7] != ' ' or s[11] != ' ' or
+        s[16] != ' ' or s[19] != ':' or s[22] != ':' or !std.mem.eql(u8, s[25..29], " GMT")) return null;
+    const days = [_][]const u8{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
+    var known = false;
+    for (days) |d| {
+        if (std.mem.eql(u8, d, s[0..3])) known = true;
+    }
+    if (!known) return null;
+    const mi = std.mem.indexOf(u8, "JanFebMarAprMayJunJulAugSepOctNovDec", s[8..11]) orelse return null;
+    if (mi % 3 != 0) return null;
+    const day = digits(s[5..7]) orelse return null;
+    const year = digits(s[12..16]) orelse return null;
+    const hour = digits(s[17..19]) orelse return null;
+    const minute = digits(s[20..22]) orelse return null;
+    const sec = digits(s[23..25]) orelse return null;
+    if (day < 1 or day > 31 or hour > 23 or minute > 59 or sec > 60) return null;
+    const m: i64 = @as(i64, @intCast(mi / 3)) + 1;
+    const y = if (m <= 2) year - 1 else year;
+    const era = @divFloor(y, 400);
+    const yoe = y - era * 400;
+    const doy = @divTrunc(153 * @mod(m + 9, 12) + 2, 5) + day - 1;
+    const doe = yoe * 365 + @divTrunc(yoe, 4) - @divTrunc(yoe, 100) + doy;
+    const at = ((((era * 146097 + doe - 719468) * 24 + hour) * 60 + minute) * 60 + sec) * 1000;
+    return if (at > now) at - now else 0;
 }
 
 fn track_attempt_ok(track: *RetryTrack, attempt: i64, res: Value, wait: i64) void {

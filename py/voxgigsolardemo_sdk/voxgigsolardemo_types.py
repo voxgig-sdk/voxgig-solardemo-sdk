@@ -57,6 +57,14 @@ class MoonRemoveMatch(TypedDict):
     planet_id: str
 
 
+class MoonMatch(TypedDict, total=False):
+    diameter: float
+    id: str
+    kind: str
+    name: str
+    planet_id: str
+
+
 class PlanetRequired(TypedDict):
     diameter: float
     id: str
@@ -103,3 +111,13 @@ class PlanetUpdateData(PlanetUpdateDataRequired, total=False):
 
 class PlanetRemoveMatch(TypedDict):
     id: str
+
+
+class PlanetMatch(TypedDict, total=False):
+    diameter: float
+    forbidReason: str
+    forbidState: str
+    id: str
+    kind: str
+    name: str
+    terraformState: str

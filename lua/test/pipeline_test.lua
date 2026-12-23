@@ -18,6 +18,8 @@
 require("utility.register")
 
 local vs = require("utility.struct.struct")
+local optionmod = require("utility.option")
+local runner = require("test.runner")
 local Utility = require("core.utility_type")
 local Context = require("core.context")
 local Spec = require("core.spec")
@@ -26,11 +28,14 @@ local Response = require("core.response")
 local Operation = require("core.operation")
 local BaseFeature = require("feature.base_feature")
 local VoxgigSolardemoError = require("core.error")
+local base64 = require("utility.clean").base64
+
+local CONFIG = require("config_shared")()
 
 
 local ALLOW = {
-  op = "load,list,create,update,remove",
-  method = "GET,PUT,POST,PATCH,DELETE",
+  op = { "load", "list", "create", "update", "remove" },
+  method = { "GET", "PUT", "POST", "PATCH", "DELETE" },
 }
 
 
@@ -61,7 +66,7 @@ local function base_ctx(over)
   if over.op ~= nil then
     ctx.op = over.op
   end
-  ctx.options = over.options or { allow = ALLOW }
+  ctx.options = runner.at_path(over.options or { allow = ALLOW })
   return ctx
 end
 
@@ -71,15 +76,16 @@ describe("pipeline", function()
   describe("feature order", function()
     -- options.feature accepts an ordered LIST (developer add-order)
     -- or a map (defaults test-first); make_options records the resolved order
-    -- in __derived__.featureorder.
+    -- in the option table.
 
+    -- The config declares each feature named here: make_options refuses any other.
     local function resolve(feature)
       local ctx = Context.new({}, nil)
       ctx.utility = Utility.new()
-      ctx.options = { feature = feature }
-      ctx.config = { options = {} }
-      local opts = ctx.utility.make_options(ctx)
-      return table.concat(opts["__derived__"].featureorder, ",")
+      ctx.options = runner.at_path({ feature = feature })
+      ctx.config = { options = {}, feature = { cache = {}, metrics = {}, retry = {}, test = {} } }
+      ctx.utility.make_options(ctx)
+      return table.concat(optionmod.option(ctx, optionmod.DERIVED.featureorder), ",")
     end
 
     it("map form is ordered test-first", function()
@@ -109,10 +115,38 @@ describe("pipeline", function()
     it("make_point rejects a disallowed operation", function()
       local ctx = base_ctx({
         op = Operation.new({ name = "nope" }),
-        options = { allow = { op = "load" } },
+        options = { allow = { op = { "load" } } },
       })
       local _, err = ctx.utility.make_point(ctx)
       assert.are.equal("point_op_allow", err.code)
+    end)
+
+    it("an allow list entry may name an action: <entity>.<op>:<action>", function()
+      local plain = { method = "GET", parts = { "episode", "{id}" },
+        select = { exist = { "id" } } }
+      local audio = { method = "GET", parts = { "episode", "{id}", "audio" },
+        select = { exist = { "id" }, ["$action"] = "audio" } }
+      local function point(allow, reqmatch)
+        local ctx = base_ctx({
+          op = Operation.new({ name = "load", entity = "episode", input = "match",
+            points = { plain, audio } }),
+          options = { allow = { op = { allow } } },
+        })
+        ctx.reqmatch = reqmatch
+        ctx.match = {}
+        local out, err = ctx.utility.make_point(ctx)
+        return err ~= nil and err.code or out
+      end
+      local AUDIO = { ["$action"] = "audio", id = "e1" }
+      local RECORD = { id = "e1" }
+      assert.are.equal(audio, point("episode.load:audio", AUDIO))
+      assert.are.equal("point_op_allow", point("episode.load:audio", RECORD))
+      assert.are.equal(audio, point("Episode.Load:AUDIO", AUDIO))
+      assert.are.equal("point_op_allow", point("episode.load:video", AUDIO))
+      assert.are.equal(audio, point("episode.load", AUDIO))
+      assert.are.equal(audio, point("load", AUDIO))
+      assert.are.equal(plain, point("load", RECORD))
+      assert.are.equal("point_op_allow", point("list", RECORD))
     end)
 
     it("make_point rejects an operation with no endpoints", function()
@@ -298,6 +332,125 @@ describe("pipeline", function()
   end)
 
 
+  describe("makeResult holds each listed record once", function()
+    local sdk = require("voxgig-solardemo_sdk")
+
+    local function items()
+      return { { id = "item0" }, { id = "item1" }, { id = "item2" } }
+    end
+
+    -- The first entity the client makes, whatever this API names it.
+    local function an_entity(client)
+      local names = {}
+      for name in pairs(client:get_root_ctx().config.entity or {}) do
+        table.insert(names, name)
+      end
+      table.sort(names)
+      for _, name in ipairs(names) do
+        local accessor = name:gsub("_(%l)", string.upper):gsub("^%l", string.upper)
+        local ok, ent = pcall(function() return client[accessor](client) end)
+        if ok and type(ent) == "table" and type(ent.make) == "function" then
+          return ent
+        end
+      end
+      return nil
+    end
+
+    -- A hook that records each name it fires, in front of the client's own.
+    local function recording(utility, fired)
+      local hook = utility.feature_hook
+      utility.feature_hook = function(ctx, name)
+        table.insert(fired, name)
+        return hook(ctx, name)
+      end
+    end
+
+    local function count(list, name)
+      local n = 0
+      for _, v in ipairs(list) do
+        if v == name then n = n + 1 end
+      end
+      return n
+    end
+
+    it("each record is one entity on the client utility, with each hook once", function()
+      local client = sdk.test(nil, nil)
+      local ent = an_entity(client)
+      if ent == nil then return pending("this SDK has no entity") end
+      local utility = client:get_root_ctx().utility
+      local fired = {}
+      recording(utility, fired)
+
+      local ctx = utility.make_context({ opname = "list" }, ent._entctx)
+      ctx.spec = Spec.new({ step = "s" })
+      ctx.result = Result.new({ ok = true, resdata = items() })
+      local r, err = utility.make_result(ctx)
+      assert.is_nil(err)
+
+      assert.are.same({ 3, 3, 0 }, {
+        count(fired, "PostConstructEntity"), count(fired, "SetData"), count(fired, "GetData"),
+      })
+      local got = {}
+      for _, listed in ipairs(r.resdata) do
+        assert.are.equal(utility, listed._utility)
+        table.insert(got, listed:data_get())
+      end
+      assert.are.same(items(), got)
+    end)
+
+    it("an entity's context makes its maps when first read", function()
+      local ent = an_entity(sdk.test(nil, nil))
+      if ent == nil then return pending("this SDK has no entity") end
+      local ctx = ent._entctx
+      for _, name in ipairs({ "out", "data", "reqdata", "match", "reqmatch" }) do
+        assert.is_nil(rawget(ctx, name), name .. " was made before it was read")
+        local made = ctx[name]
+        assert.are.same({}, made)
+        assert.are.equal(made, ctx[name])
+      end
+    end)
+
+    it("an entity sees a utility member the client sets after the entity was made", function()
+      local client = sdk.test(nil, nil)
+      local ent = an_entity(client)
+      if ent == nil then return pending("this SDK has no entity") end
+      local seen = {}
+      recording(client:get_root_ctx().utility, seen)
+      ent:data_set({ id = "item0" })
+      assert.are.same({ "SetData" }, seen)
+    end)
+  end)
+
+
+  describe("get_utility", function()
+    local sdk = require("voxgig-solardemo_sdk")
+
+    it("the copy holds every member the client utility holds", function()
+      local client = sdk.test(nil, nil)
+      local utility = client:get_root_ctx().utility
+      local markers = {}
+      for name in pairs(utility) do
+        if name ~= "custom" then
+          markers[name] = "marker:" .. name
+        end
+      end
+      for name, marker in pairs(markers) do
+        utility[name] = marker
+      end
+      utility.custom = { extra = "marker:custom" }
+
+      local copied = client:get_utility()
+      local held = {}
+      for name in pairs(markers) do
+        held[name] = copied[name]
+      end
+      assert.are.same(markers, held)
+      assert.are.same(utility.custom, copied.custom)
+      assert.are_not.equal(utility.custom, copied.custom)
+    end)
+  end)
+
+
   describe("makeRequest", function()
 
     local function request_ctx(fetcher)
@@ -352,6 +505,30 @@ describe("pipeline", function()
       ctx.ctrl.explain = {}
       ctx.utility.make_request(ctx)
       assert.is_not_nil(ctx.ctrl.explain["fetchdef"])
+    end)
+
+    it("the cleaned explain record keeps the body size, never a sensitive field", function()
+      local field = "CANARY-PW-j4k8m2n6p0"
+      local sent = nil
+      local ctx = request_ctx(function(_c, _u, fd)
+        sent = fd.body
+        return transport_resp(200, {}), nil
+      end)
+      ctx.spec.method = "POST"
+      ctx.spec.body = { password = field, title = "t" }
+      ctx.ctrl.explain = {}
+      ctx.utility.make_request(ctx)
+      ctx.ctrl.explain["spec"] = ctx.spec
+      ctx.result = Result.new({ ok = true })
+      ctx.utility.done(ctx)
+      assert.is_true(type(sent) == "string" and sent:find(field, 1, true) ~= nil,
+        "the transport was not handed the field")
+      assert.is_nil(vs.jsonify(ctx.ctrl.explain):find(field, 1, true),
+        "the explain record carries the field")
+      local fetchdef = ctx.ctrl.explain["fetchdef"]
+      assert.are.equal(#sent, fetchdef.bodySize)
+      assert.is_nil(fetchdef.body)
+      assert.are.equal("POST", fetchdef.method)
     end)
 
     it("a fetchdef error surfaces as a response error", function()
@@ -569,12 +746,15 @@ describe("pipeline", function()
       return "string" == type(value) and nil ~= value:match("^[^=;]+=K$")
     end
 
-    -- Fake client so the exact options.auth / apikey shape is controlled.
+    -- Fake client so the exact options.auth / credential shape is controlled.
     local function auth_ctx(options, spec)
       local ctx = base_ctx({})
+      ctx.config = CONFIG
+      -- No options of its own: the accessor reads the client's.
+      ctx.options = nil
       ctx.client = {
-        options_map = function(_self)
-          return options
+        options = function(_self)
+          return runner.at_path(options)
         end,
       }
       ctx.spec = spec
@@ -591,12 +771,25 @@ describe("pipeline", function()
       return spec.headers
     end
 
-    -- `basic = false` is explicit: an HTTP Basic API's generated config
-    -- carries `auth.basic: true`, and a client that merges it in takes a
-    -- branch needing a secret as well. With none supplied that branch writes
-    -- nothing, which the probe would read as a public API.
-    local function auth_block(prefix)
-      return { prefix = prefix, basic = false }
+    -- The options of a credential for the first scheme, and those given.
+    local function credential_opts(value, second, over)
+      local opts = runner.credential(value, second)
+      for k, v in pairs(over or {}) do
+        opts[k] = v
+      end
+      return opts
+    end
+
+    -- The first scheme decides what goes out: a key or a token as it is, HTTP
+    -- Basic the user and password joined and base64-encoded (RFC 7617).
+    local first = (type(CONFIG.schemes) == "table" and CONFIG.schemes[1]) or {}
+    local BASIC = "basic" == first.kind
+    -- A first scheme that takes a credential option and does not sign places it.
+    local STATIC = first.kind ~= nil and "hmac" ~= first.kind
+      and type(first.needs) == "table" and #first.needs > 0
+    local function sent(key, pass)
+      if BASIC then return base64(key .. ":" .. (pass or "")) end
+      return key
     end
 
     -- Run prepare_auth with both containers present and see which one the
@@ -621,15 +814,13 @@ describe("pipeline", function()
     end
 
     local function auth_credential()
-      return auth_probe({ apikey = "K", auth = auth_block("Bearer") })
+      return auth_probe(credential_opts("K", nil, { auth = { prefix = "Bearer" } }))
     end
 
-    -- Every credential this SDK could possibly place: both credentials and
-    -- Basic switched on, so whichever branch the API has, something lands
-    -- unless the API is public.
+    -- Every credential this SDK could place: each slot its scheme binds set, so
+    -- something lands unless the API is public.
     local function auth_any_credential()
-      return auth_probe({ apikey = "K", secret = "S",
-        auth = { prefix = "Bearer", basic = true } })
+      return auth_probe(credential_opts("K", "S", { auth = { prefix = "Bearer" } }))
     end
 
     local function auth_placed(options, seed)
@@ -647,7 +838,7 @@ describe("pipeline", function()
     end
 
     it("guards a missing spec", function()
-      local ctx = auth_ctx({ auth = auth_block(""), apikey = "K" }, nil)
+      local ctx = auth_ctx(credential_opts("K", nil, { auth = { prefix = "" } }), nil)
       local _, err = ctx.utility.prepare_auth(ctx)
       assert.are.equal("auth_no_spec", err.code)
     end)
@@ -656,13 +847,15 @@ describe("pipeline", function()
     -- probe misses: every one of them takes the public-API path instead.
     it("the probe finds the credential this SDK places", function()
       assert.are.equal(nil == auth_credential(), nil == auth_any_credential())
+      assert.is_true(not STATIC or nil ~= auth_credential(),
+        "the first scheme is static and does not sign, and the probe finds no credential")
     end)
 
-    it("the apikey is placed where this API puts it", function()
+    it("the credential is placed where this API puts it", function()
       local cred = auth_credential()
       if nil == cred then
         -- A public API places nothing, and that is the whole assertion.
-        assert.is_nil(auth_placed({ apikey = "K", auth = auth_block("Bearer") }))
+        assert.is_nil(auth_placed(credential_opts("K", nil, { auth = { prefix = "Bearer" } })))
         return
       end
       assert.is_true("headers" == cred.where or "query" == cred.where)
@@ -674,28 +867,39 @@ describe("pipeline", function()
       end
       -- A header credential is prefix-joined; a query credential is the raw
       -- key, because a query parameter has nowhere to put a scheme name.
-      local want = "Bearer K"
+      local want = "Bearer " .. sent("K")
       if "query" == cred.where then want = "K" end
       assert.are.equal(want, cred.value)
     end)
 
-    it("a raw apikey (empty prefix) goes in as-is", function()
-      local cred = auth_credential()
+    it("a raw credential (empty prefix) goes in as-is", function()
+      local placed = auth_credential()
       local want = nil
-      if nil ~= cred then want = cred.pair .. "K" end
-      assert.are.equal(want, auth_placed({ apikey = "K", auth = auth_block("") }))
+      if nil ~= placed then want = placed.pair .. sent("K") end
+      assert.are.equal(want, auth_placed(credential_opts("K", nil, { auth = { prefix = "" } })))
     end)
 
-    it("an empty apikey drops the credential", function()
-      assert.is_nil(auth_placed({ apikey = "", auth = auth_block("Bearer") }, "stale"))
+    it("an empty credential drops it", function()
+      assert.is_nil(auth_placed(credential_opts("", nil, { auth = { prefix = "Bearer" } }), "stale"))
     end)
 
-    it("a public API (no auth block) drops the credential", function()
-      assert.is_nil(auth_placed({ apikey = "K" }, "stale"))
+    it("auth switched off drops the credential", function()
+      assert.is_nil(auth_placed(credential_opts("K", nil, { auth = { active = false } }), "stale"))
     end)
 
-    it("a missing apikey option drops the credential", function()
-      assert.is_nil(auth_placed({ auth = auth_block("Bearer") }, "stale"))
+    it("a missing credential option drops the credential", function()
+      assert.is_nil(auth_placed({ auth = { prefix = "Bearer" } }, "stale"))
+    end)
+
+    -- HTTP Basic joins the user with a password, which may be empty (RFC 7617):
+    -- Lob documents its key as the user with a blank password.
+    it("HTTP Basic sends the user with a blank password", function()
+      if not BASIC then return end
+      local basic = { prefix = "Basic" }
+      assert.are.equal("Basic " .. base64("K:S"), auth_placed(credential_opts("K", "S", { auth = basic })))
+      assert.are.equal("Basic " .. base64("K:"), auth_placed(credential_opts("K", nil, { auth = basic })))
+      assert.are.equal("Basic " .. base64("K:"), auth_placed(credential_opts("K", "", { auth = basic })))
+      assert.is_nil(auth_placed(credential_opts("", "S", { auth = basic }), "stale"))
     end)
   end)
 

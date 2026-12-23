@@ -117,6 +117,17 @@ make build-all   # linux/darwin/windows x amd64/arm64, under dist/<os>-<arch>/
 `/help` in the REPL lists the entities a word runs on, as [Entities](#entities)
 below does — this SDK exposes 2 entities.
 
+### Install with go install
+
+Once this module's release tag is on its repository, Go builds and installs the
+binary without a clone:
+
+```sh
+go install github.com/voxgig-sdk/voxgig-solardemo-sdk/go-cli@latest   # -> $(go env GOPATH)/bin/go-cli
+```
+
+The binary takes the module's last path element as its name, `go-cli`.
+
 ## Reference
 
 ### Words
@@ -193,6 +204,15 @@ boru registry, and `words.go` registers `list` / `load` / `update` as native
 words that dispatch on the entity atom and call the sibling Go SDK at `../go`.
 Results are unwrapped from their `Entity` wrappers to plain data before being
 printed.
+
+### How the SDK is resolved
+
+`go.mod` requires `github.com/voxgig-sdk/voxgig-solardemo-sdk/go` at `v0.1.0`, the SDK's own release
+tag, with no `replace`, so `go install` and the Go module proxy can resolve it.
+`make build` first writes a `go.work`, which git ignores, that replaces the SDK
+with the sibling Go SDK at `../go`, so a local build reads the SDK
+checkout instead of the release. The release tag of this module is cut
+only once the SDK's own `v0.1.0` tag is on the repository.
 
 ### Output format
 

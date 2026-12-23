@@ -1,6 +1,13 @@
 
 const { Result } = require('../Result')
 
+/** @typedef {InstanceType<typeof import('../types').Context>} Context */
+/** @typedef {InstanceType<typeof import('../types').Result>} Result */
+
+/**
+ * @param {Context} ctx
+ * @returns {Result | Error}
+ */
 function makeResult(ctx) {
   // PreResult feature hook has already provided a result.
   if (ctx.out.result) {
@@ -37,7 +44,7 @@ function makeResult(ctx) {
     if (Array.isArray(resdata) && 0 < resdata.length) {
       for (let entry of resdata) {
         const ent = entity.make()
-        ent.data(entry)
+        ent._absorb(entry)
         result.resdata.push(ent)
       }
     }

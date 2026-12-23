@@ -3,6 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+const { credential } = require('./utility/index')
 exports.resolveRecipe = resolveRecipe;
 exports.recipeNeeds = recipeNeeds;
 exports.runLiveScenarios = runLiveScenarios;
@@ -40,7 +41,7 @@ function recipeNeeds(value) {
         return [];
     return [...new Set([...(typeof value.from === 'string' ? [value.from] : []), ...Object.values(value).flatMap(recipeNeeds)])];
 }
-async function runLiveScenarios(SDK, plan, envPrefix, liveDefaults = {}, settle = {}) {
+async function runLiveScenarios(SDK, plan, envPrefix, liveDefaults = {}, settle = {}, place = (opts) => opts) {
     const transport = (0, live_runner_1.createLiveTransport)();
     const steps = plan.map(point => {
         const hint = point.facts.live || {};
@@ -84,7 +85,9 @@ async function runLiveScenarios(SDK, plan, envPrefix, liveDefaults = {}, settle 
                 let wire;
                 let wireSchema;
                 const options = (0, utility_1.liveClientOptions)();
-                const client = new SDK({ ...options, ...liveDefaults, apikey,
+        const { secret, ...defaults } = liveDefaults
+        const keys = role === 'public' ? { auth: { active: false } } : credential(apikey ?? undefined, secret)
+        const client = new SDK(place({ ...options, ...defaults, ...keys,
                     feature: { ...options.feature, test: { active: false }, retry: { active: false },
                         secrets: { ...options.feature?.secrets, active: role === 'account' && (!apikey || options.feature?.secrets?.active === true) } },
                     system: { ...options.system, fetch: async (url, init) => {
@@ -116,7 +119,7 @@ async function runLiveScenarios(SDK, plan, envPrefix, liveDefaults = {}, settle 
                                 }
                             }
                             return response;
-                        } } });
+                        } } }));
                 if (point.action)
                     input = { ...input, $action: point.action };
                 (0, strict_1.default)(JSON.stringify(input).length <= 1024 * 1024, 'Request exceeds test payload limit');

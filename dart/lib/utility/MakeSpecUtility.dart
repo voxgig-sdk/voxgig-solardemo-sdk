@@ -2,7 +2,8 @@ import 'GraphqlUtility.dart';
 import '../Spec.dart';
 
 import 'ErrUtility.dart';
-import 'PrepareMethodUtility.dart' show allowed;
+import 'OptionUtility.dart'
+    show DERIVED, OPTION, allowText, allows, option, optionPath;
 
 // Create request specification.
 dynamic makeSpec(dynamic ctx) {
@@ -11,7 +12,6 @@ dynamic makeSpec(dynamic ctx) {
   }
 
   final point = ctx.point;
-  final options = ctx.options;
   final utility = ctx.utility;
 
   final prepareMethod = utility.prepareMethod;
@@ -23,23 +23,24 @@ dynamic makeSpec(dynamic ctx) {
   final prepareAuth = utility.prepareAuth;
 
   ctx.spec = Spec({
-    'base': options['base'], // string, URL endpoint base prefix,
-    'prefix': options['prefix'],
+    'base': option(ctx, OPTION['base']), // string, URL endpoint base prefix,
+    'prefix': option(ctx, OPTION['path.prefix']),
     'parts': point.parts,
-    'suffix': options['suffix'],
+    'suffix': option(ctx, OPTION['path.suffix']),
     'step': 'start',
   });
 
   ctx.spec.method = prepareMethod(ctx);
 
-  final allowmethod = (options['allow']?['method'] ?? '').toString();
-  if (!allowed(options['allow']?['method'], ctx.spec.method)) {
+  if (!allows(option(ctx, DERIVED['allowmethod']), ctx.spec.method)) {
     return ctx.error(
         'spec_method_allow',
         'Method "' +
             ctx.spec.method.toString() +
-            '" not allowed by SDK option allow.method value: "' +
-            allowmethod +
+            '" not allowed by SDK option ' +
+            optionPath('allow.method') +
+            ' value: "' +
+            allowText(option(ctx, OPTION['allow.method'])) +
             '"');
   }
 
@@ -68,9 +69,18 @@ dynamic makeSpec(dynamic ctx) {
     ctx.ctrl['explain']['spec'] = ctx.spec;
   }
 
+  // Whatever prepareAuth sets in the query, under whichever name, is the
+  // credential; a key it leaves as it was is the caller's.
+  final query = Map.of((ctx.spec.query ?? {}) as Map);
+
   final spec = prepareAuth(ctx);
 
   if (!iserr(spec)) {
+    final sent = spec.query is Map ? spec.query as Map : {};
+    spec.authquery = sent.keys
+        .where((key) => sent[key] != query[key])
+        .map((key) => key.toString())
+        .toList();
     ctx.spec = spec;
   }
 

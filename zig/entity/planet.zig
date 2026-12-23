@@ -8,6 +8,7 @@ const types = @import("../core/types.zig");
 const ctxmod = @import("../core/context.zig");
 const utility_mod = @import("../core/utility.zig");
 const sdk = @import("../core/sdk.zig");
+const binmod = @import("../core/binary.zig");
 
 const Value = h.Value;
 const Context = ctxmod.Context;
@@ -35,6 +36,8 @@ pub const EntListResult = union(enum) {
 };
 
 pub const PlanetEntity = struct {
+    pub const Result = EntResult;
+
     name: []const u8 = "planet",
     client: *sdk.VoxgigSolardemoSDK,
     utility: *Utility,
@@ -44,12 +47,21 @@ pub const PlanetEntity = struct {
     entctx: ?*Context = null,
     // Set when a remove marks this instance deleted.
     deleted: bool = false,
+    binary_info: binmod.SlotInfos = .empty,
+    binary_tokens: binmod.SlotTokens = .empty,
 
-    pub fn new(client: *sdk.VoxgigSolardemoSDK, entopts_in: Value) *PlanetEntity {
-        const entopts: Value = switch (entopts_in) {
-            .object => entopts_in,
-            else => h.omap(),
-        };
+    // `active` is the one entity option; any other member of the accessor's
+    // argument starts the match, so an argument holding `planet_id` names the parent.
+    pub fn new(client: *sdk.VoxgigSolardemoSDK, entarg: Value) *PlanetEntity {
+        const entopts = h.omap();
+        const start = h.omap();
+        if (entarg == .object) {
+            var it = entarg.object.iterator();
+            while (it.next()) |kv| {
+                const into = if (std.mem.eql(u8, kv.key_ptr.*, "active")) entopts else start;
+                h.setp(into, kv.key_ptr.*, h.clone(kv.value_ptr.*));
+            }
+        }
         const act = h.get_bool(entopts, "active");
         if (act == null) {
             h.setp(entopts, "active", h.vbool(true));
@@ -64,7 +76,7 @@ pub const PlanetEntity = struct {
             .utility = client.get_utility(),
             .entopts = entopts,
             .data = h.omap(),
-            .mtch = h.omap(),
+            .mtch = start,
             .entctx = null,
         };
 
@@ -112,27 +124,34 @@ pub const PlanetEntity = struct {
         return self.deleted;
     }
 
+    // A failed step leaves through make_error, then PreDone, which it skipped.
+    fn opFailed(self: *PlanetEntity, ctx: *Context) OpResult {
+        const res = self.opError(ctx);
+        self.utility.feature_hook(ctx, "PreDone");
+        return res;
+    }
+
     fn run_op(self: *PlanetEntity, ctx: *Context, post_done: *const fn (*PlanetEntity, *Context) void) OpResult {
         const utility = self.utility;
 
         self.utility.feature_hook(ctx, "PrePoint");
-        const point = utility.make_point(ctx) catch return self.opError(ctx);
+        const point = utility.make_point(ctx) catch return self.opFailed(ctx);
         ctx.out_set("point", OutVal{ .val = point });
 
         self.utility.feature_hook(ctx, "PreSpec");
-        const spec = utility.make_spec(ctx) catch return self.opError(ctx);
+        const spec = utility.make_spec(ctx) catch return self.opFailed(ctx);
         ctx.out_set("spec", OutVal{ .spec = spec });
 
         self.utility.feature_hook(ctx, "PreRequest");
-        const resp = utility.make_request(ctx) catch return self.opError(ctx);
+        const resp = utility.make_request(ctx) catch return self.opFailed(ctx);
         ctx.out_set("request", OutVal{ .response = resp });
 
         self.utility.feature_hook(ctx, "PreResponse");
-        const resp2 = utility.make_response(ctx) catch return self.opError(ctx);
+        const resp2 = utility.make_response(ctx) catch return self.opFailed(ctx);
         ctx.out_set("response", OutVal{ .response = resp2 });
 
         self.utility.feature_hook(ctx, "PreResult");
-        const result = utility.make_result(ctx) catch return self.opError(ctx);
+        const result = utility.make_result(ctx) catch return self.opFailed(ctx);
         ctx.out_set("result", OutVal{ .result = result });
 
         self.utility.feature_hook(ctx, "PreDone");
@@ -201,23 +220,23 @@ pub const PlanetEntity = struct {
         // active streaming feature attaches result.stream on PreResult). A
         // failed step leaves through make_error, as an operation's does.
         utility.feature_hook(ctx, "PrePoint");
-        const point = utility.make_point(ctx) catch return streamItems(self.opError(ctx));
+        const point = utility.make_point(ctx) catch return streamItems(self.opFailed(ctx));
         ctx.out_set("point", OutVal{ .val = point });
 
         utility.feature_hook(ctx, "PreSpec");
-        const spec = utility.make_spec(ctx) catch return streamItems(self.opError(ctx));
+        const spec = utility.make_spec(ctx) catch return streamItems(self.opFailed(ctx));
         ctx.out_set("spec", OutVal{ .spec = spec });
 
         utility.feature_hook(ctx, "PreRequest");
-        const resp = utility.make_request(ctx) catch return streamItems(self.opError(ctx));
+        const resp = utility.make_request(ctx) catch return streamItems(self.opFailed(ctx));
         ctx.out_set("request", OutVal{ .response = resp });
 
         utility.feature_hook(ctx, "PreResponse");
-        const resp2 = utility.make_response(ctx) catch return streamItems(self.opError(ctx));
+        const resp2 = utility.make_response(ctx) catch return streamItems(self.opFailed(ctx));
         ctx.out_set("response", OutVal{ .response = resp2 });
 
         utility.feature_hook(ctx, "PreResult");
-        const result = utility.make_result(ctx) catch return streamItems(self.opError(ctx));
+        const result = utility.make_result(ctx) catch return streamItems(self.opFailed(ctx));
         ctx.out_set("result", OutVal{ .result = result });
 
         utility.feature_hook(ctx, "PreDone");
@@ -298,18 +317,23 @@ pub const PlanetEntity = struct {
 
     // ---- CRUD operations ----
 
-
     pub fn load(self: *PlanetEntity, reqmatch: Value, ctrl: Value) EntResult {
+        return self.load_with(reqmatch, ctrl, .{});
+    }
+
+    pub fn load_with(self: *PlanetEntity, reqmatch: Value, ctrl: Value, opwith: binmod.OpWith) EntResult {
         const ctx = self.utility.make_context(CtxSpec{
             .opname = "load",
             .ctrl = ctrl,
             .mtch = self.mtch,
             .data = self.data,
             .reqmatch = reqmatch,
+            .sources = opwith.sources,
+            .transfer = opwith.transfer,
         }, self.ent_ctx());
         return self.run_op_ent(ctx, load_post_done);
     }
-    
+
     fn load_post_done(self: *PlanetEntity, ctx: *Context) void {
         if (ctx.result) |result| {
             const resmatch = result.resmatch;
@@ -321,8 +345,6 @@ pub const PlanetEntity = struct {
             }
         }
     }
-    
-
 
     pub fn list(self: *PlanetEntity, reqmatch: Value, ctrl: Value) EntListResult {
         const ctx = self.utility.make_context(CtxSpec{
@@ -336,7 +358,7 @@ pub const PlanetEntity = struct {
             .err => |e| return EntListResult{ .err = e },
             .ok => |v| v,
         };
-    
+
         // `list` resolves to one ENTITY per record. make_result cannot build them
         // here — it works in Value, which has no slot for an entity — so the op
         // does, mirroring what the dynamic targets get from make_result.
@@ -348,30 +370,34 @@ pub const PlanetEntity = struct {
                 items.append(h.A(), ent) catch {};
             }
         }
-    
+
         return EntListResult{ .ok = items.toOwnedSlice(h.A()) catch &[_]*PlanetEntity{} };
     }
-    
+
     fn list_post_done(self: *PlanetEntity, ctx: *Context) void {
         if (ctx.result) |result| {
             const resmatch = result.resmatch;
             if (resmatch == .object) self.mtch = resmatch;
         }
     }
-    
-
 
     pub fn create(self: *PlanetEntity, reqdata: Value, ctrl: Value) EntResult {
+        return self.create_with(reqdata, ctrl, .{});
+    }
+
+    pub fn create_with(self: *PlanetEntity, reqdata: Value, ctrl: Value, opwith: binmod.OpWith) EntResult {
         const ctx = self.utility.make_context(CtxSpec{
             .opname = "create",
             .ctrl = ctrl,
             .mtch = self.mtch,
             .data = self.data,
             .reqdata = reqdata,
+            .sources = opwith.sources,
+            .transfer = opwith.transfer,
         }, self.ent_ctx());
         return self.run_op_ent(ctx, create_post_done);
     }
-    
+
     fn create_post_done(self: *PlanetEntity, ctx: *Context) void {
         if (ctx.result) |result| {
             const resdata = result.resdata;
@@ -381,20 +407,24 @@ pub const PlanetEntity = struct {
             }
         }
     }
-    
-
 
     pub fn update(self: *PlanetEntity, reqdata: Value, ctrl: Value) EntResult {
+        return self.update_with(reqdata, ctrl, .{});
+    }
+
+    pub fn update_with(self: *PlanetEntity, reqdata: Value, ctrl: Value, opwith: binmod.OpWith) EntResult {
         const ctx = self.utility.make_context(CtxSpec{
             .opname = "update",
             .ctrl = ctrl,
             .mtch = self.mtch,
             .data = self.data,
             .reqdata = reqdata,
+            .sources = opwith.sources,
+            .transfer = opwith.transfer,
         }, self.ent_ctx());
         return self.run_op_ent(ctx, update_post_done);
     }
-    
+
     fn update_post_done(self: *PlanetEntity, ctx: *Context) void {
         if (ctx.result) |result| {
             const resmatch = result.resmatch;
@@ -406,7 +436,6 @@ pub const PlanetEntity = struct {
             }
         }
     }
-    
 
     pub fn patch(self: *PlanetEntity, _reqdata: Value, _ctrl: Value) EntResult {
         _ = _reqdata;
@@ -414,6 +443,12 @@ pub const PlanetEntity = struct {
         return .{ .err = h.unsupported_op("patch", self.name) };
     }
 
+    pub fn patch_with(self: *PlanetEntity, _reqdata: Value, _ctrl: Value, _opwith: binmod.OpWith) EntResult {
+        _ = _reqdata;
+        _ = _ctrl;
+        _ = _opwith;
+        return .{ .err = h.unsupported_op("patch", self.name) };
+    }
 
     pub fn remove(self: *PlanetEntity, reqmatch: Value, ctrl: Value) EntResult {
         const ctx = self.utility.make_context(CtxSpec{
@@ -428,7 +463,7 @@ pub const PlanetEntity = struct {
         if (res == .ok) self.mark_deleted();
         return res;
     }
-    
+
     fn remove_post_done(self: *PlanetEntity, ctx: *Context) void {
         if (ctx.result) |result| {
             const resmatch = result.resmatch;
@@ -440,5 +475,4 @@ pub const PlanetEntity = struct {
             }
         }
     }
-    
 };

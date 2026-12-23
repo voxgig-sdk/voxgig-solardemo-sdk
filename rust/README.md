@@ -28,6 +28,28 @@ voxgig-voxgig-solardemo-sdk = { path = "../voxgig-solardemo-sdk/rust" }
 ```
 
 
+### On Windows
+
+The Makefile's `publish` recipe runs Unix shell commands: on Windows, run
+it from Git Bash or WSL. Its other recipes call the toolchain
+directly and run from any shell, and each one names the command it runs.
+
+## Set up with a coding agent
+
+To add this SDK to a project with a coding agent, paste this prompt into
+the agent in that project:
+
+```text
+Add the Solar System API SDK for Rust to this project.
+Install it from the release tag at https://github.com/voxgig-sdk/voxgig-solardemo-sdk/tags. Its test client is `test_sdk(Value::Noval, Value::Noval)`.
+Write one test that builds the test client, which answers from an
+in-memory mock with no network or credentials, calls one entity
+operation and checks the result. Entity operations return the entity,
+not plain data. Run the test until it passes.
+Then show me how to build the live client.
+```
+
+
 ## Tutorial: your first API call
 
 This tutorial walks through creating a client, listing entities, and loading a specific record.
@@ -47,8 +69,8 @@ the `Result`. `data(None)` reads an entity's record.
 
 ```rust
 match client.moon(Value::Noval).list(jo(vec![("planet_id", Value::str("example"))]), Value::Noval) {
-    Ok(moons) => {
-        for moon in &moons {
+    Ok(moon_list) => {
+        for moon in &moon_list {
             println!("{:?}", moon.data(None));
         }
     }
@@ -89,8 +111,8 @@ Entity operations return a `Result`, so match on `Ok` and `Err`:
 
 ```rust
 match client.planet(Value::Noval).list(Value::Noval, Value::Noval) {
-    Ok(planets) => {
-        for planet in &planets {
+    Ok(planet_list) => {
+        for planet in &planet_list {
             println!("{:?}", planet.data(None));
         }
     }
@@ -216,12 +238,31 @@ none) carrying any of the following keys:
 
 | Option | Value type | Description |
 | --- | --- | --- |
-| `base` | `string` | Base URL of the API server. |
-| `prefix` | `string` | URL path prefix prepended to all requests. |
-| `suffix` | `string` | URL path suffix appended to all requests. |
-| `headers` | `map` | Headers sent with every request. |
-| `feature` | `map` | Feature activation flags. |
-| `system` | `map` | System overrides, such as a custom fetch function. |
+| `client.id` | string | The client id an OAuth2 token exchange sends. |
+| `client.scope` | string | The scope an OAuth2 token exchange asks for. |
+| `client.secret` | string | The client secret an OAuth2 token exchange sends. |
+| `refresh` | string | The refresh token an OAuth2 token exchange sends. |
+| `base` | string | The base URL every request path is joined to. |
+| `path.prefix` | string | A path added before every request path. |
+| `path.suffix` | string | A path added after every request path. |
+| `server.name` | string \| nil | The name of a declared server. A non-empty base URL option wins. |
+| `server.variable` | map | Values for the variables in the base URL, keyed by variable name. |
+| `headers` | map | Headers sent with every request, keyed by header name. |
+| `params` | map | Default values for path and query parameters, keyed by parameter name. A value given on the call or the entity wins, and an operation never receives a parameter it does not declare. |
+| `limit.buffer` | number \| nil | The most bytes a response body read into memory may hold. Unset, the client allows 16 MiB. |
+| `system.fetch` | any | A transport function the client sends every request through, in place of its own. |
+| `test.active` | boolean | Whether the client is in test mode, answered by the test feature's mock transport. |
+| `tls.ca` | string | A PEM certificate authority, trusted in place of the system's. |
+| `tls.fingerprint` | string | The SHA-256 fingerprint of the one server certificate to trust. |
+| `allow.method` | list | The HTTP methods the client may send. |
+| `allow.op` | list | The operations the client may call, each an operation key such as `load` or `<entity>.<op>`. |
+| `clean.active` | boolean | Whether the client masks credentials in everything it emits. |
+| `clean.hint` | integer | How many trailing characters of a masked value stay visible. |
+| `clean.keys` | list | Field names whose values are masked, matched by containment ignoring case, `-` and `_`. |
+| `clean.mask` | string | The text that replaces a masked value. |
+| `clean.min` | integer | The length of the shortest value the client registers for masking. |
+| `clean.values` | list | Further values to mask wherever they appear. |
+| `feature` | map | Settings per feature, keyed by feature name. Each feature lists its own options. |
 
 ### test_sdk
 
@@ -238,7 +279,7 @@ Creates a test-mode client with mock transport. Both arguments may be
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| `options_map` | `() -> Value` | Deep copy of the current SDK options. |
+| `options` | `() -> Value` | Deep copy of the current SDK options. |
 | `get_utility` | `() -> Rc<Utility>` | Copy of the SDK utility object. |
 | `prepare` | `(fetchargs: Value) -> Result<Value, VoxgigSolardemoError>` | Build an HTTP request definition without sending. |
 | `direct` | `(fetchargs: Value) -> Result<Value, VoxgigSolardemoError>` | Build and send an HTTP request. `Ok` is a result map (branch on `ok`). |
@@ -278,7 +319,10 @@ it returns a result `Value::Map` you branch on via `getp(&result, "ok")`:
 | `status` | `number` | HTTP status code. |
 | `headers` | `map` | Response headers. |
 | `data` | `any` | Parsed JSON response body. |
+| `text` | `string` | Response body as received, before parsing. |
 
+`text` is empty when the response has no body, and absent when the body is
+bytes rather than text or the client is in test mode.
 On error, `ok` is `false` and `err` carries the error value.
 
 ### Entities
@@ -352,8 +396,8 @@ println!("{:?}", moon.data(None));
 #### Example: List
 
 ```rust
-let moons = client.moon(Value::Noval).list(jo(vec![("planet_id", Value::str("example"))]), Value::Noval).unwrap();
-for moon in &moons {
+let moon_list = client.moon(Value::Noval).list(jo(vec![("planet_id", Value::str("example"))]), Value::Noval).unwrap();
+for moon in &moon_list {
     println!("{:?}", moon.data(None));
 }
 ```
@@ -407,8 +451,8 @@ println!("{:?}", planet.data(None));
 #### Example: List
 
 ```rust
-let planets = client.planet(Value::Noval).list(Value::Noval, Value::Noval).unwrap();
-for planet in &planets {
+let planet_list = client.planet(Value::Noval).list(Value::Noval, Value::Noval).unwrap();
+for planet in &planet_list {
     println!("{:?}", planet.data(None));
 }
 ```
@@ -458,6 +502,12 @@ Debug capture.
 | `active` | `false` |
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
+| `trace` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `onEntry` | function |
 
 Set `feature.debug.active` to enable it, then override any of the options above.
 
@@ -472,6 +522,10 @@ Idempotency.
 | `methods` | `['POST', 'PUT', 'PATCH', 'DELETE']` |
 | `ops` | `['create', 'update', 'remove']` |
 
+| Option | Type |
+|---|---|
+| `keygen` | function |
+
 Set `feature.idempotency.active` to enable it, then override any of the options above.
 
 ### metrics
@@ -481,6 +535,11 @@ Metrics.
 | Option | Default |
 |---|---|
 | `active` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `sink` | function |
 
 Set `feature.metrics.active` to enable it, then override any of the options above.
 
@@ -495,8 +554,14 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
+
+| Option | Type |
+|---|---|
+| `limit` | number |
+| `ops` | list |
 
 Set `feature.paging.active` to enable it, then override any of the options above.
 
@@ -507,8 +572,13 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
+
+| Option | Type |
+|---|---|
+| `burst` | number |
+| `now` | function |
+| `sleep` | function |
 
 Set `feature.ratelimit.active` to enable it, then override any of the options above.
 
@@ -529,6 +599,11 @@ Retry.
 | `retries` | `2` |
 | `statuses` | `[408, 425, 429, 500, 502, 503, 504]` |
 
+| Option | Type |
+|---|---|
+| `jitter` | boolean |
+| `sleep` | function |
+
 Set `feature.retry.active` to enable it, then override any of the options above.
 
 `retry` wraps the transport, so its position among the other
@@ -543,8 +618,8 @@ Secrets.
 |---|---|
 | `active` | `false` |
 | `cache` | `true` |
-| `exchange` | `{active: false, method: 'POST', path: 'auth/token', redirect: 'refuse', refresh: '', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401]}` |
-| `name` | `'apikey'` |
+| `exchange` | `{active: false, grant: 'refresh_token', method: 'POST', path: 'auth/token', redirect: 'refuse', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401], url: ''}` |
+| `name` | `''` |
 | `providers` | `[]` |
 
 Set `feature.secrets.active` to enable it, then override any of the options above.
@@ -561,6 +636,12 @@ Test transport.
 |---|---|
 | `active` | `false` |
 
+| Option | Type |
+|---|---|
+| `binary` | map |
+| `entity` | map |
+| `net` | any |
+
 Set `feature.test.active` to enable it, then override any of the options above.
 
 ### timeout
@@ -571,6 +652,12 @@ Timeout.
 |---|---|
 | `active` | `false` |
 | `ms` | `30000` |
+
+| Option | Type |
+|---|---|
+| `clearTimer` | function |
+| `now` | function |
+| `setTimer` | function |
 
 Set `feature.timeout.active` to enable it, then override any of the options above.
 
@@ -653,6 +740,22 @@ rust/
 The public API is re-exported from the crate root, so `use voxgig_solardemo_sdk::{...}`
 reaches the SDK client, `Value`, and the `jo` / `ja` / `getp` helpers
 directly. Import entity or utility modules only when needed.
+
+### Clients and threads
+
+A client, its entities and each `Value` are built on `Rc` and
+`RefCell`, so none of them moves to another thread, and each thread that
+calls the API makes a client of its own. Each thread that makes a client holds
+one copy of the model's config: the thread builds it with its first client,
+its clients share it, and it stays until the thread ends. For a model of 20
+entities, in a release build on Linux, one client on one thread raised a
+program's resident size by about 2.4 MB: 1 MB of it was the thread's copy of
+the config, and the rest the SDK's code, loaded once per program. One client
+on each of four threads raised it by about 5.4 MB, four copies of 1 MB, and a
+second client on a thread that already had one added about 40 KB. The copy
+grows with the model. A program with many threads makes its clients on a few
+of them, such as a small pool of workers that each keep one client, rather
+than on every thread.
 
 ### Entity state
 

@@ -52,6 +52,7 @@
                       "orig" "planet_id"
                       "reqd" true
                       "type" "`$STRING`")))
+                "credential" "none"
                 "kind" "http"
                 "method" "POST"
                 "orig" "/api/planet/{planet_id}/moon"
@@ -92,6 +93,7 @@
                       "orig" "planet_id"
                       "reqd" true
                       "type" "`$STRING`")))
+                "credential" "none"
                 "kind" "http"
                 "method" "GET"
                 "orig" "/api/planet/{planet_id}/moon"
@@ -138,6 +140,7 @@
                       "orig" "planet_id"
                       "reqd" true
                       "type" "`$STRING`")))
+                "credential" "none"
                 "kind" "http"
                 "method" "GET"
                 "orig" "/api/planet/{planet_id}/moon/{moon_id}"
@@ -190,6 +193,7 @@
                       "orig" "planet_id"
                       "reqd" true
                       "type" "`$STRING`")))
+                "credential" "none"
                 "kind" "http"
                 "method" "DELETE"
                 "orig" "/api/planet/{planet_id}/moon/{moon_id}"
@@ -239,6 +243,7 @@
                       "orig" "planet_id"
                       "reqd" true
                       "type" "`$STRING`")))
+                "credential" "none"
                 "kind" "http"
                 "method" "PUT"
                 "orig" "/api/planet/{planet_id}/moon/{moon_id}"
@@ -275,7 +280,9 @@
         "relations" (vs/jm
           "ancestors" (vs/jt
             (vs/jt
-              "$.main.kit.entity.planet"))))
+              (vs/jm
+                "entity" "$.main.kit.entity.planet"
+                "kind" "param")))))
       "planet" (vs/jm
         "fields" (vs/jt
           (vs/jm
@@ -335,6 +342,7 @@
                       "orig" "planet_id"
                       "reqd" true
                       "type" "`$STRING`")))
+                "credential" "none"
                 "kind" "http"
                 "method" "POST"
                 "orig" "/api/planet/{planet_id}/forbid"
@@ -374,6 +382,7 @@
                       "orig" "planet_id"
                       "reqd" true
                       "type" "`$STRING`")))
+                "credential" "none"
                 "kind" "http"
                 "method" "POST"
                 "orig" "/api/planet/{planet_id}/terraform"
@@ -406,6 +415,7 @@
                   "res" "`body`"))
               (vs/jm
                 "args" (vs/jm)
+                "credential" "none"
                 "kind" "http"
                 "method" "POST"
                 "orig" "/api/planet"
@@ -431,6 +441,7 @@
             "points" (vs/jt
               (vs/jm
                 "args" (vs/jm)
+                "credential" "none"
                 "kind" "http"
                 "method" "GET"
                 "orig" "/api/planet"
@@ -463,6 +474,7 @@
                       "orig" "planet_id"
                       "reqd" true
                       "type" "`$STRING`")))
+                "credential" "none"
                 "kind" "http"
                 "method" "GET"
                 "orig" "/api/planet/{planet_id}"
@@ -502,6 +514,7 @@
                       "orig" "planet_id"
                       "reqd" true
                       "type" "`$STRING`")))
+                "credential" "none"
                 "kind" "http"
                 "method" "DELETE"
                 "orig" "/api/planet/{planet_id}"
@@ -538,6 +551,7 @@
                       "orig" "planet_id"
                       "reqd" true
                       "type" "`$STRING`")))
+                "credential" "none"
                 "kind" "http"
                 "method" "PUT"
                 "orig" "/api/planet/{planet_id}"
@@ -578,11 +592,12 @@
             "api-key"
             "apikey"
             "x-api-key"
-            "idempotency-key"))
+            "idempotency-key")
+          "trace" false)
         "optspec" (vs/jm
           "now" "`$FUNCTION`"
           "onEntry" "`$FUNCTION`")
-        "strict" false
+        "strict" true
         "transport" "none")
       "idempotency" (vs/jm
         "options" (vs/jm
@@ -599,46 +614,51 @@
             "remove"))
         "optspec" (vs/jm
           "keygen" "`$FUNCTION`")
-        "strict" false
+        "strict" true
         "transport" "none")
       "metrics" (vs/jm
         "options" (vs/jm
           "active" false)
         "optspec" (vs/jm
-          "now" "`$FUNCTION`")
-        "strict" false
+          "now" "`$FUNCTION`"
+          "sink" "`$FUNCTION`")
+        "strict" true
         "transport" "none")
       "paging" (vs/jm
         "options" (vs/jm
           "active" false
-          "afterVar" "after"
-          "cursorParam" "cursor"
-          "firstVar" "first"
-          "limitParam" "limit"
-          "pageParam" "page"
-          "startPage" 1)
+          "next" "auto"
+          "param" (vs/jm
+            "cursor" "cursor"
+            "limit" "limit"
+            "page" "page")
+          "start" 1
+          "variable" (vs/jm
+            "after" "after"
+            "first" "first"))
         "optspec" (vs/jm
           "limit" "`$NUMBER`"
           "ops" "`$LIST`")
-        "strict" false
+        "strict" true
         "transport" "none")
       "ratelimit" (vs/jm
         "options" (vs/jm
           "active" false
-          "burst" 5
           "rate" 5)
         "optspec" (vs/jm
+          "burst" "`$NUMBER`"
           "now" "`$FUNCTION`"
           "sleep" "`$FUNCTION`")
-        "strict" false
+        "strict" true
         "transport" "wrap")
       "retry" (vs/jm
         "options" (vs/jm
           "active" false
+          "count" 2
+          "delay" (vs/jm
+            "max" 2000
+            "min" 50)
           "factor" 2
-          "maxDelay" 2000
-          "minDelay" 50
-          "retries" 2
           "statuses" (vs/jt
             408
             425
@@ -650,7 +670,7 @@
         "optspec" (vs/jm
           "jitter" "`$BOOLEAN`"
           "sleep" "`$FUNCTION`")
-        "strict" false
+        "strict" true
         "transport" "wrap")
       "secrets" (vs/jm
         "options" (vs/jm
@@ -658,27 +678,50 @@
           "cache" true
           "exchange" (vs/jm
             "active" false
+            "grant" "refresh_token"
             "method" "POST"
             "path" "auth/token"
             "redirect" "refuse"
-            "refresh" ""
             "request" "refresh_token"
             "response" "access_token"
             "retries" 1
             "statuses" (vs/jt
-              401))
-          "name" "apikey"
+              401)
+            "url" "")
+          "name" ""
           "providers" (vs/jt))
-        "optspec" (vs/jm)
-        "strict" false
+        "optspec" (vs/jm
+          "exchange" (vs/jm
+            "url" (vs/jt
+              "`$NOF`"
+              (vs/jm
+                "min" 1)
+              (vs/jt
+                "`$EXACT`"
+                "")
+              (vs/jt
+                "`$LIKE`"
+                "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]")
+              "`$NIL`")))
+        "strict" true
         "transport" "wrap")
       "test" (vs/jm
         "options" (vs/jm
           "active" false)
         "optspec" (vs/jm
+          "binary" "`$MAP`"
           "entity" "`$MAP`"
-          "net" "`$MAP`")
-        "strict" false
+          "net" (vs/jm
+            "body" "`$MAP`"
+            "errorTimes" "`$NUMBER`"
+            "failStatus" "`$NUMBER`"
+            "failTimes" "`$NUMBER`"
+            "latency" (vs/jm
+              "max" "`$NUMBER`"
+              "min" "`$NUMBER`")
+            "offline" "`$BOOLEAN`"
+            "sleep" "`$FUNCTION`"))
+        "strict" true
         "transport" "base")
       "timeout" (vs/jm
         "options" (vs/jm
@@ -688,7 +731,7 @@
           "clearTimer" "`$FUNCTION`"
           "now" "`$FUNCTION`"
           "setTimer" "`$FUNCTION`")
-        "strict" false
+        "strict" true
         "transport" "wrap"))
     "main" (vs/jm
       "name" "VoxgigSolardemo"
@@ -697,11 +740,18 @@
       "version" "0.1.0")
     "options" (vs/jm
       "base" "http://localhost:8901"
-      "entity" (vs/jm
-        "moon" (vs/jm)
-        "planet" (vs/jm))
       "headers" (vs/jm
-        "content-type" "application/json"))))
+        "content-type" "application/json"))
+    "servers" (vs/jt
+      (vs/jm
+        "name" "0"
+        "url" "http://localhost:8901"))))
+
+;; Built once, on first use, for every client to read. A caller that changes
+;; the config takes a fresh one from make-config.
+(def ^:private shared (delay (make-config)))
+
+(defn shared-config [] @shared)
 
 (def feature-plugins
   {})

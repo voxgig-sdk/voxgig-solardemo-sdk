@@ -27,7 +27,7 @@ const AUTH = .{
     .basic = false,
 };
 
-const CANARY_APIKEY = "CANARY-APIKEY-k9x2m7q4p1";
+const CANARY_CREDENTIAL = "CANARY-APIKEY-k9x2m7q4p1";
 const CANARY_SECRET = "CANARY-SECRET-w3e8r5t2y6";
 const CANARY_HEADER = "CANARY-HEADER-z1x4c7v0b3";
 const CANARY_VALUE = "CANARY-VALUE-n5m8b2v9c4";
@@ -50,12 +50,12 @@ fn base64_std(text: []const u8) []const u8 {
 // Every form a canary can travel in.
 fn forms() [][]const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    for ([_][]const u8{ CANARY_APIKEY, CANARY_SECRET, CANARY_HEADER, CANARY_VALUE }) |v| {
+    for ([_][]const u8{ CANARY_CREDENTIAL, CANARY_SECRET, CANARY_HEADER, CANARY_VALUE }) |v| {
         out.append(h.A(), v) catch {};
         out.append(h.A(), base64_std(v)) catch {};
         out.append(h.A(), h.esc_url(v)) catch {};
     }
-    out.append(h.A(), base64_std(fmt("{s}:{s}", .{ CANARY_APIKEY, CANARY_SECRET }))) catch {};
+    out.append(h.A(), base64_std(fmt("{s}:{s}", .{ CANARY_CREDENTIAL, CANARY_SECRET }))) catch {};
     return out.toOwnedSlice(h.A()) catch &.{};
 }
 
@@ -88,7 +88,7 @@ const Sinks = struct {
     }
 };
 
-// A sink callback (audit sink, telemetry exporter, debug onEntry, cost sink)
+// A sink callback (audit sink, telemetry exporter, debug sink, cost sink)
 // that records each record's forms under its name.
 const Capture = struct {
     sinks: *Sinks,
@@ -322,8 +322,11 @@ const Transport = struct {
         const url = h.scalar_str(h.get_elem(arg, h.vnum(0), vnull()));
         sent = h.getp(h.get_elem(arg, h.vnum(1), vnull()), "body");
         return switch (self.scenario) {
-            .ok => response(200, h.jo(&.{ .{ "id", h.vstr("i1") }, .{ "name", h.vstr("n1") } }),
-                h.jo(&.{.{ "x-session-token", h.vstr("RESP-TOKEN-a1b2c3d4e5") }})),
+            .ok => response(
+                200,
+                h.jo(&.{ .{ "id", h.vstr("i1") }, .{ "name", h.vstr("n1") } }),
+                h.jo(&.{.{ "x-session-token", h.vstr("RESP-TOKEN-a1b2c3d4e5") }}),
+            ),
             .notfound => response(404, h.jo(&.{.{ "error", h.vstr("no such record") }}), vnull()),
             .server => response(500, h.jo(&.{.{ "error", h.vstr("boom") }}), vnull()),
             .transport => h.jo(&.{.{ "__err__", h.vstr(fmt("socket hang up (URL was: \"{s}\")", .{url})) }}),
@@ -347,23 +350,63 @@ const Transport = struct {
     }
 };
 
-// Offline, as every generated suite is: the test OPTION resolves a required
-// server variable to test-<name>, and installs no transport.
+// A signing scheme places no credential in the request: its signature is
+// written on the transport's own copy, which no diagnostic reads.
+fn signs() bool {
+    const client = sdk.SDK.new(fh.at_path(credential(offline(h.omap()), true))).ok;
+    const name = h.getpath(&.{ "auth", "scheme" }, fh.at_home(client.options()));
+    const schemes = h.getp(client.get_root_ctx().config, "schemes");
+    if (name != .string or schemes != .array) return false;
+    for (schemes.array.data.items) |s| {
+        const sn = h.getp(s, "name");
+        const kind = h.getp(s, "kind");
+        if (sn == .string and std.mem.eql(u8, sn.string, name.string)) {
+            return kind == .string and std.mem.eql(u8, kind.string, "hmac");
+        }
+    }
+    return false;
+}
+
+// Offline, as every generated suite is: test mode resolves a required server
+// variable to test-<name>, and the mock transport stays off unless the caller
+// set feature.test.active, so the scenario's own transport answers.
 fn offline(options: Value) Value {
+    if (fh.fh_has_feature("test") and null == sdk.option.lookup(options, "feature.test.active")) {
+        sdk.option.place(options, "feature.test.active", h.vbool(false));
+    }
     h.setp(options, "test", h.jo(&.{.{ "active", h.vbool(true) }}));
     return options;
+}
+
+// These options with the canary credential at the option the client's scheme
+// binds it to, and, where `secret` is set, the canary secret at its second.
+fn credential(options: Value, secret: bool) Value {
+    return fh.bound(options, CANARY_CREDENTIAL, if (secret) CANARY_SECRET else null);
+}
+
+fn credentialId() ?[]const u8 {
+    return sdk.option.slot_id(fh.scheme_of(h.omap()), null);
+}
+
+// The values a sweep's client registers. Where the client takes no
+// credential, nothing else registers the credential canary the scenarios quote.
+fn sweepValues() Value {
+    if (null != credentialId()) return h.ja(&.{h.vstr(CANARY_VALUE)});
+    return h.ja(&.{ h.vstr(CANARY_VALUE), h.vstr(CANARY_CREDENTIAL) });
 }
 
 fn makeSdk(scenario: Scenario, sinks: *Sinks, clean_active: bool, extra: ?sdk.Feature) *sdk.SDK {
     return makeSdkWith(scenario, sinks, clean_active, extra, vnull());
 }
 
-fn makeSdkWith(scenario: Scenario, sinks: *Sinks, clean_active: bool, extra: ?sdk.Feature, auth: Value) *sdk.SDK {
+// Every diagnostic feature this SDK ships, switched on with a capturing sink.
+fn diagnostics(sinks: *Sinks) Value {
     const feature = h.omap();
     if (fh.fh_has_feature("log")) h.setp(feature, "log", h.jo(&.{.{ "active", h.vbool(true) }}));
     if (fh.fh_has_feature("debug")) h.setp(feature, "debug", h.jo(&.{
         .{ "active", h.vbool(true) },
-        .{ "onEntry", Capture.make(sinks, "debug") },
+        .{ "sink", Capture.make(sinks, "debug") },
+        .{ "trace", h.vbool(true) },
     }));
     if (fh.fh_has_feature("audit")) h.setp(feature, "audit", h.jo(&.{
         .{ "active", h.vbool(true) },
@@ -379,22 +422,25 @@ fn makeSdkWith(scenario: Scenario, sinks: *Sinks, clean_active: bool, extra: ?sd
     }));
     if (fh.fh_has_feature("metrics")) h.setp(feature, "metrics", h.jo(&.{.{ "active", h.vbool(true) }}));
     if (fh.fh_has_feature("clienttrack")) h.setp(feature, "clienttrack", h.jo(&.{.{ "active", h.vbool(true) }}));
+    return feature;
+}
 
-    const clean = h.jo(&.{.{ "values", h.vstr(CANARY_VALUE) }});
+fn makeSdkWith(scenario: Scenario, sinks: *Sinks, clean_active: bool, extra: ?sdk.Feature, auth: Value) *sdk.SDK {
+    const feature = diagnostics(sinks);
+    const clean = h.jo(&.{.{ "values", sweepValues() }});
     if (!clean_active) h.setp(clean, "active", h.vbool(false));
 
     const options = offline(h.jo(&.{
-        .{ "apikey", h.vstr(CANARY_APIKEY) },
-        .{ "secret", h.vstr(CANARY_SECRET) },
         .{ "headers", h.jo(&.{.{ "X-Custom-Token", h.vstr(CANARY_HEADER) }}) },
         .{ "clean", clean },
         .{ "feature", feature },
         .{ "system", h.jo(&.{.{ "fetch", Transport.make(scenario) }}) },
     }));
     if (auth == .object) h.setp(options, "auth", auth);
+    const withcred = credential(options, true);
 
-    if (extra) |f| return sdk.SDK.new_with(options, &.{ CaptureFeature.make(sinks), f }).ok;
-    return sdk.SDK.new_with(options, &.{CaptureFeature.make(sinks)}).ok;
+    if (extra) |f| return fh.extended_client(withcred, &.{ CaptureFeature.make(sinks), f }).ok;
+    return fh.extended_client(withcred, &.{CaptureFeature.make(sinks)}).ok;
 }
 
 // ---- the candidate operations, from the model ---------------------------
@@ -564,10 +610,9 @@ fn usableOp() ?Target {
         const filled = h.omap();
         for (cand.params) |p| h.setp(filled, p, h.vstr("p1"));
         for ([_]Value{ h.omap(), filled }) |mtch| {
-            const plain = sdk.SDK.new(offline(h.jo(&.{
-                .{ "apikey", h.vstr(CANARY_APIKEY) },
+            const plain = sdk.SDK.new(fh.at_path(credential(offline(h.jo(&.{
                 .{ "system", h.jo(&.{.{ "fetch", Transport.make(.ok) }}) },
-            }))).ok;
+            })), false))).ok;
             if (cand.run(plain, h.clone(mtch), h.omap()).ok) {
                 return .{ .run = cand.run, .stream = cand.stream, .mtch = mtch };
             }
@@ -586,7 +631,7 @@ const BinaryTarget = struct { target: Target, media: Value };
 // binary, with every path parameter of that point filled in, and the media
 // type the point declares.
 fn binaryOp() ?BinaryTarget {
-    const plain = sdk.SDK.new(offline(h.jo(&.{.{ "apikey", h.vstr(CANARY_APIKEY) }}))).ok;
+    const plain = sdk.SDK.new(fh.at_path(credential(offline(h.omap()), false))).ok;
     const entities = h.getp(plain.get_root_ctx().config, "entity");
     for (CANDIDATES) |cand| {
         const dot = std.mem.indexOfScalar(u8, cand.name, '.') orelse continue;
@@ -602,6 +647,12 @@ fn binaryOp() ?BinaryTarget {
             if (params == .array) {
                 for (params.array.data.items) |p| {
                     if (h.get_str(p, "name")) |pname| h.setp(mtch, pname, h.vstr("p1"));
+                }
+            }
+            const exist = h.getp(h.getp(point, "select"), "exist");
+            if (exist == .array) {
+                for (exist.array.data.items) |f| {
+                    if (f == .string and h.is_noval(h.getp(mtch, f.string))) h.setp(mtch, f.string, h.vstr("p1"));
                 }
             }
             const action = h.getp(h.getp(point, "select"), "$action");
@@ -693,6 +744,160 @@ fn ctrlFor(v: Variant) Value {
     };
 }
 
+// ---- a capability URL: the Location of a redirect to another origin -----
+
+// Another origin's presigned address, with a marker in its path and in a
+// query value.
+const CAP_HOST = "files.example.net";
+const CAP_PATH = "CANARY-CAPPATH-r6t1y8u3i5";
+const CAP_SIG = "CANARY-CAPSIG-o2p7a4s9d3";
+const CAPABILITY = "https://" ++ CAP_HOST ++ "/" ++ CAP_PATH ++ "/object.bin?sig=" ++ CAP_SIG ++ "&x=1";
+
+fn capabilityLeaks(text: []const u8) [][]const u8 {
+    var found: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ CAP_PATH, CAP_SIG }) |v| {
+        for ([_][]const u8{ v, base64_std(v), h.esc_url(v) }) |f| {
+            if (std.mem.indexOf(u8, text, f) != null) found.append(h.A(), f) catch {};
+        }
+    }
+    return found.toOwnedSlice(h.A()) catch &.{};
+}
+
+const Moved = struct { err: ?*sdk.h.SdkError, result: Value, match: Value };
+
+const TransferDef = struct {
+    name: []const u8,
+    read: bool,
+    media: []const u8,
+    run: *const fn (client: *sdk.SDK, ctrl: Value) Moved,
+};
+
+// Generated: every slot's read and write, each made through the entity's own
+// handle with the slot's path parameters set on the entity.
+const TRANSFERS = [_]TransferDef{};
+
+const NO_SLOT = "SKIP: no slot of this SDK moves bytes; nothing to sweep\n";
+
+// What the other origin answers once the redirect is followed.
+const Far = enum { ok, denied, transport };
+
+// Every URL the scripted fetch was asked for.
+var hops: std.ArrayList([]const u8) = .empty;
+
+const Chunks = struct {
+    data: []const u8,
+    done: bool = false,
+
+    fn call(p: *anyopaque, _: std.mem.Allocator, _: Value) anyerror!Value {
+        const self: *Chunks = @ptrCast(@alignCast(p));
+        if (self.done) return h.vstr("");
+        self.done = true;
+        return h.vstr(self.data);
+    }
+};
+
+// An answer from that origin, as a transport hands one on: it says where it
+// came from.
+fn farAnswer(status: i64, ctype: []const u8, url: []const u8, data: Value) Value {
+    return h.jo(&.{
+        .{ "status", h.vnum(status) },
+        .{ "statusText", h.vstr(if (status < 400) "OK" else "ERR") },
+        .{ "headers", h.jo(&.{ .{ "content-type", h.vstr(ctype) }, .{ "content-location", h.vstr(url) } }) },
+        .{ "json", h.json_thunk(data) },
+        .{ "url", h.vstr(url) },
+    });
+}
+
+// The fetch seam, scripted: the API redirects every transfer to the
+// capability URL, and that origin answers as far says. The SDK's own hop rule
+// decides whether the redirect is followed.
+const CapTransport = struct {
+    far: Far,
+    def: TransferDef,
+
+    fn call(p: *anyopaque, _: std.mem.Allocator, arg: Value) anyerror!Value {
+        const self: *CapTransport = @ptrCast(@alignCast(p));
+        const url = h.scalar_str(h.get_elem(arg, h.vnum(0), vnull()));
+        const fetchdef = h.get_elem(arg, h.vnum(1), vnull());
+        hops.append(h.A(), url) catch {};
+        if (!std.mem.startsWith(u8, url, "https://" ++ CAP_HOST ++ "/")) {
+            const get = std.ascii.eqlIgnoreCase(h.get_str(fetchdef, "method") orelse "GET", "GET");
+            return h.jo(&.{
+                .{ "status", h.vnum(if (get) 302 else 307) },
+                .{ "statusText", h.vstr("Found") },
+                .{ "headers", h.jo(&.{.{ "location", h.vstr(CAPABILITY) }}) },
+                .{ "json", h.json_thunk(vnull()) },
+                .{ "body", h.vstr("") },
+            });
+        }
+        switch (self.far) {
+            .ok => {
+                if (self.def.read) {
+                    const out = farAnswer(200, self.def.media, url, vnull());
+                    const c = h.A().create(Chunks) catch unreachable;
+                    c.* = .{ .data = CONTENT };
+                    h.setp(out, "stream", h.callable(@ptrCast(c), Chunks.call));
+                    return out;
+                }
+                const out = farAnswer(200, "application/json", url, h.jo(&.{.{ "id", h.vstr("p1") }}));
+                h.setp(out, "body", h.vstr("{\"id\":\"p1\"}"));
+                return out;
+            },
+            .denied => {
+                const out = farAnswer(403, "application/json", url, h.jo(&.{
+                    .{ "error", h.vstr("signature expired") },
+                    .{ "url", h.vstr(url) },
+                }));
+                // Written unescaped: the URL stands in the body exactly as it is.
+                h.setp(out, "body", h.vstr(fmt("{{\"error\":\"signature expired\",\"url\":\"{s}\"}}", .{url})));
+                return out;
+            },
+            .transport => return h.jo(&.{.{ "__err__", h.vstr(fmt("fetch failed (URL was: \"{s}\")", .{url})) }}),
+        }
+    }
+
+    fn make(far: Far, def: TransferDef) Value {
+        const s = h.A().create(CapTransport) catch unreachable;
+        s.* = .{ .far = far, .def = def };
+        return h.callable(@ptrCast(s), call);
+    }
+};
+
+// A live client: no test feature, the fetch seam scripted, a plain base. The
+// other origin is one a write may follow to where listed.
+fn capabilitySdk(sinks: *Sinks, listed: bool, clean_active: bool, fetch: Value) *sdk.SDK {
+    const feature = diagnostics(sinks);
+    h.setp(feature, "binary", h.jo(&.{
+        .{ "active", h.vbool(false) },
+        .{ "hosts", if (listed) h.ja(&.{h.vstr(CAP_HOST)}) else h.olist() },
+    }));
+    const clean = h.jo(&.{.{ "values", sweepValues() }});
+    if (!clean_active) h.setp(clean, "active", h.vbool(false));
+    const options = credential(offline(h.jo(&.{
+        .{ "base", h.vstr("https://api.example.test") },
+        .{ "clean", clean },
+        .{ "feature", feature },
+        .{ "system", h.jo(&.{.{ "fetch", fetch }}) },
+    })), true);
+    return fh.extended_client(options, &.{CaptureFeature.make(sinks)}).ok;
+}
+
+fn transfer(client: *sdk.SDK, def: TransferDef, ctrl: Value, sinks: *Sinks) ?*sdk.h.SdkError {
+    const held = h.getp(ctrl, "explain");
+    const out = def.run(client, ctrl);
+    if (out.err) |e| sinks.err("error", e);
+    if (out.result != .null) sinks.value("result", out.result);
+    sinks.value("match", out.match);
+    const explain = h.getp(ctrl, "explain");
+    if (explain == .object) sinks.value("explain", explain);
+    if (held == .object and (explain != .object or held.object != explain.object)) {
+        sinks.value("explain:held", held);
+    }
+    sinks.value("sdk:options", client.options());
+    sinks.ctx("sdk:root", client.get_root_ctx());
+    return out.err;
+}
+
 test "clean: no credential leaves the SDK in any form" {
     const target = usableOp() orelse {
         std.debug.print(NOTHING_TO_SWEEP, .{});
@@ -715,21 +920,23 @@ test "clean: no credential leaves the SDK in any form" {
 
     // A name given at run time replaces the declared one: the match leaves
     // out whichever name prepare_auth placed.
-    _ = drive(makeSdkWith(.ok, &sinks, true, null, h.jo(&.{.{ "name", h.vstr("zzcred") }})),
-        target, h.omap(), &sinks);
+    _ = drive(
+        makeSdkWith(.ok, &sinks, true, null, h.jo(&.{.{ "name", h.vstr("zzcred") }})),
+        target,
+        h.omap(),
+        &sinks,
+    );
 
-    // A credential mistyped as a map. The zig validator's failure is not
-    // raised (make_options keeps its input), so what the constructor produced
-    // is swept instead: a string quoting the value, cleaned the way a
-    // validation message is.
-    const mistyped = sdk.SDK.new(offline(h.jo(&.{
-        .{ "apikey", h.jo(&.{.{ "value", h.vstr(CANARY_APIKEY) }}) },
-        .{ "clean", h.jo(&.{.{ "values", h.vstr(CANARY_VALUE) }}) },
-    }))).ok;
-    sinks.push("mistyped:quoted", sdk.utilmod.clean_str_util(
-        mistyped.get_root_ctx(),
-        fmt("apikey: expected string, got {{\"value\":\"{s}\"}}", .{CANARY_APIKEY}),
-    ));
+    // A credential mistyped as a map is rejected by validation, whose message
+    // quotes the value it rejected.
+    if (credentialId()) |id| {
+        const mistyped = offline(h.jo(&.{.{ "clean", h.jo(&.{.{ "values", h.ja(&.{h.vstr(CANARY_VALUE)}) }}) }}));
+        sdk.option.place(mistyped, fh.id_home(id), h.jo(&.{.{ "value", h.vstr(CANARY_CREDENTIAL) }}));
+        switch (sdk.SDK.new(fh.at_path(mistyped))) {
+            .ok => try testing.expect(false),
+            .err => |e| sinks.push("rejected", e.msg),
+        }
+    }
 
     // An error a feature hook raises, quoting the request, with explain on.
     const hooked = makeSdk(.ok, &sinks, true, ThrowFeature.make());
@@ -763,12 +970,10 @@ test "clean: no credential leaves the SDK in any form" {
     try testing.expect(denied != null);
 
     // A client given no clean block at all masks by the schema defaults.
-    const bare = sdk.SDK.new(offline(h.jo(&.{
-        .{ "apikey", h.vstr(CANARY_APIKEY) },
-        .{ "secret", h.vstr(CANARY_SECRET) },
+    const bare = sdk.SDK.new(fh.at_path(credential(offline(h.jo(&.{
         .{ "headers", h.jo(&.{.{ "X-Custom-Token", h.vstr(CANARY_HEADER) }}) },
         .{ "system", h.jo(&.{.{ "fetch", Transport.make(.notfound) }}) },
-    }))).ok;
+    })), true))).ok;
     const barerr = drive(bare, target, h.omap(), &sinks);
     try testing.expect(barerr != null);
 
@@ -776,6 +981,21 @@ test "clean: no credential leaves the SDK in any form" {
     const direct = makeSdk(.transport, &sinks, true, null).direct(h.jo(&.{.{ "path", h.vstr("raw") }}));
     try testing.expect(h.getp(direct, "ok") == .bool and !h.getp(direct, "ok").bool);
     sinks.value("direct", direct);
+
+    // The clean registry holds every credential in plain form, and is no option.
+    const held = fh.at_home(sdk.SDK.new(fh.at_path(credential(offline(h.jo(&.{
+        .{ "system", h.jo(&.{.{ "fetch", Transport.make(.ok) }}) },
+    })), false))).ok.options());
+    const heldjson = h.jsonify_compact(held);
+    const heldcred = if (credentialId()) |id| sdk.option.walk(held, fh.id_home(id)) else vnull();
+    try testing.expectEqualStrings(
+        if (null != credentialId()) CANARY_CREDENTIAL else "",
+        if (heldcred == .string) heldcred.string else "",
+    );
+    const heldat = std.mem.indexOf(u8, heldjson, CANARY_CREDENTIAL) orelse heldjson.len;
+    const heldrest = fmt("{s}{s}", .{ heldjson[0..heldat], heldjson[@min(heldjson.len, heldat + CANARY_CREDENTIAL.len)..] });
+    if (0 < leaks(heldrest).len) std.debug.print("clean: options() carries {s}\n", .{heldjson});
+    try testing.expect(0 == leaks(heldrest).len);
 
     var leaked: usize = 0;
     for (sinks.items.items) |s| {
@@ -800,7 +1020,7 @@ test "clean: no credential leaves the SDK in any form" {
     };
     try testing.expect(h.to_int(h.getp(nf.result, "status")) == 404);
     const spec = nf.spec;
-    if (!AUTH.suppressed) {
+    if (!AUTH.suppressed and !signs()) {
         if (std.mem.eql(u8, AUTH.where, "query")) {
             try testing.expect(std.mem.eql(u8, header(h.getp(spec, "query"), AUTH.name) orelse "", MASK));
         } else if (std.mem.eql(u8, AUTH.where, "cookie")) {
@@ -836,25 +1056,29 @@ test "clean: the sweep can see a leak: clean switched off shows the credential" 
     }
     try testing.expect(0 < seen);
 
-    if (!AUTH.suppressed) {
+    if (!AUTH.suppressed and !signs()) {
         const text = h.jsonify_compact(err.?.spec);
-        const basic = base64_std(fmt("{s}:{s}", .{ CANARY_APIKEY, CANARY_SECRET }));
-        try testing.expect(std.mem.indexOf(u8, text, CANARY_APIKEY) != null or
+        const basic = base64_std(fmt("{s}:{s}", .{ CANARY_CREDENTIAL, CANARY_SECRET }));
+        try testing.expect(std.mem.indexOf(u8, text, CANARY_CREDENTIAL) != null or
             std.mem.indexOf(u8, text, basic) != null);
     }
 
     // Explaining a failure must not cost it its error.
     var quiet = Sinks{};
-    const explained = drive(makeSdk(.notfound, &quiet, false, null), target,
-        h.jo(&.{.{ "explain", h.omap() }}), &quiet);
+    const explained = drive(
+        makeSdk(.notfound, &quiet, false, null),
+        target,
+        h.jo(&.{.{ "explain", h.omap() }}),
+        &quiet,
+    );
     try testing.expect(explained != null);
     try testing.expectEqualStrings(err.?.msg, explained.?.msg);
 }
 
 test "clean: a registered value used as a property name is masked, collisions kept" {
-    const client = sdk.SDK.new(offline(h.jo(&.{
-        .{ "clean", h.jo(&.{.{ "values", h.vstr("ZZVAL-abc123,ZZVAL-xyz789") }}) },
-    }))).ok;
+    const client = sdk.SDK.new(fh.at_path(offline(h.jo(&.{
+        .{ "clean", h.jo(&.{.{ "values", h.ja(&.{ h.vstr("ZZVAL-abc123"), h.vstr("ZZVAL-xyz789") }) }}) },
+    })))).ok;
     const out = sdk.utilmod.clean_util(client.get_root_ctx(), h.jo(&.{
         .{ "ZZVAL-abc123", h.vnum(1) },
         .{ "ZZVAL-xyz789", h.vnum(2) },
@@ -872,39 +1096,55 @@ test "clean: a registered value used as a property name is masked, collisions ke
 
 test "clean: the generated config's own clean block is honoured" {
     const utility = sdk.test_sdk(vnull(), vnull()).get_utility();
-    const config = h.jo(&.{.{ "options", h.jo(&.{.{ "clean", h.jo(&.{
-        .{ "keys", h.vstr("zzsens") },
-        .{ "values", h.vstr("CONFIG-SEEDED-1") },
-    }) }}) }});
+    const config = h.jo(&.{.{ "options", fh.at_path(h.jo(&.{.{ "clean", h.jo(&.{
+        .{ "keys", h.ja(&.{h.vstr("zzsens")}) },
+        .{ "values", h.ja(&.{h.vstr("CONFIG-SEEDED-1")}) },
+    }) }})) }});
     const ctx = utility.make_context(sdk.CtxSpec{
         .utility = utility,
-        .options = h.jo(&.{.{ "clean", h.jo(&.{.{ "values", h.vstr("CALLER-SEEDED-2") }}) }}),
+        .options = fh.at_path(h.jo(&.{.{ "clean", h.jo(&.{.{ "values", h.ja(&.{h.vstr("CALLER-SEEDED-2")}) }}) }})),
         .config = config,
     }, null);
     ctx.options = try utility.make_options(ctx);
-    try testing.expectEqualStrings("a " ++ MASK ++ " b " ++ MASK,
-        sdk.utilmod.clean_str_util(ctx, "a CONFIG-SEEDED-1 b CALLER-SEEDED-2"));
+    try testing.expectEqualStrings(
+        "a " ++ MASK ++ " b " ++ MASK,
+        sdk.utilmod.clean_str_util(ctx, "a CONFIG-SEEDED-1 b CALLER-SEEDED-2"),
+    );
     const out = sdk.utilmod.clean_util(ctx, h.jo(&.{ .{ "my_zzsens", h.vstr("x") }, .{ "other", h.vstr("y") } }));
     try testing.expectEqualStrings(MASK, h.get_str(out, "my_zzsens") orelse "");
     try testing.expectEqualStrings("y", h.get_str(out, "other") orelse "");
-    const cfgclean = h.getp(h.getp(config, "options"), "clean");
-    try testing.expectEqualStrings("zzsens", h.get_str(cfgclean, "keys") orelse "");
-    try testing.expectEqualStrings("CONFIG-SEEDED-1", h.get_str(cfgclean, "values") orelse "");
+    const cfgclean = h.getp(fh.at_home(h.getp(config, "options")), "clean");
+    try testing.expectEqualStrings("[\"zzsens\"]", h.jsonify_compact(h.getp(cfgclean, "keys")));
+    try testing.expectEqualStrings("[\"CONFIG-SEEDED-1\"]", h.jsonify_compact(h.getp(cfgclean, "values")));
+}
+
+test "clean: a clean setting registers nothing, wherever the model places it" {
+    const utility = sdk.test_sdk(vnull(), vnull()).get_utility();
+    const ctx = utility.make_context(sdk.CtxSpec{
+        .utility = utility,
+        .options = fh.at_path(h.jo(&.{.{ "clean", h.jo(&.{.{ "keys", h.ja(&.{ h.vstr("key"), h.vstr("pass") }) }}) }})),
+        .config = h.jo(&.{.{ "options", h.omap() }}),
+    }, null);
+    ctx.options = try utility.make_options(ctx);
+    try testing.expectEqualStrings("a key,pass b", sdk.utilmod.clean_str_util(ctx, "a key,pass b"));
+    const out = sdk.utilmod.clean_util(ctx, h.jo(&.{.{ "pass", h.vstr("v") }}));
+    try testing.expectEqualStrings(MASK, h.get_str(out, "pass") orelse "");
 }
 
 // A feature's name is not a field name: a feature called secrets does not
-// make its settings secret, though a sensitive field inside it still is. An
-// entity block, of per-entity settings or seeded records keyed by entity name
-// and id, is not read at all, and nor are rbac's rules, keyed by entity and
-// operation names.
+// make its settings secret, though a sensitive field inside it still is.
+// Seeded records keyed by entity name and id are not read at all, and nor
+// are rbac's rules, keyed by entity and operation names.
 test "clean: a feature's name is read as a name" {
-    const client = sdk.SDK.new(offline(h.jo(&.{
-        .{ "apikey", h.vstr(CANARY_APIKEY) },
+    const client = sdk.SDK.new(fh.at_path(credential(offline(h.jo(&.{
         .{ "feature", h.jo(&.{
             .{ "secrets", h.jo(&.{
                 .{ "active", h.vbool(false) },
                 .{ "name", h.vstr("ZZNAME-feat123") },
-                .{ "token", h.vstr("ZZTOKEN-feat456") },
+                .{ "providers", h.ja(&.{h.jo(&.{
+                    .{ "name", h.vstr("static") },
+                    .{ "token", h.vstr("ZZTOKEN-feat456") },
+                })}) },
             }) },
             .{ "rbac", h.jo(&.{
                 .{ "active", h.vbool(false) },
@@ -917,19 +1157,20 @@ test "clean: a feature's name is read as a name" {
                 }) }}) }}) },
             }) },
         }) },
-        .{ "entity", h.jo(&.{.{ "zztoken", h.jo(&.{.{ "alias", h.jo(&.{
-            .{ "zzkey", h.vstr("PLAINALIAS-m2n4b6v8") },
-        }) }}) }}) },
-    }))).ok;
+    })), false))).ok;
     const ctx = client.get_root_ctx();
-    try testing.expectEqualStrings("ZZNAME-feat123 " ++ MASK,
-        sdk.utilmod.clean_str_util(ctx, "ZZNAME-feat123 ZZTOKEN-feat456"));
-    try testing.expectEqualStrings("record PLAINRECORD-t5r3e1w9",
-        sdk.utilmod.clean_str_util(ctx, "record PLAINRECORD-t5r3e1w9"));
-    try testing.expectEqualStrings("alias PLAINALIAS-m2n4b6v8",
-        sdk.utilmod.clean_str_util(ctx, "alias PLAINALIAS-m2n4b6v8"));
-    try testing.expectEqualStrings("rule PLAINRULE-k7j5h3g1",
-        sdk.utilmod.clean_str_util(ctx, "rule PLAINRULE-k7j5h3g1"));
+    try testing.expectEqualStrings(
+        "ZZNAME-feat123 " ++ MASK,
+        sdk.utilmod.clean_str_util(ctx, "ZZNAME-feat123 ZZTOKEN-feat456"),
+    );
+    try testing.expectEqualStrings(
+        "record PLAINRECORD-t5r3e1w9",
+        sdk.utilmod.clean_str_util(ctx, "record PLAINRECORD-t5r3e1w9"),
+    );
+    try testing.expectEqualStrings(
+        "rule PLAINRULE-k7j5h3g1",
+        sdk.utilmod.clean_str_util(ctx, "rule PLAINRULE-k7j5h3g1"),
+    );
 }
 
 test "clean: no body of bytes leaves the SDK in any form" {
@@ -1061,5 +1302,80 @@ test "clean: the sweep can see a response: clean switched off shows the bytes" {
     for (sinks.items.items) |s| {
         if (0 < contentLeaks(s.text, RESPONSE).len) seen += 1;
     }
+    try testing.expect(0 < seen);
+}
+
+test "clean: no capability URL leaves the SDK in any form" {
+    if (0 == TRANSFERS.len) {
+        std.debug.print("clean: capability skipped, this SDK declares no binary slot\n", .{});
+        std.debug.print("clean: capability swept 0 surface(s), 0 leak(s)\n", .{});
+        return error.SkipZigTest;
+    }
+
+    var sinks = Sinks{};
+    hops = .empty;
+    var refused: usize = 0;
+    var writes: usize = 0;
+
+    for (TRANSFERS) |def| {
+        // A write follows to another origin only where its host is listed.
+        const listings: []const bool = if (def.read) &.{false} else &.{ true, false };
+        for (listings) |listed| {
+            for ([_]Far{ .ok, .denied, .transport }) |far| {
+                for ([_]Variant{ .throw, .explain, .nothrow }) |variant| {
+                    const client = capabilitySdk(&sinks, listed, true, CapTransport.make(far, def));
+                    const err = transfer(client, def, ctrlFor(variant), &sinks);
+                    if (!def.read and !listed and far == .ok and variant == .throw) {
+                        writes += 1;
+                        if (err) |e| {
+                            if (std.mem.eql(u8, e.code, "binary_redirect_refused")) refused += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var leaked: usize = 0;
+    for (sinks.items.items) |s| {
+        const found = capabilityLeaks(s.text);
+        if (0 < found.len) {
+            leaked += 1;
+            std.debug.print("clean: a capability URL leaked through {s}: {s}\n", .{ s.name, found[0] });
+        }
+    }
+
+    std.debug.print("clean: capability swept {d} surface(s), {d} leak(s)\n", .{ sinks.items.items.len, leaked });
+
+    try testing.expect(0 < sinks.items.items.len);
+    try testing.expect(leaked == 0);
+
+    // The positive half: the redirect was followed, and what was refused says so.
+    var reached = false;
+    for (hops.items) |u| {
+        if (std.mem.eql(u8, u, CAPABILITY)) reached = true;
+    }
+    if (!reached) std.debug.print("clean: no transfer reached the other origin: the sweep followed nothing\n", .{});
+    try testing.expect(reached);
+    try testing.expectEqual(writes, refused);
+}
+
+test "clean: the sweep can see a capability URL: clean switched off shows it" {
+    if (0 == TRANSFERS.len) {
+        std.debug.print(NO_SLOT, .{});
+        return error.SkipZigTest;
+    }
+
+    var sinks = Sinks{};
+    const def = TRANSFERS[0];
+    const client = capabilitySdk(&sinks, true, false, CapTransport.make(.transport, def));
+    const err = transfer(client, def, h.jo(&.{.{ "explain", h.omap() }}), &sinks);
+    try testing.expect(err != null);
+
+    var seen: usize = 0;
+    for (sinks.items.items) |s| {
+        if (0 < capabilityLeaks(s.text).len) seen += 1;
+    }
+    if (0 == seen) std.debug.print("clean: with clean off, nothing showed the capability URL: the sweep is blind\n", .{});
     try testing.expect(0 < seen);
 }

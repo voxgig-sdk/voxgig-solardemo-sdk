@@ -13,7 +13,7 @@ defmodule VoxgigSolardemo.MoonEntityTest do
 
   test "should refuse an invalid request" do
     if VoxgigSolardemo.FeatureHarness.has_feature("validate") do
-      client = VoxgigSolardemo.test(nil, S.jm(["feature", S.jm(["validate", S.jm(["active", true])])]))
+      client = VoxgigSolardemo.test(nil, VoxgigSolardemo.Omni.at_path(S.jm(["feature", S.jm(["validate", S.jm(["active", true])])])))
 
       err =
         assert_raise VoxgigSolardemo.Error, fn ->

@@ -25,6 +25,13 @@ public static partial class SdkUtility
         err ??= ctx.MakeError("unknown", "unknown error");
 
         var errmsg = err.Message;
+        // .NET's transport exceptions end in "see inner exception", so the
+        // chain's messages follow: a refused certificate names its reason.
+        for (var inner = err is VoxgigSolardemoError ? null : err.InnerException;
+            inner != null; inner = inner.InnerException)
+        {
+            errmsg += " (" + inner.Message + ")";
+        }
         var msg = "VoxgigSolardemoSDK: " + opname + ": " + errmsg;
 
         result.Err = null;
@@ -34,9 +41,16 @@ public static partial class SdkUtility
         // The context stays reachable on the error for a debugger; the error
         // type keeps it out of every serialiser.
         var sdkErr = new VoxgigSolardemoError(
-            err is VoxgigSolardemoError se ? se.Code : "", msg, ctx);
+            err is VoxgigSolardemoError se ? se.Code : "", msg, ctx, CallerCause(ctx, err));
 
         CleanUtil(ctx, sdkErr);
+
+        if (err is VoxgigSolardemoError raised)
+        {
+            sdkErr.Timeout = raised.Timeout;
+            sdkErr.Cause = raised.Cause;
+            sdkErr.Resume = CleanUtil(ctx, raised.Resume) as Dictionary<string, object?>;
+        }
 
         // Promote the HTTP status to the top level, so a consumer can branch on
         // err.Status instead of reaching into err.ResultVal.

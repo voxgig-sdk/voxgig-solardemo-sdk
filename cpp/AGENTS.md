@@ -50,13 +50,13 @@ listed here: customise that and regenerate.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | `.sdk/tm/cpp/feature/debug.hpp` | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | `.sdk/tm/cpp/feature/debug.hpp` | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | `.sdk/tm/cpp/feature/idempotency.hpp` | `PreRequest` |
 | **metrics** — Metrics | `.sdk/tm/cpp/feature/metrics.hpp` | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | `.sdk/tm/cpp/feature/paging.hpp` | `PreRequest`, `PreResult` |
 | **ratelimit** — Rate limiting | `.sdk/tm/cpp/feature/ratelimit.hpp` | — |
 | **retry** — Retry | `.sdk/tm/cpp/feature/retry.hpp` | — |
-| **secrets** — Secrets | `.sdk/tm/cpp/feature/secrets/` | `PreSpec` |
+| **secrets** — Secrets | `.sdk/tm/cpp/feature/secrets.hpp` | `PreSpec` |
 | **test** — Test transport | `.sdk/tm/cpp/feature/test.hpp` | `GetData`, `GetMatch`, `PostConstruct`, `PostConstructEntity`, `PrePoint`, `PreRequest`, `PreResponse`, `PreResult`, `PreSpec`, `SetData`, `SetMatch` |
 | **timeout** — Timeout | `.sdk/tm/cpp/feature/timeout.hpp` | — |
 

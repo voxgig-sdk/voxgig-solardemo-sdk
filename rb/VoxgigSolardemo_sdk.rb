@@ -7,6 +7,8 @@ require_relative 'core/helpers'
 
 # Load utility registration
 require_relative 'utility/register'
+require_relative 'utility/binary'
+require_relative 'utility/option'
 
 # Load config and features
 require_relative 'config'
@@ -18,12 +20,11 @@ require_relative 'VoxgigSolardemo_types'
 
 
 class VoxgigSolardemoSDK
-  attr_accessor :mode, :features, :options
+  attr_accessor :mode, :features
 
   def initialize(options = {})
     @mode = "live"
     @features = []
-    @options = nil
 
     utility = VoxgigSolardemoUtility.new
     @_utility = utility
@@ -38,52 +39,75 @@ class VoxgigSolardemoSDK
       "shared" => {},
     }, nil)
 
-    @options = utility.make_options.call(@_rootctx)
+    @_options = utility.make_options.call(@_rootctx)
 
-    if VoxgigStruct.getpath(@options, "feature.test.active") == true
+    rootctx = @_rootctx
+
+    if VoxgigSolardemoUtilities.feature_option(rootctx, "test", "active") == true
       @mode = "test"
     end
 
-    @_rootctx.options = @options
+    @_rootctx.options = VoxgigSolardemoHelpers.options_copy(@_options)
+    @_rootctx.fix_options
 
     # Add features in the resolved order (make_options puts an explicit array
     # order first, else defaults to test-first). Ordering matters: the `test`
     # feature installs the base mock transport and the features whose model
     # declares `transport: 'wrap'` wrap whatever is current, so `test`
     # must be added before them to sit at the base of the chain.
-    feature_opts = VoxgigSolardemoHelpers.to_map(VoxgigStruct.getprop(@options, "feature"))
-    if feature_opts
-      featureorder = VoxgigStruct.getpath(@options, "__derived__.featureorder")
-      if featureorder.is_a?(Array)
-        featureorder.each do |fname|
-          fopts = VoxgigSolardemoHelpers.to_map(feature_opts[fname])
-          if fopts && fopts["active"] == true
-            utility.feature_add.call(@_rootctx, VoxgigSolardemoFeatures.make_feature(fname))
-          end
-        end
+    extend_val = VoxgigSolardemoUtilities.option(rootctx, VoxgigSolardemoUtilities::OPTION["extend"])
+    extend_list = (extend_val.is_a?(Array) ? extend_val : []).select { |f| f.respond_to?(:get_name) }
+    placed = []
+    featureorder = VoxgigSolardemoUtilities.option(rootctx, VoxgigSolardemoUtilities::DERIVED["featureorder"])
+    (featureorder.is_a?(Array) ? featureorder : []).each do |fname|
+      next unless VoxgigSolardemoUtilities.feature_option(rootctx, fname, "active") == true
+      gen = VoxgigSolardemoFeatures.make_feature(fname)
+      # An active name with no generated class is legal when an
+      # extend-supplied instance carries that name (station's adopt
+      # path): the instance takes the slot the order gives its name.
+      carried = gen.get_name == fname ? nil : extend_list.find { |f| f.get_name == fname }
+      if carried
+        placed << carried
+        utility.feature_add.call(@_rootctx, carried)
+      else
+        utility.feature_add.call(@_rootctx, gen)
       end
     end
 
-    # Add extension features.
-    extend_val = VoxgigStruct.getprop(@options, "extend")
-    if extend_val.is_a?(Array)
-      extend_val.each do |f|
-        if f.respond_to?(:get_name)
-          utility.feature_add.call(@_rootctx, f)
-        end
-      end
+    # An extend feature is active by its option, else by its own flag.
+    ext_active = lambda do |f|
+      fa = VoxgigSolardemoUtilities.feature_option(rootctx, f.get_name, "active")
+      next fa == true unless fa.nil?
+      f.respond_to?(:get_active) && f.get_active == true
+    end
+    extend_list.each do |f|
+      next if placed.any? { |p| p.equal?(f) } || !ext_active.call(f)
+      utility.feature_add.call(@_rootctx, f)
     end
 
-    # Initialize features.
-    @features.each do |f|
+    # A signer wraps the base transport wherever it sits in the order: it
+    # inits after the last base feature and before every wrapping one.
+    role = ->(f) {
+      name = f.respond_to?(:get_name) ? f.get_name : nil
+      name.nil? ? nil : VoxgigSolardemoStruct.getpath(config, ["feature", name, "transport"])
+    }
+    rest = @features.reject { |f| role.(f) == "sign" }
+    last = rest.rindex { |f| role.(f) == "base" }
+    at = last.nil? ? 0 : last + 1
+    signers = @features.select { |f| role.(f) == "sign" }
+    (rest[0...at] + signers + rest[at..]).each do |f|
       utility.feature_init.call(@_rootctx, f)
     end
 
     utility.feature_hook.call(@_rootctx, "PostConstruct")
   end
 
-  def options_map
-    out = VoxgigStruct.clone(@options)
+  # A copy of the options as construction validated them, made on each
+  # read; there is no writer. The client reads each one once, at
+  # construction, from a map of its own, so build another client for other
+  # options.
+  def options
+    out = VoxgigSolardemoHelpers.options_copy(@_options)
     out.is_a?(Hash) ? out : {}
   end
 
@@ -95,11 +119,19 @@ class VoxgigSolardemoSDK
     @_rootctx
   end
 
+  # The active binary feature, set by its init; nil without it.
+  attr_accessor :_binary
+
+  # Builds the file sources a binary field or a raw body takes.
+  def binary
+    @binary ||= VoxgigSolardemoBinaryMaker.new(self)
+  end
+
   # The options and the root context both hold the credential, so the
-  # client's printed form is its name alone; `options_map` is the
+  # client's printed form is its name alone; `options` is the
   # documented way to read them back.
   def to_s
-    "VoxgigSolardemo " + VoxgigStruct.jsonify({ "name" => "VoxgigSolardemo" })
+    "VoxgigSolardemo " + VoxgigSolardemoStruct.jsonify({ "name" => "VoxgigSolardemo" })
   end
 
   def inspect
@@ -110,45 +142,46 @@ class VoxgigSolardemoSDK
     utility = @_utility
     fetchargs ||= {}
 
-    ctrl = VoxgigSolardemoHelpers.to_map(VoxgigStruct.getprop(fetchargs, "ctrl")) || {}
+    ctrl = VoxgigSolardemoHelpers.to_map(VoxgigSolardemoStruct.getprop(fetchargs, "ctrl")) || {}
 
     ctx = utility.make_context.call({
       "opname" => "prepare",
       "ctrl" => ctrl,
     }, @_rootctx)
 
-    opts = @options
-    path = VoxgigStruct.getprop(fetchargs, "path") || ""
+    path = VoxgigSolardemoStruct.getprop(fetchargs, "path") || ""
     path = "" unless path.is_a?(String)
-    method_val = VoxgigStruct.getprop(fetchargs, "method") || "GET"
+    method_val = VoxgigSolardemoStruct.getprop(fetchargs, "method") || "GET"
     method_val = "GET" unless method_val.is_a?(String) && "" != method_val
     method_val = method_val.upcase
-    allow_method = VoxgigStruct.getpath(opts, "allow.method")
-    unless VoxgigSolardemoUtilities.allowed(allow_method, method_val)
+    unless VoxgigSolardemoUtilities.allows(VoxgigSolardemoUtilities.option(ctx, VoxgigSolardemoUtilities::DERIVED["allowmethod"]), method_val)
+      allow_method = VoxgigSolardemoUtilities::OPTION["allow.method"]
       raise ctx.make_error("spec_method_allow",
-        "Method \"#{method_val}\" not allowed by SDK option allow.method value: \"#{allow_method}\"")
+        "Method \"#{method_val}\" not allowed by SDK option #{allow_method["path"]} value: " \
+        "\"#{VoxgigSolardemoUtilities.listed(VoxgigSolardemoUtilities.option(ctx, allow_method))}\"")
     end
-    params = VoxgigSolardemoHelpers.to_map(VoxgigStruct.getprop(fetchargs, "params")) || {}
-    query = VoxgigSolardemoHelpers.to_map(VoxgigStruct.getprop(fetchargs, "query")) || {}
+    params = VoxgigSolardemoUtilities.direct_params(ctx, path,
+      VoxgigSolardemoHelpers.to_map(VoxgigSolardemoStruct.getprop(fetchargs, "params")))
+    query = VoxgigSolardemoHelpers.to_map(VoxgigSolardemoStruct.getprop(fetchargs, "query")) || {}
     headers = utility.prepare_headers.call(ctx)
 
-    base = VoxgigStruct.getprop(opts, "base") || ""
+    base = VoxgigSolardemoUtilities.option(ctx, VoxgigSolardemoUtilities::OPTION["base"]) || ""
     base = "" unless base.is_a?(String)
-    prefix = VoxgigStruct.getprop(opts, "prefix") || ""
+    prefix = VoxgigSolardemoUtilities.option(ctx, VoxgigSolardemoUtilities::OPTION["path.prefix"]) || ""
     prefix = "" unless prefix.is_a?(String)
-    suffix = VoxgigStruct.getprop(opts, "suffix") || ""
+    suffix = VoxgigSolardemoUtilities.option(ctx, VoxgigSolardemoUtilities::OPTION["path.suffix"]) || ""
     suffix = "" unless suffix.is_a?(String)
 
     ctx.spec = VoxgigSolardemoSpec.new({
       "base" => base, "prefix" => prefix, "suffix" => suffix,
       "path" => path, "method" => method_val,
       "params" => params, "query" => query, "headers" => headers,
-      "body" => VoxgigStruct.getprop(fetchargs, "body"),
+      "body" => VoxgigSolardemoStruct.getprop(fetchargs, "body"),
       "step" => "start",
     })
 
     # Merge user-provided headers.
-    uh = VoxgigStruct.getprop(fetchargs, "headers")
+    uh = VoxgigSolardemoStruct.getprop(fetchargs, "headers")
     if uh.is_a?(Hash)
       uh.each { |k, v| ctx.spec.headers[k] = v }
     end
@@ -184,16 +217,17 @@ class VoxgigSolardemoSDK
 
   # Is this raw-access op permitted by the SDK's allow.op option?
   def op_allowed?(op)
-    VoxgigSolardemoUtilities.allowed(VoxgigStruct.getpath(@options, "allow.op"), op)
+    VoxgigSolardemoUtilities.allows(VoxgigSolardemoUtilities.option(@_rootctx, VoxgigSolardemoUtilities::DERIVED["allowop"]), op)
   end
 
   def op_denied(op)
-    allow_op = VoxgigStruct.getpath(@options, "allow.op")
+    allow_op = VoxgigSolardemoUtilities::OPTION["allow.op"]
     {
       "ok" => false,
       "err" => VoxgigSolardemoError.new(
         "VoxgigSolardemoSDK: #{op}: operation not allowed by" \
-        " SDK option allow.op value: \"#{allow_op}\"",
+        " SDK option #{allow_op["path"]} value: " \
+        "\"#{VoxgigSolardemoUtilities.listed(VoxgigSolardemoUtilities.option(@_rootctx, allow_op))}\"",
         code: "#{op}_allow"),
     }
   end
@@ -215,7 +249,7 @@ class VoxgigSolardemoSDK
     end
 
     fetchargs ||= {}
-    ctrl = VoxgigSolardemoHelpers.to_map(VoxgigStruct.getprop(fetchargs, "ctrl")) || {}
+    ctrl = VoxgigSolardemoHelpers.to_map(VoxgigSolardemoStruct.getprop(fetchargs, "ctrl")) || {}
 
     ctx = utility.make_context.call({
       "opname" => "direct",
@@ -235,8 +269,8 @@ class VoxgigSolardemoSDK
     end
 
     if fetched.is_a?(Hash)
-      status = VoxgigSolardemoHelpers.to_int(VoxgigStruct.getprop(fetched, "status"))
-      headers = VoxgigStruct.getprop(fetched, "headers") || {}
+      status = VoxgigSolardemoHelpers.to_int(VoxgigSolardemoStruct.getprop(fetched, "status"))
+      headers = VoxgigSolardemoStruct.getprop(fetched, "headers") || {}
 
       # No-body responses (204, 304) and explicit zero content-length must
       # skip JSON parsing — calling json() on an empty body errors.
@@ -246,7 +280,7 @@ class VoxgigSolardemoSDK
       json_data = nil
       body_err = nil
       unless no_body
-        jf = VoxgigStruct.getprop(fetched, "json")
+        jf = VoxgigSolardemoStruct.getprop(fetched, "json")
         if jf.is_a?(Proc)
           begin
             json_data = jf.call
@@ -255,11 +289,11 @@ class VoxgigSolardemoSDK
             json_data = nil
           end
         end
-        if true == VoxgigStruct.getprop(fetched, "unreadable")
+        if true == VoxgigSolardemoStruct.getprop(fetched, "unreadable")
           failed = status >= 200 && status < 300 ? nil : ctx.make_error("request_status",
-            "request: #{status}: #{VoxgigStruct.getprop(fetched, 'statusText')}")
+            "request: #{status}: #{VoxgigSolardemoStruct.getprop(fetched, 'statusText')}")
           body_err = VoxgigSolardemoUtilities::UnreadableBody.call(ctx, status, headers,
-            VoxgigStruct.getprop(fetched, "body"), fetchdef["headers"], failed)
+            VoxgigSolardemoStruct.getprop(fetched, "body"), fetchdef["headers"], failed)
         end
       end
 
@@ -269,6 +303,12 @@ class VoxgigSolardemoSDK
         "headers" => headers,
         "data" => json_data,
       }
+      # Bytes are not text: decoding them would invent characters.
+      text = no_body ? "" : VoxgigSolardemoStruct.getprop(fetched, "body")
+      if text.is_a?(String) &&
+          !VoxgigSolardemoUtilities.binary_response?(nil, VoxgigSolardemoUtilities.header_value(headers, "content-type"))
+        out["text"] = text
+      end
       out["err"] = utility.clean.call(ctx, body_err) unless body_err.nil?
       return out
     end
@@ -305,7 +345,7 @@ class VoxgigSolardemoSDK
     # body, and the raw path represents a non-2xx as ok:false with no err —
     # so returning early on status would discard the server's own
     # diagnostics, which are the only useful part of that response.
-    errors = VoxgigStruct.getpath(res, "data.errors")
+    errors = VoxgigSolardemoStruct.getpath(res, "data.errors")
 
     if errors.is_a?(Array) && !errors.empty?
       first = errors[0].is_a?(Hash) ? errors[0] : {}
@@ -324,29 +364,33 @@ class VoxgigSolardemoSDK
   # Canonical facade: client.Moon.list / client.Moon.load({ "id" => ... })
   def Moon(data = nil)
     require_relative 'entity/moon_entity'
-    MoonEntity.new(self, data)
+    VoxgigSolardemo::MoonEntity.new(self, data)
   end
 
 
   # Canonical facade: client.Planet.list / client.Planet.load({ "id" => ... })
   def Planet(data = nil)
     require_relative 'entity/planet_entity'
-    PlanetEntity.new(self, data)
+    VoxgigSolardemo::PlanetEntity.new(self, data)
   end
 
 
 
   def self.test(testopts = nil, sdkopts = nil)
     sdkopts = sdkopts || {}
-    sdkopts = VoxgigStruct.clone(sdkopts)
+    sdkopts = VoxgigSolardemoStruct.clone(sdkopts)
     sdkopts = {} unless sdkopts.is_a?(Hash)
 
     testopts = testopts || {}
-    testopts = VoxgigStruct.clone(testopts)
+    testopts = VoxgigSolardemoStruct.clone(testopts)
     testopts = {} unless testopts.is_a?(Hash)
     testopts["active"] = true
 
-    VoxgigStruct.setpath(sdkopts, "feature.test", testopts)
+    # Each test option goes where the model puts it.
+    VoxgigSolardemoStruct.setpath(sdkopts, VoxgigSolardemoUtilities::OPTION["feature"]["path"] + ".test", {})
+    testopts.each do |key, val|
+      VoxgigSolardemoStruct.setpath(sdkopts, VoxgigSolardemoUtilities.feature_path("test", key), val)
+    end
 
     sdk = VoxgigSolardemoSDK.new(sdkopts)
     sdk.mode = "test"

@@ -1,4 +1,6 @@
 /dist/
 /voxgig-solardemo-cli
 /go-cli
+/go.work
+/go.work.sum
 .jostraca/

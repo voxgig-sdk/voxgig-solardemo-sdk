@@ -39,5 +39,7 @@ object Register {
     u.resultHeaders = ::resultHeaders
     u.transformRequest = ::transformRequest
     u.transformResponse = ::transformResponse
+    u.codec = voxgig.voxgigsolardemosdk.utility.codec.CodecIndex.codec()
+    u.multipartBoundary = voxgig.voxgigsolardemosdk.utility.codec.CodecIndex.multipartBoundary()
   }
 }

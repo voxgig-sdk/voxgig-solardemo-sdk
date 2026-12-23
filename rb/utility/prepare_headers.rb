@@ -2,32 +2,48 @@
 require_relative 'struct/voxgig_struct'
 require_relative 'param'
 require_relative 'media'
+require_relative 'clean'
+require_relative 'option'
 module VoxgigSolardemoUtilities
   # The form style of a cookie parameter: a list repeats the name, a map sends
   # its own keys, and every value is percent-encoded.
+  # @param wire [String]
+  # @param val [Object]
+  # @return [String]
   def self.cookie_pair(wire, val)
-    esc = ->(v) { VoxgigStruct.escurl(VoxgigStruct.stringify(v)) }
-    pairs = if VoxgigStruct.islist(val)
+    esc = ->(v) { VoxgigSolardemoStruct.escurl(VoxgigSolardemoStruct.stringify(v)) }
+    pairs = if VoxgigSolardemoStruct.islist(val)
       val.map { |item| "#{wire}=#{esc.call(item)}" }
-    elsif VoxgigStruct.ismap(val)
-      VoxgigStruct.keysof(val).map { |key| "#{VoxgigStruct.escurl(key)}=#{esc.call(val[key])}" }
+    elsif VoxgigSolardemoStruct.ismap(val)
+      VoxgigSolardemoStruct.keysof(val).map { |key| "#{VoxgigSolardemoStruct.escurl(key)}=#{esc.call(val[key])}" }
     else
       ["#{wire}=#{esc.call(val)}"]
     end
     pairs.join("; ")
   end
+  # @param ctx [VoxgigSolardemoContext]
+  # @return [Hash]
   PrepareHeaders = ->(ctx) {
-    options = ctx.client.options_map
-    headers = VoxgigStruct.getprop(options, "headers")
-    out = headers ? VoxgigStruct.clone(headers) : {}
+    headers = VoxgigSolardemoUtilities.option(ctx, OPTION["headers"])
+    out = headers ? VoxgigSolardemoStruct.clone(headers) : {}
     out = {} unless out.is_a?(Hash)
+    # A call's own headers replace the client's of the same name, whatever its case.
+    call = ctx.ctrl.respond_to?(:headers) ? ctx.ctrl.headers : nil
+    if call.is_a?(Hash)
+      CleanSupport.add_sensitive(ctx, { "headers" => call })
+      call.each do |name, val|
+        lower = name.to_s.downcase
+        out.delete_if { |k, _| k.is_a?(String) && k.downcase == lower }
+        out[name] = val unless val.nil?
+      end
+    end
     out = VoxgigSolardemoUtilities.media_headers(ctx.point, out)
     # A header argument replaces a default of the same name, whatever its case.
     VoxgigSolardemoUtilities.call_args(ctx, "header").each do |_name, orig, val|
       next if val.nil?
       wire = orig.downcase
       out.delete_if { |k, _| k.is_a?(String) && k.downcase == wire }
-      out[wire] = VoxgigStruct.stringify(val)
+      out[wire] = VoxgigSolardemoStruct.stringify(val)
     end
     # A cookie argument travels in the cookie header, form serialized and
     # percent-encoded, replacing a cookie of the same name among those the
@@ -35,7 +51,7 @@ module VoxgigSolardemoUtilities
     sent = VoxgigSolardemoUtilities.call_args(ctx, "cookie").reject { |_name, _orig, val| val.nil? }
     unless sent.empty?
       names = sent.flat_map do |_name, orig, val|
-        VoxgigStruct.ismap(val) ? VoxgigStruct.keysof(val).map { |k| VoxgigStruct.escurl(k) } : [orig]
+        VoxgigSolardemoStruct.ismap(val) ? VoxgigSolardemoStruct.keysof(val).map { |k| VoxgigSolardemoStruct.escurl(k) } : [orig]
       end
       kept = []
       out.keys.select { |k| k.is_a?(String) && k.downcase == "cookie" }.each do |k|
@@ -54,6 +70,9 @@ module VoxgigSolardemoUtilities
 
   # The caller's cookie pieces with the named cookies removed: a cookie is one
   # ;-delimited piece, whatever its value holds.
+  # @param header [String]
+  # @param names [Array<String>]
+  # @return [Array<String>]
   def self.cookie_keep(header, names)
     header.split(";").each_with_object([]) do |piece, kept|
       cookie = piece.strip

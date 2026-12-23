@@ -16,6 +16,7 @@ package VoxgigSolardemoUtilities;
 
 our %REGISTRY;
 
+# (VoxgigSolardemoContext $ctx) -> HashRef
 $REGISTRY{prepare_query} = sub {
   my ($ctx) = @_;
   my $point = $ctx->{point};
@@ -79,12 +80,14 @@ $REGISTRY{prepare_query} = sub {
       $out->{exists $wire{$key} ? $wire{$key} : $key} = $val;
     }
   }
-  # A create or update passes its query arguments in its data.
+  # A create or update passes its query arguments in its data, and the
+  # client's params option gives one the call does not.
   for my $arg (VoxgigSolardemoUtilities::call_args($ctx, 'query')) {
     my ($name, $orig, $val) = @$arg;
-    next unless defined $val;
     next if grep { defined $_ && !ref $_ && $_ eq $name } @$params;
-    $out->{$orig} = $val;
+    $val = VoxgigSolardemoUtilities::param_default($ctx, $name, $orig)
+      if !defined $val && !defined $out->{$orig};
+    $out->{$orig} = $val if defined $val;
   }
   return $out;
 };

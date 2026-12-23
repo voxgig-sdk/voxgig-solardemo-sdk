@@ -35,32 +35,53 @@ let unexpected (ctx : ctx) (e : exn) : value =
  * returns resdata when throw is disabled, or raises). *)
 let run_op (ctx : ctx) (post_done : unit -> unit) : value =
   let utility = cu ctx in
+  let predone = ref false in
   let bail (err : sdk_error option) = raise (Op_return (utility.u_make_error ctx err)) in
-  try
+  (* A refusal, a failed step or a raise left before PreDone. What the late
+   * hook raises leaves cleaned, in place of the error on its way out. *)
+  let late () =
+    if not !predone then begin
+      predone := true;
+      (try feature_hook ctx "PreDone"
+       with hookerr ->
+         if ctx.c_ctrl.ctrl_throw <> Some false then raise (clean_exn ctx hookerr))
+    end in
+  match
     (try
-       feature_hook ctx "PrePoint";
-       let point = (match utility.u_make_point ctx with (p, None) -> p | (_, e) -> bail e) in
-       Hashtbl.replace ctx.c_out "point" (OPoint point);
-       feature_hook ctx "PreSpec";
-       let spec = (match utility.u_make_spec ctx with (Some s, None) -> s | (_, e) -> bail e) in
-       Hashtbl.replace ctx.c_out "spec" (OSpec spec);
-       feature_hook ctx "PreRequest";
-       let resp = (match utility.u_make_request ctx with (Some r, None) -> r | (_, e) -> bail e) in
-       Hashtbl.replace ctx.c_out "request" (OResponse resp);
-       feature_hook ctx "PreResponse";
-       let resp2 = (match utility.u_make_response ctx with (Some r, None) -> r | (_, e) -> bail e) in
-       Hashtbl.replace ctx.c_out "response" (OResponse resp2);
-       feature_hook ctx "PreResult";
-       let result = (match utility.u_make_result ctx with (Some r, None) -> r | (_, e) -> bail e) in
-       Hashtbl.replace ctx.c_out "result" (OResult result);
-       feature_hook ctx "PreDone";
-       post_done ();
-       utility.u_done ctx
-     with Op_return v -> v)
-  with e -> unexpected ctx e
+       (try
+         feature_hook ctx "PrePoint";
+         let point = (match utility.u_make_point ctx with (p, None) -> p | (_, e) -> bail e) in
+         Hashtbl.replace ctx.c_out "point" (OPoint point);
+         feature_hook ctx "PreSpec";
+         let spec = (match utility.u_make_spec ctx with (Some s, None) -> s | (_, e) -> bail e) in
+         Hashtbl.replace ctx.c_out "spec" (OSpec spec);
+         feature_hook ctx "PreRequest";
+         let resp = (match utility.u_make_request ctx with (Some r, None) -> r | (_, e) -> bail e) in
+         Hashtbl.replace ctx.c_out "request" (OResponse resp);
+         feature_hook ctx "PreResponse";
+         let resp2 = (match utility.u_make_response ctx with (Some r, None) -> r | (_, e) -> bail e) in
+         Hashtbl.replace ctx.c_out "response" (OResponse resp2);
+         feature_hook ctx "PreResult";
+         let result = (match utility.u_make_result ctx with (Some r, None) -> r | (_, e) -> bail e) in
+         Hashtbl.replace ctx.c_out "result" (OResult result);
+         predone := true;
+         feature_hook ctx "PreDone";
+         post_done ();
+         utility.u_done ctx
+       with Op_return v -> v)
+     with e -> unexpected ctx e)
+  with
+  | v -> late (); v
+  | exception e -> late (); raise e
 
-let rec make (client : sdk_client) (entopts_in : value) : entity_obj =
-  let entopts = match to_map entopts_in with Map _ as m -> m | _ -> empty_map () in
+(* `active` is the one entity option; any other member of the accessor's
+ * argument starts the match, so an argument holding `planet_id` names the parent. *)
+let rec make (client : sdk_client) (entarg : value) : entity_obj =
+  let entopts = empty_map () in
+  let start = empty_map () in
+  (match to_map entarg with
+   | Map m -> List.iter (fun (k, v) -> setp (if "active" = k then entopts else start) k v) m.entries
+   | _ -> ());
   (match getp entopts "active" with Bool false -> () | _ -> setp entopts "active" (Bool true));
   let utility = client.cl_utility in
   let root =
@@ -71,7 +92,7 @@ let rec make (client : sdk_client) (entopts_in : value) : entity_obj =
     e_utility = utility;
     e_entopts = entopts;
     e_data = empty_map ();
-    e_match = empty_map ();
+    e_match = clone start;
     e_entctx = root;
     e_make = (fun () -> make client entopts);
     e_data_set = (fun _ -> ());
@@ -83,13 +104,19 @@ let rec make (client : sdk_client) (entopts_in : value) : entity_obj =
      * (which types as 'a) stands in. *)
     e_load = (fun _ _ -> failwith "op not installed");
     e_list = (fun _ _ -> failwith "op not installed");
-    e_create = (fun _ _ -> failwith "op not installed");
-    e_update = (fun _ _ -> failwith "op not installed");
-    e_patch = (fun _ _ -> failwith "op not installed");
+    e_create = (fun ?sources:_ _ _ -> failwith "op not installed");
+    e_update = (fun ?sources:_ _ _ -> failwith "op not installed");
+    e_patch = (fun ?sources:_ _ _ -> failwith "op not installed");
     e_remove = (fun _ _ -> failwith "op not installed");
     e_deleted = false;
     e_mark_deleted = (fun () -> ());
     e_stream = (fun _ _ _ -> Seq.empty);
+    e_binary = (fun slot -> raise (Sdk_error_exc (mk_error "binary_slot_unknown"
+      ("Entity \"planet\" has no binary slot \"" ^ Option.value slot ~default:"" ^ "\"."))));
+    e_info = [];
+    e_tokens = [];
+    e_session = None;
+    e_sstate = None;
   } in
   let entctx = utility.u_make_context
       { (default_ctxspec ()) with cs_entity = Some ent; cs_entopts = Some entopts } (Some root) in
@@ -188,12 +215,13 @@ let rec make (client : sdk_client) (entopts_in : value) : entity_obj =
              e)
            !items
        | _ -> []));
-  ent.e_create <- (fun reqdata ctrl ->
+  ent.e_create <- (fun ?(sources = []) reqdata ctrl ->
       let reqdata = if is_nullish reqdata then empty_map () else reqdata in
       let ctx = utility.u_make_context
           { (default_ctxspec ()) with
             cs_opname = Some "create";
             cs_ctrl = (match ctrl with Noval | Null -> None | c -> Some c);
+            cs_sources = Some sources;
             cs_match = Some ent.e_match; cs_data = Some ent.e_data;
             cs_reqdata = Some reqdata }
           (Some entctx) in
@@ -205,12 +233,13 @@ let rec make (client : sdk_client) (entopts_in : value) : entity_obj =
           | None -> () in
       ignore (run_op ctx post_done);
       ent);
-  ent.e_update <- (fun reqdata ctrl ->
+  ent.e_update <- (fun ?(sources = []) reqdata ctrl ->
       let reqdata = if is_nullish reqdata then empty_map () else reqdata in
       let ctx = utility.u_make_context
           { (default_ctxspec ()) with
             cs_opname = Some "update";
             cs_ctrl = (match ctrl with Noval | Null -> None | c -> Some c);
+            cs_sources = Some sources;
             cs_match = Some ent.e_match; cs_data = Some ent.e_data;
             cs_reqdata = Some reqdata }
           (Some entctx) in
@@ -223,7 +252,7 @@ let rec make (client : sdk_client) (entopts_in : value) : entity_obj =
           | None -> () in
       ignore (run_op ctx post_done);
       ent);
-  ent.e_patch <- (fun _ _ ->
+  ent.e_patch <- (fun ?sources:_ _ _ ->
       raise (Sdk_error_exc (mk_error "unsupported_op"
         "Operation \"patch\" not supported by entity \"planet\".")));
   ent.e_remove <- (fun reqmatch ctrl ->

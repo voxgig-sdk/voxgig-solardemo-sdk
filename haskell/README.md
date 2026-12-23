@@ -17,7 +17,7 @@ keeps the cognitive load low.
 This package is not yet published to Hackage. Install it from the GitHub
 release tag (`haskell/vX.Y.Z`, see [Tags](https://github.com/voxgig-sdk/voxgig-solardemo-sdk/tags)) or from a source checkout. The
 runtime has no third-party dependencies (only the GHC boot libraries:
-`base`, `containers`, `array`, `time`), so the bundled Makefile drives
+`base`, `containers`, `array`, `text`, `time`), so the bundled Makefile drives
 stock GHC with no cabal solve:
 
 ```bash
@@ -31,6 +31,22 @@ cd haskell && cabal build
 ```
 
 
+## Set up with a coding agent
+
+To add this SDK to a project with a coding agent, paste this prompt into
+the agent in that project:
+
+```text
+Add the Solar System API SDK for Haskell to this project.
+Install it from the release tag at https://github.com/voxgig-sdk/voxgig-solardemo-sdk/tags. Its test client is its test-mode constructor, as its README shows.
+Write one test that builds the test client, which answers from an
+in-memory mock with no network or credentials, calls one entity
+operation and checks the result. Entity operations return the entity,
+not plain data. Run the test until it passes.
+Then show me how to build the live client.
+```
+
+
 ## Tutorial: your first API call
 
 This tutorial walks through creating a client, listing entities, and loading a specific record.
@@ -38,9 +54,10 @@ This tutorial walks through creating a client, listing entities, and loading a s
 ### 1. Create a client
 
 ```haskell
+{-# LANGUAGE PatternSynonyms #-}
 import Data.IORef (readIORef)
 import qualified SdkClient as Sdk
-import VoxgigStruct (Value (..), emptyMap, stringify)
+import VoxgigStruct (Value (..), pattern Str, emptyMap, stringify)
 import SdkHelpers (jo)
 
 main :: IO ()
@@ -61,8 +78,8 @@ error. Read a record with `eDataGet`.
   ent <- Sdk.moon sdk VNoval
   match <- emptyMap
   ctrl <- emptyMap
-  moons <- Sdk.eList ent match ctrl
-  mapM_ (\en -> putStrLn =<< stringify =<< Sdk.eDataGet en) moons
+  moonList <- Sdk.eList ent match ctrl
+  mapM_ (\en -> putStrLn =<< stringify =<< Sdk.eDataGet en) moonList
 ```
 
 ### 3. Load a moon
@@ -73,7 +90,7 @@ record.
 
 ```haskell
   moonEnt <- Sdk.moon sdk VNoval
-  m <- jo [("planet_id", VStr "example_planet_id"), ("id", VStr "example_id")]
+  m <- jo [("planet_id", Str "example_planet_id"), ("id", Str "example_id")]
   ctrl2 <- emptyMap
   moon <- Sdk.eLoad moonEnt m ctrl2
   putStrLn =<< stringify =<< Sdk.eDataGet moon
@@ -83,7 +100,7 @@ record.
 
 ```haskell
   createEnt <- Sdk.moon sdk VNoval
-  d <- jo [("planet_id", VStr "example_planet_id"), ("diameter", VNum 1), ("id", VStr "example_id"), ("kind", VStr "example_kind"), ("name", VStr "example_name")]
+  d <- jo [("planet_id", Str "example_planet_id"), ("diameter", VNum 1), ("id", Str "example_id"), ("kind", Str "example_kind"), ("name", Str "example_name")]
   cctrl <- emptyMap
   created <- Sdk.eCreate createEnt d cctrl
   putStrLn =<< stringify =<< Sdk.eDataGet created
@@ -91,7 +108,7 @@ record.
 
 ```haskell
   updateEnt <- Sdk.moon sdk VNoval
-  upd <- jo [("id", VStr "example_id"), ("planet_id", VStr "example_planet_id"), ("diameter", VNum 1)]
+  upd <- jo [("id", Str "example_id"), ("planet_id", Str "example_planet_id"), ("diameter", VNum 1)]
   uctrl <- emptyMap
   updated <- Sdk.eUpdate updateEnt upd uctrl
   putStrLn =<< stringify =<< Sdk.eDataGet updated
@@ -99,7 +116,7 @@ record.
 
 ```haskell
   removeEnt <- Sdk.moon sdk VNoval
-  rm <- jo [("id", VStr "example_id"), ("planet_id", VStr "example_planet_id")]
+  rm <- jo [("id", Str "example_id"), ("planet_id", Str "example_planet_id")]
   rctrl <- emptyMap
   -- Resolves to the entity, marked as deleted; it keeps the data it held.
   removed <- Sdk.eRemove removeEnt rm rctrl
@@ -109,9 +126,53 @@ record.
 
 ## Error handling
 
-The low-level `direct` method does not fail on an error response — it
-returns the result envelope. Branch on `ok`; on failure `status` holds the
-HTTP status (for error responses) and `err` holds the error.
+Entity operations raise on failure (via `Control.Exception.throwIO`), so
+catch the exception with `Control.Exception.try`:
+
+```haskell
+{-# LANGUAGE PatternSynonyms #-}
+import Control.Exception (SomeException, try)
+import qualified SdkClient as Sdk
+import VoxgigStruct (Value (..), pattern Str, emptyMap, stringify)
+import SdkHelpers (jo)
+
+main :: IO ()
+main = do
+  sdk <- Sdk.newSdk0
+  ent <- Sdk.planet sdk VNoval
+  arg <- emptyMap
+  ctrl <- emptyMap
+  got <- try (Sdk.eList ent arg ctrl)
+  case got of
+    Left err -> putStrLn ("list failed: " ++ show (err :: SomeException))
+    Right planetList -> mapM_ (\en -> putStrLn =<< stringify =<< Sdk.eDataGet en) planetList
+```
+
+`F.direct` does **not** raise — it returns the result `Value`. Branch on
+`ok`; on failure `status` holds the HTTP status (for error responses) and
+`err` holds a transport error:
+
+```haskell
+{-# LANGUAGE PatternSynonyms #-}
+import qualified SdkClient as Sdk
+import qualified SdkFeatures as F
+import VoxgigStruct (Value (..), pattern Str, stringify)
+import SdkHelpers (jo, getp)
+
+main :: IO ()
+main = do
+  sdk <- Sdk.newSdk0
+  params <- jo [("planet_id", Str "example_id")]
+  args <- jo [("path", Str "/api/planet/{planet_id}/moon"), ("method", Str "GET"), ("params", params)]
+  result <- F.direct sdk args
+  ok <- getp result "ok"
+  case ok of
+    VBool True -> pure ()
+    _ -> do
+      status <- stringify =<< getp result "status"
+      err <- stringify =<< getp result "err"
+      putStrLn ("request failed: " ++ status ++ " " ++ err)
+```
 
 
 ## How-to guides
@@ -122,16 +183,17 @@ For endpoints not covered by entity accessors, use `direct` — it never
 raises and returns a result `Value` you branch on via its `ok` field:
 
 ```haskell
+{-# LANGUAGE PatternSynonyms #-}
 import qualified SdkClient as Sdk
 import qualified SdkFeatures as F
-import VoxgigStruct (Value (..), stringify)
+import VoxgigStruct (Value (..), pattern Str, stringify)
 import SdkHelpers (jo, getp)
 
 main :: IO ()
 main = do
   sdk <- Sdk.newSdk0
-  params <- jo [("planet_id", VStr "example")]
-  args <- jo [("path", VStr "/api/planet/{planet_id}/moon"), ("method", VStr "GET"), ("params", params)]
+  params <- jo [("planet_id", Str "example")]
+  args <- jo [("path", Str "/api/planet/{planet_id}/moon"), ("method", Str "GET"), ("params", params)]
   result <- F.direct sdk args
   ok <- getp result "ok"
   case ok of
@@ -152,16 +214,17 @@ main = do
 ### Prepare a request without sending it
 
 ```haskell
+{-# LANGUAGE PatternSynonyms #-}
 import qualified SdkClient as Sdk
 import qualified SdkFeatures as F
-import VoxgigStruct (Value (..), stringify)
+import VoxgigStruct (Value (..), pattern Str, stringify)
 import SdkHelpers (jo, getp)
 
 main :: IO ()
 main = do
   sdk <- Sdk.newSdk0
-  params <- jo [("planet_id", VStr "example")]
-  args <- jo [("path", VStr "/api/planet/{planet_id}/moon"), ("method", VStr "GET"), ("params", params)]
+  params <- jo [("planet_id", Str "example")]
+  args <- jo [("path", Str "/api/planet/{planet_id}/moon"), ("method", Str "GET"), ("params", params)]
   -- prepare returns the fetch definition and raises on error.
   fetchdef <- F.prepare sdk args
   url <- getp fetchdef "url"
@@ -175,15 +238,16 @@ main = do
 Create a mock client for unit testing — no server required:
 
 ```haskell
+{-# LANGUAGE PatternSynonyms #-}
 import qualified SdkClient as Sdk
 import qualified SdkFeatures as F
-import VoxgigStruct (Value (..), emptyMap, stringify)
+import VoxgigStruct (Value (..), pattern Str, emptyMap, stringify)
 import SdkHelpers (jo)
 
 main :: IO ()
 main = do
   -- The offline mock starts empty: seed the record the call reads.
-  seedRecord <- jo [("id", VStr "test01")]
+  seedRecord <- jo [("id", Str "test01")]
   seedRecords <- jo [("test01", seedRecord)]
   seedEntities <- jo [("planet", seedRecords)]
   seed <- jo [("entity", seedEntities)]
@@ -193,8 +257,8 @@ main = do
   ctrl <- emptyMap
   -- eList returns one entity per record and raises on error;
   -- eDataGet reads each mock record.
-  planets <- Sdk.eList ent arg ctrl
-  mapM_ (\en -> putStrLn =<< stringify =<< Sdk.eDataGet en) planets
+  planetList <- Sdk.eList ent arg ctrl
+  mapM_ (\en -> putStrLn =<< stringify =<< Sdk.eDataGet en) planetList
 ```
 
 ### Use a custom fetch function
@@ -202,17 +266,18 @@ main = do
 Replace the HTTP transport with your own `VFunc` under `system.fetch`:
 
 ```haskell
+{-# LANGUAGE PatternSynonyms #-}
 import qualified SdkClient as Sdk
-import VoxgigStruct (Value (..))
+import VoxgigStruct (Value (..), pattern Str)
 import SdkHelpers (jo, jsonThunk)
 
 customClient :: IO Sdk.Client
 customClient = do
   let mockFetch = VFunc (\_ _ _ _ -> do
-        body <- jo [("id", VStr "mock01")]
-        jo [("status", VNum 200), ("statusText", VStr "OK"), ("json", jsonThunk body)])
-  sys <- jo [("fetch", mockFetch)]
-  opts <- jo [("base", VStr "http://localhost:8080"), ("system", sys)]
+        body <- jo [("id", Str "mock01")]
+        jo [("status", VNum 200), ("statusText", Str "OK"), ("json", jsonThunk body)])
+  system <- jo [("fetch", mockFetch)]
+  opts <- jo [("base", Str "http://localhost:8080"), ("system", system)]
   Sdk.newSdk opts
 ```
 
@@ -231,13 +296,14 @@ cd haskell && make test
 ### Client constructors
 
 ```haskell
+{-# LANGUAGE PatternSynonyms #-}
 import qualified SdkClient as Sdk
-import VoxgigStruct (Value (..))
+import VoxgigStruct (Value (..), pattern Str)
 import SdkHelpers (jo)
 
 makeClient :: IO Sdk.Client
 makeClient = do
-  opts <- jo [("base", VStr "https://api.example.com")]
+  opts <- jo [("base", Str "https://api.example.com")]
   Sdk.newSdk opts
 ```
 
@@ -246,12 +312,28 @@ makeClient = do
 
 | Option (map key) | Type | Description |
 | --- | --- | --- |
-| `base` | `String` | Base URL of the API server. |
-| `prefix` | `String` | URL path prefix prepended to all requests. |
-| `suffix` | `String` | URL path suffix appended to all requests. |
-| `headers` | `Value` | Headers sent with every request. |
-| `feature` | `Value` | Feature activation flags. |
-| `system` | `Value` | System overrides, such as a custom fetch function. |
+| `client.id` | `String` | The client id an OAuth2 token exchange sends. |
+| `client.scope` | `String` | The scope an OAuth2 token exchange asks for. |
+| `client.secret` | `String` | The client secret an OAuth2 token exchange sends. |
+| `refresh` | `String` | The refresh token an OAuth2 token exchange sends. |
+| `base` | `String` | The base URL every request path is joined to. |
+| `path.prefix` | `String` | A path added before every request path. |
+| `path.suffix` | `String` | A path added after every request path. |
+| `headers` | `Value` | Headers sent with every request, keyed by header name. |
+| `params` | `Value` | Default values for path and query parameters, keyed by parameter name. A value given on the call or the entity wins, and an operation never receives a parameter it does not declare. |
+| `system.fetch` | `Value` | A transport function the client sends every request through, in place of its own. |
+| `test.active` | `Value` | Whether the client is in test mode, answered by the test feature's mock transport. |
+| `allow.method` | `Value` | The HTTP methods the client may send. |
+| `allow.op` | `Value` | The operations the client may call, each an operation key such as `load` or `<entity>.<op>`. |
+| `clean.active` | `Value` | Whether the client masks credentials in everything it emits. |
+| `clean.hint` | `Value` | How many trailing characters of a masked value stay visible. |
+| `clean.keys` | `Value` | Field names whose values are masked, matched by containment ignoring case, `-` and `_`. |
+| `clean.mask` | `String` | The text that replaces a masked value. |
+| `clean.min` | `Value` | The length of the shortest value the client registers for masking. |
+| `clean.values` | `Value` | Further values to mask wherever they appear. |
+| `feature` | `Value` | Settings per feature, keyed by feature name. Each feature lists its own options. |
+
+A dotted name is a key inside a map, so `client.id` is the `id` key of `client`.
 
 ### Test client
 
@@ -309,7 +391,10 @@ you branch on via its `ok` field (read with `getp result "ok"`):
 | `status` | `Int` | HTTP status code. |
 | `headers` | `Value` | Response headers. |
 | `data` | `Value` | Parsed JSON response body. |
+| `text` | `String` | Response body as received, before parsing. |
 
+`text` is empty when the response has no body, and absent when the body is
+bytes rather than text.
 On error, `ok` is `False` and `err` carries the error value.
 
 ### Entities
@@ -377,7 +462,7 @@ Create an instance: `moon <- Sdk.moon sdk VNoval`
 
 ```haskell
   ent <- Sdk.moon sdk VNoval
-  match <- jo [("id", VStr "moon_id"), ("planet_id", VStr "planet_id")]
+  match <- jo [("id", Str "moon_id"), ("planet_id", Str "planet_id")]
   ctrl <- emptyMap
   moon <- Sdk.eLoad ent match ctrl
   -- The op resolves to the ENTITY; the record is inside it.
@@ -391,8 +476,8 @@ Create an instance: `moon <- Sdk.moon sdk VNoval`
   match <- emptyMap
   ctrl <- emptyMap
   -- One ENTITY per record.
-  moons <- Sdk.eList ent match ctrl
-  moonDatas <- mapM Sdk.eDataGet moons
+  moonList <- Sdk.eList ent match ctrl
+  moonDatas <- mapM Sdk.eDataGet moonList
 ```
 
 #### Example: Create
@@ -400,11 +485,11 @@ Create an instance: `moon <- Sdk.moon sdk VNoval`
 ```haskell
   ent <- Sdk.moon sdk VNoval
   d <- jo
-    [ ("planet_id", VStr "example_planet_id")   -- String
+    [ ("planet_id", Str "example_planet_id")   -- String
     , ("diameter", VNum 1)   -- Double
-    , ("id", VStr "example_id")   -- String
-    , ("kind", VStr "example_kind")   -- String
-    , ("name", VStr "example_name")   -- String
+    , ("id", Str "example_id")   -- String
+    , ("kind", Str "example_kind")   -- String
+    , ("name", Str "example_name")   -- String
     ]
   ctrl <- emptyMap
   moon <- Sdk.eCreate ent d ctrl
@@ -442,7 +527,7 @@ Create an instance: `planet <- Sdk.planet sdk VNoval`
 
 ```haskell
   ent <- Sdk.planet sdk VNoval
-  match <- jo [("id", VStr "planet_id")]
+  match <- jo [("id", Str "planet_id")]
   ctrl <- emptyMap
   planet <- Sdk.eLoad ent match ctrl
   -- The op resolves to the ENTITY; the record is inside it.
@@ -456,8 +541,8 @@ Create an instance: `planet <- Sdk.planet sdk VNoval`
   match <- emptyMap
   ctrl <- emptyMap
   -- One ENTITY per record.
-  planets <- Sdk.eList ent match ctrl
-  planetDatas <- mapM Sdk.eDataGet planets
+  planetList <- Sdk.eList ent match ctrl
+  planetDatas <- mapM Sdk.eDataGet planetList
 ```
 
 #### Example: Create
@@ -466,9 +551,9 @@ Create an instance: `planet <- Sdk.planet sdk VNoval`
   ent <- Sdk.planet sdk VNoval
   d <- jo
     [ ("diameter", VNum 1)   -- Double
-    , ("id", VStr "example_id")   -- String
-    , ("kind", VStr "example_kind")   -- String
-    , ("name", VStr "example_name")   -- String
+    , ("id", Str "example_id")   -- String
+    , ("kind", Str "example_kind")   -- String
+    , ("name", Str "example_name")   -- String
     ]
   ctrl <- emptyMap
   planet <- Sdk.eCreate ent d ctrl
@@ -477,7 +562,7 @@ Create an instance: `planet <- Sdk.planet sdk VNoval`
 
 ## Features
 
-This SDK ships 8 optional features.
+This SDK ships 9 optional features.
 Each is **inactive until you switch it on**, so an SDK you have not
 configured behaves exactly as if none of them existed, with no measurable overhead.
 
@@ -491,10 +576,11 @@ Activate a feature by name in the `feature` client option:
 | [`paging`](#paging) | Paging |
 | [`ratelimit`](#ratelimit) | Rate limiting |
 | [`retry`](#retry) | Retry |
+| [`secrets`](#secrets) | Secrets |
 | [`test`](#test) | Test transport |
 | [`timeout`](#timeout) | Timeout |
 
-> **Order matters for `ratelimit`, `retry`, `timeout`.** These wrap the
+> **Order matters for `ratelimit`, `retry`, `secrets`, `timeout`.** These wrap the
 > transport, so each one wraps whatever is already installed: the order you
 > activate them in IS the nesting order. Activating them as an ordered list
 > rather than a map is what fixes that order.
@@ -508,6 +594,12 @@ Debug capture.
 | `active` | `false` |
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
+| `trace` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `onEntry` | function |
 
 Set `feature.debug.active` to enable it, then override any of the options above.
 
@@ -522,6 +614,10 @@ Idempotency.
 | `methods` | `['POST', 'PUT', 'PATCH', 'DELETE']` |
 | `ops` | `['create', 'update', 'remove']` |
 
+| Option | Type |
+|---|---|
+| `keygen` | function |
+
 Set `feature.idempotency.active` to enable it, then override any of the options above.
 
 ### metrics
@@ -531,6 +627,11 @@ Metrics.
 | Option | Default |
 |---|---|
 | `active` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `sink` | function |
 
 Set `feature.metrics.active` to enable it, then override any of the options above.
 
@@ -545,8 +646,14 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
+
+| Option | Type |
+|---|---|
+| `limit` | number |
+| `ops` | list |
 
 Set `feature.paging.active` to enable it, then override any of the options above.
 
@@ -557,8 +664,13 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
+
+| Option | Type |
+|---|---|
+| `burst` | number |
+| `now` | function |
+| `sleep` | function |
 
 Set `feature.ratelimit.active` to enable it, then override any of the options above.
 
@@ -579,9 +691,32 @@ Retry.
 | `retries` | `2` |
 | `statuses` | `[408, 425, 429, 500, 502, 503, 504]` |
 
+| Option | Type |
+|---|---|
+| `jitter` | boolean |
+| `sleep` | function |
+
 Set `feature.retry.active` to enable it, then override any of the options above.
 
 `retry` wraps the transport, so its position among the other
+transport features decides what it sees. A feature activated later wraps one
+activated earlier.
+
+### secrets
+
+Secrets.
+
+| Option | Default |
+|---|---|
+| `active` | `false` |
+| `cache` | `true` |
+| `exchange` | `{active: false, grant: 'refresh_token', method: 'POST', path: 'auth/token', redirect: 'refuse', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401], url: ''}` |
+| `name` | `''` |
+| `providers` | `[]` |
+
+Set `feature.secrets.active` to enable it, then override any of the options above.
+
+`secrets` wraps the transport, so its position among the other
 transport features decides what it sees. A feature activated later wraps one
 activated earlier.
 
@@ -593,6 +728,12 @@ Test transport.
 |---|---|
 | `active` | `false` |
 
+| Option | Type |
+|---|---|
+| `binary` | map |
+| `entity` | map |
+| `net` | any |
+
 Set `feature.test.active` to enable it, then override any of the options above.
 
 ### timeout
@@ -603,6 +744,12 @@ Timeout.
 |---|---|
 | `active` | `false` |
 | `ms` | `30000` |
+
+| Option | Type |
+|---|---|
+| `clearTimer` | function |
+| `now` | function |
+| `setTimer` | function |
 
 Set `feature.timeout.active` to enable it, then override any of the options above.
 
@@ -650,6 +797,7 @@ The SDK ships with built-in features:
 - **PagingFeature**: Paging
 - **RatelimitFeature**: Rate limiting
 - **RetryFeature**: Retry
+- **SecretsFeature**: Secrets
 - **TestFeature**: Test transport
 - **TimeoutFeature**: Timeout
 
@@ -665,7 +813,10 @@ that works with `Value` needs no new datatypes when the API schema changes.
 
 Build request maps with `jo [(key, value)]` and read fields back with
 `getp value "field"`; scalars are the `VStr` / `VNum` / `VBool`
-constructors, and `VNoval` stands for an absent property.
+constructors, and `VNoval` stands for an absent property. A `VStr` holds
+`Data.Text`; the `Str` pattern takes and gives a `String`, so the
+examples here write `Str "..."` under `PatternSynonyms`, and
+`VStr "..."` works as well under `OverloadedStrings`.
 
 ### Module structure
 

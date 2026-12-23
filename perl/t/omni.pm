@@ -59,7 +59,7 @@
 # 5. PROVIDER DELEGATION. Corpus-driven contexts get `ctx.client` set to
 #    the runner's provider (omni overwrites it on any ctx/args map entry),
 #    and generated utilities reach THROUGH it - `$ctx->{client}{features}`,
-#    `$ctx->{client}{mode}`, `$ctx->{client}->options_map`. A five-hook
+#    `$ctx->{client}{mode}`, `$ctx->{client}->options`. A five-hook
 #    provider object would hide the live SDK, so the provider here is a
 #    READ-THROUGH view of it: a blessed tied hash whose omni hook keys are
 #    its own, whose every other key resolves against the live SDK instance,
@@ -564,7 +564,11 @@ sub sdkhooks {
     my $ctx = VoxgigSolardemoContext->new($ctxmap, undef);
     enrich($ctxmap, $ctx);
     $ctx->{utility} = $utility;
-    $ctx->{options} = $sdk->options_map if !defined $ctx->{options};
+    # A context starts with no step output; a case may set some, such as the auth step's mark.
+    if (Voxgig::Struct::ismap($ctxmap->{out}) && !Scalar::Util::blessed($ctxmap->{out})) {
+      $ctx->{out}{$_} = $ctxmap->{out}{$_} for keys %{ $ctxmap->{out} };
+    }
+    $ctx->{options} = $sdk->options if !defined $ctx->{options};
     return objview($ctx);
   };
 

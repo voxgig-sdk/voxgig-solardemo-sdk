@@ -1,0 +1,1301 @@
+// make_options over a config that declares a credential, its servers and its
+// features: a client without the credential is refused unless exempt, a server
+// is chosen by name, an option set where or as an earlier release took it is
+// refused, and only a generated feature can be switched on.
+
+#include "ctest.h"
+
+#include <ctype.h>
+#include <stdlib.h>
+#include <strings.h>
+
+static VoxgigSolardemoSDK* CLIENT = NULL;
+
+// The options this SDK takes a credential at: those its first scheme binds,
+// else each active secret option outside a feature; two at most.
+static size_t probe_ids(const char* ids[3]) {
+  const char* slots[7];
+  size_t n = slot_ids(ct_primary(), slots);
+  size_t k = 0;
+  for (size_t i = 0; i < n && k < 2; i++) ids[k++] = slots[i];
+  for (size_t i = 0; 0 == n && i < OPTION_COUNT && k < 2; i++) {
+    const OptionEntry* e = &OPTION_ENTRIES[i];
+    if (e->active && e->secret && NULL == e->feature && 0 == e->derived) ids[k++] = e->id;
+  }
+  ids[k] = NULL;
+  return k;
+}
+
+static voxgig_value* config_with(const char* base, voxgig_value* variables, voxgig_value* servers) {
+  const char* ids[3];
+  probe_ids(ids);
+  voxgig_value* creds = v_list();
+  for (size_t i = 0; NULL != ids[i]; i++) {
+    char* path = path_of(ids[i]);
+    voxgig_list_push(voxgig_as_list(creds), v_str(path));
+    free(path);
+  }
+  return cmap(5,
+    "main", cmap(1, "name", v_str("Probe")),
+    "feature", cmap(2, "secrets", v_map(), "test", v_map()),
+    "options", at_path(cmap(2, "base", v_str(base), "server", cmap(1, "variable", variables))),
+    "servers", servers,
+    "credential", creds);
+}
+
+static voxgig_value* construct_config(void) {
+  return config_with("https://{region}.api.example.test", cmap(1, "region", v_str("eu")),
+    clist(2,
+      cmap(3, "name", v_str("production"), "url", v_str("https://{region}.api.example.test"),
+        "variables", cmap(1, "region", v_str("eu"))),
+      cmap(2, "name", v_str("sandbox"), "url", v_str("https://sandbox.example.test"))));
+}
+
+// make_options over options as given, wherever the model sets them.
+static voxgig_value* construct_raw_in(voxgig_value* config, voxgig_value* options, PNError** err) {
+  CtxSpec cs;
+  memset(&cs, 0, sizeof(cs));
+  cs.client = CLIENT;
+  cs.utility = sdk_get_utility(CLIENT);
+  cs.options = options;
+  cs.config = config;
+  Context* ctx = make_context_util(cs, NULL);
+  return make_options_util(ctx, err);
+}
+
+static voxgig_value* construct_in(voxgig_value* config, voxgig_value* options, PNError** err) {
+  voxgig_value* opts = construct_raw_in(config, at_path(options), err);
+  return NULL == opts ? NULL : at_home(opts);
+}
+
+static voxgig_value* construct(voxgig_value* options, PNError** err) {
+  return construct_in(construct_config(), options, err);
+}
+
+// Options holding a value at each of these ids, beside the others given.
+static voxgig_value* holding(const char* const* ids, const char* const* values, voxgig_value* others) {
+  voxgig_value* opts = NULL == others ? v_map() : others;
+  for (size_t i = 0; NULL != ids[i] && NULL != values[i]; i++) place(opts, ids[i], v_str(values[i]), false);
+  return opts;
+}
+
+static voxgig_value* active(bool on) {
+  return cmap(1, "active", v_bool(on));
+}
+
+static voxgig_value* off(void) {
+  return active(false);
+}
+
+// How a refusal tells a caller to switch auth off. Malloc'd.
+static char* auth_off(void) {
+  char* path = path_of("auth.active");
+  size_t len = strlen(path) + sizeof("set  to false");
+  char* out = (char*)malloc(len);
+  snprintf(out, len, "set %s to false", path);
+  free(path);
+  return out;
+}
+
+static bool ends_with(const char* text, const char* end) {
+  size_t n = NULL == text ? 0 : strlen(text);
+  size_t m = strlen(end);
+  return NULL != text && m <= n && 0 == strcmp(text + n - m, end);
+}
+
+// Refused with code, the message holding each word given.
+static void refused_err(PNError* err, bool made, const char* code, const char* w1, const char* w2,
+                        const char* label) {
+  char msg[1024];
+  snprintf(msg, sizeof(msg), "%s: %s", label, NULL == err ? (made ? "a client was made" : "no error") : err->msg);
+  CHECK(!made, msg);
+  CHECK(NULL != err && 0 == strcmp(err->code, code), msg);
+  CHECK(NULL == w1 || (NULL != err && NULL != strstr(err->msg, w1)), msg);
+  CHECK(NULL == w2 || (NULL != err && NULL != strstr(err->msg, w2)), msg);
+}
+
+static void refused_in(voxgig_value* config, voxgig_value* options, const char* code, const char* w1,
+                       const char* w2, const char* label) {
+  PNError* err = NULL;
+  voxgig_value* opts = construct_in(config, options, &err);
+  refused_err(err, NULL != opts, code, w1, w2, label);
+}
+
+static void refused(voxgig_value* options, const char* code, const char* w1, const char* w2,
+                    const char* label) {
+  refused_in(construct_config(), options, code, w1, w2, label);
+}
+
+static void refused_raw(voxgig_value* options, const char* code, const char* w1, const char* label) {
+  PNError* err = NULL;
+  voxgig_value* opts = construct_raw_in(construct_config(), options, &err);
+  refused_err(err, NULL != opts, code, w1, NULL, label);
+}
+
+static void constructs(voxgig_value* options, const char* label) {
+  PNError* err = NULL;
+  char msg[1024];
+  voxgig_value* made = construct(options, &err);
+  snprintf(msg, sizeof(msg), "%s: %s", label, NULL == err ? "" : err->msg);
+  CHECK(NULL != made && NULL == err, msg);
+}
+
+static const char* base_in(voxgig_value* config, voxgig_value* options) {
+  PNError* err = NULL;
+  voxgig_value* opts = construct_in(config, options, &err);
+  if (NULL == opts) {
+    fprintf(stderr, "no client: %s\n", NULL == err ? "" : err->msg);
+    return NULL;
+  }
+  return get_str(opts, "base");
+}
+
+static const char* base_of(voxgig_value* options) {
+  return base_in(construct_config(), options);
+}
+
+// A value at a path of options as the generator sets them; borrowed, NULL where unset.
+static voxgig_value* at(voxgig_value* opts, const char* path) {
+  voxgig_value* found = NULL;
+  return NULL != opts && option_lookup(opts, path, &found) ? found : NULL;
+}
+
+static voxgig_value* strlist(size_t n, const char* const* items) {
+  voxgig_value* out = v_list();
+  for (size_t i = 0; i < n; i++) voxgig_list_push(voxgig_as_list(out), v_str(items[i]));
+  return out;
+}
+
+static void credential_refusals(void) {
+  const char* ids[3];
+  size_t n = probe_ids(ids);
+  if (0 == n) {
+    printf("credential: skipped, this SDK takes no credential\n");
+    return;
+  }
+  char all[512] = "";
+  char* paths[2] = { NULL, NULL };
+  for (size_t i = 0; i < n; i++) {
+    paths[i] = path_of(ids[i]);
+    if (0 < i) strncat(all, " and ", sizeof(all) - strlen(all) - 1);
+    strncat(all, paths[i], sizeof(all) - strlen(all) - 1);
+  }
+  strncat(all, 1 < n ? " options" : " option", sizeof(all) - strlen(all) - 1);
+  char* offword = auth_off();
+  refused(v_map(), "auth_required", all, offword, "no credential is refused, naming each option");
+  if (1 < n) {
+    char rest[256];
+    snprintf(rest, sizeof(rest), "the %s option,", paths[1]);
+    const char* one[] = { "k1", NULL };
+    const char* blank[] = { "k1", "", NULL };
+    refused(holding(ids, one, NULL), "auth_required", rest, NULL, "a key with no secret is refused");
+    refused(holding(ids, blank, NULL), "auth_required", rest, NULL, "a key with an empty secret is refused");
+  }
+  refused(cmap(1, "feature", cmap(1, "secrets", active(false))), "auth_required", NULL, NULL,
+    "the secrets feature off is no exemption");
+  free(offword);
+  free(paths[0]);
+  free(paths[1]);
+}
+
+static void exemptions(void) {
+  const char* ids[3];
+  probe_ids(ids);
+  const char* both[] = { "k1", "s1", NULL };
+  constructs(holding(ids, both, NULL), "every credential constructs");
+  constructs(cmap(1, "auth", off()), "auth switched off constructs");
+  constructs(cmap(1, "test", active(true)), "the test option constructs");
+  constructs(cmap(1, "feature", cmap(1, "test", active(true))), "the test feature constructs");
+  constructs(cmap(1, "feature", cmap(1, "secrets", active(true))), "the secrets feature constructs");
+}
+
+static voxgig_value* named(const char* name) {
+  return cmap(1, "name", v_str(name));
+}
+
+static void server_names(void) {
+  CHECK_STR_EQ(base_of(cmap(2, "auth", off(), "server", named("sandbox"))),
+    "https://sandbox.example.test", "a name gives that server's URL");
+  CHECK_STR_EQ(base_of(cmap(2, "auth", off(), "server", named("production"))),
+    "https://eu.api.example.test", "a named server's own variables fill its URL");
+  CHECK_STR_EQ(base_of(cmap(3, "auth", off(), "server", named("sandbox"),
+    "base", v_str("http://localhost:9000"))), "http://localhost:9000", "a literal base wins");
+  CHECK_STR_EQ(base_of(cmap(1, "auth", off())), "https://eu.api.example.test", "no server gives the first");
+  CHECK_STR_EQ(base_of(cmap(2, "auth", off(), "server", cmap(1, "variable", cmap(1, "region", v_str("us"))))),
+    "https://us.api.example.test", "a variable fills the URL");
+  voxgig_value* made = construct(cmap(2, "auth", off(), "server", named("production")), NULL);
+  voxgig_value* variables = at(made, "server.variable");
+  CHECK(NULL != variables && voxgig_equals(variables, cmap(1, "region", v_str("eu"))),
+    "the named server's variables are the client's");
+  refused(cmap(2, "auth", off(), "server", named("prod")), "server_unknown", "'prod'", "production, sandbox",
+    "an unknown name is refused, listing the names");
+  refused(cmap(3, "auth", off(), "server", named("prod"), "test", active(true)), "server_unknown", NULL, NULL,
+    "an unknown name is refused in test mode too");
+}
+
+#define TENANTED_URL "https://{tenant}.example.test/{region}"
+
+// A server whose URL names a variable the default leaves empty.
+static voxgig_value* tenanted(void) {
+  return config_with(TENANTED_URL, cmap(2, "tenant", v_str(""), "region", v_str("eu")),
+    clist(1, cmap(3, "name", v_str("tenanted"), "url", v_str(TENANTED_URL),
+      "variables", cmap(2, "tenant", v_str(""), "region", v_str("eu")))));
+}
+
+static voxgig_value* variable(voxgig_value* pairs) {
+  return cmap(1, "variable", pairs);
+}
+
+static void server_variables(void) {
+  int fails = CT_FAILS;
+  for (int t = 0; t < 2; t++) {
+    voxgig_value* opts = 0 == t ? cmap(2, "auth", off(), "test", active(true))
+      : cmap(2, "auth", off(), "feature", cmap(1, "test", active(true)));
+    CHECK_STR_EQ(base_in(tenanted(), v_clone(opts)), "https://test-tenant.example.test/eu",
+      "test mode fills test-<name>");
+    setp(opts, "server", variable(cmap(1, "tenant", v_str(""))));
+    CHECK_STR_EQ(base_in(tenanted(), opts), "https://test-tenant.example.test/eu",
+      "test mode fills an empty value with test-<name>");
+  }
+  CHECK_STR_EQ(base_in(tenanted(), cmap(2, "auth", off(), "server", variable(cmap(1, "tenant", v_str("acme"))))),
+    "https://acme.example.test/eu", "a value fills the variable");
+  CHECK_STR_EQ(base_in(tenanted(), cmap(2, "auth", off(), "server",
+    variable(cmap(2, "tenant", v_str("acme"), "region", v_str("us"))))),
+    "https://acme.example.test/us", "values fill each variable");
+
+  const char* words = "Probe: the server variable 'tenant' is required: the API base URL is '"
+    TENANTED_URL "' \u2014 pass { server: { variable: { tenant: '...' } } } in the SDK options";
+  voxgig_value* servers[3] = { NULL, variable(cmap(1, "tenant", v_str(""))),
+    variable(cmap(1, "region", v_str("us"))) };
+  for (int i = 0; i < 3; i++) {
+    voxgig_value* opts = cmap(1, "auth", off());
+    if (NULL != servers[i]) setp(opts, "server", servers[i]);
+    PNError* err = NULL;
+    voxgig_value* made = construct_in(tenanted(), opts, &err);
+    CHECK(NULL == made, "a client was made with no tenant");
+    CHECK(NULL != err && 0 == strcmp(err->code, "server_var_required"), NULL == err ? "no error" : err->msg);
+    CHECK_STR_EQ(NULL == err ? NULL : err->msg, words, "the refusal's words");
+  }
+
+  // The URL it quotes is the caller's, which can carry a credential.
+  const char* canary = "Url5ecretCanary";
+  const char* given = "https://probe:Url5ecretCanary@{tenant}.example.test";
+  const char* ids[3];
+  probe_ids(ids);
+  const char* values[] = { canary, NULL };
+  voxgig_value* marks[2] = { cmap(1, "clean", cmap(1, "values", clist(1, v_str(canary)))),
+    holding(ids, values, NULL) };
+  int said = 0;
+  for (int i = 0; i < 2; i++) {
+    if (0 == voxgig_as_map(marks[i])->len) continue;
+    place(marks[i], "auth", off(), false);
+    place(marks[i], "base", v_str(given), false);
+    PNError* err = NULL;
+    voxgig_value* made = construct_in(tenanted(), marks[i], &err);
+    CHECK(NULL == made, "a client was made with no tenant");
+    CHECK(NULL != err && 0 == strcmp(err->code, "server_var_required"), NULL == err ? "no error" : err->msg);
+    CHECK(NULL != err && NULL == strstr(err->msg, canary), NULL == err ? "no error" : err->msg);
+    CHECK(NULL != err && NULL != strstr(err->msg, "https://probe:[redacted]@{tenant}.example.test"),
+      NULL == err ? "no error" : err->msg);
+    said++;
+  }
+  if (fails == CT_FAILS) {
+    printf("server: %d refusal(s) quoting a base URL with a credential, each cleaned\n", said);
+  }
+}
+
+// The refusal quotes the value the spec does not admit, cleaned of each value
+// to clean.
+static void invalid_cleaned(void) {
+  int fails = CT_FAILS;
+  const char* canary = "Inval1dSecretCanary";
+  const char* ids[3];
+  probe_ids(ids);
+  const char* values[] = { canary, NULL };
+  voxgig_value* marks[2] = { cmap(1, "clean", cmap(1, "values", clist(1, v_str(canary)))),
+    holding(ids, values, NULL) };
+  int said = 0;
+  for (int i = 0; i < 2; i++) {
+    if (0 == voxgig_as_map(marks[i])->len) continue;
+    place(marks[i], "headers", v_str(canary), false);
+    PNError* err = NULL;
+    voxgig_value* made = construct(marks[i], &err);
+    CHECK(NULL == made, "a client was made with an invalid option");
+    CHECK(NULL != err && 0 == strcmp(err->code, "options_invalid"), NULL == err ? "no error" : err->msg);
+    CHECK(NULL != err && NULL == strstr(err->msg, canary), NULL == err ? "no error" : err->msg);
+    CHECK(NULL != err && NULL != strstr(err->msg, "[redacted]"), NULL == err ? "no error" : err->msg);
+    said++;
+  }
+  if (fails == CT_FAILS) printf("options: %d invalid option(s) quoting a value to clean, each cleaned\n", said);
+}
+
+static void feature_refusals(void) {
+  voxgig_value* nosuch = cmap(1, "nosuch", active(true));
+  refused(cmap(2, "auth", off(), "feature", nosuch), "feature_unknown", "no feature is named 'nosuch'",
+    "the SDK generates secrets, test", "an unknown active feature is refused, naming it");
+  refused(cmap(2, "auth", off(), "feature", clist(1, cmap(2, "name", v_str("nosuch"), "active", v_bool(true)))),
+    "feature_unknown", "'nosuch'", NULL, "an unknown active feature in the list form is refused");
+  refused(cmap(1, "feature", cmap(2, "nosuch", active(true), "secrets", active(true))), "feature_unknown",
+    "'nosuch'", NULL, "an unknown feature is refused before the credential exemption is read");
+  refused(cmap(3, "auth", off(), "clean", cmap(1, "values", clist(1, v_str("nosuch"))),
+    "feature", cmap(1, "nosuch", active(true))), "feature_unknown", "no feature is named '[redacted]'", NULL,
+    "the refusal is cleaned");
+  constructs(cmap(2, "auth", off(), "feature", cmap(1, "nosuch", active(false))),
+    "an unknown inactive feature constructs");
+  constructs(cmap(2, "auth", off(), "feature", cmap(1, "nosuch", v_map())),
+    "an unknown feature with no active flag constructs");
+}
+
+static int TEST_ASKED = 0;
+
+static voxgig_value* counted_fetch(void* ud, voxgig_value* args) {
+  (void)ud;
+  (void)args;
+  TEST_ASKED++;
+  return cmap(4,
+    "status", v_num(200),
+    "statusText", v_str("OK"),
+    "headers", v_map(),
+    "json", json_thunk(v_map()));
+}
+
+// A base of its own, so the client takes the first scheme, not a server's.
+#define KEYLESS_BASE "https://keyless.example.test"
+
+// Either test switch puts a client in test mode: the mock answers, and the
+// caller's transport is never asked.
+static void test_switch(void) {
+  int fails = CT_FAILS;
+  voxgig_value* made = construct(cmap(1, "test", active(true)), NULL);
+  voxgig_value* mock = at(made, "feature.test.active");
+  CHECK(NULL != mock && voxgig_is_bool(mock) && voxgig_as_bool(mock), "test.active: the mock is on");
+  voxgig_value* quiet = construct(cmap(2, "test", active(true), "feature", cmap(1, "test", active(false))), NULL);
+  voxgig_value* kept = at(quiet, "feature.test.active");
+  CHECK(NULL != kept && voxgig_is_bool(kept) && !voxgig_as_bool(kept),
+    "test.active: the caller's own switch for the mock is kept");
+
+  TEST_ASKED = 0;
+  PNError* err = NULL;
+  VoxgigSolardemoSDK* client = voxgigsolardemo_sdk_new(at_path(cmap(3,
+    "test", active(true),
+    "base", v_str(KEYLESS_BASE),
+    "system", cmap(1, "fetch", vfn(counted_fetch, NULL)))), &err);
+  CHECK(NULL != client, NULL == err ? "test.active: no client" : err->msg);
+  if (NULL == client) return;
+  sdk_direct(client, cmap(2, "path", v_str("/probe"), "method", v_str("GET")), &err);
+  CHECK_INT_EQ(TEST_ASKED, 0, "test.active: a client in test mode asked the caller's transport");
+  if (fails == CT_FAILS) printf("test.active: the mock is on, and the caller's transport was not asked\n");
+}
+
+// A list replaces the list beneath it whole, the config's and the default alike.
+static void list_replaces(void) {
+  const char* get[] = { "GET" };
+  const char* three[] = { "GET", "PUT", "POST" };
+  const char* del[] = { "DELETE" };
+  const char* zz[] = { "zz" };
+  voxgig_value* made = construct(cmap(2, "auth", off(), "allow", cmap(1, "method", strlist(1, get))), NULL);
+  CHECK(NULL != made && voxgig_equals(at(made, "allow.method"), strlist(1, get)),
+    "a list replaces the default whole");
+
+  voxgig_value* cfg = construct_config();
+  char* mpath = path_of("allow.method");
+  place(getp(cfg, "options"), mpath, strlist(3, three), false);
+  free(mpath);
+  made = construct_in(cfg, cmap(2, "auth", off(), "allow", cmap(1, "method", strlist(1, del))), NULL);
+  CHECK(NULL != made && voxgig_equals(at(made, "allow.method"), strlist(1, del)),
+    "a list replaces the config's whole");
+
+  made = construct(cmap(2, "auth", off(), "clean", cmap(1, "keys", strlist(1, zz))), NULL);
+  CHECK(NULL != made && voxgig_equals(at(made, "clean.keys"), strlist(1, zz)), "clean.keys is replaced whole");
+
+  made = construct(cmap(1, "auth", off()), NULL);
+  const OptionEntry* entry = option_entry("allow.method");
+  CHECK(NULL != made && NULL != entry && NULL != entry->dflt &&
+    voxgig_equals(at(made, "allow.method"), json_parse(entry->dflt)), "the default where none is given");
+}
+
+static int BOUND_SENT = 0;
+static char* BOUND_URL = NULL;
+static voxgig_value* BOUND_HEADERS = NULL;
+
+// Records the request, args = [url, fetchdef], and answers 200.
+static voxgig_value* bound_fetch(void* ud, voxgig_value* args) {
+  (void)ud;
+  voxgig_list* al = v_is_list(args) ? voxgig_as_list(args) : NULL;
+  BOUND_SENT++;
+  if (NULL != al && 2 <= al->len) {
+    free(BOUND_URL);
+    BOUND_URL = strdup(voxgig_is_string(al->items[0]) ? voxgig_as_string(al->items[0]) : "");
+    BOUND_HEADERS = v_clone(getp(al->items[1], "headers"));
+  }
+  return cmap(4,
+    "status", v_num(200),
+    "statusText", v_str("OK"),
+    "headers", cmap(1, "content-type", v_str("application/json")),
+    "json", json_thunk(v_map()));
+}
+
+// What went out last under the scheme's name: a header's value, its name in
+// any case, or a query parameter's, its name exactly. Malloc'd; NULL where none.
+static char* credential_sent(const char* where, const char* name) {
+  if (0 == strcmp(where, "query")) {
+    const char* q = NULL == BOUND_URL ? NULL : strchr(BOUND_URL, '?');
+    size_t n = strlen(name);
+    while (NULL != q) {
+      q++;
+      if (0 == strncmp(q, name, n) && '=' == q[n]) {
+        const char* end = strchr(q + n + 1, '&');
+        size_t len = NULL == end ? strlen(q + n + 1) : (size_t)(end - (q + n + 1));
+        char* out = (char*)malloc(len + 1);
+        memcpy(out, q + n + 1, len);
+        out[len] = '\0';
+        return out;
+      }
+      q = strchr(q, '&');
+    }
+    return NULL;
+  }
+  voxgig_map* hm = v_is_map(BOUND_HEADERS) ? voxgig_as_map(BOUND_HEADERS) : NULL;
+  for (size_t i = 0; NULL != hm && i < hm->len; i++) {
+    if (0 == strcasecmp(hm->entries[i].key, name) && voxgig_is_string(hm->entries[i].value)) {
+      return strdup(voxgig_as_string(hm->entries[i].value));
+    }
+  }
+  return NULL;
+}
+
+// Each scheme that places a credential where the primary does reads it from
+// the options its slots bind: a key or a token as given, HTTP Basic the user
+// and password joined and base64-encoded. With auth off nothing goes out.
+static void binding(void) {
+  int fails = CT_FAILS;
+  voxgig_value* first = ct_primary();
+  voxgig_value* auth = v_is_map(getp(first, "auth")) ? getp(first, "auth")
+    : getp(at_home(getp(make_config(), "options")), "auth");
+  const char* where = get_str(auth, "in");
+  if (NULL == where || '\0' == where[0]) where = "header";
+  const char* given = get_str(auth, "name");
+  char name[128];
+  snprintf(name, sizeof(name), "%s", NULL == given || '\0' == given[0] ? "authorization" : given);
+  if (0 == strcmp(where, "cookie")) {
+    printf("binding: skipped, this SDK places its credential in a cookie\n");
+    return;
+  }
+  voxgig_list* all = ct_schemes();
+  char kinds[512] = "";
+  int count = 0;
+  char msg[512];
+  for (size_t s = 0; NULL != all && s < all->len; s++) {
+    voxgig_value* scheme = all->items[s];
+    const char* kind = get_str(scheme, "kind");
+    if (!ct_kinded(scheme, PLACING) || 0 != strcmp(ct_placed(scheme), where)) continue;
+    // A scheme names its own header or parameter, else takes the primary's.
+    const char* own = get_str(getp(scheme, "auth"), "name");
+    char under[128];
+    snprintf(under, sizeof(under), "%s", NULL == own || '\0' == own[0] ? name : own);
+    voxgig_value* opts = credential("K1", "S1", scheme);
+    place(opts, "auth.scheme", v_clone(getp(scheme, "name")), false);
+    place(opts, "base", v_str(KEYLESS_BASE), false);
+    place(opts, "system.fetch", vfn(bound_fetch, NULL), false);
+    PNError* err = NULL;
+    VoxgigSolardemoSDK* client = voxgigsolardemo_sdk_new(at_path(v_clone(opts)), &err);
+    snprintf(msg, sizeof(msg), "binding: %s: %s", kind, NULL == err ? "no client" : err->msg);
+    CHECK(NULL != client, msg);
+    if (NULL == client) continue;
+    BOUND_HEADERS = NULL;
+    free(BOUND_URL);
+    BOUND_URL = NULL;
+    sdk_direct(client, cmap(2, "path", v_str("/bound"), "method", v_str("GET")), &err);
+    char* value = credential_sent(where, under);
+    char* expected = 0 == strcmp(kind, "basic") ? clean_base64("K1:S1") : strdup("K1");
+    char spaced[256];
+    snprintf(spaced, sizeof(spaced), " %s", expected);
+    snprintf(msg, sizeof(msg), "binding: %s: sent %s, wanted %s", kind, NULL == value ? "nothing" : value, expected);
+    CHECK(NULL != value && (0 == strcmp(value, expected) || ends_with(value, spaced)), msg);
+    free(value);
+    free(expected);
+
+    place(opts, "auth.active", v_bool(false), false);
+    client = voxgigsolardemo_sdk_new(at_path(opts), &err);
+    CHECK(NULL != client, "binding: no client with auth off");
+    if (NULL == client) continue;
+    BOUND_HEADERS = NULL;
+    free(BOUND_URL);
+    BOUND_URL = NULL;
+    sdk_direct(client, cmap(2, "path", v_str("/off"), "method", v_str("GET")), &err);
+    value = credential_sent(where, under);
+    snprintf(msg, sizeof(msg), "binding: %s: a credential went out with auth off", kind);
+    CHECK(NULL == value, msg);
+    free(value);
+    if (0 < count) strncat(kinds, ", ", sizeof(kinds) - strlen(kinds) - 1);
+    strncat(kinds, kind, sizeof(kinds) - strlen(kinds) - 1);
+    count++;
+  }
+  if (fails == CT_FAILS) {
+    printf("binding: %d scheme(s) sent their credential, none with auth off: %s\n", count, kinds);
+  }
+}
+
+static int KEYLESS_SENT = 0;
+static char* KEYLESS_URL = NULL;
+static voxgig_value* KEYLESS_HEADERS = NULL;
+
+// Records the request, args = [url, fetchdef], and answers 200.
+static voxgig_value* keyless_fetch(void* ud, voxgig_value* args) {
+  (void)ud;
+  voxgig_list* al = v_is_list(args) ? voxgig_as_list(args) : NULL;
+  KEYLESS_SENT++;
+  if (NULL != al && 2 <= al->len) {
+    free(KEYLESS_URL);
+    KEYLESS_URL = strdup(voxgig_is_string(al->items[0]) ? voxgig_as_string(al->items[0]) : "");
+    KEYLESS_HEADERS = v_clone(getp(al->items[1], "headers"));
+  }
+  return cmap(4,
+    "status", v_num(200),
+    "statusText", v_str("OK"),
+    "headers", cmap(1, "content-type", v_str("application/json")),
+    "json", json_thunk(v_map()));
+}
+
+// A value that begins with the word basic or bearer, in any case.
+static bool keyless_prefixed(const char* value) {
+  const char* words[] = {"basic", "bearer"};
+  for (int w = 0; w < 2; w++) {
+    size_t n = strlen(words[w]);
+    char next = 0 == strncasecmp(value, words[w], n) ? value[n] : 'x';
+    if ('\0' == next || !(isalnum((unsigned char)next) || '_' == next)) return true;
+  }
+  return false;
+}
+
+static bool keyless_query_has(const char* url, const char* name) {
+  const char* at = NULL == url ? NULL : strchr(url, '?');
+  size_t n = strlen(name);
+  while (NULL != at) {
+    at++;
+    if (0 == strncmp(at, name, n) && ('=' == at[n] || '&' == at[n] || '\0' == at[n])) return true;
+    at = strchr(at, '&');
+  }
+  return false;
+}
+
+// Whether the config itself sets a credential the first scheme reads.
+static bool keyed_config(voxgig_value* options) {
+  const char* ids[7];
+  slot_ids(ct_primary(), ids);
+  for (size_t i = 0; NULL != ids[i]; i++) {
+    voxgig_value* held = NULL;
+    if (option_lookup(options, ids[i], &held) && voxgig_is_string(held) && '\0' != voxgig_as_string(held)[0]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A client built with no credential, outside test mode, as this SDK's config
+// describes it: created, with its one request carrying none, unless the
+// project requires the credential, when construction is refused.
+static void keyless(void) {
+  int fails = CT_FAILS;
+  char msg[512];
+  voxgig_value* config = make_config();
+  voxgig_value* options = at_home(getp(config, "options"));
+  voxgig_value* schemes = getp(config, "schemes");
+  voxgig_value* scheme = v_is_list(schemes) && 0 < voxgig_as_list(schemes)->len
+    ? voxgig_as_list(schemes)->items[0] : NULL;
+  voxgig_value* required = NULL != scheme && v_is_list(getp(scheme, "credential"))
+    ? getp(scheme, "credential") : getp(config, "credential");
+  voxgig_value* auth = NULL != scheme && v_is_map(getp(scheme, "auth"))
+    ? getp(scheme, "auth") : getp(options, "auth");
+  const char* kind = NULL == scheme ? NULL : get_str(scheme, "kind");
+  if (NULL != kind && 0 == strcmp(kind, "hmac")) {
+    printf("keyless: skipped, the first scheme signs, which the hmac feature does\n");
+    return;
+  }
+  if (keyed_config(options)) {
+    printf("keyless: skipped, this SDK's config sets a credential\n");
+    return;
+  }
+
+  voxgig_value* opts = at_path(cmap(2,
+    "base", v_str(KEYLESS_BASE),
+    "system", cmap(1, "fetch", vfn(keyless_fetch, NULL))));
+  PNError* err = NULL;
+
+  voxgig_list* names = v_is_list(required) ? voxgig_as_list(required) : NULL;
+  if (NULL != names && 0 < names->len) {
+    VoxgigSolardemoSDK* refused_client = voxgigsolardemo_sdk_new(opts, &err);
+    CHECK(NULL == refused_client, "keyless: a client built without its credential is refused");
+    CHECK(NULL != err && 0 == strcmp(err->code, "auth_required"), "keyless: the refusal is auth_required");
+    char line[512] = "keyless: refused without ";
+    for (size_t i = 0; i < names->len; i++) {
+      const char* name = voxgig_is_string(names->items[i]) ? voxgig_as_string(names->items[i]) : "";
+      snprintf(msg, sizeof(msg), "keyless: the refusal names %s", name);
+      CHECK(NULL != err && NULL != strstr(err->msg, name), msg);
+      if (0 < i) strncat(line, ", ", sizeof(line) - strlen(line) - 1);
+      strncat(line, name, sizeof(line) - strlen(line) - 1);
+    }
+    char* off = auth_off();
+    CHECK(NULL != err && NULL != strstr(err->msg, off), "keyless: the refusal names how to switch auth off");
+    free(off);
+    CHECK_INT_EQ(KEYLESS_SENT, 0, "keyless: a refused client sends nothing");
+    if (fails == CT_FAILS) printf("%s\n", line);
+    return;
+  }
+
+  VoxgigSolardemoSDK* client = voxgigsolardemo_sdk_new(opts, &err);
+  CHECK(NULL != client && NULL == err, "keyless: a client built without a credential is created");
+  if (NULL == client) return;
+  voxgig_value* res = sdk_direct(client, cmap(2, "path", v_str("/keyless"), "method", v_str("GET")), &err);
+  voxgig_value* okv = getp(res, "ok");
+  CHECK(NULL == err && voxgig_is_bool(okv) && voxgig_as_bool(okv), "keyless: the request succeeds");
+  CHECK_INT_EQ(KEYLESS_SENT, 1, "keyless: one request");
+  if (1 != KEYLESS_SENT) return;
+
+  const char* name = NULL == auth ? NULL : get_str(auth, "name");
+  const char* where = NULL == auth ? NULL : get_str(auth, "in");
+  if (NULL == where || '\0' == where[0]) where = "header";
+  bool named = NULL != name && '\0' != name[0];
+  voxgig_map* hm = v_is_map(KEYLESS_HEADERS) ? voxgig_as_map(KEYLESS_HEADERS) : NULL;
+  for (size_t i = 0; NULL != hm && i < hm->len; i++) {
+    const char* header = hm->entries[i].key;
+    voxgig_value* value = hm->entries[i].value;
+    snprintf(msg, sizeof(msg), "keyless: the header %s was sent", header);
+    CHECK(!(0 == strcasecmp(header, "authorization") || 0 == strcasecmp(header, "cookie") ||
+      (0 == strcmp(where, "header") && named && 0 == strcasecmp(header, name))), msg);
+    snprintf(msg, sizeof(msg), "keyless: the header %s carries a credential", header);
+    CHECK(!(voxgig_is_string(value) && keyless_prefixed(voxgig_as_string(value))), msg);
+  }
+  if (0 == strcmp(where, "query") && named) {
+    CHECK(!keyless_query_has(KEYLESS_URL, name), "keyless: the credential parameter was sent");
+  }
+  if (fails == CT_FAILS) printf("keyless: sent 1 request, no credential\n");
+}
+
+static voxgig_value* KEYLESS_401_HEADERS = NULL;
+
+// Answers every request 401, with a JSON body of {}, and keeps the headers
+// it was given.
+static voxgig_value* keyless_401_fetch(void* ud, voxgig_value* args) {
+  (void)ud;
+  voxgig_list* al = v_is_list(args) ? voxgig_as_list(args) : NULL;
+  KEYLESS_401_HEADERS = NULL != al && 2 <= al->len ? v_clone(getp(al->items[1], "headers")) : NULL;
+  return cmap(4,
+    "status", v_num(401),
+    "statusText", v_str("Unauthorized"),
+    "headers", cmap(1, "content-type", v_str("application/json")),
+    "json", json_thunk(v_map()));
+}
+
+// The error message a client built with the extra options gets, its request
+// answered 401 through the steps an operation takes from its point to its
+// response. Malloc'd; NULL when a step fails.
+static char* keyless_answer(voxgig_value* extra) {
+  voxgig_value* opts = cmap(2,
+    "base", v_str(KEYLESS_BASE),
+    "system", cmap(1, "fetch", vfn(keyless_401_fetch, NULL)));
+  voxgig_map* em = voxgig_as_map(extra);
+  for (size_t i = 0; i < em->len; i++) {
+    setp(opts, em->entries[i].key, voxgig_retain(em->entries[i].value));
+  }
+  PNError* err = NULL;
+  VoxgigSolardemoSDK* client = voxgigsolardemo_sdk_new(at_path(opts), &err);
+  CHECK(NULL != client && NULL == err, "keyless 401: the client is created");
+  if (NULL == client) return NULL;
+
+  CtxSpec cs;
+  memset(&cs, 0, sizeof(cs));
+  cs.opname = "list";
+  cs.point = cmap(5,
+    "parts", v_list(),
+    "args", cmap(1, "params", v_list()),
+    "params", v_list(),
+    "alias", v_map(),
+    "transform", v_map());
+  Context* ctx = make_context_util(cs, sdk_get_root_ctx(client));
+  if (NULL == make_spec_util(ctx, &err) || NULL == make_request_util(ctx, &err) ||
+      NULL == make_response_util(ctx, &err)) {
+    CHECK(false, NULL == err ? "keyless 401: a step failed" : err->msg);
+    return NULL;
+  }
+  PNError* rerr = NULL == ctx->result ? NULL : ctx->result->err;
+  CHECK(NULL != rerr && 0 == strcmp(rerr->code, "request_status"), "keyless 401: the error is request_status");
+  CHECK(NULL != ctx->result && 401 == ctx->result->status, "keyless 401: the status is 401");
+  return NULL == rerr ? NULL : strdup(rerr->msg);
+}
+
+// The keyless client's request answered 401, through the steps an operation
+// takes from its point to its response: the error names the options the
+// scheme takes that the client has not set, and only those. With auth
+// switched off it says that, and with a credential it reads as it always has.
+static void keyless_401(void) {
+  int fails = CT_FAILS;
+  voxgig_value* config = make_config();
+  voxgig_value* options = at_home(getp(config, "options"));
+  voxgig_value* schemes = getp(config, "schemes");
+  voxgig_value* scheme = v_is_list(schemes) && 0 < voxgig_as_list(schemes)->len
+    ? voxgig_as_list(schemes)->items[0] : NULL;
+  voxgig_value* required = NULL != scheme && v_is_list(getp(scheme, "credential"))
+    ? getp(scheme, "credential") : getp(config, "credential");
+  voxgig_value* needs = NULL != scheme && v_is_list(getp(scheme, "needs"))
+    ? getp(scheme, "needs") : getp(config, "needs");
+  const char* kind = NULL == scheme ? NULL : get_str(scheme, "kind");
+  if (NULL != kind && 0 == strcmp(kind, "hmac")) {
+    printf("keyless: skipped, the first scheme signs, which the hmac feature does\n");
+    return;
+  }
+  if (keyed_config(options)) {
+    printf("keyless: skipped, this SDK's config sets a credential\n");
+    return;
+  }
+
+  voxgig_list* nl = v_is_list(needs) ? voxgig_as_list(needs) : NULL;
+  size_t nn = NULL == nl ? 0 : nl->len;
+  size_t ncred = v_is_list(required) ? voxgig_as_list(required)->len : 0;
+  char named[512] = "";
+  for (size_t i = 0; i < nn; i++) {
+    if (0 < i) strncat(named, " and ", sizeof(named) - strlen(named) - 1);
+    const char* name = voxgig_is_string(nl->items[i]) ? voxgig_as_string(nl->items[i]) : "";
+    strncat(named, name, sizeof(named) - strlen(named) - 1);
+  }
+  const char* bare = "request: 401: Unauthorized";
+  char want[1024];
+
+  if (0 == ncred) {
+    if (0 == nn) {
+      snprintf(want, sizeof(want), "%s", bare);
+    } else {
+      snprintf(want, sizeof(want), "%s: the %s %s not set", bare, named, 1 < nn ? "options are" : "option is");
+    }
+    char* got = keyless_answer(v_map());
+    CHECK_STR_EQ(got, want, "keyless 401: the keyless client's error");
+    free(got);
+    if (fails != CT_FAILS) return;
+    printf("keyless: 401 names %s\n", 0 == nn ? "no option" : named);
+    if (1 < nn) {
+      // Only the options the client has not set are named.
+      voxgig_value* only = v_map();
+      char others[512] = "";
+      for (size_t i = 1; i < nn; i++) {
+        const char* other = voxgig_is_string(nl->items[i]) ? voxgig_as_string(nl->items[i]) : "";
+        if (1 < i) strncat(others, " and ", sizeof(others) - strlen(others) - 1);
+        strncat(others, other, sizeof(others) - strlen(others) - 1);
+        option_place(only, home_of(other), v_str("k1"));
+      }
+      const char* first = voxgig_is_string(nl->items[0]) ? voxgig_as_string(nl->items[0]) : "";
+      snprintf(want, sizeof(want), "%s: the %s option is not set", bare, first);
+      char* one = keyless_answer(only);
+      CHECK_STR_EQ(one, want, "keyless 401: the error names only the options not set");
+      free(one);
+      if (fails != CT_FAILS) return;
+      printf("keyless: 401 with %s set names %s\n", others, first);
+    }
+  }
+  if (0 < nn) {
+    snprintf(want, sizeof(want), "%s: auth is switched off for this client", bare);
+    char* got = keyless_answer(cmap(1, "auth", cmap(1, "active", v_bool(false))));
+    CHECK_STR_EQ(got, want, "keyless 401: the error with auth off");
+    free(got);
+    if (fails != CT_FAILS) return;
+    printf("keyless: 401 with auth off says so\n");
+  }
+  voxgig_value* keyed_opts = 0 == nn ? credential("k1", NULL, NULL) : v_map();
+  for (size_t i = 0; i < nn; i++) {
+    const char* name = voxgig_is_string(nl->items[i]) ? voxgig_as_string(nl->items[i]) : "";
+    option_place(keyed_opts, home_of(name), v_str("k1"));
+  }
+  char* keyed = keyless_answer(keyed_opts);
+  CHECK_STR_EQ(keyed, bare, "keyless 401: the error with a credential");
+  if (fails == CT_FAILS) printf("keyless: 401 with a credential reads %s\n", keyed);
+  free(keyed);
+  if (0 < ncred || fails != CT_FAILS) return;
+
+  // The caller's own header under the scheme's name, its first letter upper
+  // case: where it went out, the refusal names no option.
+  voxgig_value* auth = NULL != scheme && v_is_map(getp(scheme, "auth"))
+    ? getp(scheme, "auth") : getp(options, "auth");
+  const char* name = NULL == auth ? NULL : get_str(auth, "name");
+  const char* where = NULL == auth ? NULL : get_str(auth, "in");
+  // The config omits the name where it is the default.
+  if ((NULL == name || '\0' == name[0]) && 0 < nn) name = "authorization";
+  if (!(NULL == where || '\0' == where[0] || 0 == strcmp(where, "header")) || NULL == name || '\0' == name[0]) {
+    printf("keyless: 401 with the caller's own header: none, the scheme places no header\n");
+    return;
+  }
+  char own[256];
+  snprintf(own, sizeof(own), "%s", name);
+  for (size_t i = 0; '\0' != own[i]; i++) own[i] = (char)tolower((unsigned char)own[i]);
+  own[0] = (char)toupper((unsigned char)own[0]);
+  char prefix[256];
+  snprintf(prefix, sizeof(prefix), "%s: ", bare);
+  int sent = 0, read = 0, removed = 0;
+  for (int off = 0; off < 2; off++) {
+    voxgig_value* extra = cmap(1, "headers", cmap(1, own, v_str("OWN01")));
+    if (off) setp(extra, "auth", cmap(1, "active", v_bool(false)));
+    char* said = keyless_answer(extra);
+    bool went = false;
+    voxgig_map* hm = v_is_map(KEYLESS_401_HEADERS) ? voxgig_as_map(KEYLESS_401_HEADERS) : NULL;
+    for (size_t i = 0; NULL != hm && i < hm->len; i++) {
+      voxgig_value* value = hm->entries[i].value;
+      if (0 == strcasecmp(hm->entries[i].key, name) && voxgig_is_string(value) &&
+          0 == strcmp(voxgig_as_string(value), "OWN01")) went = true;
+    }
+    if (went) {
+      sent++;
+      CHECK_STR_EQ(said, bare, "keyless 401: the caller's own header went out, so the refusal reads bare");
+      if (NULL != said && 0 == strcmp(said, bare)) read++;
+    } else {
+      removed++;
+      CHECK(0 == nn || (NULL != said && 0 == strncmp(said, prefix, strlen(prefix))),
+        NULL == said ? "keyless 401: no message" : said);
+    }
+    free(said);
+  }
+  if (fails != CT_FAILS) return;
+  if (0 < removed) {
+    printf("keyless: 401 with the caller's own header: sent %d, bare %d, removed %d\n", sent, read, removed);
+  } else {
+    printf("keyless: 401 with the caller's own header: sent %d, bare %d\n", sent, read);
+  }
+}
+
+// A value of the kind an option's earlier form took, beneath a path no option has.
+static voxgig_value* earlier_value(const char* from) {
+  if (0 == strcmp(from, "null")) return v_null();
+  if (0 == strcmp(from, "map")) return cmap(1, "earlier", v_str("x"));
+  if (0 == strcmp(from, "list")) return clist(1, v_str("x"));
+  if (0 == strcmp(from, "number")) return v_num(2);
+  if (0 == strcmp(from, "boolean")) return v_bool(true);
+  return v_str("2");
+}
+
+static bool was_of(const OptionEntry* e, const char* at) {
+  for (size_t w = 0; NULL != e->was && NULL != e->was[w]; w++) {
+    if (0 == strcmp(e->was[w], at)) return true;
+  }
+  return false;
+}
+
+static int path_cmp(const void* a, const void* b) {
+  return strcmp(*(const char* const*)a, *(const char* const*)b);
+}
+
+// Why a caller who sets a path no scheme reads is refused: the first option in
+// the table that no scheme reads and that sits there.
+static const char* unused_at(const char* at) {
+  for (size_t i = 0; i < OPTION_COUNT; i++) {
+    const OptionEntry* e = &OPTION_ENTRIES[i];
+    if (NULL != e->unused && (0 == strcmp(e->path, at) || was_of(e, at))) return e->unused;
+  }
+  return "";
+}
+
+// Where an option set at a former path is set now: each option that names it. Malloc'd.
+static char* moved_to(const char* at) {
+  const char** paths = (const char**)malloc((OPTION_COUNT + 1) * sizeof(const char*));
+  size_t n = 0;
+  size_t len = 1;
+  for (size_t i = 0; i < OPTION_COUNT; i++) {
+    const OptionEntry* e = &OPTION_ENTRIES[i];
+    if (e->active && was_of(e, at)) {
+      paths[n++] = e->path;
+      len += strlen(e->path) + 4;
+    }
+  }
+  qsort(paths, n, sizeof(paths[0]), path_cmp);
+  char* out = (char*)calloc(len, 1);
+  for (size_t i = 0; i < n; i++) {
+    if (0 < i) strcat(out, " or ");
+    strcat(out, paths[i]);
+  }
+  free(paths);
+  return out;
+}
+
+// Options with auth off, at the paths this SDK sets them, and value set at a raw path.
+static voxgig_value* off_with(const char* path, voxgig_value* value) {
+  voxgig_value* given = at_path(cmap(1, "auth", off()));
+  option_place(given, path, value);
+  return given;
+}
+
+// Each option the model moved, retyped, retired or requires: set where it
+// was, set as it was, set at all, or left unset, construction is refused,
+// naming where it is set now or what to pass.
+static void option_refusals(void) {
+  int fails = CT_FAILS;
+  int moved = 0, earlier = 0, retired = 0, unused = 0, required = 0;
+  char want[1024];
+  char msg[1024];
+  for (size_t i = 0; i < OPTION_COUNT; i++) {
+    const OptionEntry* e = &OPTION_ENTRIES[i];
+    for (size_t w = 0; e->active && NULL != e->was && NULL != e->was[w]; w++) {
+      PNError* err = NULL;
+      voxgig_value* made = construct_raw_in(construct_config(), off_with(e->was[w], v_str("x")), &err);
+      // The deepest key set is the one refused, though a map beneath another
+      // moved option sets that option too.
+      char* to = moved_to(e->was[w]);
+      snprintf(want, sizeof(want), ": the %s option has moved: set %s instead", e->was[w], to);
+      free(to);
+      snprintf(msg, sizeof(msg), "%s: %s", want, NULL == err ? "no refusal" : err->msg);
+      CHECK(NULL == made && NULL != err && 0 == strcmp(err->code, "option_moved") && ends_with(err->msg, want), msg);
+      moved++;
+    }
+    if (NULL != e->earlier) {
+      PNError* err = NULL;
+      voxgig_value* made = construct_raw_in(construct_config(),
+        off_with(e->earlier->at, earlier_value(e->earlier->from)), &err);
+      snprintf(want, sizeof(want), ": the %s option %s", e->earlier->at, e->earlier->text);
+      snprintf(msg, sizeof(msg), "%s: %s", want, NULL == err ? "no refusal" : err->msg);
+      CHECK(NULL == made && NULL != err && 0 == strcmp(err->code, e->earlier->code) && ends_with(err->msg, want),
+        msg);
+      earlier++;
+    }
+    if (NULL != e->retired) {
+      snprintf(want, sizeof(want), "the %s option is retired%s%s", e->path,
+        '\0' == e->retired[0] ? "" : ": ", e->retired);
+      refused_raw(off_with(e->path, v_str("x")), "option_retired", want, want);
+      retired++;
+    }
+    for (size_t w = 0; NULL != e->unused && (0 == w || (NULL != e->was && NULL != e->was[w - 1])); w++) {
+      const char* at = 0 == w ? e->path : e->was[w - 1];
+      char* to = moved_to(at);
+      if ('\0' == to[0]) {
+        snprintf(want, sizeof(want), ": the %s option is not used: %s", at, unused_at(at));
+        refused_raw(off_with(at, v_str("x")), "option_unused", want, want);
+        unused++;
+      }
+      free(to);
+    }
+  }
+  for (size_t i = 0; i < OPTION_COUNT; i++) {
+    const OptionEntry* e = &OPTION_ENTRIES[i];
+    if (!e->required) continue;
+    if (0 == required) {
+      snprintf(want, sizeof(want), "the %s option is required", e->path);
+      refused_raw(at_path(cmap(1, "auth", off())), "option_required", want, want);
+    }
+    required++;
+  }
+  if (fails == CT_FAILS) {
+    printf("options: refused %d moved, %d in an earlier form, %d retired, %d unused, %d required\n",
+           moved, earlier, retired, unused, required);
+  }
+}
+
+// Whether this SDK's table refuses a key as given: set at a former path, in a
+// former form, or retired.
+static bool refuses(const char* at_, voxgig_value* value, const char* code) {
+  for (size_t i = 0; i < OPTION_COUNT; i++) {
+    const OptionEntry* e = &OPTION_ENTRIES[i];
+    const OptionEarlier* form = e->earlier;
+    bool formed = NULL != form && 0 == strcmp(form->at, at_) && 0 == strcmp(form->code, code);
+    if (0 == strcmp(code, "option_moved")) {
+      if ((e->active && was_of(e, at_)) || formed) return true;
+    } else if (0 == strcmp(code, "option_retired")) {
+      if (NULL != e->retired && 0 == strcmp(e->path, at_)) return true;
+    } else if (formed && (0 == strcmp(form->from, "null")) == voxgig_is_null(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The refusals a caller of an earlier release meets first, word for word.
+static void earlier_forms(void) {
+  int fails = CT_FAILS;
+  char* pprefix = path_of("path.prefix");
+  char* psuffix = path_of("path.suffix");
+  char* pbuffer = path_of("limit.buffer");
+  char* pname = path_of("server.name");
+  char* pvariable = path_of("server.variable");
+  char moved[5][256];
+  snprintf(moved[0], sizeof(moved[0]), "has moved: set %s instead", pprefix);
+  snprintf(moved[1], sizeof(moved[1]), "has moved: set %s instead", psuffix);
+  snprintf(moved[2], sizeof(moved[2]), "has moved: set %s instead", pbuffer);
+  snprintf(moved[3], sizeof(moved[3]), "has moved: set %s instead", pname);
+  snprintf(moved[4], sizeof(moved[4]), "has moved: set %s instead", pvariable);
+  struct { const char* at; voxgig_value* value; const char* code; const char* words; } cases[] = {
+    { "prefix", v_str("/v1"), "option_moved", moved[0] },
+    { "suffix", v_str(".json"), "option_moved", moved[1] },
+    { "maxBuffer", v_num(10), "option_moved", moved[2] },
+    { "server", v_str("sandbox"), "option_moved", moved[3] },
+    { "server", cmap(1, "region", v_str("us")), "option_moved", moved[4] },
+    { "auth", v_null(), "option_retyped", "is a map now: pass { active: false } in place of null" },
+    { "allow.op", v_str("load,list"), "option_retyped",
+      "is a list now: pass ['load', 'list'] in place of 'load,list'" },
+    { "allow.method", v_str("GET,POST"), "option_retyped",
+      "is a list now: pass ['GET', 'POST'] in place of 'GET,POST'" },
+    { "clean.keys", v_str("key,secret"), "option_retyped",
+      "is a list now: pass ['key', 'secret'] in place of 'key,secret'" },
+    { "clean.hint", v_str("2"), "option_retyped", "is an integer now: pass 2 in place of '2'" },
+    { "entity", v_map(), "option_retired", "is retired: no client reads it" },
+  };
+  int pinned = 0;
+  char want[512];
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    if (!refuses(cases[i].at, cases[i].value, cases[i].code)) {
+      printf("options: %s is not refused as %s in this SDK\n", cases[i].at, cases[i].code);
+      continue;
+    }
+    voxgig_value* given = v_map();
+    option_place(given, cases[i].at, cases[i].value);
+    PNError* err = NULL;
+    voxgig_value* made = construct_raw_in(construct_config(), given, &err);
+    snprintf(want, sizeof(want), "Probe: the %s option %s", cases[i].at, cases[i].words);
+    CHECK(NULL == made, want);
+    CHECK(NULL != err && 0 == strcmp(err->code, cases[i].code), NULL == err ? want : err->msg);
+    CHECK_STR_EQ(NULL == err ? NULL : err->msg, want, "the earlier form's refusal, word for word");
+    pinned++;
+  }
+  free(pprefix);
+  free(psuffix);
+  free(pbuffer);
+  free(pname);
+  free(pvariable);
+  if (fails == CT_FAILS) printf("options: %d earlier form(s) refused word for word\n", pinned);
+}
+
+// Given several keys it refuses, a constructor names the deepest, and of keys
+// as deep, the first in its option table: test.entity before entity, though
+// entity comes first.
+static void deepest_key(void) {
+  int fails = CT_FAILS;
+  if (!refuses("entity", v_map(), "option_retired") || !refuses("test.entity", v_map(), "option_retired")) {
+    printf("options: deepest skipped, entity and test.entity are not both retired here\n");
+    return;
+  }
+  const char* reason = NULL;
+  for (size_t i = 0; NULL == reason && i < OPTION_COUNT; i++) {
+    if (0 == strcmp(OPTION_ENTRIES[i].path, "test.entity")) reason = OPTION_ENTRIES[i].retired;
+  }
+  if (NULL == reason) reason = "";
+  char want[512];
+  snprintf(want, sizeof(want), "Probe: the test.entity option is retired: %s", reason);
+  // Each pair is given in both orders: the table decides, not the caller.
+  for (int reverse = 0; reverse < 2; reverse++) {
+    PNError* err = NULL;
+    voxgig_value* given = reverse
+      ? cmap(2, "test", cmap(1, "entity", v_map()), "entity", v_map())
+      : cmap(2, "entity", v_map(), "test", cmap(1, "entity", v_map()));
+    voxgig_value* made = construct_raw_in(construct_config(), given, &err);
+    CHECK(NULL == made, "a client was made with entity and test.entity set");
+    CHECK(NULL != err && 0 == strcmp(err->code, "option_retired"), NULL == err ? want : err->msg);
+    CHECK_STR_EQ(NULL == err ? NULL : err->msg, want, "the deepest key is refused");
+  }
+
+  const char* first = NULL;
+  for (size_t i = 0; NULL == first && i < OPTION_COUNT; i++) {
+    const OptionEntry* e = &OPTION_ENTRIES[i];
+    if (NULL != e->retired && 0 == strcmp(e->path, "entity")) first = e->path;
+    for (size_t w = 0; NULL == first && e->active && NULL != e->was && NULL != e->was[w]; w++) {
+      if (0 == strcmp(e->was[w], "prefix") || 0 == strcmp(e->was[w], "maxBuffer")) first = e->was[w];
+    }
+  }
+  char said[256];
+  snprintf(said, sizeof(said), ": the %s option ", NULL == first ? "" : first);
+  for (int reverse = 0; reverse < 2; reverse++) {
+    PNError* err = NULL;
+    voxgig_value* given = reverse
+      ? cmap(3, "maxBuffer", v_num(1), "prefix", v_str("/v1"), "entity", v_map())
+      : cmap(3, "entity", v_map(), "prefix", v_str("/v1"), "maxBuffer", v_num(1));
+    voxgig_value* made = construct_raw_in(construct_config(), given, &err);
+    CHECK(NULL == made && NULL != first && NULL != err && NULL != strstr(err->msg, said),
+      NULL == err ? "expected a refusal" : err->msg);
+  }
+  if (fails == CT_FAILS) printf("options: the deepest key refused, then the first in the table\n");
+}
+
+static voxgig_value* WRITTEN_SENT = NULL;
+
+// Records the request, args = [url, fetchdef], each header name lower-cased,
+// and answers 200.
+static voxgig_value* written_fetch(void* ud, voxgig_value* args) {
+  (void)ud;
+  voxgig_list* al = v_is_list(args) ? voxgig_as_list(args) : NULL;
+  voxgig_value* headers = v_map();
+  voxgig_value* given = NULL != al && 2 <= al->len ? getp(al->items[1], "headers") : NULL;
+  for (size_t i = 0; v_is_map(given) && i < voxgig_as_map(given)->len; i++) {
+    char* name = strdup(voxgig_as_map(given)->entries[i].key);
+    for (char* c = name; '\0' != *c; c++) *c = (char)tolower((unsigned char)*c);
+    setp(headers, name, voxgig_as_map(given)->entries[i].value);
+    free(name);
+  }
+  WRITTEN_SENT = cmap(2, "url", NULL != al && 1 <= al->len ? al->items[0] : v_str(""),
+    "headers", headers);
+  return cmap(4,
+    "status", v_num(200),
+    "statusText", v_str("OK"),
+    "headers", cmap(1, "content-type", v_str("application/json")),
+    "json", json_thunk(v_map()));
+}
+
+// A write a caller can make into the options, the root context's at any
+// depth or a new map in their place, or the copy sdk_options returns,
+// reaches neither a request nor a later sdk_options.
+static void written(void) {
+  int fails = CT_FAILS;
+  const char* before = "http://before.example.test";
+  const char* after = "http://after.example.test";
+  char* headers = path_of("headers");
+  char hpath[256];
+  snprintf(hpath, sizeof(hpath), "%s.x-written", headers);
+  char* bpath = path_of("base");
+  const char* labels[] = { "a header added inside the root context's options",
+    "base replaced in the copy sdk_options returns",
+    "a new map assigned to the root context's options" };
+  char msg[512];
+  for (int c = 0; c < 3; c++) {
+    PNError* err = NULL;
+    VoxgigSolardemoSDK* client = voxgigsolardemo_sdk_new(at_path(cmap(4,
+      "auth", cmap(1, "active", v_bool(false)),
+      "base", v_str(before),
+      "headers", cmap(1, "x-kept", v_str("kept")),
+      "system", cmap(1, "fetch", vfn(written_fetch, NULL)))), &err);
+    snprintf(msg, sizeof(msg), "options written: %s, the client is created", labels[c]);
+    CHECK(NULL != client && NULL == err, msg);
+    if (NULL == client) continue;
+    Context* root = sdk_get_root_ctx(client);
+    const char* path = 0 == c ? hpath : bpath;
+    const char* value = 0 == c ? "written" : after;
+    voxgig_value* into = 1 == c ? sdk_options(client) : root->options;
+    if (2 == c) {
+      into = at_path(cmap(2, "base", v_str(after),
+        "headers", cmap(1, "x-written", v_str("written"))));
+      root->options = into;
+    }
+    else {
+      option_place(into, path, v_str(value));
+    }
+    snprintf(msg, sizeof(msg), "options written: %s, in place", labels[c]);
+    CHECK(v_str_eq(option_walk(into, path), value), msg);
+
+    WRITTEN_SENT = NULL;
+    voxgig_value* res = sdk_direct(client, cmap(2, "path", v_str("/written"), "method", v_str("GET")), &err);
+    voxgig_value* okv = getp(res, "ok");
+    snprintf(msg, sizeof(msg), "options written: %s, the request succeeds", labels[c]);
+    CHECK(NULL == err && voxgig_is_bool(okv) && voxgig_as_bool(okv), msg);
+    char url[256];
+    snprintf(url, sizeof(url), "%s/written", before);
+    snprintf(msg, sizeof(msg), "options written: %s, the request goes to the base built with", labels[c]);
+    CHECK_STR_EQ(get_str(WRITTEN_SENT, "url"), url, msg);
+    voxgig_value* sent = getp(WRITTEN_SENT, "headers");
+    snprintf(msg, sizeof(msg), "options written: %s, the header built with is sent", labels[c]);
+    CHECK(v_str_eq(getp(sent, "x-kept"), "kept"), msg);
+    snprintf(msg, sizeof(msg), "options written: %s, no header written in is sent", labels[c]);
+    CHECK(v_is_noval(getp(sent, "x-written")), msg);
+
+    voxgig_value* read = at_home(sdk_options(client));
+    snprintf(msg, sizeof(msg), "options written: %s, sdk_options reads the base built with", labels[c]);
+    CHECK(v_str_eq(getp(read, "base"), before), msg);
+    snprintf(msg, sizeof(msg), "options written: %s, sdk_options reads no header written in", labels[c]);
+    CHECK(v_is_noval(getpath2(read, "headers", "x-written")), msg);
+  }
+  free(headers);
+  free(bpath);
+  if (fails == CT_FAILS) printf("options written: 3 writes, no request changed\n");
+}
+
+// Records the request as written_fetch does, with each header name sent,
+// lower-cased, in a list, so a name sent twice in two cases counts twice.
+static voxgig_value* call_fetch(void* ud, voxgig_value* args) {
+  voxgig_value* out = written_fetch(ud, args);
+  voxgig_list* al = v_is_list(args) ? voxgig_as_list(args) : NULL;
+  voxgig_value* given = NULL != al && 2 <= al->len ? getp(al->items[1], "headers") : NULL;
+  voxgig_value* names = v_list();
+  for (size_t i = 0; v_is_map(given) && i < voxgig_as_map(given)->len; i++) {
+    char* name = strdup(voxgig_as_map(given)->entries[i].key);
+    for (char* c = name; '\0' != *c; c++) *c = (char)tolower((unsigned char)*c);
+    voxgig_list_push(voxgig_as_list(names), v_str(name));
+    free(name);
+  }
+  setp(WRITTEN_SENT, "names", names);
+  return out;
+}
+
+static size_t sent_named(const char* name) {
+  voxgig_value* names = getp(WRITTEN_SENT, "names");
+  size_t n = 0;
+  for (size_t i = 0; v_is_list(names) && i < voxgig_as_list(names)->len; i++) {
+    n += v_str_eq(voxgig_as_list(names)->items[i], name) ? 1 : 0;
+  }
+  return n;
+}
+
+// A call's own headers go with that call alone, over the client's of the same
+// name in any case; a null one leaves the client's out of that call, and a
+// credential among them is masked from then on.
+static void call_headers(void) {
+  int fails = CT_FAILS;
+  const char* token = "CALLTOKEN-q8w6e4r2";
+  PNError* err = NULL;
+  VoxgigSolardemoSDK* client = voxgigsolardemo_sdk_new(at_path(cmap(4,
+    "auth", cmap(1, "active", v_bool(false)),
+    "base", v_str("http://call.example.test"),
+    "headers", cmap(2, "x-kept", v_str("kept"), "x-over", v_str("client")),
+    "system", cmap(1, "fetch", vfn(call_fetch, NULL)))), &err);
+  CHECK(NULL != client && NULL == err, "call headers: the client is created");
+  if (NULL == client) return;
+  for (int c = 0; c < 2; c++) {
+    voxgig_value* fetchargs = cmap(2, "path", v_str("/call"), "method", v_str("GET"));
+    if (0 == c) {
+      setp(fetchargs, "ctrl", cmap(1, "headers", cmap(3, "X-Over", v_str("call"),
+        "x-kept", v_null(), "x-call-token", v_str(token))));
+    }
+    WRITTEN_SENT = NULL;
+    sdk_direct(client, fetchargs, &err);
+    CHECK(NULL == err && NULL != WRITTEN_SENT, "call headers: the request is sent");
+    if (NULL == WRITTEN_SENT) continue;
+    voxgig_value* sent = getp(WRITTEN_SENT, "headers");
+    CHECK(1 == sent_named("x-over"), "call headers: a name goes once, in one case");
+    if (0 == c) {
+      CHECK(v_str_eq(getp(sent, "x-over"), "call"), "call headers: the call's replaces the client's");
+      CHECK(0 == sent_named("x-kept"), "call headers: a null one leaves the client's out");
+      CHECK(v_str_eq(getp(sent, "x-call-token"), token), "call headers: the call's own is sent");
+    } else {
+      CHECK(v_str_eq(getp(sent, "x-over"), "client"), "call headers: the next call sends the client's");
+      CHECK(v_str_eq(getp(sent, "x-kept"), "kept"), "call headers: the next call keeps the client's");
+      CHECK(0 == sent_named("x-call-token"), "call headers: the next call sends none of the first's");
+    }
+  }
+  voxgig_value* cleaned = clean_util(sdk_get_root_ctx(client), v_str(token));
+  CHECK(voxgig_is_string(cleaned) && NULL == strstr(voxgig_as_string(cleaned), token),
+    "call headers: a credential a call sends is masked from then on");
+  if (fails == CT_FAILS) printf("call headers: the first call's own went with it alone\n");
+}
+
+int main(void) {
+  CLIENT = test_sdk(NULL, NULL);
+
+  credential_refusals();
+  exemptions();
+  server_names();
+  server_variables();
+  feature_refusals();
+  test_switch();
+  list_replaces();
+  binding();
+
+  PNError* invalid = NULL;
+  char* hdrs = path_of("headers");
+  char struct_says[256];
+  snprintf(struct_says, sizeof(struct_says), "Expected field %s to be map, but found string", hdrs);
+  CHECK(NULL == construct(cmap(2, "auth", off(), "headers", v_str("none")), &invalid),
+    "an invalid option is refused");
+  CHECK(NULL != invalid && 0 == strcmp(invalid->code, "options_invalid"),
+    "an invalid option is refused as options_invalid");
+  CHECK(NULL != invalid && 0 == strncmp(invalid->msg, struct_says, strlen(struct_says)),
+    "an invalid option's refusal is struct's validation message");
+  free(hdrs);
+  invalid_cleaned();
+
+  keyless();
+  keyless_401();
+  option_refusals();
+  earlier_forms();
+  deepest_key();
+  written();
+  call_headers();
+
+  TEST_SUMMARY("construction_test");
+}

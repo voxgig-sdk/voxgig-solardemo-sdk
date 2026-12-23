@@ -5,7 +5,7 @@ require "json"
 require_relative "../VoxgigSolardemo_sdk"
 require_relative "runner"
 
-class PlanetEntityTest < Minitest::Test
+class VoxgigSolardemo::PlanetEntityTest < Minitest::Test
   # main.kit.test.live.strict is true (the default is true): a live
   # request that fails, or a live test missing an input it needs,
   # fails the test.
@@ -59,7 +59,7 @@ class PlanetEntityTest < Minitest::Test
     # Inbound: streaming active -> yields each item from the feature.
     cfg = VoxgigSolardemoConfig.shared_config
     if cfg["feature"].is_a?(Hash) && cfg["feature"].key?("streaming")
-      sdk = VoxgigSolardemoSDK.test(seed, { "feature" => { "streaming" => { "active" => true } } })
+      sdk = VoxgigSolardemoSDK.test(seed, Runner.at_path({ "feature" => { "streaming" => { "active" => true } } }))
       got = []
       sdk.Planet(nil).stream("list", nil, nil).each do |item|
         if item.is_a?(Array)
@@ -102,7 +102,7 @@ class PlanetEntityTest < Minitest::Test
 
     cfg = VoxgigSolardemoConfig.shared_config
     if cfg["feature"].is_a?(Hash) && cfg["feature"].key?("rbac")
-      denied = VoxgigSolardemoSDK.test(nil, { "feature" => { "rbac" => { "active" => true, "deny" => true } } })
+      denied = VoxgigSolardemoSDK.test(nil, Runner.at_path({ "feature" => { "rbac" => { "active" => true, "deny" => true } } }))
       err = assert_raises(StandardError) do
         denied.Planet(nil).stream("list", nil, nil).to_a
       end
@@ -121,7 +121,7 @@ class PlanetEntityTest < Minitest::Test
 
   def test_unexpected
     hook = FailHook.new
-    client = VoxgigSolardemoSDK.new({ "feature" => { "test" => { "active" => true } }, "extend" => [hook] })
+    client = Runner.extended_client({ "feature" => { "test" => { "active" => true } }, "extend" => [hook] })
 
     err = assert_raises(StandardError) do
       client.Planet(nil).list(nil, nil)
@@ -139,7 +139,7 @@ class PlanetEntityTest < Minitest::Test
     unless cfg["feature"].is_a?(Hash) && cfg["feature"].key?("validate")
       skip("feature not present in this SDK: validate")
     end
-    opts = { "feature" => { "validate" => { "active" => true, "request" => false, "response" => true } } }
+    opts = Runner.at_path({ "feature" => { "validate" => { "active" => true, "request" => false, "response" => true } } })
     listed = VoxgigSolardemoSDK.test({ "entity" => { "planet" => { "v1" => { "diameter" => 1, "kind" => "x", "name" => "x" } } } }, opts).Planet(nil).list(nil, nil)
     assert_equal ["v1"], listed.map { |ent| ent.data_get["id"] }
     err = assert_raises(StandardError) do
@@ -153,7 +153,7 @@ class PlanetEntityTest < Minitest::Test
     unless cfg["feature"].is_a?(Hash) && cfg["feature"].key?("validate")
       skip("feature not present in this SDK: validate")
     end
-    client = VoxgigSolardemoSDK.test(nil, { "feature" => { "validate" => { "active" => true } } })
+    client = VoxgigSolardemoSDK.test(nil, Runner.at_path({ "feature" => { "validate" => { "active" => true } } }))
     err = assert_raises(StandardError) do
       client.Planet(nil).list({ "diameter" => "x" }, nil)
     end
@@ -270,7 +270,19 @@ class PlanetEntityTest < Minitest::Test
     planet_ref01_match_rm0 = {
       "id" => planet_ref01_data["id"],
     }
+    unless setup[:live]
+      assert_equal planet_ref01_data["id"], Helpers.to_map(planet_ref01_ent.load(planet_ref01_match_rm0, nil).data_get)["id"]
+    end
     planet_ref01_ent.remove(planet_ref01_match_rm0, nil)
+    unless setup[:live]
+      planet_ref01_match_rm0_gone = begin
+        planet_ref01_ent.load(planet_ref01_match_rm0, nil)
+        false
+      rescue => err
+        err.respond_to?(:not_found?) && err.not_found?
+      end
+      assert planet_ref01_match_rm0_gone, "the removed record must not load"
+    end
 
     Runner.live_pace if setup[:live]
     # LIST
@@ -297,7 +309,7 @@ def planet_basic_setup(extra)
   options = {}
   options["entity"] = entity_data["existing"]
 
-  client = VoxgigSolardemoSDK.test(options, extra)
+  client = VoxgigSolardemoSDK.test(options, Runner.at_path(extra))
 
   # Generate idmap via transform.
   idmap = Vs.transform(
@@ -336,7 +348,7 @@ def planet_basic_setup(extra)
       },
       extra || {},
     ])
-    client = VoxgigSolardemoSDK.new(Helpers.to_map(merged_opts))
+    client = VoxgigSolardemoSDK.new(Runner.at_path(Helpers.to_map(merged_opts)))
   end
 
   live = env["VOXGIG_SOLARDEMO_TEST_LIVE"] == "TRUE"

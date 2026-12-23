@@ -18,15 +18,7 @@ Create a new SDK client instance.
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `options` | `Map` | SDK configuration options. |
-| `options['base']` | `String` | Base URL of the API server. |
-| `options['prefix']` | `String` | URL path prefix prepended to all requests. |
-| `options['suffix']` | `String` | URL path suffix appended to all requests. |
-| `options['headers']` | `Map` | Headers sent with every request. |
-| `options['feature']` | `Map` | Feature activation flags. |
-| `options['extend']` | `List` | Additional feature instances to load. |
-| `options['system']` | `Map` | System overrides, such as a custom fetch function. |
-
+| `options` | `Map` | SDK configuration options, listed under [Client options](#client-options). |
 
 ### Static Methods
 
@@ -59,7 +51,7 @@ Return the SDK utility object.
 
 #### `direct([fetchargs]) -> Future<Map>`
 
-Make a direct HTTP request to any API endpoint. Returns a result `Map` with `ok`, `status`, `headers`, and `data` (or `err` on failure). This escape hatch never throws — branch on `result['ok']`.
+Make a direct HTTP request to any API endpoint. Returns a result `Map` with `ok`, `status`, `headers`, `data`, and `text` (or `err` on failure). This escape hatch never throws — branch on `result['ok']`.
 
 **Parameters:**
 
@@ -77,6 +69,10 @@ Make a direct HTTP request to any API endpoint. Returns a result `Map` with `ok`
 #### `prepare([fetchargs]) -> Future`
 
 Prepare a fetch definition without sending. Returns the `fetchdef` (or an error value on failure).
+
+#### `close({force}) -> void`
+
+Close the connections the client keeps open between requests. Idle ones close at once, and one carrying a request closes when its response ends; with `force: true`, a request still in flight is cut off. The client stays usable: a later request opens a new connection. A program that never calls `close()` still exits, about a second after its last response.
 
 
 ---
@@ -104,7 +100,7 @@ final moon = client.Moon();
 List entities matching the given criteria. The match must include `planet_id`. Returns a list of entities, one per record, and throws on error.
 
 ```dart
-final results = await client.Moon().list({ planet_id: "example" });
+final results = await client.Moon().list({'planet_id': 'example'});
 for (final moon in results) {
   print(moon.data());
 }
@@ -265,6 +261,44 @@ Return the entity options.
 
 ---
 
+## Client options
+
+A client takes these options when it is created. Where you leave one out, it
+starts from the default shown: the SDK's own configuration where it sets one,
+else the option schema's. The rows run by concern, from the credential to the
+code a caller supplies, and by name within each.
+A dotted name is a key inside a block, so `client.id` is the
+`id` key of `client`.
+A credential's default is never printed.
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `client.id` | string | none | The client id an OAuth2 token exchange sends. |
+| `client.scope` | string | `''` | The scope an OAuth2 token exchange asks for. |
+| `client.secret` | string | none | The client secret an OAuth2 token exchange sends. |
+| `refresh` | string | none | The refresh token an OAuth2 token exchange sends. |
+| `base` | string | `'http://localhost:8901'` | The base URL every request path is joined to. |
+| `path.prefix` | string | `''` | A path added before every request path. |
+| `path.suffix` | string | `''` | A path added after every request path. |
+| `headers` | map | `{content-type: 'application/json'}` | Headers sent with every request, keyed by header name. |
+| `params` | map | none | Default values for path and query parameters, keyed by parameter name. A value given on the call or the entity wins, and an operation never receives a parameter it does not declare. |
+| `system.fetch` | any | none | A transport function the client sends every request through, in place of its own. |
+| `test.active` | boolean | `false` | Whether the client is in test mode, answered by the test feature's mock transport. |
+| `allow.method` | list | `['GET', 'PUT', 'POST', 'PATCH', 'DELETE', 'OPTIONS']` | The HTTP methods the client may send. |
+| `allow.op` | list | `['create', 'update', 'patch', 'load', 'list', 'remove', 'command', 'direct', 'graphql']` | The operations the client may call, each an operation key such as `load` or `<entity>.<op>`. |
+| `clean.active` | boolean | `true` | Whether the client masks credentials in everything it emits. |
+| `clean.hint` | integer | `0` | How many trailing characters of a masked value stay visible. |
+| `clean.keys` | list | `['key', 'secret', 'token', 'refresh', 'password', 'passwd', 'authorization', 'cookie', 'credential', 'signature']` | Field names whose values are masked, matched by containment ignoring case, `-` and `_`. |
+| `clean.mask` | string | `'[redacted]'` | The text that replaces a masked value. |
+| `clean.min` | integer | `4` | The length of the shortest value the client registers for masking. |
+| `clean.values` | list | `[]` | Further values to mask wherever they appear. |
+| `extend` | list \| nil | none | Feature instances to add to the client, beside those its options switch on. |
+| `feature` | map | none | Settings per feature, keyed by feature name. Each feature lists its own options. |
+| `utility` | map | none | Utilities to use in place of the client's own, keyed by utility name. |
+
+
+---
+
 ## Features
 
 | Feature | Version | Description |
@@ -333,6 +367,7 @@ Debug capture.
 | `active` | `false` |
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
+| `trace` | `false` |
 
 | Option | Type |
 |---|---|
@@ -397,6 +432,7 @@ Metrics.
 | Option | Type |
 |---|---|
 | `now` | function |
+| `sink` | function |
 
 These take no default: the feature behaves one way when you supply them and
 another when you do not.
@@ -425,6 +461,7 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
 
@@ -456,11 +493,11 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
 
 | Option | Type |
 |---|---|
+| `burst` | number |
 | `now` | function |
 | `sleep` | function |
 
@@ -522,8 +559,8 @@ Secrets.
 |---|---|
 | `active` | `false` |
 | `cache` | `true` |
-| `exchange` | `{active: false, method: 'POST', path: 'auth/token', redirect: 'refuse', refresh: '', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401]}` |
-| `name` | `'apikey'` |
+| `exchange` | `{active: false, grant: 'refresh_token', method: 'POST', path: 'auth/token', redirect: 'refuse', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401], url: ''}` |
+| `name` | `''` |
 | `providers` | `[]` |
 
 **Usage**
@@ -550,8 +587,9 @@ Test transport.
 
 | Option | Type |
 |---|---|
+| `binary` | map |
 | `entity` | map |
-| `net` | map |
+| `net` | any |
 
 These take no default: the feature behaves one way when you supply them and
 another when you do not.

@@ -1,5 +1,8 @@
 -- VoxgigSolardemo SDK utility: make_response
 
+---@param ctx VoxgigSolardemoContext
+---@return VoxgigSolardemoResponse?
+---@return VoxgigSolardemoError?
 local function make_response_util(ctx)
   if ctx.out["response"] ~= nil then
     return ctx.out["response"], nil

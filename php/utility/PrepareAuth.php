@@ -8,6 +8,10 @@ declare(strict_types=1);
 // calls prepare_auth unconditionally.
 class VoxgigSolardemoPrepareAuth
 {
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @return array{0: ?VoxgigSolardemoSpec, 1: ?VoxgigSolardemoError}
+     */
     public static function call(VoxgigSolardemoContext $ctx): array
     {
         $spec = $ctx->spec;

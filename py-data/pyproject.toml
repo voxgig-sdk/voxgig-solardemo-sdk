@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,10 +8,10 @@ version = "0.1.0"
 description = "Unofficial generated Python Data package for the Solar System public API. Not affiliated with or endorsed by the upstream API provider."
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 keywords = ["voxgig", "sdk", "generated-sdk", "openapi", "api-client", "voxgig-solardemo", "pandas", "dataframe", "notebook", "colab"]
 dependencies = [
-    "voxgig-sdk-voxgig-solardemo-sdk",
+    "voxgig-sdk-voxgig-solardemo-sdk>=0.1.0",
     "pandas>=2.0",
 ]
 

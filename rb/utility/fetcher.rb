@@ -1,9 +1,68 @@
 # VoxgigSolardemo SDK utility: fetcher
 require_relative 'struct/voxgig_struct'
 require 'net/http'
+require 'openssl'
 require 'uri'
 require 'json'
 require 'zlib'
+require 'timeout'
+require_relative 'transfer'
+require_relative 'option'
+
+# A response body as it arrives: each chunk read from the connection when the
+# caller takes it, so nothing is held but the chunk in hand.
+class VoxgigSolardemoResponseStream
+  class Cancelled < StandardError; end
+
+  # @param fiber [Fiber]
+  # @param idle [Integer]
+  # @return [void]
+  def initialize(fiber, idle = 0)
+    @fiber = fiber
+    @idle = idle
+    @done = false
+  end
+
+  # Once a limit has expired the stream refuses to read again.
+  # @yieldparam chunk [String]
+  # @return [void]
+  def each
+    until @done
+      kind, chunk = @fiber.resume(:next)
+      if kind == :chunk
+        yield chunk.b
+      else
+        @done = true
+      end
+    end
+  rescue Net::ReadTimeout
+    @done = true
+    raise VoxgigSolardemoUtilities.timeout_error("idle", @idle)
+  rescue StandardError
+    @done = true
+    raise
+  end
+
+  # Releases the connection without reading the rest.
+  # @return [void]
+  def close
+    return if @done
+    @done = true
+    @fiber.resume(:cancel) if @fiber.alive?
+  rescue StandardError
+    nil
+  end
+
+  # @return [Hash]
+  def to_h
+    { "binary$" => "stream" }
+  end
+
+  # @return [String]
+  def inspect
+    "ResponseStream"
+  end
+end
 
 module VoxgigSolardemoUtilities
   # Started Net::HTTP connections keyed by scheme, host, port and proxy,
@@ -13,7 +72,12 @@ module VoxgigSolardemoUtilities
   HTTP_POOL_LOCK = Mutex.new
   HTTP_POOL_IDLE_MAX = 4
 
-  def self.http_checkout(key, uri, proxy)
+  # @param key [Array]
+  # @param uri [URI::Generic]
+  # @param proxy [String, nil]
+  # @param trust [Array, nil]
+  # @return [Net::HTTP]
+  def self.http_checkout(key, uri, proxy, trust = nil)
     http = HTTP_POOL_LOCK.synchronize { HTTP_POOL[key].pop }
     return http if http && http.started?
 
@@ -24,9 +88,59 @@ module VoxgigSolardemoUtilities
       http = Net::HTTP.new(uri.host, uri.port)
     end
     http.use_ssl = (uri.scheme == "https")
+    apply_trust(http, uri.host, trust) if http.use_ssl? && trust
     http.start
   end
 
+  # The tls option: a SHA-256 pin, bare or colon-paired, and a PEM trusted as
+  # the authority. Empty is unset; nil for neither.
+  # @param ctx [VoxgigSolardemoContext]
+  # @return [Array(Array, nil), Array(nil, String)]
+  def self.tls_trust(ctx)
+    fingerprint = VoxgigSolardemoUtilities.option(ctx, OPTION["tls.fingerprint"])
+    ca = VoxgigSolardemoUtilities.option(ctx, OPTION["tls.ca"])
+    fingerprint = fingerprint.is_a?(String) ? fingerprint.strip : ""
+    ca = ca.is_a?(String) ? ca.strip : ""
+    return nil, nil if fingerprint.empty? && ca.empty?
+    pin = fingerprint.downcase.delete_prefix("sha256:").delete(":")
+    if !fingerprint.empty? && pin !~ /\A[0-9a-f]{64}\z/
+      return nil, "#{OPTION["tls.fingerprint"]["path"]} is not a SHA-256 fingerprint of 64 hex digits"
+    end
+    [[fingerprint.empty? ? nil : pin, ca], nil]
+  end
+
+  # Verification is replaced, never dropped: under a pin the certificate
+  # presented must be the pinned one, which stands in for the trust store,
+  # and its dates and name are still checked; a ca is the only authority.
+  CHAIN_UNTRUSTED = [2, 18, 19, 20, 21, 27].freeze
+
+  # @param http [Net::HTTP]
+  # @param host [String]
+  # @param trust [Array, nil]
+  # @return [void]
+  def self.apply_trust(http, host, trust)
+    pin, ca = trust
+    http.verify_mode = OpenSSL::SSL::VERIFY_PEER
+    store = OpenSSL::X509::Store.new
+    unless ca.empty?
+      ca.scan(/-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----/m) do |pem|
+        store.add_cert(OpenSSL::X509::Certificate.new(pem))
+      end
+    end
+    http.cert_store = store
+    return if pin.nil?
+    http.verify_callback = lambda do |ok, sctx|
+      return ok || (ca.empty? && CHAIN_UNTRUSTED.include?(sctx.error)) if sctx.error_depth > 0
+      cert = sctx.current_cert
+      chained = ok || (ca.empty? && CHAIN_UNTRUSTED.include?(sctx.error))
+      chained && OpenSSL::Digest::SHA256.hexdigest(cert.to_der) == pin &&
+        OpenSSL::SSL.verify_certificate_identity(cert, host)
+    end
+  end
+
+  # @param key [Array]
+  # @param http [Net::HTTP]
+  # @return [void]
   def self.http_checkin(key, http)
     kept = HTTP_POOL_LOCK.synchronize do
       HTTP_POOL[key].size < HTTP_POOL_IDLE_MAX && HTTP_POOL[key].push(http)
@@ -36,6 +150,8 @@ module VoxgigSolardemoUtilities
     nil
   end
 
+  # @param http [Net::HTTP]
+  # @return [void]
   def self.http_discard(http)
     http.finish if http.started?
   rescue IOError
@@ -45,6 +161,9 @@ module VoxgigSolardemoUtilities
   # A compressed body, decoded here rather than by Net::HTTP: its inflater
   # stops at the end of the first gzip member and silently drops the rest of a
   # body sent as several, and it cannot read a raw deflate stream either.
+  # @param body [String, nil]
+  # @param encoding [String, nil]
+  # @return [String, nil]
   def self.decode_body(body, encoding)
     return body if body.nil? || body.empty?
     case encoding
@@ -83,6 +202,10 @@ module VoxgigSolardemoUtilities
 
   # A GET-only live run refuses any other method before it is sent. The error
   # names the path alone: the query can carry a credential.
+  # @param ctx [VoxgigSolardemoContext]
+  # @param fullurl [String]
+  # @param method [String]
+  # @return [VoxgigSolardemoError, nil]
   def self.getonly_refusal(ctx, fullurl, method)
     method = method.to_s.upcase
     method = "GET" if method.empty?
@@ -98,6 +221,8 @@ module VoxgigSolardemoUtilities
   REDIRECT_MAX = 5
   CREDENTIAL_HEADERS = %w[authorization cookie proxy-authorization].freeze
 
+  # @param url [String]
+  # @return [Array]
   def self.redirect_origin(url)
     uri = URI.parse(url)
     [uri.scheme, uri.host, uri.port]
@@ -105,45 +230,343 @@ module VoxgigSolardemoUtilities
 
   # What another origin is not sent: the names every client drops, and
   # whatever the SDK holds as a secret, by its name or by its value.
+  # @param ctx [VoxgigSolardemoContext]
+  # @param name [String]
+  # @param value [Object]
+  # @return [Boolean]
   def self.credential?(ctx, name, value)
     return true if CREDENTIAL_HEADERS.include?(name.to_s.downcase)
     secret = ctx.utility.respond_to?(:clean_secret) ? ctx.utility.clean_secret : nil
     secret.respond_to?(:call) && secret.call(ctx, name, value) == true
   end
 
+  FILE_REDIRECT = [301, 302, 307, 308].freeze
+
+  # A request whose body was built from a binary source.
+  # @param ctx [VoxgigSolardemoContext]
+  # @return [Boolean]
+  def self.carries_file?(ctx)
+    sources = ctx.respond_to?(:sources) ? ctx.sources : nil
+    sources.is_a?(Hash) && !sources.empty?
+  end
+
+  # A transfer, or a request that carries a file.
+  # @param ctx [VoxgigSolardemoContext]
+  # @param fetchdef [Hash]
+  # @return [Boolean]
+  def self.governed?(ctx, fetchdef)
+    !transfer_of(ctx, fetchdef).nil? || carries_file?(ctx)
+  end
+
+  # A body that is not read is let go.
+  # @param res [Hash, nil]
+  # @return [void]
+  def self.release_body(res)
+    return unless res.is_a?(Hash)
+    body = res["stream"].nil? ? res["body"] : res["stream"]
+    body.close if !body.is_a?(String) && body.respond_to?(:close)
+  rescue StandardError
+    nil
+  end
+
+  # @param url [String]
+  # @return [Array]
+  def self.origin_of(url)
+    redirect_origin(url)
+  rescue URI::Error, ArgumentError
+    nil
+  end
+
   # Net::HTTP never follows a redirect. A GET or HEAD follows one, unless the
   # fetch definition says "manual", each hop passing the GET-only guard first;
   # past REDIRECT_MAX hops, or where a body would go to another origin, the
   # 3xx is the answer. Another origin is not sent the request's credentials.
-  def self.follow_redirects(ctx, fullurl, fetchdef)
-    method = fetchdef["method"].to_s.upcase
-    follow = ["", "GET", "HEAD"].include?(method) && fetchdef["redirect"] != "manual"
+  # A file transfer, or a request that carries a file, decides each hop for
+  # itself, whatever its method and whatever fetch sends it: a supplied
+  # fetch is asked not to follow, and one that followed anyway is refused.
+  # @param ctx [VoxgigSolardemoContext]
+  # @param fetch [#call]
+  # @param fullurl [String]
+  # @param fetchdef [Hash]
+  # @return [Array(Hash, nil), Array(nil, Object)]
+  def self.follow_redirects(ctx, fetch, fullurl, fetchdef)
+    governed = governed?(ctx, fetchdef)
+    client = ctx.respond_to?(:client) ? ctx.client : nil
+    signer = client.nil? ? nil : client.instance_variable_get(:@_signer)
     url = fullurl
+    fdef = governed ? fetchdef.merge("redirect" => "manual") : fetchdef
     hops = 0
+    left = false
     loop do
-      refused = getonly_refusal(ctx, url, fetchdef["method"])
-      return nil, refused if refused
-      res, err = DefaultHttpFetch.call(url, fetchdef)
-      location = res.is_a?(Hash) && res["headers"].is_a?(Hash) ? res["headers"]["location"] : nil
-      return res, err unless follow && location.is_a?(String) && hops < REDIRECT_MAX &&
-        REDIRECT_STATUS.include?(res["status"])
+      res, err = fetch.call(url, fdef)
+      return res, err unless err.nil? && res.is_a?(Hash)
+      status = res["status"]
+
+      if governed && (res["redirected"] == true ||
+          (res["url"].is_a?(String) && !res["url"].empty? && origin_of(res["url"]) != origin_of(url)))
+        release_body(res)
+        return nil, redirect_refused(ctx, status, "the transport followed a redirect itself")
+      end
+
+      # A request that carries a file never resolves on a redirect it leaves.
+      filed = transfer_of(ctx, fdef).nil? && carries_file?(ctx) && FILE_REDIRECT.include?(status)
+      unfollowed = lambda do |why|
+        release_body(res)
+        [nil, redirect_refused(ctx, status, why)]
+      end
+
+      location = header_value(res["headers"], "location")
+      if location.empty? || !REDIRECT_STATUS.include?(status) || REDIRECT_MAX <= hops
+        return [res, err] unless filed
+        return unfollowed.call(location.empty? ? "it names no location" : "it is past the redirect limit")
+      end
       nxt = begin
         URI.join(url, location.strip).tap { |u| u.fragment = nil }.to_s
-      rescue URI::Error
+      rescue URI::Error, ArgumentError
         nil
       end
-      return res, err if nxt.nil?
-      if redirect_origin(nxt) != redirect_origin(url)
-        return res, err unless fetchdef["body"].nil?
-        headers = (fetchdef["headers"] || {}).reject { |k, v| credential?(ctx, k, v) }
-        fetchdef = fetchdef.merge("headers" => headers)
+      if nxt.nil?
+        return [res, err] unless filed
+        return unfollowed.call("its location is not a URL")
       end
+
+      # As a browser does: a 303, or a 301 or 302 to a POST, becomes a GET.
+      method = (fdef["method"] || "GET").to_s.upcase
+      toget = status == 303 ? !["GET", "HEAD"].include?(method) :
+        method == "POST" && ![307, 308].include?(status)
+      cross = redirect_origin(nxt) != redirect_origin(url)
+      body = toget ? nil : fdef["body"]
+
+      if toget && status != 303 && carries_file?(ctx)
+        return unfollowed.call("it would send the request again without its file")
+      end
+
+      transfer = transfer_of(ctx, fdef) || (!body.nil? && carries_file?(ctx) ? { "direction" => "write" } : nil)
+      if !transfer.nil?
+        to = URI.parse(nxt)
+        register_capability(ctx, to) if cross
+        resent = body.nil? ? { "body" => nil, "spent" => false } : resend_body(fdef)
+        why = hop_refusal(ctx, transfer, fdef, URI.parse(url), to) ||
+          (resent["spent"] ? "its body, a stream, cannot be sent again" : nil)
+        return unfollowed.call(why) unless why.nil?
+        body = resent["body"]
+      elsif !body.nil? && (cross || stream_body?(body))
+        return res, err
+      end
+
+      headers = (fdef["headers"] || {}).reject do |k, v|
+        (toget && k.to_s.downcase.start_with?("content-")) || (cross && credential?(ctx, k, v))
+      end
+      nextdef = fdef.merge("method" => toget ? "GET" : method, "headers" => headers)
+      if body.nil?
+        nextdef.delete("body")
+      else
+        nextdef["body"] = body
+      end
+
+      refused = getonly_refusal(ctx, nxt, nextdef["method"])
+      return nil, refused if refused
+
+      # A signature covers one request, so a hop is signed afresh while the
+      # chain is on its first origin; once it has left, no hop is signed.
+      left ||= cross
+      unless left || signer.nil?
+        nextdef, refused = signer.call(ctx, nxt, nextdef)
+        if refused
+          release_body(res)
+          return nil, refused
+        end
+      end
+
+      release_body(res)
       url = nxt
+      fdef = nextdef
       hops += 1
     end
   end
 
-  DefaultHttpFetch = ->(fullurl, fetchdef) {
+  # A download of a binary transfer is answered as a stream: its headers
+  # first, its body read as the caller takes it.
+  # @param fetchdef [Hash]
+  # @return [Boolean]
+  def self.streamed_read?(fetchdef)
+    transfer = fetchdef["transfer"]
+    transfer.is_a?(Hash) && transfer["direction"] == "read"
+  end
+
+  # @param resp [Net::HTTPResponse]
+  # @return [Hash]
+  def self.response_headers(resp)
+    out = {}
+    resp.each_header { |k, v| out[k.downcase] = v }
+    out
+  end
+
+  # Net::HTTP reads a body only inside the block a request is given, so the
+  # request runs in a Fiber that hands out its headers, then one chunk per
+  # resume. A connection of its own is closed when the body ends or is
+  # cancelled. A redirect or an error status is read whole, as before.
+  # @param uri [URI::Generic]
+  # @param proxy [String, nil]
+  # @param request [Net::HTTPRequest]
+  # @param limits [Array, nil]
+  # @param streamed [Boolean]
+  # @param trust [Hash, nil]
+  # @param signal [Object, nil]
+  # @return [Array(Hash, nil), Array(nil, Object)]
+  def self.stream_fetch(uri, proxy, request, limits = nil, streamed = true, trust = nil, signal = nil)
+    connect = limits.nil? ? 0 : limits["connect"]
+    idle = limits.nil? ? 0 : limits["idle"]
+    seconds = ->(ms) { ms.to_f > 0 ? ms.to_f / 1000.0 : nil }
+    sent = !request.body_stream.nil? || !request.body.nil?
+    headed = false
+    watch = nil
+    http = if proxy
+             purl = URI.parse(proxy)
+             Net::HTTP.new(uri.host, uri.port, purl.host, purl.port, purl.user, purl.password)
+           else
+             Net::HTTP.new(uri.host, uri.port)
+           end
+    http.use_ssl = (uri.scheme == "https")
+    apply_trust(http, uri.host, trust) if http.use_ssl? && trust
+    # The connect limit runs from the start to the first byte moved: the TCP
+    # connect, then the answer's headers, or the first byte of a body sent.
+    # Net::HTTP sees each phase, so the limits are its own timeouts.
+    http.open_timeout = seconds.call(connect)
+    http.write_timeout = seconds.call(idle)
+    http.read_timeout = seconds.call(sent ? idle : connect)
+    # A transfer is never sent again by Net::HTTP itself: retry and its
+    # reopen own that.
+    http.max_retries = 0
+    fiber = Fiber.new do
+      begin
+        begin
+          http.start
+        rescue Net::OpenTimeout
+          raise timeout_error("connect", connect)
+        end
+        http.request(request) do |res|
+          res.decode_content = false
+          http.read_timeout = seconds.call(idle)
+          headed = true
+          # A read blocked on the network is interrupted by closing its
+          # connection, from beside it, once the call is cancelled.
+          unless signal.nil?
+            watch = Thread.new do
+              sleep 0.05 until VoxgigSolardemoControl.cancelled?(signal)
+              begin
+                http.finish
+              rescue StandardError
+                nil
+              end
+            end
+          end
+          raise VoxgigSolardemoResponseStream::Cancelled if Fiber.yield([:head, res]) == :cancel
+          res.read_body do |chunk|
+            raise VoxgigSolardemoResponseStream::Cancelled if Fiber.yield([:chunk, chunk]) == :cancel
+          end
+        end
+        [:end]
+      rescue VoxgigSolardemoResponseStream::Cancelled
+        [:end]
+      rescue IOError, SystemCallError
+        raise if watch.nil? || !VoxgigSolardemoControl.cancelled?(signal)
+        raise VoxgigSolardemoError.new("request: aborted by the caller's signal", code: "request_aborted")
+      rescue Net::WriteTimeout
+        raise timeout_error("idle", idle)
+      rescue Net::ReadTimeout
+        moved = sent || headed
+        raise timeout_error(moved ? "idle" : "connect", moved ? idle : connect)
+      ensure
+        watch&.kill
+        VoxgigSolardemoUtilities.http_discard(http)
+      end
+    end
+
+    kind, resp = fiber.resume
+    raise IOError, "no response" unless kind == :head
+    stream = VoxgigSolardemoResponseStream.new(fiber, idle)
+    headers = response_headers(resp)
+    status = resp.code.to_i
+    unless streamed && (200..299).cover?(status)
+      body = +""
+      # An error answer to a file is read only as far as its preview.
+      bound = streamed && 400 <= status ? ERROR_BODY_MAX : nil
+      stream.each do |chunk|
+        body << chunk
+        break if !bound.nil? && bound <= body.bytesize
+      end
+      unless bound.nil?
+        stream.close
+        body = body.byteslice(0, bound)
+      end
+      body = begin
+        decode_body(body.b, headers["content-encoding"].to_s.strip.downcase)
+      rescue Zlib::Error
+        body.b
+      end
+      unreadable = false
+      json_body = begin
+        body.strip.empty? ? nil : JSON.parse(body)
+      rescue JSON::ParserError
+        unreadable = true
+        nil
+      end
+      headers.delete("content-encoding")
+      return {
+        "status" => status, "statusText" => resp.message, "headers" => headers,
+        "json" => -> { json_body }, "body" => body, "unreadable" => unreadable,
+      }, nil
+    end
+
+    return {
+      "status" => status,
+      "statusText" => resp.message,
+      "headers" => headers,
+      "json" => -> { nil },
+      "stream" => stream,
+    }, nil
+  end
+
+  # A supplied fetch is timed from outside: connect until it answers, idle
+  # between the chunks of the response stream it returns. Ruby cannot see
+  # inside it, so the limits are Timeout's, which interrupts the call.
+  # @param fetch [#call]
+  # @param fullurl [String]
+  # @param fetchdef [Hash]
+  # @param limits [Array]
+  # @return [Array(Hash, nil), Array(nil, Object)]
+  def self.timed_system_fetch(fetch, fullurl, fetchdef, limits)
+    connect = limits["connect"].to_f
+    idle = limits["idle"].to_f
+    res, err = begin
+      connect > 0 ? Timeout.timeout(connect / 1000.0) { fetch.call(fullurl, fetchdef) } :
+        fetch.call(fullurl, fetchdef)
+    rescue Timeout::Error
+      return nil, timeout_error("connect", connect)
+    end
+    return res, err unless res.is_a?(Hash) && idle > 0
+    stream = res["stream"]
+    return res, err if stream.nil? || stream.is_a?(String) || !stream.respond_to?(:each)
+    source = stream.is_a?(Enumerator) ? stream : stream.to_enum(:each)
+    timed = Enumerator.new do |out|
+      loop do
+        chunk = begin
+          Timeout.timeout(idle / 1000.0) { source.next }
+        rescue StopIteration
+          break
+        rescue Timeout::Error
+          raise timeout_error("idle", idle)
+        end
+        out << chunk
+      end
+    end
+    # Letting the timed stream go lets the supplied one go.
+    timed.define_singleton_method(:close) { stream.close if stream.respond_to?(:close) }
+    [res.merge("stream" => timed), err]
+  end
+
+  DefaultHttpFetch = ->(fullurl, fetchdef, trust = nil, limits = nil) {
     method_str = fetchdef["method"] || "GET"
     body_str = fetchdef["body"]
     headers = fetchdef["headers"] || {}
@@ -152,7 +575,7 @@ module VoxgigSolardemoUtilities
       uri = URI.parse(fullurl)
       proxy = fetchdef["proxy"]
       proxy = nil unless proxy.is_a?(String) && !proxy.empty?
-      key = [uri.scheme, uri.host, uri.port, proxy]
+      key = [uri.scheme, uri.host, uri.port, proxy, trust]
 
       klass = case method_str.upcase
               when "POST" then Net::HTTP::Post
@@ -180,15 +603,28 @@ module VoxgigSolardemoUtilities
       if body_str.is_a?(String)
         request.body = body_str
       elsif body_str.respond_to?(:read)
+        # Read as it is sent: a declared length, else chunked.
         request.body_stream = body_str
-        if body_str.respond_to?(:size)
+        if request['Content-Length'].nil? && body_str.respond_to?(:size) && body_str.size
           request['Content-Length'] = body_str.size.to_s
-        else
+        elsif request['Content-Length'].nil?
           request['Transfer-Encoding'] = 'chunked'
         end
       end
 
-      http = VoxgigSolardemoUtilities.http_checkout(key, uri, proxy)
+      # A file transfer runs on a connection of its own, under its limits.
+      unless fetchdef["transfer"].nil?
+        return VoxgigSolardemoUtilities.stream_fetch(uri, proxy, request, limits,
+          VoxgigSolardemoUtilities.streamed_read?(fetchdef), trust, fetchdef["signal"])
+      end
+
+      http = VoxgigSolardemoUtilities.http_checkout(key, uri, proxy, trust)
+      # A bound in milliseconds, for a caller beneath the timeout feature;
+      # a pooled connection goes back with Net::HTTP's own.
+      bound = fetchdef["timeout"]
+      bound = bound.is_a?(Numeric) && bound > 0 ? bound / 1000.0 : 60
+      http.read_timeout = bound
+      http.write_timeout = bound
       begin
         # Net::HTTP retries idempotent requests; an EOF can follow a committed POST.
         resp = http.request(request) do |r|
@@ -228,6 +664,8 @@ module VoxgigSolardemoUtilities
         "body" => body,
         "unreadable" => unreadable,
       }, nil
+    rescue VoxgigSolardemoError => e
+      return nil, e
     rescue StandardError => e
       # A request that got no answer (DNS, TCP, TLS, a timeout) fails the operation.
       return nil, "#{e.class}: #{e.message}"
@@ -240,17 +678,40 @@ module VoxgigSolardemoUtilities
         "Request blocked by mode: \"#{ctx.client.mode}\" (URL was: \"#{fullurl}\")")
     end
 
-    options = ctx.client.options_map
-    if VoxgigStruct.getpath(options, "feature.test.active") == true
+    if VoxgigSolardemoUtilities.feature_option(ctx, "test", "active") == true
       return nil, ctx.make_error("fetch_test_block",
         "Request blocked as test feature is active (URL was: \"#{fullurl}\")")
     end
 
-    sys_fetch = VoxgigStruct.getpath(options, "system.fetch")
+    sys_fetch = VoxgigSolardemoUtilities.option(ctx, OPTION["system.fetch"])
+    transfer = VoxgigSolardemoUtilities.transfer_of(ctx, fetchdef)
+    limits = transfer.nil? ? nil : VoxgigSolardemoUtilities.transfer_limits(ctx)
+    # The caller's own "manual" keeps every 3xx as the answer.
+    follows = fetchdef["redirect"].nil? || fetchdef["redirect"] == "follow"
 
-    return VoxgigSolardemoUtilities.follow_redirects(ctx, fullurl, fetchdef) if sys_fetch.nil?
-    return sys_fetch.call(fullurl, fetchdef) if sys_fetch.is_a?(Proc)
+    if sys_fetch.nil?
+      trust, untrusted = VoxgigSolardemoUtilities.tls_trust(ctx)
+      return nil, untrusted if untrusted
+      refused = VoxgigSolardemoUtilities.getonly_refusal(ctx, fullurl, fetchdef["method"])
+      return nil, refused if refused
+      own = ->(url, fdef) { VoxgigSolardemoUtilities::DefaultHttpFetch.call(url, fdef, trust, limits) }
+      method = fetchdef["method"].to_s.upcase
+      return own.call(fullurl, fetchdef) unless follows && (VoxgigSolardemoUtilities.governed?(ctx, fetchdef) ||
+        ["", "GET", "HEAD"].include?(method))
+      return VoxgigSolardemoUtilities.follow_redirects(ctx, own, fullurl, fetchdef)
+    end
+    unless sys_fetch.is_a?(Proc)
+      return nil, ctx.make_error("fetch_invalid", "#{OPTION["system.fetch"]["path"]} is not a valid function")
+    end
 
-    return nil, ctx.make_error("fetch_invalid", "system.fetch is not a valid function")
+    supplied = if limits.nil?
+                 ->(url, fdef) { sys_fetch.call(url, fdef) }
+               else
+                 ->(url, fdef) { VoxgigSolardemoUtilities.timed_system_fetch(sys_fetch, url, fdef, limits) }
+               end
+    # A transfer, or a request carrying a file, is held to the hop rule
+    # whatever fetch sends it.
+    return supplied.call(fullurl, fetchdef) unless follows && VoxgigSolardemoUtilities.governed?(ctx, fetchdef)
+    VoxgigSolardemoUtilities.follow_redirects(ctx, supplied, fullurl, fetchdef)
   }
 end

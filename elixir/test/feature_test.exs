@@ -24,7 +24,16 @@ defmodule VoxgigSolardemo.FeatureTest do
 
   defp harness(specs, opts \\ %{}), do: FH.new(specs, opts)
 
-  defp has?(name), do: FH.has_feature(name)
+  defp has?(name) do
+    FH.has_feature(name) or
+      (IO.puts(:stderr, "skip: feature not present in this SDK: " <> name) && false)
+  end
+
+  # Named at run time, as the feature names it, so this file compiles without station.
+  defp station_loaded? do
+    Code.ensure_loaded?(Module.concat(["Voxgig", "Station", "Adapter"])) or
+      (IO.puts(:stderr, "skip: station is not loaded") && false)
+  end
 
   defp track(h, key), do: S.getprop(h.client, key)
 
@@ -52,21 +61,16 @@ defmodule VoxgigSolardemo.FeatureTest do
 
   # === station ===
 
-  # The station adapter (installed by @voxgig/sdkgen-station) with NO open
-  # station must be an inert no-op that emits nothing and fails nothing
-  # (station design 3.1). Driven through the generated factory - never a
-  # compile-time module reference - so this file stays green both with and
-  # without the feature installed (absent, the harness simply adds no
-  # feature). Bound behaviour (registration, injection, wire events) is
-  # exercised by the station library's own suite and the consumer-side
-  # station validation, not here.
+  # The feature's init calls station's adapter, which the application installs.
   test "station adapter with no open station is an inert no-op" do
-    h = harness([fspec("station")])
-    res = FH.op(h, %{})
-    assert res.ok == true
+    if has?("station") and station_loaded?() do
+      h = harness([fspec("station")])
+      res = FH.op(h, %{})
+      assert res.ok == true
 
-    # Inert: the transport is neither wrapped nor marked.
-    assert S.getprop(h.utility, "__station_wrap__") == nil
+      # Inert: the transport is neither wrapped nor marked.
+      assert S.getprop(h.utility, "__station_wrap__") == nil
+    end
   end
 
   # === netsim ===
@@ -164,6 +168,91 @@ defmodule VoxgigSolardemo.FeatureTest do
       h = harness([fspec("netsim", %{"active" => false})])
       assert FH.op(h, %{}).ok == true
       assert track(h, "_netsim") == nil
+    end
+  end
+
+  # The body faults of netsim and of the test feature's net block, one
+  # implementation behind both: each fetcher is driven on its own answers.
+  defp body_fault_fetchers(net, status \\ 200, body \\ :split) do
+    inner = fn _c, _u, _d ->
+      stream = if body == :split, do: ["abcde", "fghij"], else: body
+      base = ["status", status, "statusText", "OK", "headers", S.jm([]), "json", fn -> nil end]
+      {S.jm(base ++ if(stream == nil, do: [], else: ["stream", stream])), nil}
+    end
+
+    netsim =
+      if FH.has_feature("netsim") do
+        h = harness([fspec("netsim", net)], %{server: inner})
+        [{"netsim", h.rootctx, S.getprop(h.utility, "fetcher")}]
+      else
+        []
+      end
+
+    testf = VoxgigSolardemo.Feature.Test.new()
+    netsim ++ [{"test", harness([]).rootctx, VoxgigSolardemo.Feature.Test.make_netsim(testf, H.deep(net), inner)}]
+  end
+
+  defp moving, do: S.jm(["transfer", S.jm(["slot", "", "direction", "read"])])
+
+  # What a body yields before it fails, and the failure's code.
+  defp drained({res, _}) do
+    {:ok, got} = Agent.start_link(fn -> "" end)
+
+    try do
+      Enum.each(S.getprop(res, "stream"), fn chunk -> Agent.update(got, &(&1 <> chunk)) end)
+      {Agent.get(got, & &1), nil}
+    rescue
+      e in VoxgigSolardemo.Error -> {Agent.get(got, & &1), e.code}
+    end
+  end
+
+  test "netsim body cut fails the body once after its bytes" do
+    for {name, ctx, f} <- body_fault_fetchers(%{"body" => %{"cut" => %{"after" => 4, "times" => 1}}}) do
+      {res, _} = out = f.(ctx, "u", moving())
+      assert S.getprop(res, "status") == 200, name
+      assert drained(out) == {"abcd", "netsim_cut"}, name
+      assert drained(f.(ctx, "u", moving())) == {"abcdefghij", nil}, name
+    end
+  end
+
+  test "netsim body corrupt flips its byte for times answers" do
+    flipped = "abcdef" <> <<Bitwise.bxor(?g, 0xFF)>> <> "hij"
+
+    for {name, ctx, f} <- body_fault_fetchers(%{"body" => %{"corrupt" => %{"at" => 6, "times" => 2}}}) do
+      for _ <- 1..2, do: assert(drained(f.(ctx, "u", moving())) == {flipped, nil}, name)
+      assert drained(f.(ctx, "u", moving())) == {"abcdefghij", nil}, name
+    end
+  end
+
+  test "netsim body stall waits through the injected sleep" do
+    {:ok, slept} = Agent.start_link(fn -> [] end)
+    net = %{"sleep" => fn ms -> Agent.update(slept, &(&1 ++ [ms])) end, "body" => %{"stall" => %{"after" => 3, "ms" => 250}}}
+
+    for {name, ctx, f} <- body_fault_fetchers(net) do
+      Agent.update(slept, fn _ -> [] end)
+      assert drained(f.(ctx, "u", moving())) == {"abcdefghij", nil}, name
+      assert Agent.get(slept, & &1) == [250], name
+    end
+  end
+
+  test "netsim body fault leaves an error and an empty answer untouched" do
+    net = %{"body" => %{"cut" => %{"after" => 1}}}
+
+    for {name, ctx, f} <- body_fault_fetchers(net, 404) do
+      assert drained(f.(ctx, "u", moving())) == {"abcdefghij", nil}, name
+    end
+
+    for {name, ctx, f} <- body_fault_fetchers(net, 200, nil) do
+      {res, _} = f.(ctx, "u", moving())
+      assert S.getprop(res, "stream") == nil, name
+    end
+  end
+
+  test "netsim body fault touches only a transfer, counted fail closed" do
+    for {name, ctx, f} <- body_fault_fetchers(%{"body" => %{"cut" => %{"after" => 2, "times" => -1}}}) do
+      assert drained(f.(ctx, "u", S.jm([]))) == {"abcdefghij", nil}, name
+      assert drained(f.(ctx, "u", moving())) == {"ab", "netsim_cut"}, name
+      assert drained(f.(ctx, "u", moving())) == {"abcdefghij", nil}, name
     end
   end
 
@@ -273,6 +362,52 @@ defmodule VoxgigSolardemo.FeatureTest do
     end
   end
 
+  # === cancel ===
+
+  # A signal that answers true soon after the call starts ends each wait at
+  # once, and the call fails as request_aborted.
+  defp cancelling do
+    finish = System.monotonic_time(:millisecond) + 50
+    S.jm(["signal", fn -> System.monotonic_time(:millisecond) >= finish end])
+  end
+
+  defp assert_aborted(res, started) do
+    assert res.ok == false
+    assert res.error.code == "request_aborted"
+    assert System.monotonic_time(:millisecond) - started < 5000
+  end
+
+  test "cancel ends the retry backoff" do
+    if has?("retry") do
+      {server, calls} = FH.recording_server(fn _n, _fd -> {FH.make_response(503), nil} end)
+
+      h =
+        harness([fspec("retry", %{"retries" => 3, "minDelay" => 20000, "maxDelay" => 20000, "jitter" => false})],
+          %{server: server})
+
+      started = System.monotonic_time(:millisecond)
+      assert_aborted(FH.op(h, %{ctrl: cancelling()}), started)
+      assert S.size(calls) == 1
+    end
+  end
+
+  test "cancel ends the netsim latency" do
+    if has?("netsim") do
+      h = harness([fspec("netsim", %{"latency" => 20000})])
+      started = System.monotonic_time(:millisecond)
+      assert_aborted(FH.op(h, %{ctrl: cancelling()}), started)
+    end
+  end
+
+  test "cancel ends the ratelimit wait" do
+    if has?("ratelimit") do
+      h = harness([fspec("ratelimit", %{"rate" => 0.05, "burst" => 1})])
+      assert FH.op(h, %{}).ok == true
+      started = System.monotonic_time(:millisecond)
+      assert_aborted(FH.op(h, %{ctrl: cancelling()}), started)
+    end
+  end
+
   # === timeout ===
 
   test "timeout expires a slow request" do
@@ -289,6 +424,25 @@ defmodule VoxgigSolardemo.FeatureTest do
       res = FH.op(h, %{})
       assert res.error.code == "timeout"
       assert S.getprop(track(h, "_timeout"), "count") == 1
+    end
+  end
+
+  test "timeout leaves a file transfer to its connect and idle limits" do
+    if has?("timeout") do
+      server = fn _fctx, _u, _fd ->
+        Process.sleep(120)
+        {FH.make_response(200, H.deep(%{"ok" => true})), nil}
+      end
+
+      h = harness([fspec("timeout", %{"ms" => 50})], %{server: server})
+      fetch = S.getprop(h.utility, "fetcher")
+      transfer = S.jm(["method", "GET", "headers", S.jm([]), "transfer", S.jm(["slot", "file", "direction", "read"])])
+      {res, nil} = fetch.(h.rootctx, "http://api.test/x", transfer)
+      assert S.getprop(res, "status") == 200
+
+      {nil, err} = fetch.(h.rootctx, "http://api.test/x", S.jm(["method", "GET", "headers", S.jm([])]))
+      assert err.code == "timeout"
+      assert err.timeout == nil
     end
   end
 
@@ -458,6 +612,67 @@ defmodule VoxgigSolardemo.FeatureTest do
     end
   end
 
+  test "cache keys on the request headers" do
+    if has?("cache") do
+      {server, calls} = FH.recording_server()
+      h = harness([fspec("cache", %{"ttl" => 10000})], %{server: server})
+      FH.op(h, %{path: "/w/1", headers: S.jm(["x-tenant", "tenant-a"])})
+      FH.op(h, %{path: "/w/1", headers: S.jm(["X-Tenant", "tenant-b"])})
+      assert S.size(calls) == 2
+      FH.op(h, %{path: "/w/1", headers: S.jm(["x-tenant", "tenant-b"])})
+      assert S.size(calls) == 2
+    end
+  end
+
+  test "cache drops a write's collection" do
+    if has?("cache") do
+      {server, calls} = FH.recording_server()
+      h = harness([fspec("cache", %{"ttl" => 10000})], %{server: server})
+      paths = ["/w/1", "/w", "/w/1/part", "/other/1", "/w/2"]
+      Enum.each(paths, fn p -> FH.op(h, %{path: p}) end)
+      FH.op(h, %{op: "update", method: "PUT", path: "/w/1"})
+      Enum.each(paths, fn p -> FH.op(h, %{path: p}) end)
+      assert S.size(calls) == 9
+      assert S.getprop(track(h, "_cache"), "hit") == 2
+    end
+  end
+
+  test "cache does not store what Cache-Control forbids" do
+    if has?("cache") do
+      for control <- ["no-store", "private", "No-Cache", "max-age=60, private"] do
+        {server, calls} =
+          FH.recording_server(fn _n, _fd ->
+            {FH.make_response(200, S.jm(["ok", true]), S.jm(["Cache-Control", control])), nil}
+          end)
+
+        h = harness([fspec("cache", %{"ttl" => 10000})], %{server: server})
+        FH.op(h, %{path: "/w"})
+        FH.op(h, %{path: "/w"})
+        assert S.size(calls) == 2, control
+      end
+    end
+  end
+
+  test "cache caps the ttl by max-age" do
+    if has?("cache") do
+      clock = FH.make_clock()
+
+      {server, calls} =
+        FH.recording_server(fn _n, _fd ->
+          {FH.make_response(200, S.jm(["ok", true]), S.jm(["cache-control", "max-age=1"])), nil}
+        end)
+
+      h = harness([fspec("cache", %{"ttl" => 10000, "now" => FH.clock_now(clock)})], %{server: server})
+      FH.op(h, %{path: "/w"})
+      FH.clock_advance(clock, 500)
+      FH.op(h, %{path: "/w"})
+      assert S.size(calls) == 1
+      FH.clock_advance(clock, 600)
+      FH.op(h, %{path: "/w"})
+      assert S.size(calls) == 2
+    end
+  end
+
   # === idempotency ===
 
   test "idempotency adds a key to mutating ops" do
@@ -578,6 +793,43 @@ defmodule VoxgigSolardemo.FeatureTest do
     end
   end
 
+  # === sensitive names ===
+  # clean masks a value by the name of its field, and an operation or an actor
+  # is no field: a name holding a sensitive word reaches the sink in full.
+
+  test "sensitive names metrics: the sink gets the counters of each such operation" do
+    if has?("metrics") do
+      seen = S.jt([])
+      sink_fn = fn m -> S.setprop(seen, S.size(seen), m) end
+      h = harness([fspec("metrics", %{"sink" => sink_fn})])
+      FH.op(h, %{entity: "api_key_scope", op: "list"})
+      FH.op(h, %{entity: "token"})
+      assert S.size(seen) == 2
+      ops = S.getprop(S.getelem(seen, 1), "ops")
+      assert S.getprop(S.getprop(ops, "api_key_scope.list"), "count") == 1
+      assert S.getprop(S.getprop(ops, "token.load"), "count") == 1
+      assert S.getprop(S.getprop(S.getelem(seen, 1), "total"), "count") == 2
+    end
+  end
+
+  test "sensitive names cost: the sink gets each such actor and operation" do
+    if has?("cost") do
+      sink = S.jt([])
+      sink_fn = fn r -> S.setprop(sink, S.size(sink), r) end
+      h = harness([fspec("cost", %{"unit" => 1, "sink" => sink_fn})])
+      FH.op(h, %{entity: "api_key_scope", op: "list", ctrl: S.jm(["actor", "token-bot"])})
+      assert S.getprop(S.getelem(sink, 0), "entity") == "api_key_scope"
+      assert S.getprop(S.getelem(sink, 0), "actor") == "token-bot"
+      cost = track(h, "_cost")
+      op = S.getprop(S.getprop(cost, "ops"), "api_key_scope.list")
+      assert S.getprop(op, "calls") == 1
+      assert S.getprop(op, "amount") == 1
+      actor = S.getprop(S.getprop(cost, "actors"), "token-bot")
+      assert S.getprop(actor, "calls") == 1
+      assert S.getprop(actor, "amount") == 1
+    end
+  end
+
   # === telemetry ===
 
   test "telemetry opens spans and propagates trace headers" do
@@ -666,6 +918,64 @@ defmodule VoxgigSolardemo.FeatureTest do
     end
   end
 
+  test "debug trace is off by default, and on records the context, spec and fetch definition" do
+    if has?("debug") do
+      off = harness([fspec("debug")])
+      FH.op(off)
+      assert S.getprop(S.getelem(S.getprop(track(off, "_debug"), "entries"), 0), "trace") == nil
+
+      h = harness([fspec("debug", %{"trace" => true})])
+
+      FH.op(h, %{
+        op: "create",
+        reqdata: S.jm(["name", "w1"]),
+        query: S.jm(["q", "x"]),
+        body: S.jm(["name", "w1"]),
+        headers: S.jm(["authorization", "Bearer secret", "x-plain", "kept"])
+      })
+
+      trace = S.getprop(S.getelem(S.getprop(track(h, "_debug"), "entries"), 0), "trace")
+      context = S.getprop(trace, "context")
+      spec = S.getprop(trace, "spec")
+      fetchdef = S.getprop(trace, "fetchdef")
+      assert S.getprop(context, "op") == "create"
+      assert S.getelem(S.getprop(context, "reqdata"), 0) == "name"
+      assert S.size(S.getprop(context, "reqdata")) == 1
+      assert S.getprop(spec, "method") == "POST"
+      assert S.getprop(S.getprop(spec, "query"), "q") == "x"
+      assert S.getprop(S.getprop(spec, "body"), "name") == "w1"
+      assert S.getprop(S.getprop(spec, "headers"), "authorization") == "[redacted]"
+      assert S.getprop(fetchdef, "method") == "POST"
+      assert String.contains?(to_string(S.getprop(fetchdef, "url")), "q=x")
+      assert S.getprop(S.getprop(fetchdef, "headers"), "x-plain") == "kept"
+    end
+  end
+
+  test "debug trace keeps the size of the body sent, never a field under a sensitive name" do
+    if has?("debug") do
+      field = "CANARY-PW-j4k8m2n6p0"
+      seen = S.jt([])
+      on_entry = fn e -> S.setprop(seen, S.size(seen), e) end
+      {server, calls} = FH.recording_server()
+      h = harness([fspec("debug", %{"trace" => true, "onEntry" => on_entry})], %{server: server})
+      data = S.jm(["name", "w1", "password", field])
+      FH.op(h, %{op: "create", reqdata: data, body: data})
+      sent = S.getprop(S.getprop(S.getelem(calls, 0), "fetchdef"), "body")
+      assert is_binary(sent) and String.contains?(sent, field)
+      entries = S.getprop(track(h, "_debug"), "entries")
+
+      for out <- [entries, seen] do
+        text = S.jsonify(out)
+        assert String.contains?(text, "fetchdef")
+        refute String.contains?(text, field)
+      end
+
+      fetchdef = S.getprop(S.getprop(S.getelem(entries, 0), "trace"), "fetchdef")
+      assert S.getprop(fetchdef, "bodySize") == byte_size(sent)
+      assert S.getprop(fetchdef, "body") == nil
+    end
+  end
+
   # === audit ===
 
   test "audit one record per op with sink and actor" do
@@ -711,6 +1021,215 @@ defmodule VoxgigSolardemo.FeatureTest do
       assert S.size(recs) == 2
       seqs = Enum.map(0..(S.size(recs) - 1), fn i -> S.getprop(S.getelem(recs, i), "seq") end)
       assert seqs == [2, 3]
+    end
+  end
+
+  # === action keys ===
+  # A custom action is `$action` in the request argument, and its keys name
+  # it: `<entity>.<op>:<action>`, most specific first.
+
+  defp audio, do: S.jm(["$action", "audio", "id", "e1"])
+  defp record, do: S.jm(["id", "e1"])
+  defp episode(h, req), do: FH.op(h, %{entity: "episode", op: "load", reqmatch: req})
+
+  test "action-keys rbac: the record is granted and the action refused" do
+    if has?("rbac") do
+      {server, calls} = FH.recording_server()
+
+      h =
+        harness([fspec("rbac", %{
+          "rules" => %{"episode.load" => "read", "episode.load:audio" => "audio"},
+          "permissions" => ["read"]})], %{server: server})
+
+      assert episode(h, record()).ok == true
+      res = episode(h, audio())
+      assert res.error.code == "rbac_denied"
+      assert String.contains?(res.error.msg, "operation \"load:audio\"")
+      assert S.size(calls) == 1
+      assert S.getprop(S.getprop(track(h, "_rbac"), "last"), "action") == "audio"
+    end
+  end
+
+  test "action-keys rbac: the action is granted and the record refused" do
+    if has?("rbac") do
+      h =
+        harness([fspec("rbac", %{
+          "rules" => %{"episode.load" => "read", "episode.load:audio" => "audio"},
+          "permissions" => ["audio"]})])
+
+      assert episode(h, record()).error.code == "rbac_denied"
+      assert episode(h, audio()).ok == true
+    end
+  end
+
+  test "action-keys rbac: with no action rule an action falls back to its operation" do
+    if has?("rbac") do
+      h = harness([fspec("rbac", %{"rules" => %{"episode.load" => "read"}, "permissions" => []})])
+      assert episode(h, audio()).error.code == "rbac_denied"
+    end
+  end
+
+  test "action-keys metrics: an action is counted apart from its operation" do
+    if has?("metrics") do
+      h = harness([fspec("metrics")])
+      episode(h, record())
+      episode(h, audio())
+      episode(h, audio())
+      m = track(h, "_metrics")
+      assert S.getpath(m, "total.count") == 3
+      assert S.getprop(S.getprop(S.getprop(m, "ops"), "episode.load"), "count") == 1
+      assert S.getprop(S.getprop(S.getprop(m, "ops"), "episode.load:audio"), "count") == 2
+    end
+  end
+
+  test "action-keys audit: a record names its action, and a plain one has none" do
+    if has?("audit") do
+      h = harness([fspec("audit")])
+      episode(h, record())
+      episode(h, audio())
+      recs = S.getprop(track(h, "_audit"), "records")
+      assert "action" not in S.keysof(S.getelem(recs, 0))
+      assert S.getprop(S.getelem(recs, 0), "op") == "load"
+      assert S.getprop(S.getelem(recs, 1), "action") == "audio"
+      assert S.getprop(S.getelem(recs, 1), "op") == "load"
+    end
+  end
+
+  test "action-keys cost: an action is priced and attributed apart from its operation" do
+    if has?("cost") do
+      sink = S.jt([])
+      sink_fn = fn r -> S.setprop(sink, S.size(sink), r) end
+
+      h =
+        harness([fspec("cost", %{
+          "rates" => %{"episode.load" => 1, "episode.load:audio" => 5},
+          "sink" => sink_fn})])
+
+      episode(h, record())
+      episode(h, audio())
+      cost = track(h, "_cost")
+      ops = S.getprop(cost, "ops")
+      assert S.getpath(cost, "total.amount") == 6
+      assert S.getprop(S.getprop(ops, "episode.load"), "calls") == 1
+      assert S.getprop(S.getprop(ops, "episode.load"), "amount") == 1
+      assert S.getprop(S.getprop(ops, "episode.load:audio"), "calls") == 1
+      assert S.getprop(S.getprop(ops, "episode.load:audio"), "amount") == 5
+      assert "action" not in S.keysof(S.getelem(sink, 0))
+      assert S.getprop(S.getelem(sink, 1), "action") == "audio"
+      assert S.getprop(S.getprop(cost, "last"), "action") == "audio"
+    end
+  end
+
+  # An action holding a registered secret is cleaned wherever a consumer reads
+  # it; a rule still matches the raw action.
+  @action_secret "ACTSECRET77"
+
+  defp secret_options(clean \\ true, keys \\ nil) do
+    ctx = VoxgigSolardemo.Context.new(S.jm(["opname", "load", "ctrl", S.jm([])]),
+      VoxgigSolardemo.get_root_ctx(VoxgigSolardemo.test()))
+    cleanopts = S.jm(["active", clean, "values", H.deep([@action_secret])])
+    if keys != nil, do: S.setprop(cleanopts, "keys", H.deep(keys))
+    S.setprop(ctx, "options", VoxgigSolardemo.Omni.at_path(S.jm(["clean", cleanopts])))
+    S.setprop(ctx, "config", S.jm(["options", S.jm([])]))
+    opts = VoxgigSolardemo.Utility.make_options(ctx)
+    %{options: opts, cleancfg: S.getprop(ctx, "cleancfg")}
+  end
+
+  defp secret_action, do: S.jm(["$action", @action_secret, "id", "e1"])
+
+  defp keys_hold_secret(ops), do: Enum.any?(S.keysof(ops), &String.contains?(&1, @action_secret))
+
+  test "action-keys rbac: an action holding a secret is cleaned in the record" do
+    if has?("rbac") do
+      opts = secret_options()
+
+      h =
+        harness([fspec("rbac", %{
+          "rules" => %{("episode.load:" <> @action_secret) => "audio"},
+          "permissions" => ["audio"]})], opts)
+
+      assert episode(h, secret_action()).ok == true
+      last = S.getprop(track(h, "_rbac"), "last")
+      assert S.getprop(last, "action") == S.getprop(opts.cleancfg, "mask")
+      assert S.getprop(last, "required") == "audio"
+      assert S.getprop(track(h, "_rbac"), "allowed") == 1
+
+      plain = harness([fspec("rbac", %{"rules" => %{"episode.load:audio" => "audio"},
+        "permissions" => ["audio"]})], secret_options(false))
+      assert episode(plain, audio()).ok == true
+      assert S.getprop(S.getprop(track(plain, "_rbac"), "last"), "action") == "audio"
+    end
+  end
+
+  test "action-keys metrics: an action holding a secret is cleaned in the bucket name" do
+    if has?("metrics") do
+      h = harness([fspec("metrics")], secret_options())
+      episode(h, secret_action())
+      episode(h, audio())
+      ops = S.getprop(track(h, "_metrics"), "ops")
+      assert not keys_hold_secret(ops)
+      assert S.getprop(S.getprop(ops, "episode.load:audio"), "count") == 1
+
+      off = harness([fspec("metrics")], secret_options(false))
+      episode(off, secret_action())
+      assert keys_hold_secret(S.getprop(track(off, "_metrics"), "ops"))
+    end
+  end
+
+  test "action-keys: an action under a sensitive key name is masked in the record and bucket names" do
+    if has?("rbac") and has?("metrics") and has?("cost") do
+      opts = secret_options(true, ["action"])
+      mask = S.getprop(opts.cleancfg, "mask")
+
+      h =
+        harness([
+          fspec("rbac", %{"rules" => %{"episode.load:audio" => "audio"}, "permissions" => ["audio"]}),
+          fspec("metrics"),
+          fspec("cost", %{"rates" => %{"episode.load:audio" => 5}})
+        ], opts)
+
+      assert episode(h, audio()).ok == true
+      assert S.getprop(S.getprop(track(h, "_rbac"), "last"), "action") == mask
+      assert S.keysof(S.getprop(track(h, "_metrics"), "ops")) == ["episode.load:" <> mask]
+      assert S.keysof(S.getprop(track(h, "_cost"), "ops")) == ["episode.load:" <> mask]
+      assert S.getpath(track(h, "_cost"), "total.amount") == 5
+    end
+  end
+
+  test "action-keys cost: an action holding a secret is cleaned in the bucket name" do
+    if has?("cost") do
+      rates = %{("episode.load:" <> @action_secret) => 7, "episode.load:audio" => 5}
+      h = harness([fspec("cost", %{"rates" => rates})], secret_options())
+      episode(h, secret_action())
+      episode(h, audio())
+      cost = track(h, "_cost")
+      ops = S.getprop(cost, "ops")
+      assert not keys_hold_secret(ops)
+      assert S.getpath(cost, "total.amount") == 12
+      assert S.getprop(S.getprop(ops, "episode.load:audio"), "amount") == 5
+    end
+  end
+
+  # === one call, one id ===
+
+  test "telemetry, debug and audit carry one call's context id" do
+    if has?("telemetry") and has?("debug") and has?("audit") do
+      h = harness([fspec("telemetry"), fspec("debug"), fspec("audit")])
+      FH.op(h, %{op: "load"})
+      FH.op(h, %{op: "list"})
+
+      ids = fn recs ->
+        Enum.map(0..(S.size(recs) - 1)//1, fn i ->
+          S.getprop(S.getelem(recs, i), "correlationId")
+        end)
+      end
+
+      calls = ids.(S.getprop(track(h, "_audit"), "records"))
+      assert length(calls) == 2
+      assert Enum.all?(calls, fn id -> is_binary(id) and id != "" end), inspect(calls)
+      assert Enum.at(calls, 0) != Enum.at(calls, 1)
+      assert ids.(S.getprop(track(h, "_telemetry"), "spans")) == calls
+      assert ids.(S.getprop(track(h, "_debug"), "entries")) == calls
     end
   end
 
@@ -797,6 +1316,124 @@ defmodule VoxgigSolardemo.FeatureTest do
     end
   end
 
+  # The documented hasMore loop, one request per page.
+  defp paging_walk(reply, options \\ %{}) do
+    {server, calls} = FH.recording_server(fn n, _fd -> {reply.(n), nil} end)
+    h = harness([fspec("paging", options)], %{server: server})
+    paging = S.jm([])
+    ctrl = S.jm(["paging", paging])
+    FH.op(h, %{op: "list", path: "/w", ctrl: ctrl})
+
+    Enum.reduce_while(1..3, nil, fn _, _ ->
+      if S.getprop(paging, "hasMore") == true and S.size(calls) < 4 do
+        FH.op(h, %{op: "list", path: "/w", ctrl: ctrl})
+        {:cont, nil}
+      else
+        {:halt, nil}
+      end
+    end)
+
+    {for(i <- 0..(S.size(calls) - 1), do: call_url(calls, i)), paging}
+  end
+
+  test "paging body next that is not a URL is sent back as the cursor" do
+    if has?("paging") do
+      pages = ["c3", "c6", nil]
+      {urls, paging} = paging_walk(fn n -> FH.make_response(200, H.deep(%{"next" => Enum.at(pages, n - 1)})) end)
+      assert urls == ["http://api.test/w?page=1", "http://api.test/w?cursor=c3", "http://api.test/w?cursor=c6"]
+      assert S.getprop(paging, "hasMore") == false
+    end
+  end
+
+  test "paging body next URL is the next request" do
+    if has?("paging") do
+      pages = ["http://api.test/v2/w?cursor=c%2F3&limit=3", "/v2/w?cursor=c6", nil]
+      {urls, paging} = paging_walk(fn n -> FH.make_response(200, H.deep(%{"next" => Enum.at(pages, n - 1)})) end)
+
+      assert urls == [
+               "http://api.test/w?page=1",
+               "http://api.test/v2/w?cursor=c%2F3&limit=3",
+               "http://api.test/v2/w?cursor=c6"
+             ]
+
+      assert S.getprop(paging, "hasMore") == false
+    end
+  end
+
+  test "paging a query-only Link keeps the path" do
+    if has?("paging") do
+      links = ["</v1/items?page=2>; rel=\"next\"", "<?page=3>; rel=\"next\""]
+
+      {urls, _paging} =
+        paging_walk(fn n ->
+          case Enum.at(links, n - 1) do
+            nil -> FH.make_response(200, H.deep([]))
+            link -> FH.make_response(200, H.deep([]), H.deep(%{"link" => link}))
+          end
+        end)
+
+      assert urls == ["http://api.test/w?page=1", "http://api.test/v1/items?page=2", "http://api.test/v1/items?page=3"]
+    end
+  end
+
+  test "paging a path-relative Link resolves against the request" do
+    if has?("paging") do
+      links = ["</v1/items?page=2>; rel=\"next\"", "<more?page=3>; rel=\"next\""]
+
+      {urls, _paging} =
+        paging_walk(fn n ->
+          case Enum.at(links, n - 1) do
+            nil -> FH.make_response(200, H.deep([]))
+            link -> FH.make_response(200, H.deep([]), H.deep(%{"link" => link}))
+          end
+        end)
+
+      assert urls == ["http://api.test/w?page=1", "http://api.test/v1/items?page=2", "http://api.test/v1/more?page=3"]
+    end
+  end
+
+  test "paging Link next URL is the next request" do
+    if has?("paging") do
+      links = ["<http://api.test/w?after=b3>; rel=\"next\"", "</w?after=b6>; rel=\"next\""]
+
+      {urls, paging} =
+        paging_walk(fn n ->
+          case Enum.at(links, n - 1) do
+            nil -> FH.make_response(200, H.deep([]))
+            link -> FH.make_response(200, H.deep([]), H.deep(%{"link" => link}))
+          end
+        end)
+
+      assert urls == ["http://api.test/w?page=1", "http://api.test/w?after=b3", "http://api.test/w?after=b6"]
+      assert S.getprop(paging, "hasMore") == false
+    end
+  end
+
+  test "paging a link to another origin ends the walk" do
+    if has?("paging") do
+      {urls, paging} =
+        paging_walk(fn _n ->
+          FH.make_response(200, H.deep([]), H.deep(%{"link" => "<https://elsewhere.test/w?after=b3>; rel=\"next\""}))
+        end)
+
+      assert urls == ["http://api.test/w?page=1"]
+      assert S.getprop(paging, "hasMore") == false
+      assert S.getprop(paging, "foreign") == "https://elsewhere.test/w?after=b3"
+    end
+  end
+
+  test "paging next cursor sends a value starting with a slash as the cursor" do
+    if has?("paging") do
+      pages = ["/c3", nil]
+
+      {urls, paging} =
+        paging_walk(fn n -> FH.make_response(200, H.deep(%{"next" => Enum.at(pages, n - 1)})) end, %{"next" => "cursor"})
+
+      assert urls == ["http://api.test/w?page=1", "http://api.test/w?cursor=%2Fc3"]
+      assert S.getprop(paging, "hasMore") == false
+    end
+  end
+
   test "paging non-list op is not paged" do
     if has?("paging") do
       {server, calls} = FH.recording_server()
@@ -831,6 +1468,25 @@ defmodule VoxgigSolardemo.FeatureTest do
       h = harness([fspec("streaming", %{"chunkSize" => 2})], %{server: server})
       res = FH.op(h, %{op: "list", path: "/w"})
       assert S.getprop(res.result, "stream").() == [[1, 2], [3, 4], [5]]
+    end
+  end
+
+  test "streaming keeps no stream on a failed result" do
+    if has?("streaming") do
+      {server, _calls} = FH.recording_server(fn _n, _fd -> {FH.make_response(503, H.deep([])), nil} end)
+      h = harness([fspec("streaming")], %{server: server})
+      res = FH.op(h, %{op: "list", path: "/w"})
+      assert S.getprop(res.result, "stream") == nil
+      assert S.getprop(res.result, "streaming") == nil
+    end
+  end
+
+  test "streaming an empty list streams nothing" do
+    if has?("streaming") do
+      {server, _calls} = FH.recording_server(fn _n, _fd -> {FH.make_response(200, H.deep([])), nil} end)
+      h = harness([fspec("streaming")], %{server: server})
+      res = FH.op(h, %{op: "list", path: "/w"})
+      assert S.getprop(res.result, "stream").() == []
     end
   end
 
@@ -914,6 +1570,268 @@ defmodule VoxgigSolardemo.FeatureTest do
       assert FH.op(h, %{path: "/w"}).ok == true
       assert FH.op(h, %{path: "/w"}).ok == true
       assert S.getprop(track(h, "_netsim"), "calls") == 1
+    end
+  end
+
+  # === file transfers: retry, metrics, audit, validate ===
+
+  # A body read once: each call to `fresh` makes a new one, counted.
+  defp counted_stream(counter) do
+    fn ->
+      :counters.add(counter, 1, 1)
+      Stream.map(["str", "eam"], & &1)
+    end
+  end
+
+  defp retry_run(method, fresh, reopen?, statuses, headers \\ []) do
+    sent = :counters.new(1, [])
+
+    {server, calls} =
+      FH.recording_server(fn n, fd ->
+        body = S.getprop(fd, "body")
+        if body != nil and not is_binary(body), do: Enum.to_list(body)
+        :counters.add(sent, 1, 1)
+        {FH.make_response(Enum.at(statuses, n - 1, 200), S.jm(["n", n])), nil}
+      end)
+
+    h = harness([fspec("retry", %{"retries" => 3, "minDelay" => 0, "maxDelay" => 0, "jitter" => false})],
+      %{server: server})
+
+    fd = S.jm(["method", method, "headers", S.jm(headers), "body", fresh.()])
+    if reopen?, do: S.setprop(fd, "reopen", fresh)
+    out = S.getprop(h.utility, "fetcher").(h.rootctx, "http://api.test/x", fd)
+    {out, S.size(calls)}
+  end
+
+  test "retry sends a stream again only from its reopen, on a repeatable method" do
+    if has?("retry") do
+      opened = :counters.new(1, [])
+      {{res, nil}, n} = retry_run("PUT", counted_stream(opened), true, [503, 503, 200])
+      assert S.getprop(res, "status") == 200
+      assert n == 3
+      assert :counters.get(opened, 1) == 3
+
+      {{nil, err}, n} = retry_run("PUT", counted_stream(:counters.new(1, [])), false, [503])
+      assert n == 1
+      assert err.code == "binary_source_spent"
+      assert err.msg =~ "status 503" and err.msg =~ "cannot be sent again"
+      assert S.getprop(err.cause, "status") == 503
+
+      {{res, nil}, n} = retry_run("POST", counted_stream(:counters.new(1, [])), true, [503])
+      assert n == 1 and S.getprop(res, "status") == 503
+
+      {{res, nil}, n} =
+        retry_run("POST", counted_stream(:counters.new(1, [])), true, [503, 200], ["Idempotency-Key", "k1"])
+
+      assert n == 2 and S.getprop(res, "status") == 200
+
+      {{res, nil}, n} = retry_run("POST", fn -> "bytes" end, false, [503, 503, 200])
+      assert n == 3 and S.getprop(res, "status") == 200
+    end
+  end
+
+  test "retry never asks again for a download that fails inside its body" do
+    if has?("retry") do
+      {server, calls} =
+        FH.recording_server(fn _n, _fd ->
+          resp = FH.make_response(200)
+          S.setprop(resp, "stream", Stream.map([1, 2], fn i -> if i == 2, do: raise("half"), else: "ab" end))
+          {resp, nil}
+        end)
+
+      h = harness([fspec("retry", %{"minDelay" => 0, "jitter" => false})], %{server: server})
+      fd = S.jm(["method", "GET", "headers", S.jm([]), "transfer", S.jm(["direction", "read"])])
+      {res, nil} = S.getprop(h.utility, "fetcher").(h.rootctx, "http://api.test/x", fd)
+      assert S.size(calls) == 1
+      assert_raise RuntimeError, fn -> Enum.to_list(S.getprop(res, "stream")) end
+    end
+  end
+
+  test "metrics and audit count the bytes a transfer moved, never the bytes" do
+    if has?("metrics") and has?("audit") do
+      h = harness([fspec("metrics"), fspec("audit")])
+      tr = fn kv -> S.jm(kv) end
+      audio = fn -> S.jm(["$action", "audio"]) end
+      FH.op(h, %{entity: "episode", reqmatch: audio.(), ctrl: S.jm(["transfer", tr.(["slot", "audio", "direction", "read", "count", 5])])})
+      FH.op(h, %{entity: "episode", reqmatch: audio.(), ctrl: S.jm(["transfer", tr.(["slot", "audio", "direction", "read", "bytes", "XYZ"])])})
+      FH.op(h, %{entity: "episode", op: "update", reqdata: audio.(), body: "WXYZ",
+        ctrl: S.jm(["transfer", tr.(["slot", "audio", "direction", "write"])])})
+      FH.op(h, %{entity: "episode", op: "list"})
+
+      m = track(h, "_metrics")
+      assert S.getpath(m, "total.bytes.read") == 8
+      assert S.getpath(m, "total.bytes.written") == 4
+      ops = S.getprop(m, "ops")
+      assert S.getpath(S.getprop(ops, "episode.load:audio"), "bytes.read") == 8
+      assert S.getpath(S.getprop(ops, "episode.load:audio"), "bytes.written") == 0
+      assert S.getprop(S.getprop(ops, "episode.list"), "bytes") == nil
+
+      recs = S.getprop(track(h, "_audit"), "records")
+      got =
+        Enum.map(0..(S.size(recs) - 1), fn i ->
+          r = S.getelem(recs, i)
+          [S.getprop(r, "op"), S.getprop(r, "slot"), S.getprop(r, "bytes")]
+        end)
+
+      assert got == [["load", "audio", 5], ["load", "audio", 3], ["update", "audio", 4], ["list", nil, nil]]
+      refute S.jsonify(m) =~ "XYZ"
+      refute S.jsonify(recs) =~ "XYZ"
+    end
+  end
+
+  # The validate feature's PreSpec, given what the lift left: a spec where
+  # `audio` is a string, as the model types a binary field.
+  defp validate_lifted(sources, opts \\ %{}) do
+    seen = :counters.new(1, [])
+    invalid = fn rec -> if S.jsonify(rec) =~ "SECRETAUDIO", do: :counters.add(seen, 1, 1) end
+    h = harness([fspec("validate", Map.merge(%{"onInvalid" => invalid}, opts))])
+    f = FH.feature(h, "validate")
+    open = <<96>> <> "$OPEN" <> <<96>>
+    str = <<96>> <> "$STRING" <> <<96>>
+    S.setprop(f, "spec", S.jm(["episode", S.jm(["op", S.jm(["create", S.jm([open, true, "title", str, "audio", str])])])]))
+
+    ctx = S.jm(["op", S.jm(["name", "create", "entity", "episode"]), "entity", S.jm(["_name", "episode"]),
+      "reqdata", S.jm(["title", "t"]), "data", S.jm([]), "sources", sources, "out", S.jm([])])
+
+    S.getprop(f, "PreSpec").(ctx)
+    {S.getprop(S.getprop(ctx, "out"), "spec"), :counters.get(seen, 1)}
+  end
+
+  test "validate checks a lifted binary field as file content, and describes it" do
+    if has?("validate") do
+      src = VoxgigSolardemo.Binary.bytes("SECRETAUDIO")
+      assert {nil, 0} == validate_lifted(%{"audio" => src})
+      assert {nil, 0} == validate_lifted(%{"audio" => src}, %{"strict" => true})
+      assert {nil, 0} == validate_lifted(%{"audio" => [src, "SECRETAUDIO", "text"]})
+
+      {err, leaked} = validate_lifted(%{"audio" => 7})
+      assert err.code == "validate_failed"
+      assert err.msg =~ "audio to be file content"
+      assert leaked == 0
+
+      {err, _} = validate_lifted(%{})
+      assert err.code == "validate_failed"
+      assert err.msg =~ "audio"
+    end
+  end
+
+  test "the lift refuses a source in a field the operation does not declare binary" do
+    point = S.jm(["body", S.jm(["kind", "multipart", "fields",
+      S.jt([S.jm(["name", "audio", "binary", true]), S.jm(["name", "title"])])])])
+
+    ctx = S.jm(["point", point, "reqdata", S.jm(["title", VoxgigSolardemo.Binary.bytes("x"), "audio", "a"]),
+      "reqmatch", S.jm([]), "out", S.jm([])])
+
+    err = VoxgigSolardemo.Binary.lift_sources(ctx)
+    assert err.code == "binary_source_refused"
+    assert err.msg =~ "title"
+  end
+
+  # === test feature: the byte store ===
+
+  @doc_point %{"parts" => ["doc", "{id}", "file"], "select" => %{"$action" => "file"}}
+
+  defp store do
+    h =
+      harness([
+        fspec("test", %{
+          "entity" => %{"doc" => %{"d1" => %{"title" => "t"}}},
+          "binary" => %{"doc" => %{"d1" => %{"file" => %{"data" => "0123456789", "type" => "text/plain"}}}}
+        })
+      ])
+
+    {h, FH.feature(h, "test")}
+  end
+
+  # One request to the mock transport, as an operation on a slot point sends it.
+  defp slot_call(h, way, headers, opts \\ []) do
+    {opname, side} = if way == "read", do: {"load", "response"}, else: {"update", "body"}
+    point =
+      H.deep(Map.merge(@doc_point, %{side => %{"kind" => "raw", "binary" => true},
+        "select" => %{"$action" => Keyword.get(opts, :slot, "file")}}))
+    explain = Keyword.get(opts, :explain)
+
+    ctx =
+      S.jm(["client", h.client, "utility", h.utility, "out", S.jm([]), "point", point,
+        "op", S.jm(["name", opname, "entity", "doc", "alias", nil]), "entity", S.jm(["_name", "doc"]),
+        "spec", S.jm(["params", S.jm(["id", Keyword.get(opts, :id, "d1")])]),
+        "reqmatch", S.jm(["id", Keyword.get(opts, :id, "d1")]),
+        "ctrl", S.jm(["explain", explain])])
+
+    fd = S.jm(["method", if(way == "read", do: "GET", else: "PUT"), "headers", H.deep(headers),
+      "body", Keyword.get(opts, :body)])
+
+    {res, nil} = S.getprop(h.utility, "fetcher").(ctx, "http://api.test/doc/d1/file", fd)
+    stream = S.getprop(res, "stream")
+    {S.getprop(res, "status"), S.getprop(res, "headers"), if(stream, do: IO.iodata_to_binary(Enum.to_list(stream)))}
+  end
+
+  defp etag_of(data), do: "\"" <> Base.encode16(binary_part(:crypto.hash(:sha256, data), 0, 16), case: :lower) <> "\""
+
+  test "test mock keeps a slot's bytes apart and answers ranges and conditions" do
+    if has?("test") do
+      {h, f} = store()
+      etag = etag_of("0123456789")
+      get = fn headers -> slot_call(h, "read", headers) end
+
+      {200, hs, "0123456789"} = get.(%{})
+      assert S.getprop(hs, "content-length") == "10"
+      assert S.getprop(hs, "accept-ranges") == "bytes"
+      assert S.getprop(hs, "etag") == etag and byte_size(etag) == 34
+      assert S.getprop(hs, "repr-digest") == "sha-256=:" <> Base.encode64(:crypto.hash(:sha256, "0123456789")) <> ":"
+
+      for {range, body, cr} <- [{"bytes=2-4", "234", "bytes 2-4/10"}, {"bytes=7-", "789", "bytes 7-9/10"},
+            {"bytes=-3", "789", "bytes 7-9/10"}, {"bytes=8-20", "89", "bytes 8-9/10"},
+            {"bytes=-20", "0123456789", "bytes 0-9/10"}] do
+        {206, hs, ^body} = get.(%{"range" => range})
+        assert S.getprop(hs, "content-range") == cr
+        assert S.getprop(hs, "content-length") == Integer.to_string(byte_size(body))
+      end
+
+      for range <- ["bytes=10-", "bytes=-0"] do
+        {416, hs, nil} = get.(%{"range" => range})
+        assert S.getprop(hs, "content-range") == "bytes */10"
+      end
+
+      for range <- ["bytes=4-2", "bytes=0-1,4-5"], do: {200, _, "0123456789"} = get.(%{"range" => range})
+
+      for inm <- [etag, "\"other\", W/" <> etag] do
+        {304, hs, nil} = get.(%{"if-none-match" => inm})
+        assert S.keysof(hs) == ["etag"]
+      end
+
+      {200, _, _} = get.(%{"if-none-match" => "\"other\""})
+      {412, _, _} = get.(%{"if-match" => "\"other\""})
+      {200, _, _} = get.(%{"if-match" => etag})
+      {412, _, _} = get.(%{"if-match" => "W/" <> etag})
+      {200, _, "0123456789"} = get.(%{"range" => "bytes=0-0", "if-range" => "\"other\""})
+      {206, _, "0"} = get.(%{"range" => "bytes=0-0", "if-range" => etag})
+
+      put = fn headers, body -> slot_call(h, "write", headers, body: body) end
+      {412, _, _} = put.(%{"if-match" => "\"other\""}, "x")
+      {412, _, _} = put.(%{"if-none-match" => "*"}, "x")
+      {400, _, _} = put.(%{"repr-digest" => "sha-256=:AAAA:"}, "x")
+
+      {200, hs, nil} = put.(%{"content-type" => "image/png", "if-match" => etag}, <<0, 255, 1>>)
+      assert S.getprop(hs, "etag") == etag_of(<<0, 255, 1>>)
+      {200, hs, <<0, 255, 1>>} = get.(%{})
+      assert S.getprop(hs, "content-type") == "image/png"
+      assert S.getprop(hs, "etag") != etag
+
+      dg = "sha-256=:" <> Base.encode64(:crypto.hash(:sha256, "abc")) <> ":"
+      {200, _, _} = put.(%{"repr-digest" => dg}, Stream.map(["a", "bc"], & &1))
+      {200, _, "abc"} = get.(%{})
+
+      {404, _, nil} = slot_call(h, "read", %{}, slot: "never")
+      {404, _, nil} = slot_call(h, "read", %{"if-match" => "*"}, slot: "never")
+      {404, _, _} = slot_call(h, "write", %{}, id: "d2", body: "x")
+
+      explain = S.jm([])
+      slot_call(h, "read", %{}, explain: explain)
+      assert S.keysof(S.getpath(explain, "test.slot")) == ["etag", "size", "type"]
+      assert S.keysof(S.getpath(S.getprop(f, "slots").(), "doc.d1.file")) == ["etag", "size", "type"]
+      refute S.jsonify(S.getprop(f, "slots").()) =~ "abc"
+      refute S.jsonify(explain) =~ "abc"
     end
   end
 end

@@ -17,6 +17,7 @@ const {
   liveEmpty,
   describeLive,
 } = require('../../utility')
+const { atPath, credential } = require('../../utility/index')
 
 
 describe('PlanetDirect', async () => {
@@ -26,13 +27,14 @@ describe('PlanetDirect', async () => {
   afterEach(liveDelay('VOXGIG_SOLARDEMO_TEST_LIVE'))
 
   test('direct-exists', async () => {
-    const sdk = new VoxgigSolardemoSDK({
+    const sdk = new VoxgigSolardemoSDK(atPath({
+      auth: { active: false },
       // Concrete base: a live construction must satisfy any server
       // variables a templated base URL declares; overriding base with a
       // literal (as the direct flow tests do) sidesteps the requirement.
       base: 'http://localhost:8080',
       system: { fetch: async () => ({}) }
-    })
+    }))
     assert('function' === typeof sdk.direct)
     assert('function' === typeof sdk.prepare)
   })
@@ -91,6 +93,7 @@ describe('PlanetDirect', async () => {
       assert(result.status === 200)
       assert(null != result.data)
       assert(result.data.id === 'direct01')
+      assert(result.text === setup.body)
       assert(calls.length === 1)
       assert(calls[0].init.method === 'GET')
       assert(calls[0].url.includes('direct01'))
@@ -124,6 +127,7 @@ describe('PlanetDirect', async () => {
       assert(result.status === 200)
       assert(Array.isArray(result.data))
       assert(result.data.length === 2)
+      assert(result.text === setup.body)
       assert(calls.length === 1)
       assert(calls[0].init.method === 'GET')
     }
@@ -153,9 +157,9 @@ function directSetup(mockres) {
   if (live) {
     // Merged so the generated fields win: sdk-test-control.json's
     // test.client.options adds to the live client, it does not redirect it.
-    const client = new VoxgigSolardemoSDK(
+    const client = new VoxgigSolardemoSDK(atPath(
       Object.assign({}, liveClientOptions(), {
-      }))
+      })))
 
     let idmap = env['VOXGIG_SOLARDEMO_TEST_PLANET_ENTID']
     if ('string' === typeof idmap && idmap.startsWith('{')) {
@@ -165,21 +169,23 @@ function directSetup(mockres) {
     return { client, calls, live, idmap }
   }
 
+  const body = JSON.stringify(null != mockres ? mockres : { id: 'direct01' })
   const mockFetch = async (url, init) => {
     calls.push({ url, init })
     return {
       status: 200,
       statusText: 'OK',
       headers: {},
-      json: async () => (null != mockres ? mockres : { id: 'direct01' }),
+      text: async () => body,
     }
   }
 
-  const client = new VoxgigSolardemoSDK({
+  const client = new VoxgigSolardemoSDK(atPath({
+    auth: { active: false },
     base: 'http://localhost:8080',
     system: { fetch: mockFetch },
-  })
+  }))
 
-  return { client, calls, live, idmap: {} }
+  return { client, calls, live, idmap: {}, body }
 }
   

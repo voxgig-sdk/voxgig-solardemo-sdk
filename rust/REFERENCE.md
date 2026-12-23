@@ -16,17 +16,23 @@ let client = VoxgigSolardemoSDK::new(options).expect("valid client options");
 Create a new SDK client instance. `options` is a `Value` map
 (`Value::Noval` for none).
 
-**Parameters:**
+The keys `options` takes are listed under [Client options](#client-options).
 
-| Key | Value type | Description |
-| --- | --- | --- |
-| `base` | `string` | Base URL of the API server. |
-| `prefix` | `string` | URL path prefix prepended to all requests. |
-| `suffix` | `string` | URL path suffix appended to all requests. |
-| `headers` | `map` | Headers sent with every request. |
-| `feature` | `map` | Feature activation flags. |
-| `system` | `map` | System overrides, such as a custom fetch function. |
+### Threads
 
+A client, its entities and each `Value` are built on `Rc` and
+`RefCell`, so none of them moves to another thread, and each thread that
+calls the API makes a client of its own. Each thread that makes a client holds
+one copy of the model's config: the thread builds it with its first client,
+its clients share it, and it stays until the thread ends. For a model of 20
+entities, in a release build on Linux, one client on one thread raised a
+program's resident size by about 2.4 MB: 1 MB of it was the thread's copy of
+the config, and the rest the SDK's code, loaded once per program. One client
+on each of four threads raised it by about 5.4 MB, four copies of 1 MB, and a
+second client on a thread that already had one added about 40 KB. The copy
+grows with the model. A program with many threads makes its clients on a few
+of them, such as a small pool of workers that each keep one client, rather
+than on every thread.
 
 ### Static Functions
 
@@ -46,15 +52,17 @@ let client = test_sdk(Value::Noval, Value::Noval);
 
 #### `moon(entopts: Value) -> Rc<MoonEntity>`
 
-Create a new `MoonEntity` instance. Pass `Value::Noval` for no
-initial options.
+Create a new `MoonEntity` instance. Pass `Value::Noval` for none.
+Its `active` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 #### `planet(entopts: Value) -> Rc<PlanetEntity>`
 
-Create a new `PlanetEntity` instance. Pass `Value::Noval` for no
-initial options.
+Create a new `PlanetEntity` instance. Pass `Value::Noval` for none.
+Its `active` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
-#### `options_map() -> Value`
+#### `options() -> Value`
 
 Return a deep copy of the current SDK options.
 
@@ -65,7 +73,7 @@ Return a copy of the SDK utility object.
 #### `direct(fetchargs: Value) -> Result<Value, VoxgigSolardemoError>`
 
 Make a direct HTTP request to any API endpoint. `Ok` is a result `Value::Map`
-with `ok`, `status`, `headers`, and `data` (or `err` on failure). This
+with `ok`, `status`, `headers`, `data`, and `text` (or `err` on failure). This
 escape hatch resolves to `Ok` even on a non-2xx response — branch on
 `getp(&result, "ok")`.
 
@@ -275,6 +283,47 @@ Return the entity name.
 
 ---
 
+## Client options
+
+A client takes these options when it is created. Where you leave one out, it
+starts from the default shown: the SDK's own configuration where it sets one,
+else the option schema's. The rows run by concern, from the credential to the
+code a caller supplies, and by name within each.
+A dotted name is a key inside a block, so `client.id` is the
+`id` key of `client`.
+A credential's default is never printed.
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `client.id` | string | none | The client id an OAuth2 token exchange sends. |
+| `client.scope` | string | `''` | The scope an OAuth2 token exchange asks for. |
+| `client.secret` | string | none | The client secret an OAuth2 token exchange sends. |
+| `refresh` | string | none | The refresh token an OAuth2 token exchange sends. |
+| `base` | string | `'http://localhost:8901'` | The base URL every request path is joined to. |
+| `path.prefix` | string | `''` | A path added before every request path. |
+| `path.suffix` | string | `''` | A path added after every request path. |
+| `server.name` | string \| nil | none | The name of a declared server. A non-empty base URL option wins. |
+| `server.variable` | map | none | Values for the variables in the base URL, keyed by variable name. |
+| `headers` | map | `{content-type: 'application/json'}` | Headers sent with every request, keyed by header name. |
+| `params` | map | none | Default values for path and query parameters, keyed by parameter name. A value given on the call or the entity wins, and an operation never receives a parameter it does not declare. |
+| `limit.buffer` | number \| nil | none | The most bytes a response body read into memory may hold. Unset, the client allows 16 MiB. |
+| `system.fetch` | any | none | A transport function the client sends every request through, in place of its own. |
+| `test.active` | boolean | `false` | Whether the client is in test mode, answered by the test feature's mock transport. |
+| `tls.ca` | string | `''` | A PEM certificate authority, trusted in place of the system's. |
+| `tls.fingerprint` | string | `''` | The SHA-256 fingerprint of the one server certificate to trust. |
+| `allow.method` | list | `['GET', 'PUT', 'POST', 'PATCH', 'DELETE', 'OPTIONS']` | The HTTP methods the client may send. |
+| `allow.op` | list | `['create', 'update', 'patch', 'load', 'list', 'remove', 'command', 'direct', 'graphql']` | The operations the client may call, each an operation key such as `load` or `<entity>.<op>`. |
+| `clean.active` | boolean | `true` | Whether the client masks credentials in everything it emits. |
+| `clean.hint` | integer | `0` | How many trailing characters of a masked value stay visible. |
+| `clean.keys` | list | `['key', 'secret', 'token', 'refresh', 'password', 'passwd', 'authorization', 'cookie', 'credential', 'signature']` | Field names whose values are masked, matched by containment ignoring case, `-` and `_`. |
+| `clean.mask` | string | `'[redacted]'` | The text that replaces a masked value. |
+| `clean.min` | integer | `4` | The length of the shortest value the client registers for masking. |
+| `clean.values` | list | `[]` | Further values to mask wherever they appear. |
+| `feature` | map | none | Settings per feature, keyed by feature name. Each feature lists its own options. |
+
+
+---
+
 ## Features
 
 | Feature | Version | Description |
@@ -344,6 +393,7 @@ Debug capture.
 | `active` | `false` |
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
+| `trace` | `false` |
 
 | Option | Type |
 |---|---|
@@ -408,6 +458,7 @@ Metrics.
 | Option | Type |
 |---|---|
 | `now` | function |
+| `sink` | function |
 
 These take no default: the feature behaves one way when you supply them and
 another when you do not.
@@ -436,6 +487,7 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
 
@@ -467,11 +519,11 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
 
 | Option | Type |
 |---|---|
+| `burst` | number |
 | `now` | function |
 | `sleep` | function |
 
@@ -533,8 +585,8 @@ Secrets.
 |---|---|
 | `active` | `false` |
 | `cache` | `true` |
-| `exchange` | `{active: false, method: 'POST', path: 'auth/token', redirect: 'refuse', refresh: '', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401]}` |
-| `name` | `'apikey'` |
+| `exchange` | `{active: false, grant: 'refresh_token', method: 'POST', path: 'auth/token', redirect: 'refuse', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401], url: ''}` |
+| `name` | `''` |
 | `providers` | `[]` |
 
 **Usage**
@@ -561,8 +613,9 @@ Test transport.
 
 | Option | Type |
 |---|---|
+| `binary` | map |
 | `entity` | map |
-| `net` | map |
+| `net` | any |
 
 These take no default: the feature behaves one way when you supply them and
 another when you do not.

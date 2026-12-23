@@ -26,6 +26,28 @@ gem "voxgig-sdk-voxgig-solardemo-sdk", path: "./voxgig-solardemo-sdk/rb"
 ```
 
 
+### On Windows
+
+The Makefile's `publish` and `test` recipes run Unix shell commands: on Windows, run
+them from Git Bash or WSL. Its other recipes call the toolchain
+directly and run from any shell, and each one names the command it runs.
+
+## Set up with a coding agent
+
+To add this SDK to a project with a coding agent, paste this prompt into
+the agent in that project:
+
+```text
+Add the Solar System API SDK for Ruby to this project.
+Install it from the release tag at https://github.com/voxgig-sdk/voxgig-solardemo-sdk/tags. Its test client is `VoxgigSolardemoSDK.test`.
+Write one test that builds the test client, which answers from an
+in-memory mock with no network or credentials, calls one entity
+operation and checks the result. Entity operations return the entity,
+not plain data. Run the test until it passes.
+Then show me how to build the live client.
+```
+
+
 ## Tutorial: your first API call
 
 This tutorial walks through creating a client, listing entities, and loading a specific record.
@@ -43,8 +65,8 @@ client = VoxgigSolardemoSDK.new
 ```ruby
 begin
   # list returns an Array of Moon entities, one per record; data_get reads the record.
-  moons = client.Moon.list({ "planet_id" => "example" })
-  moons.each do |item|
+  moon_list = client.Moon.list({ "planet_id" => "example" })
+  moon_list.each do |item|
     record = item.data_get
     puts "#{record["id"]} #{record["diameter"]}"
   end
@@ -87,7 +109,7 @@ Entity operations raise on failure, so rescue them:
 
 ```ruby
 begin
-  planets = client.Planet.list()
+  planet_list = client.Planet.list()
 rescue => err
   warn "list failed: #{err}"
 end
@@ -160,8 +182,8 @@ client = VoxgigSolardemoSDK.test({
 
 # list returns an Array of Planet entities, one per mock record (raises on
 # error); data_get reads each record.
-planets = client.Planet.list()
-planets.each { |item| puts item.data_get }
+planet_list = client.Planet.list()
+planet_list.each { |item| puts item.data_get }
 ```
 
 ### Use a custom fetch function
@@ -218,13 +240,33 @@ Creates a new SDK client.
 
 | Option | Type | Description |
 | --- | --- | --- |
-| `base` | `String` | Base URL of the API server. |
-| `prefix` | `String` | URL path prefix prepended to all requests. |
-| `suffix` | `String` | URL path suffix appended to all requests. |
-| `headers` | `Hash` | Headers sent with every request. |
-| `feature` | `Hash` | Feature activation flags. |
-| `extend` | `Array` | Additional feature instances to load. |
-| `system` | `Hash` | System overrides, such as a custom fetch function. |
+| `client.id` | string | The client id an OAuth2 token exchange sends. |
+| `client.scope` | string | The scope an OAuth2 token exchange asks for. |
+| `client.secret` | string | The client secret an OAuth2 token exchange sends. |
+| `refresh` | string | The refresh token an OAuth2 token exchange sends. |
+| `base` | string | The base URL every request path is joined to. |
+| `path.prefix` | string | A path added before every request path. |
+| `path.suffix` | string | A path added after every request path. |
+| `server.name` | string \| nil | The name of a declared server. A non-empty base URL option wins. |
+| `server.variable` | map | Values for the variables in the base URL, keyed by variable name. |
+| `headers` | map | Headers sent with every request, keyed by header name. |
+| `params` | map | Default values for path and query parameters, keyed by parameter name. A value given on the call or the entity wins, and an operation never receives a parameter it does not declare. |
+| `limit.buffer` | number \| nil | The most bytes a response body read into memory may hold. Unset, the client allows 16 MiB. |
+| `system.fetch` | any | A transport function the client sends every request through, in place of its own. |
+| `test.active` | boolean | Whether the client is in test mode, answered by the test feature's mock transport. |
+| `tls.ca` | string | A PEM certificate authority, trusted in place of the system's. |
+| `tls.fingerprint` | string | The SHA-256 fingerprint of the one server certificate to trust. |
+| `allow.method` | list | The HTTP methods the client may send. |
+| `allow.op` | list | The operations the client may call, each an operation key such as `load` or `<entity>.<op>`. |
+| `clean.active` | boolean | Whether the client masks credentials in everything it emits. |
+| `clean.hint` | integer | How many trailing characters of a masked value stay visible. |
+| `clean.keys` | list | Field names whose values are masked, matched by containment ignoring case, `-` and `_`. |
+| `clean.mask` | string | The text that replaces a masked value. |
+| `clean.min` | integer | The length of the shortest value the client registers for masking. |
+| `clean.values` | list | Further values to mask wherever they appear. |
+| `extend` | list \| nil | Feature instances to add to the client, beside those its options switch on. |
+| `feature` | map | Settings per feature, keyed by feature name. Each feature lists its own options. |
+| `utility` | map | Utilities to use in place of the client's own, keyed by utility name. |
 
 ### test
 
@@ -238,7 +280,7 @@ Creates a test-mode client with mock transport. Both arguments may be `nil`.
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| `options_map` | `() -> Hash` | Deep copy of current SDK options. |
+| `options` | `() -> Hash` | Deep copy of current SDK options, made on each call. |
 | `get_utility` | `() -> Utility` | Copy of the SDK utility object. |
 | `prepare` | `(fetchargs) -> Hash` | Build an HTTP request definition without sending. Raises on error. |
 | `direct` | `(fetchargs) -> Hash` | Build and send an HTTP request. Returns a result hash (`result["ok"]`); does not raise. |
@@ -279,7 +321,11 @@ returns a result `Hash` with these keys:
 | `status` | `Integer` | HTTP status code. |
 | `headers` | `Hash` | Response headers. |
 | `data` | `any` | Parsed JSON response body. |
+| `text` | `String` | Response body as received, before parsing. |
 | `err` | `Error` | Present when `ok` is `false`. |
+
+`text` is empty when the response has no body, and absent when the body is
+bytes rather than text or the client is in test mode.
 
 ### Entities
 
@@ -353,8 +399,8 @@ moon = client.Moon.load({ "id" => "moon_id", "planet_id" => "planet_id" })
 
 ```ruby
 # list returns an Array of Moon entities, one per record (raises on error).
-moons = client.Moon.list({ "planet_id" => "example" })
-moons.each { |item| puts item.data_get }
+moon_list = client.Moon.list({ "planet_id" => "example" })
+moon_list.each { |item| puts item.data_get }
 ```
 
 #### Example: Create
@@ -407,8 +453,8 @@ planet = client.Planet.load({ "id" => "planet_id" })
 
 ```ruby
 # list returns an Array of Planet entities, one per record (raises on error).
-planets = client.Planet.list
-planets.each { |item| puts item.data_get }
+planet_list = client.Planet.list
+planet_list.each { |item| puts item.data_get }
 ```
 
 #### Example: Create
@@ -456,6 +502,12 @@ Debug capture.
 | `active` | `false` |
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
+| `trace` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `onEntry` | function |
 
 Set `feature.debug.active` to enable it, then override any of the options above.
 
@@ -470,6 +522,10 @@ Idempotency.
 | `methods` | `['POST', 'PUT', 'PATCH', 'DELETE']` |
 | `ops` | `['create', 'update', 'remove']` |
 
+| Option | Type |
+|---|---|
+| `keygen` | function |
+
 Set `feature.idempotency.active` to enable it, then override any of the options above.
 
 ### metrics
@@ -479,6 +535,11 @@ Metrics.
 | Option | Default |
 |---|---|
 | `active` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `sink` | function |
 
 Set `feature.metrics.active` to enable it, then override any of the options above.
 
@@ -493,8 +554,14 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
+
+| Option | Type |
+|---|---|
+| `limit` | number |
+| `ops` | list |
 
 Set `feature.paging.active` to enable it, then override any of the options above.
 
@@ -505,8 +572,13 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
+
+| Option | Type |
+|---|---|
+| `burst` | number |
+| `now` | function |
+| `sleep` | function |
 
 Set `feature.ratelimit.active` to enable it, then override any of the options above.
 
@@ -527,6 +599,11 @@ Retry.
 | `retries` | `2` |
 | `statuses` | `[408, 425, 429, 500, 502, 503, 504]` |
 
+| Option | Type |
+|---|---|
+| `jitter` | boolean |
+| `sleep` | function |
+
 Set `feature.retry.active` to enable it, then override any of the options above.
 
 `retry` wraps the transport, so its position among the other
@@ -541,8 +618,8 @@ Secrets.
 |---|---|
 | `active` | `false` |
 | `cache` | `true` |
-| `exchange` | `{active: false, method: 'POST', path: 'auth/token', redirect: 'refuse', refresh: '', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401]}` |
-| `name` | `'apikey'` |
+| `exchange` | `{active: false, grant: 'refresh_token', method: 'POST', path: 'auth/token', redirect: 'refuse', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401], url: ''}` |
+| `name` | `''` |
 | `providers` | `[]` |
 
 Set `feature.secrets.active` to enable it, then override any of the options above.
@@ -559,6 +636,12 @@ Test transport.
 |---|---|
 | `active` | `false` |
 
+| Option | Type |
+|---|---|
+| `binary` | map |
+| `entity` | map |
+| `net` | any |
+
 Set `feature.test.active` to enable it, then override any of the options above.
 
 ### timeout
@@ -569,6 +652,12 @@ Timeout.
 |---|---|
 | `active` | `false` |
 | `ms` | `30000` |
+
+| Option | Type |
+|---|---|
+| `clearTimer` | function |
+| `now` | function |
+| `setTimer` | function |
 
 Set `feature.timeout.active` to enable it, then override any of the options above.
 
@@ -632,6 +721,11 @@ SDK flexible: code that works with the hashes needs no regeneration
 when the API schema changes. The typed models in
 `VoxgigSolardemo_types.rb` follow the schema only when the SDK is
 regenerated.
+
+The entity classes and the typed models are declared under the
+`VoxgigSolardemo` module, and the vendored struct library is
+`VoxgigSolardemoStruct`, so SDKs generated for different APIs load
+into one process side by side.
 
 Use `Helpers.to_map()` to safely validate that a value is a hash.
 

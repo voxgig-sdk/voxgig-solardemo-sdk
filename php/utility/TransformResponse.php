@@ -7,6 +7,10 @@ require_once __DIR__ . '/../core/Helpers.php';
 
 class VoxgigSolardemoTransformResponse
 {
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @return mixed
+     */
     public static function call(VoxgigSolardemoContext $ctx): mixed
     {
         $spec = $ctx->spec;

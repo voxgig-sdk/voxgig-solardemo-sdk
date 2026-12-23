@@ -4,6 +4,7 @@ const { inspect } = require('node:util')
 const { VoxgigSolardemoEntityBase } = require('../VoxgigSolardemoEntityBase')
 
 
+
 // TODO: needs Entity superclass
 class MoonEntity extends VoxgigSolardemoEntityBase {
 
@@ -18,6 +19,8 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
   make() {
     return new MoonEntity(this._client, this.entopts())
   }
+
+
 
 
 
@@ -44,6 +47,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
     } = utility
 
     let fres = undefined
+    let predone = false
 
     let ctx = makeContext({
       opname: 'load',
@@ -104,6 +108,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       }
 
 
+      predone = true
 
       fres = featureHook(ctx, 'PreDone')
       if (fres instanceof Promise) { await fres }
@@ -150,6 +155,12 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
         return undefined
       }
     }
+    finally {
+      // A refusal, a failed step or a throw left before PreDone.
+      if (!predone) {
+        await this._lateDone(ctx)
+      }
+    }
   }
 
 
@@ -177,6 +188,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
     } = utility
 
     let fres = undefined
+    let predone = false
 
     let ctx = makeContext({
       opname: 'list',
@@ -237,6 +249,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       }
 
 
+      predone = true
 
       fres = featureHook(ctx, 'PreDone')
       if (fres instanceof Promise) { await fres }
@@ -272,6 +285,12 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
         return undefined
       }
     }
+    finally {
+      // A refusal, a failed step or a throw left before PreDone.
+      if (!predone) {
+        await this._lateDone(ctx)
+      }
+    }
   }
 
 
@@ -298,6 +317,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
     } = utility
 
     let fres = undefined
+    let predone = false
 
     let ctx = makeContext({
       opname: 'create',
@@ -358,6 +378,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       }
 
 
+      predone = true
 
       fres = featureHook(ctx, 'PreDone')
       if (fres instanceof Promise) { await fres }
@@ -400,6 +421,12 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
         return undefined
       }
     }
+    finally {
+      // A refusal, a failed step or a throw left before PreDone.
+      if (!predone) {
+        await this._lateDone(ctx)
+      }
+    }
   }
 
 
@@ -427,6 +454,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
     } = utility
 
     let fres = undefined
+    let predone = false
 
     let ctx = makeContext({
       opname: 'update',
@@ -488,6 +516,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       }
 
 
+      predone = true
 
       fres = featureHook(ctx, 'PreDone')
       if (fres instanceof Promise) { await fres }
@@ -534,6 +563,12 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
         return undefined
       }
     }
+    finally {
+      // A refusal, a failed step or a throw left before PreDone.
+      if (!predone) {
+        await this._lateDone(ctx)
+      }
+    }
   }
 
 
@@ -562,6 +597,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
     } = utility
 
     let fres = undefined
+    let predone = false
 
     let ctx = makeContext({
       opname: 'remove',
@@ -623,6 +659,7 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       }
 
 
+      predone = true
 
       fres = featureHook(ctx, 'PreDone')
       if (fres instanceof Promise) { await fres }
@@ -673,6 +710,12 @@ class MoonEntity extends VoxgigSolardemoEntityBase {
       }
       else {
         return undefined
+      }
+    }
+    finally {
+      // A refusal, a failed step or a throw left before PreDone.
+      if (!predone) {
+        await this._lateDone(ctx)
       }
     }
   }

@@ -1,4 +1,5 @@
 -- Generated model-driven entity + direct tests.
+{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 module SdkGenTests (genTests) where
@@ -6,7 +7,7 @@ module SdkGenTests (genTests) where
 import Control.Exception (SomeException, try)
 import Data.IORef
 
-import VoxgigStruct (Value (..), emptyMap, keysof, ismap, islist, isNoval, clone)
+import VoxgigStruct (Value (..), pattern Str, emptyMap, keysof, ismap, islist, isNoval, clone)
 import SdkTypes
 import SdkHelpers
 import qualified SdkFeatures as F
@@ -85,7 +86,7 @@ moonBasicTest c = do
     case ids of
       [] -> pure True
       (id0 : _) -> do
-        m <- jo [("id", VStr id0)]; ctrl <- emptyMap
+        m <- jo [("id", Str id0)]; ctrl <- emptyMap
         rec0 <- getp entmap id0
         setp m "planet_id" =<< getp rec0 "planet_id"
         loaded <- eLoad ent m ctrl
@@ -120,15 +121,14 @@ moonBasicTest c = do
     created <- eCreate ent d ctrl
     cd <- eDataGet created
     cid <- getp cd "id"
-    upd <- jo [("id", cid), ("diameter", VStr "UpdatedMark")]
+    upd <- jo [("id", cid), ("diameter", Str "UpdatedMark")]
     setp upd "planet_id" =<< getp cd "planet_id"
     ctrl2 <- emptyMap
     updated <- eUpdate ent upd ctrl2
     ud <- eDataGet updated
     uv <- getp ud "diameter"
-    um <- readIORef (eMatch updated)
-    umid <- getp um "id"
-    pure (ismap ud && vstring uv == "UpdatedMark" && vstring umid == vstring cid)
+    udid <- getp ud "id"
+    pure (ismap ud && vstring uv == "UpdatedMark" && vstring udid == vstring cid)
   runTest c "moon.remove" $ do
     sdk <- C.testSdk opts VNoval
     ent <- C.moon sdk VNoval
@@ -152,29 +152,33 @@ moonBasicTest c = do
 moonDirectTest :: Counters -> IO ()
 moonDirectTest c = runTest c "moon.direct" $ do
   calls <- newIORef (0 :: Int)
+  body <- jsonifyCompact =<< jo [("id", Str "direct01")]
   let mock = VFunc (\_ _ _ _ -> do
         modifyIORef calls (+ 1)
-        d <- jo [("id", VStr "direct01")]
-        jo [("status", VNum 200), ("statusText", VStr "OK"), ("json", jsonThunk d)])
+        d <- jo [("id", Str "direct01")]
+        jo [("status", VNum 200), ("statusText", Str "OK"), ("json", jsonThunk d), ("body", Str body)])
   sys <- jo [("fetch", mock)]
-  opts <- jo [("base", VStr "http://localhost:8080"), ("system", sys)]
-  sdk <- C.newSdk opts
-  args <- jo [("path", VStr "/moon/x"), ("method", VStr "GET")]
+  off <- jo [("active", VBool False)]
+  opts <- jo [("base", Str "http://localhost:8080"), ("auth", off), ("system", sys)]
+  sdk <- newSdkAt opts
+  args <- jo [("path", Str "/moon/x"), ("method", Str "GET")]
   res <- F.direct sdk args
   ok <- getp res "ok"
   st <- getp res "status"
   dat <- getp res "data"
   did <- getp dat "id"
+  text <- getp res "text"
   n <- readIORef calls
-  pure (isTrueV ok && toInt st == 200 && vstring did == "direct01" && n == 1)
+  pure (isTrueV ok && toInt st == 200 && vstring did == "direct01"
+    && (case text of Str t -> t == body; _ -> False) && n == 1)
 
 moonStreamTest :: Counters -> IO ()
 moonStreamTest c = do
-  let parentVals = [("planet_id", VStr "P1")]
+  let parentVals = [("planet_id", Str "P1")]
       mkSeed = do
-        r1 <- jo ([("id", VStr "S1"), ("name", VStr "a")] ++ parentVals)
-        r2 <- jo ([("id", VStr "S2"), ("name", VStr "b")] ++ parentVals)
-        r3 <- jo ([("id", VStr "S3"), ("name", VStr "c")] ++ parentVals)
+        r1 <- jo ([("id", Str "S1"), ("name", Str "a")] ++ parentVals)
+        r2 <- jo ([("id", Str "S2"), ("name", Str "b")] ++ parentVals)
+        r3 <- jo ([("id", Str "S3"), ("name", Str "c")] ++ parentVals)
         recs <- jo [("S1", r1), ("S2", r2), ("S3", r3)]
         jo [("moon", recs)]
       hasStreaming = do
@@ -204,7 +208,7 @@ moonStreamTest c = do
     if not hs then pure True else do
       seed <- mkSeed; opts <- jo [("entity", seed)]
       stg <- jo [("active", VBool True)]; strm <- jo [("streaming", stg)]; sopts <- jo [("feature", strm)]
-      sdk <- C.testSdk opts sopts
+      sdk <- testSdkAt opts sopts
       ent <- C.moon sdk VNoval
       em1 <- jo parentVals
       items <- eStream ent "list" em1 VNoval
@@ -213,8 +217,9 @@ moonStreamTest c = do
     hs <- hasStreaming
     if not hs then pure True else do
       seed <- mkSeed; opts <- jo [("entity", seed)]
-      stg <- jo [("active", VBool True), ("chunkSize", VNum 2)]; strm <- jo [("streaming", stg)]; sopts <- jo [("feature", strm)]
-      sdk <- C.testSdk opts sopts
+      chunk <- jo [("size", VNum 2)]
+      stg <- jo [("active", VBool True), ("chunk", chunk)]; strm <- jo [("streaming", stg)]; sopts <- jo [("feature", strm)]
+      sdk <- testSdkAt opts sopts
       ent <- C.moon sdk VNoval
       em1 <- jo parentVals
       batches <- eStream ent "list" em1 VNoval
@@ -248,7 +253,7 @@ planetBasicTest c = do
     case ids of
       [] -> pure True
       (id0 : _) -> do
-        m <- jo [("id", VStr id0)]; ctrl <- emptyMap
+        m <- jo [("id", Str id0)]; ctrl <- emptyMap
         loaded <- eLoad ent m ctrl
         ld <- eDataGet loaded
         lid <- getp ld "id"
@@ -275,14 +280,13 @@ planetBasicTest c = do
     created <- eCreate ent d ctrl
     cd <- eDataGet created
     cid <- getp cd "id"
-    upd <- jo [("id", cid), ("diameter", VStr "UpdatedMark")]
+    upd <- jo [("id", cid), ("diameter", Str "UpdatedMark")]
     ctrl2 <- emptyMap
     updated <- eUpdate ent upd ctrl2
     ud <- eDataGet updated
     uv <- getp ud "diameter"
-    um <- readIORef (eMatch updated)
-    umid <- getp um "id"
-    pure (ismap ud && vstring uv == "UpdatedMark" && vstring umid == vstring cid)
+    udid <- getp ud "id"
+    pure (ismap ud && vstring uv == "UpdatedMark" && vstring udid == vstring cid)
   runTest c "planet.remove" $ do
     sdk <- C.testSdk opts VNoval
     ent <- C.planet sdk VNoval
@@ -302,29 +306,33 @@ planetBasicTest c = do
 planetDirectTest :: Counters -> IO ()
 planetDirectTest c = runTest c "planet.direct" $ do
   calls <- newIORef (0 :: Int)
+  body <- jsonifyCompact =<< jo [("id", Str "direct01")]
   let mock = VFunc (\_ _ _ _ -> do
         modifyIORef calls (+ 1)
-        d <- jo [("id", VStr "direct01")]
-        jo [("status", VNum 200), ("statusText", VStr "OK"), ("json", jsonThunk d)])
+        d <- jo [("id", Str "direct01")]
+        jo [("status", VNum 200), ("statusText", Str "OK"), ("json", jsonThunk d), ("body", Str body)])
   sys <- jo [("fetch", mock)]
-  opts <- jo [("base", VStr "http://localhost:8080"), ("system", sys)]
-  sdk <- C.newSdk opts
-  args <- jo [("path", VStr "/planet/x"), ("method", VStr "GET")]
+  off <- jo [("active", VBool False)]
+  opts <- jo [("base", Str "http://localhost:8080"), ("auth", off), ("system", sys)]
+  sdk <- newSdkAt opts
+  args <- jo [("path", Str "/planet/x"), ("method", Str "GET")]
   res <- F.direct sdk args
   ok <- getp res "ok"
   st <- getp res "status"
   dat <- getp res "data"
   did <- getp dat "id"
+  text <- getp res "text"
   n <- readIORef calls
-  pure (isTrueV ok && toInt st == 200 && vstring did == "direct01" && n == 1)
+  pure (isTrueV ok && toInt st == 200 && vstring did == "direct01"
+    && (case text of Str t -> t == body; _ -> False) && n == 1)
 
 planetStreamTest :: Counters -> IO ()
 planetStreamTest c = do
   let parentVals = []
       mkSeed = do
-        r1 <- jo ([("id", VStr "S1"), ("name", VStr "a")] ++ parentVals)
-        r2 <- jo ([("id", VStr "S2"), ("name", VStr "b")] ++ parentVals)
-        r3 <- jo ([("id", VStr "S3"), ("name", VStr "c")] ++ parentVals)
+        r1 <- jo ([("id", Str "S1"), ("name", Str "a")] ++ parentVals)
+        r2 <- jo ([("id", Str "S2"), ("name", Str "b")] ++ parentVals)
+        r3 <- jo ([("id", Str "S3"), ("name", Str "c")] ++ parentVals)
         recs <- jo [("S1", r1), ("S2", r2), ("S3", r3)]
         jo [("planet", recs)]
       hasStreaming = do
@@ -354,7 +362,7 @@ planetStreamTest c = do
     if not hs then pure True else do
       seed <- mkSeed; opts <- jo [("entity", seed)]
       stg <- jo [("active", VBool True)]; strm <- jo [("streaming", stg)]; sopts <- jo [("feature", strm)]
-      sdk <- C.testSdk opts sopts
+      sdk <- testSdkAt opts sopts
       ent <- C.planet sdk VNoval
       em1 <- jo parentVals
       items <- eStream ent "list" em1 VNoval
@@ -363,8 +371,9 @@ planetStreamTest c = do
     hs <- hasStreaming
     if not hs then pure True else do
       seed <- mkSeed; opts <- jo [("entity", seed)]
-      stg <- jo [("active", VBool True), ("chunkSize", VNum 2)]; strm <- jo [("streaming", stg)]; sopts <- jo [("feature", strm)]
-      sdk <- C.testSdk opts sopts
+      chunk <- jo [("size", VNum 2)]
+      stg <- jo [("active", VBool True), ("chunk", chunk)]; strm <- jo [("streaming", stg)]; sopts <- jo [("feature", strm)]
+      sdk <- testSdkAt opts sopts
       ent <- C.planet sdk VNoval
       em1 <- jo parentVals
       batches <- eStream ent "list" em1 VNoval

@@ -20,16 +20,18 @@ int main(void) {
         cmap(2,
           "strm01", cmap(1, "id", v_str("strm01")),
           "strm02", cmap(1, "id", v_str("strm02")))));
-    voxgig_value* sdkopts = cmap(1, "feature",
-      cmap(1, "streaming", cmap(1, "active", v_bool(true))));
+    if (!v_is_noval(getp(getp(shared_config(), "feature"), "streaming"))) {
+      voxgig_value* sdkopts = cmap(1, "feature",
+        cmap(1, "streaming", cmap(1, "active", v_bool(true))));
 
-    VoxgigSolardemoSDK* strsdk = test_sdk(seed, sdkopts);
-    Entity* se = voxgigsolardemo_planet(strsdk, NULL);
-    PNError* serr = NULL;
-    voxgig_value* items = planet_stream(se, "list", NULL, NULL, &serr);
-    CHECK(serr == NULL, "stream: no error");
-    CHECK(v_is_list(items), "stream: returns a list");
-    CHECK_INT_EQ((int64_t)voxgig_as_list(items)->len, 2, "stream: yields both items");
+      VoxgigSolardemoSDK* strsdk = test_sdk(seed, at_path(sdkopts));
+      Entity* se = voxgigsolardemo_planet(strsdk, NULL);
+      PNError* serr = NULL;
+      voxgig_value* items = planet_stream(se, "list", NULL, NULL, &serr);
+      CHECK(serr == NULL, "stream: no error");
+      CHECK(v_is_list(items), "stream: returns a list");
+      CHECK_INT_EQ((int64_t)voxgig_as_list(items)->len, 2, "stream: yields both items");
+    }
 
     // Fallback: streaming inactive still yields both materialised items.
     VoxgigSolardemoSDK* plainsdk = test_sdk(seed, NULL);
@@ -55,8 +57,8 @@ int main(void) {
 
     if (!v_is_noval(getp(getp(shared_config(), "feature"), "rbac"))) {
       PNError* derr = NULL;
-      Entity* de = voxgigsolardemo_planet(test_sdk(NULL, cmap(1, "feature",
-        cmap(1, "rbac", cmap(2, "active", v_bool(true), "deny", v_bool(true))))), NULL);
+      Entity* de = voxgigsolardemo_planet(test_sdk(NULL, at_path(cmap(1, "feature",
+        cmap(1, "rbac", cmap(2, "active", v_bool(true), "deny", v_bool(true)))))), NULL);
       planet_stream(de, "list", NULL, NULL, &derr);
       CHECK(NULL != derr && 0 == strcmp(derr->code, "rbac_denied"),
         "stream: a denied operation fails the stream");
@@ -76,8 +78,8 @@ int main(void) {
 
   if (!v_is_noval(getp(getp(shared_config(), "feature"), "validate"))) {
     PNError* verr = NULL;
-    Entity* ve = voxgigsolardemo_planet(test_sdk(NULL, cmap(1, "feature",
-      cmap(1, "validate", cmap(1, "active", v_bool(true))))), NULL);
+    Entity* ve = voxgigsolardemo_planet(test_sdk(NULL, at_path(cmap(1, "feature",
+      cmap(1, "validate", cmap(1, "active", v_bool(true)))))), NULL);
     ve->vt->list(ve, cmap(1, "diameter", v_str("x")), NULL, &verr);
     CHECK(NULL != verr && 0 == strcmp(verr->code, "validate_failed"),
       "an invalid request fails with validate_failed");

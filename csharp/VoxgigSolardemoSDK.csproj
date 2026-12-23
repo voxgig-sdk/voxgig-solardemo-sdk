@@ -6,6 +6,7 @@
     <LangVersion>12</LangVersion>
     <AssemblyName>VoxgigSolardemoSDK</AssemblyName>
     <RootNamespace>VoxgigSolardemoSdk</RootNamespace>
+    <UseSharedCompilation>false</UseSharedCompilation>
     <!-- Loose-object-model port: suppress repetitive nullability noise. -->
     <NoWarn>$(NoWarn);CS8600;CS8601;CS8602;CS8603;CS8604;CS8618;CS8625;CS1591</NoWarn>
 
@@ -19,5 +20,9 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="test/**" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The tests build contexts by hand, which only this SDK can do. -->
+    <InternalsVisibleTo Include="VoxgigSolardemoSDKTest" />
   </ItemGroup>
 </Project>

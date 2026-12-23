@@ -9,6 +9,11 @@ require_once __DIR__ . '/../core/Error.php';
 
 class VoxgigSolardemoMakeError
 {
+    /**
+     * @param ?VoxgigSolardemoContext $ctx
+     * @param mixed $err
+     * @return VoxgigSolardemoError|mixed
+     */
     public static function call(?VoxgigSolardemoContext $ctx, mixed $err): mixed
     {
         if ($ctx === null) {
@@ -40,6 +45,13 @@ class VoxgigSolardemoMakeError
 
         $sdk_err = new VoxgigSolardemoError(
             ($err instanceof VoxgigSolardemoError) ? $err->sdk_code : '', $msg, $ctx);
+        if ($err instanceof VoxgigSolardemoError && null !== $err->timeout) {
+            $sdk_err->timeout = $err->timeout;
+        }
+        // The token travels to the error the caller sees.
+        if ($err instanceof VoxgigSolardemoError && null !== $err->resume) {
+            $sdk_err->resume = ($ctx->utility->clean)($ctx, $err->resume);
+        }
         ($ctx->utility->clean)($ctx, $sdk_err);
 
         if ($ctx->ctrl->explain) {

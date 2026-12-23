@@ -1,9 +1,10 @@
 # Behavioural tests for the secrets feature (vendored @voxgig/sekreto).
 #
-# The contract under test: the `apikey` OPTION keeps its exact old meaning
-# and always wins, because VoxgigSolardemo.Feature.Secrets places it FIRST in the
-# provider chain (a `memory` store named `options`) - explicit-beats-lookup
-# falls out of sekreto's first-hit rule rather than from special-case logic.
+# The contract under test: the credential OPTION the scheme binds keeps its
+# exact old meaning and always wins, because VoxgigSolardemo.Feature.Secrets
+# places it FIRST in the provider chain (a `memory` store named `options`) -
+# explicit-beats-lookup falls out of sekreto's first-hit rule rather than
+# from special-case logic.
 # With the feature inactive nothing changes at all. With it active and the
 # option unset, the chain (env, dotenv, a custom provider, a vault) supplies
 # the credential instead.
@@ -40,19 +41,109 @@ defmodule VoxgigSolardemo.SecretsTest do
   # auth places no credential, and the tests that assert on the one it
   # places skip. Decided as this file compiles, which `mix test` does after
   # the SDK, so ExUnit can skip them and say so.
-  @noauth if(nil == S.getprop(S.getprop(VoxgigSolardemo.Config.shared_config(), "options"), "auth"),
+  @noauth if(nil == S.getprop(VoxgigSolardemo.Omni.at_home(S.getprop(VoxgigSolardemo.Config.shared_config(), "options")), "auth"),
             do: "this SDK's config declares no auth, so it places no credential")
   if @noauth, do: IO.puts("SKIP secrets: " <> @noauth)
+
+  # Where the API's scheme signs, each client is pinned to one placing a key.
+  @keyless if(nil == VoxgigSolardemo.Omni.keyed(nil), do: VoxgigSolardemo.Omni.unkeyed())
+  if @keyless, do: IO.puts("SKIP secrets: " <> @keyless)
 
   @envprefix "VOXGIG_SOLARDEMO_TEST_SECRETS_"
   @base "http://raw.test/api"
 
-  # The header the credential travels in: the DEFAULT client's auth.name,
-  # lower-cased as prepare_auth sends it. Read from a default client because
-  # a test's `auth: nil` leaves no name to read.
-  defp credheader do
-    name = S.getpath(VoxgigSolardemo.options_map(VoxgigSolardemo.test()), "auth.name")
-    if is_binary(name) and name != "", do: String.downcase(name), else: "authorization"
+  # The scheme these clients use: its kind, where it places the credential,
+  # and the options its slots bind, the credential's first.
+  @scheme (if @keyless do
+             %{name: nil, kind: nil, in: "header", ids: []}
+           else
+             scheme = VoxgigSolardemo.Omni.scheme_of(VoxgigSolardemo.Omni.keyed(nil))
+             where = if scheme, do: S.getpath(scheme, "auth.in")
+
+             %{
+               name: if(scheme, do: S.getprop(scheme, "name")),
+               kind: if(scheme, do: S.getprop(scheme, "kind")),
+               in: if(is_binary(where) and where != "", do: where, else: "header"),
+               ids: VoxgigSolardemo.Omni.slot_ids(scheme)
+             }
+           end)
+
+  # Where the credential travels, the option it is read from, and the
+  # variable an env provider finds it in.
+  @credin @scheme.in
+  @credid List.first(@scheme.ids) || "apikey"
+  @credkey @credid |> String.replace(".", "_") |> String.upcase()
+  @credenv @envprefix <> @credkey
+
+  # The DEFAULT client's auth, read once: a test's auth switched off leaves
+  # nothing to read, and building a client validates the whole option spec, which
+  # takes seconds on a slow runner in an SDK carrying every feature. The
+  # query and the cookie take the key as it is, under the name as it is.
+  defp default_auth do
+    case :persistent_term.get({__MODULE__, :default_auth}, nil) do
+      nil ->
+        auth = S.getprop(VoxgigSolardemo.Omni.at_home(VoxgigSolardemo.options(VoxgigSolardemo.test(nil, keyed(nil)))), "auth")
+        name = S.getprop(auth, "name")
+        prefix = S.getprop(auth, "prefix")
+
+        found =
+          case @credin do
+            "header" ->
+              %{
+                name: if(is_binary(name) and name != "", do: String.downcase(name), else: "authorization"),
+                prefix: if(is_binary(prefix), do: prefix, else: ""),
+                basic: @scheme.kind == "basic"
+              }
+
+            _ ->
+              %{name: if(is_binary(name) and name != "", do: name, else: "authorization"), prefix: "", basic: false}
+          end
+
+        :persistent_term.put({__MODULE__, :default_auth}, found)
+        found
+
+      found ->
+        found
+    end
+  end
+
+  # The name the credential travels under, a header's lower-cased as
+  # prepare_auth sends it.
+  defp credname, do: default_auth().name
+
+  # The credential a request carries where the scheme places it. A repeat
+  # reads as each copy, joined, so a request still holding the refused one fails.
+  defp placed(url, headers) do
+    name = credname()
+
+    found =
+      case @credin do
+        "query" ->
+          query =
+            case String.split(to_string(url), "?", parts: 2) do
+              [_, rest] -> String.split(rest, "&")
+              _ -> []
+            end
+
+          for pair <- query,
+              [key | val] <- [String.split(pair, "=")],
+              URI.decode(key) == name,
+              do: URI.decode(Enum.join(val, "="))
+
+        "cookie" ->
+          cookie = if S.ismap(headers), do: S.getprop(headers, "cookie")
+
+          for piece <- String.split(to_string(cookie), ";"),
+              [key | val] <- [String.split(String.trim(piece), "=")],
+              key == name,
+              do: Enum.join(val, "=")
+
+        _ ->
+          value = if S.ismap(headers), do: VoxgigSolardemo.Feature.header_get(headers, name)
+          if value == nil, do: [], else: [value]
+      end
+
+    if found == [], do: nil, else: Enum.join(found, ", ")
   end
 
   # ---- the recorder --------------------------------------------------------
@@ -72,15 +163,13 @@ defmodule VoxgigSolardemo.SecretsTest do
     apistatus = Map.get(opts, :api, [200])
     resfield = Map.get(opts, :response, "access_token")
     tokenfail = Map.get(opts, :tokenfail, nil)
-    credheader = credheader()
+    expires = Map.get(opts, :expires, nil)
+    # Read here, so no request builds the default client.
+    credname()
 
     fetch = fn url, fetchdef ->
       headers = S.getprop(fetchdef, "headers")
-
-      auth =
-        if S.ismap(headers),
-          do: VoxgigSolardemo.Feature.header_get(headers, credheader),
-          else: nil
+      auth = placed(url, headers)
 
       [{:calls, cs}] = :ets.lookup(t, :calls)
 
@@ -93,7 +182,9 @@ defmodule VoxgigSolardemo.SecretsTest do
         {:calls,
          cs ++
            [%{url: url, auth: auth, values: values, body: S.getprop(fetchdef, "body"),
-              redirect: S.getprop(fetchdef, "redirect")}]})
+              redirect: S.getprop(fetchdef, "redirect"),
+              ctype: if(S.ismap(headers), do: S.getprop(headers, "content-type")),
+              authz: if(S.ismap(headers), do: S.getprop(headers, "authorization"))}]})
 
       if String.ends_with?(url, "/" <> path) do
         [{:issued, i}] = :ets.lookup(t, :issued)
@@ -103,7 +194,8 @@ defmodule VoxgigSolardemo.SecretsTest do
           {S.jm(["status", 500, "json", fn -> S.jm([]) end, "headers", S.jm([])]), nil}
         else
           token = Enum.at(tokens, min(i, length(tokens) - 1))
-          {S.jm(["status", 200, "json", fn -> S.jm([resfield, token]) end, "headers", S.jm([])]), nil}
+          body = [resfield, token] ++ if(expires, do: ["expires_in", expires], else: [])
+          {S.jm(["status", 200, "json", fn -> S.jm(body) end, "headers", S.jm([])]), nil}
         end
       else
         [{:apicall, a}] = :ets.lookup(t, :apicall)
@@ -146,13 +238,31 @@ defmodule VoxgigSolardemo.SecretsTest do
     opts =
       S.jm([
         "base", @base,
-        "allow", S.jm(["op", "direct,graphql,list,load"]),
+        "allow", S.jm(["op", allowed()]),
         "system", S.jm(["fetch", r.fetch])
       ])
 
-    Enum.each(extra, fn {k, v} -> S.setprop(opts, k, v) end)
-    VoxgigSolardemo.new(opts)
+    Enum.each(extra, fn {k, v} -> S.setpath(opts, k, v) end)
+    VoxgigSolardemo.new(keyed(opts))
   end
+
+  defp allowed, do: S.jt(["direct", "graphql", "list", "load"])
+
+  # Options at this SDK's model paths, pinned to a scheme placing a key.
+  defp keyed(opts), do: VoxgigSolardemo.Omni.at_path(VoxgigSolardemo.Omni.keyed(opts) || opts)
+
+  # The credential at its options, for the scheme these clients use.
+  defp cred(value, second \\ nil) do
+    [value, second]
+    |> Enum.zip(@scheme.ids ++ [nil, nil])
+    |> Enum.flat_map(fn
+      {v, id} when v != nil and id != nil -> [{VoxgigSolardemo.Omni.id_home(id), v}]
+      _ -> []
+    end)
+  end
+
+  defp held(client, id),
+    do: S.getpath(VoxgigSolardemo.Omni.at_home(VoxgigSolardemo.options(client)), VoxgigSolardemo.Omni.id_home(id))
 
   defp secrets(fopts) do
     node = S.jm(["active", true])
@@ -172,7 +282,7 @@ defmodule VoxgigSolardemo.SecretsTest do
 
   # Live provider maps, duck-typed on `lookup/1` exactly as
   # Sekreto.Provider.provider?/1 is.
-  defp working(value \\ "RAWKEY01", name \\ "apikey") do
+  defp working(value \\ "RAWKEY01", name \\ @credid) do
     %{
       lookup: fn n -> if n == name, do: value, else: nil end,
       describe: fn -> "working:test" end
@@ -188,19 +298,18 @@ defmodule VoxgigSolardemo.SecretsTest do
 
   # ---- assertions ----------------------------------------------------------
 
-  # The header value prepare_auth writes for a token, in the form the DEFAULT
+  # The value prepare_auth writes for a token, in the form the DEFAULT
   # client's auth gives: under Basic the token is the key half of the encoded
   # pair, and a prefix is space-joined.
   defp credential(token, secret) do
-    auth = S.getprop(VoxgigSolardemo.options_map(VoxgigSolardemo.test()), "auth")
-    prefix = S.getprop(auth, "prefix")
-    value = if S.getprop(auth, "basic") == true, do: Base.encode64(token <> ":" <> secret), else: token
-    if is_binary(prefix) and prefix != "", do: prefix <> " " <> value, else: value
+    %{prefix: prefix, basic: basic} = default_auth()
+    value = if basic, do: Base.encode64(token <> ":" <> secret), else: token
+    if prefix != "", do: prefix <> " " <> value, else: value
   end
 
   defp credential_is(header, token, secret \\ "") do
     assert header == credential(token, secret),
-           "expected the " <> credheader() <> " header to carry " <> token <> ", got: " <>
+           "expected the " <> @credin <> " " <> credname() <> " to carry " <> token <> ", got: " <>
              inspect(header)
   end
 
@@ -225,12 +334,12 @@ defmodule VoxgigSolardemo.SecretsTest do
   end
 
   setup do
-    System.delete_env(@envprefix <> "APIKEY")
+    System.delete_env(@credenv)
     System.delete_env(@envprefix <> "REFRESH_TOKEN")
     System.delete_env(@envprefix <> "API_TOKEN")
 
     on_exit(fn ->
-      System.delete_env(@envprefix <> "APIKEY")
+      System.delete_env(@credenv)
       System.delete_env(@envprefix <> "REFRESH_TOKEN")
       System.delete_env(@envprefix <> "API_TOKEN")
     end)
@@ -240,58 +349,57 @@ defmodule VoxgigSolardemo.SecretsTest do
 
   describe "secrets" do
     if @noauth, do: @describetag(skip: @noauth)
+    if @keyless, do: @describetag(skip: @keyless)
 
     test "active: a resolved key is placed as prepare_auth places it, the secret kept" do
-      System.put_env(@envprefix <> "APIKEY", "ENVKEY05")
+      System.put_env(@credenv, "ENVKEY05")
       r = recorder()
-      VoxgigSolardemo.direct(sdk(r, [{"secret", "PASS01"}, {"feature", envchain()}]), S.jm(["path", "/thing"]))
+      VoxgigSolardemo.direct(sdk(r, cred(nil, "PASS01") ++ [{"feature", envchain()}]), S.jm(["path", "/thing"]))
       auth_is(hd(api(r)), "ENVKEY05", "PASS01")
     end
 
-    test "inactive: the apikey option behaves exactly as before" do
+    test "inactive: the credential option behaves exactly as before" do
       r = recorder()
-      client = sdk(r, [{"apikey", "OPTKEY01"}])
+      client = sdk(r, cred("OPTKEY01", "PASS01"))
 
       assert S.getprop(VoxgigSolardemo.direct(client, S.jm(["path", "/thing"])), "ok") == true
       assert length(api(r)) == 1
-      auth_is(hd(api(r)), "OPTKEY01")
+      auth_is(hd(api(r)), "OPTKEY01", "PASS01")
 
       # No feature, no instance: the accessor is the only way in.
       assert Secrets.feature(client) == nil
       assert Secrets.sekreto(client) == nil
     end
 
-    test "inactive: no apikey means no credential header" do
-      r = recorder()
-      client = sdk(r, [])
-      VoxgigSolardemo.direct(client, S.jm(["path", "/thing"]))
-
-      assert hd(api(r)).auth == nil
+    # prepare/2 returns the fetchdef the transport would receive, in test
+    # mode, which a project requiring its credential exempts.
+    test "inactive: no credential option means no credential header" do
+      fetchdef = VoxgigSolardemo.prepare(VoxgigSolardemo.test(nil, keyed(S.jm([]))), S.jm(["path", "/"]))
+      assert placed(S.getprop(fetchdef, "url"), S.getprop(fetchdef, "headers")) == nil
     end
 
-    test "active: the apikey option still wins over the chain" do
-      System.put_env(@envprefix <> "APIKEY", "ENVKEY01")
+    test "active: the credential option still wins over the chain" do
+      System.put_env(@credenv, "ENVKEY01")
 
       r = recorder()
-      client = sdk(r, [{"apikey", "OPTKEY01"}, {"feature", envchain()}])
+      client = sdk(r, cred("OPTKEY01") ++ [{"feature", envchain()}])
       VoxgigSolardemo.direct(client, S.jm(["path", "/thing"]))
 
       auth_is(hd(api(r)), "OPTKEY01")
 
       # The explicit option is a real store, not a special case: a directed
       # read names it like any other.
-      assert Sekreto.getfrom(Secrets.sekreto(client), "options", "apikey") == "OPTKEY01"
+      assert Sekreto.getfrom(Secrets.sekreto(client), "options", @credid) == "OPTKEY01"
     end
 
-    # The three ways an apikey can be "not given", pinned together because
+    # The three ways a credential can be "not given", pinned together because
     # they are easy to conflate and only one of them is a suppression.
     #
-    # make_options normalises an omitted apikey to "" before features
-    # initialise, so by init time omitted and explicit-empty are
-    # indistinguishable - both defer to the chain, deliberately.
+    # Omitted and explicitly empty both leave the options store without it,
+    # so both defer to the chain, deliberately.
 
-    test "active: an OMITTED apikey defers to the chain" do
-      System.put_env(@envprefix <> "APIKEY", "ENVKEY01")
+    test "active: an OMITTED credential defers to the chain" do
+      System.put_env(@credenv, "ENVKEY01")
 
       r = recorder()
       VoxgigSolardemo.direct(sdk(r, [{"feature", envchain()}]), S.jm(["path", "/thing"]))
@@ -299,45 +407,37 @@ defmodule VoxgigSolardemo.SecretsTest do
       auth_is(hd(api(r)), "ENVKEY01")
     end
 
-    test "active: an explicitly EMPTY apikey also defers to the chain" do
-      System.put_env(@envprefix <> "APIKEY", "ENVKEY01")
+    test "active: an explicitly EMPTY credential also defers to the chain" do
+      System.put_env(@credenv, "ENVKEY01")
 
       r = recorder()
-      VoxgigSolardemo.direct(sdk(r, [{"apikey", ""}, {"feature", envchain()}]), S.jm(["path", "/thing"]))
+      VoxgigSolardemo.direct(sdk(r, cred("") ++ [{"feature", envchain()}]), S.jm(["path", "/thing"]))
 
       auth_is(hd(api(r)), "ENVKEY01")
     end
 
-    # `auth: nil` - the documented way to disable auth outright, which
-    # prepare_auth honours before it ever reads the apikey.
-    #
-    # This needs an explicit guard because struct 0.3.2 nearly removed it in
-    # silence: a stored null began reading as "no value", so the optspec's
-    # default auth map fired instead and the suppression became "use default
-    # auth" - transmitting a credential the caller explicitly asked not to
-    # send. make_options now captures suppliedness BEFORE validate and
-    # restores the nil after it.
-    test "active: auth nil suppresses the credential, chain or no chain" do
-      System.put_env(@envprefix <> "APIKEY", "ENVKEY01")
+    # `auth.active: false` - the way to switch auth off outright, which
+    # prepare_auth honours before it ever reads the credential.
+    test "active: auth switched off suppresses the credential, chain or no chain" do
+      System.put_env(@credenv, "ENVKEY01")
 
       r = recorder()
-      client = sdk(r, [{"auth", nil}, {"feature", envchain()}])
+      client = sdk(r, [{"auth", VoxgigSolardemo.Omni.auth_off()}, {"feature", envchain()}])
       VoxgigSolardemo.direct(client, S.jm(["path", "/thing"]))
 
       # Nothing on the wire, even though the chain would have resolved.
       assert length(api(r)) == 1
       assert hd(api(r)).auth == nil
 
-      # The suppression survives option validation rather than being replaced
-      # by the optspec's default auth map.
-      assert S.getprop(VoxgigSolardemo.options_map(client), "auth") == nil
+      # The switch survives option validation.
+      assert held(client, "auth.active") == false
     end
 
-    test "active: auth nil suppresses an EXPLICIT apikey too" do
+    test "active: auth switched off suppresses an EXPLICIT credential too" do
       r = recorder()
 
       client =
-        sdk(r, [{"apikey", "OPTKEY01"}, {"auth", nil}, {"feature", envchain()}])
+        sdk(r, cred("OPTKEY01") ++ [{"auth", VoxgigSolardemo.Omni.auth_off()}, {"feature", envchain()}])
 
       VoxgigSolardemo.direct(client, S.jm(["path", "/thing"]))
 
@@ -365,7 +465,7 @@ defmodule VoxgigSolardemo.SecretsTest do
       )
 
       auth_is(hd(api(r)), "CUSTOM01")
-      assert (:ets.lookup(asked, :names) |> hd() |> elem(1)) == ["apikey"]
+      assert (:ets.lookup(asked, :names) |> hd() |> elem(1)) == [@credid]
     end
 
     test "active: a miss everywhere leaves the header off and the request still goes" do
@@ -378,14 +478,11 @@ defmodule VoxgigSolardemo.SecretsTest do
       assert Secrets.credential(client) == ""
     end
 
-    # WHERE THE CREDENTIAL LIVES: in feature state, NEVER in the shared
-    # options map. That is the structural choice the header of
-    # feature/secrets.ex spends two paragraphs on - the options node is the
-    # client's single live struct node, read raw by every concurrent
-    # operation, so a feature that wrote into it would race them - and
-    # nothing else here would notice it being undone: publish the resolved
-    # token into `_liveopts` before `reauth` and every case above stays
-    # green, because the wire sees the same header either way.
+    # WHERE THE CREDENTIAL LIVES: in feature state, NEVER in the options
+    # map. That is the structural choice the header of feature/secrets.ex
+    # states, and nothing else here would notice it being undone: publish
+    # the resolved token into the client's options before `reauth` and every
+    # case above stays green, because the wire sees the same header either way.
     #
     # So this pins the map itself, on BOTH sides of a resolution, and the
     # control leg comes first: the request must reach the transport exactly
@@ -395,9 +492,8 @@ defmodule VoxgigSolardemo.SecretsTest do
       r = recorder()
       client = sdk(r, [{"feature", secrets([{"providers", providers([working()])}])}])
 
-      # What the map holds BEFORE anything is resolved. make_options
-      # normalises an omitted apikey to "", and that is what must survive.
-      before = S.getprop(VoxgigSolardemo.options_map(client), "apikey")
+      # What the map holds BEFORE anything is resolved, which must survive.
+      before = held(client, @credid)
       refute credential?(before, "RAWKEY01")
 
       assert S.getprop(VoxgigSolardemo.direct(client, S.jm(["path", "/thing"])), "ok") == true
@@ -410,20 +506,19 @@ defmodule VoxgigSolardemo.SecretsTest do
       auth_is(hd(api(r)), "RAWKEY01")
       assert Secrets.credential(client) == "RAWKEY01", "the feature state holds the credential"
 
-      # THE RULE. The public clone, and the live node behind it - the one
-      # prepare_auth clones on every request and the feature keeps as
-      # `_liveopts` - both unchanged, and neither carrying the token.
-      after_ = S.getprop(VoxgigSolardemo.options_map(client), "apikey")
+      # THE RULE. The public copy, and the map behind it that the client
+      # reads, both unchanged, and neither carrying the token.
+      after_ = held(client, @credid)
 
       assert after_ == before,
-             "resolving the credential changed options.apikey from " <>
+             "resolving the credential changed options." <> @credid <> " from " <>
                inspect(before) <> " to " <> inspect(after_) <>
                " - the credential must live in feature state, not in the shared options map"
 
       refute credential?(after_, "RAWKEY01"),
              "the resolved credential was published into the options map"
 
-      live = S.getprop(S.getprop(client, "options"), "apikey")
+      live = S.getpath(S.getprop(client, "_options"), VoxgigSolardemo.Omni.path_of(@credid))
 
       assert live == before,
              "the LIVE options node was written: " <> inspect(live)
@@ -433,7 +528,7 @@ defmodule VoxgigSolardemo.SecretsTest do
       VoxgigSolardemo.direct(client, S.jm(["path", "/again"]))
       assert length(api(r)) == 2
       auth_is(Enum.at(api(r), 1), "RAWKEY01")
-      assert S.getprop(VoxgigSolardemo.options_map(client), "apikey") == before
+      assert held(client, @credid) == before
     end
 
     # sekreto's miss-vs-error invariant: a MISS falls through to the next
@@ -517,7 +612,7 @@ defmodule VoxgigSolardemo.SecretsTest do
       case list_op(client) do
         nil ->
           # An SDK with no listable entity has no entity path to exercise.
-          :ok
+          IO.puts("SKIP entity path: this SDK has no list op callable without a match")
 
         op ->
           # The op FAILS - that is the point - and by default an entity op
@@ -572,7 +667,7 @@ defmodule VoxgigSolardemo.SecretsTest do
 
       auth_is(hd(api(c)), "RAWKEY01")
 
-      # THE RULE, on all three wire paths, with NO apikey so a dropped entry
+      # THE RULE, on all three wire paths, with NO credential so a dropped entry
       # would leave nothing to send and the leak would be an unauthenticated
       # request rather than a wrong credential.
       r = recorder()
@@ -595,7 +690,7 @@ defmodule VoxgigSolardemo.SecretsTest do
         nil ->
           # An SDK with no listable entity has no entity path to exercise;
           # the two raw paths above still hold the rule.
-          :ok
+          IO.puts("SKIP entity path: this SDK has no list op callable without a match")
 
         op ->
           assert opfail(op) =~ "not a provider or a provider spec",
@@ -775,7 +870,7 @@ defmodule VoxgigSolardemo.SecretsTest do
         client =
           sdk(r, [{"feature",
             secrets([{"providers", providers([
-              spec(["kind", "memory", "values", S.jm(["APIKEY", "VOCAB01"])]),
+              spec(["kind", "memory", "values", S.jm([@credkey, "VOCAB01"])]),
               spec(["kind", "hashicorp", "addr", "https://vault.test", "token", "x"])
             ])}])}])
 
@@ -795,22 +890,33 @@ defmodule VoxgigSolardemo.SecretsTest do
       r = recorder()
       parent = self()
 
-      spawn(fn ->
-        client =
-          sdk(r, [{"feature",
-            secrets([{"providers",
-              providers([spec(["kind", "memory", "values", S.jm(["APIKEY", "CELLKEY01"])])])}])}])
+      {builder, ref} =
+        spawn_monitor(fn ->
+          client =
+            sdk(r, [{"feature",
+              secrets([{"providers",
+                providers([spec(["kind", "memory", "values", S.jm([@credkey, "CELLKEY01"])])])}])}])
 
-        send(parent, {:client, client})
-        Process.sleep(20)
-        exit(:boom)
-      end)
+          send(parent, {:client, self(), client})
+          Process.sleep(20)
+          exit(:boom)
+        end)
 
-      client = receive do
-        {:client, c} -> c
-      after
-        2000 -> flunk("the builder process never handed the client back")
-      end
+      # A builder that crashes says why; one still building after a minute is
+      # a slow runner's construction, which took over ten seconds on a loaded
+      # macOS runner.
+      client =
+        receive do
+          {:client, ^builder, c} ->
+            c
+
+          {:DOWN, ^ref, :process, ^builder, reason} ->
+            flunk("the builder process exited before handing the client back: " <> inspect(reason))
+        after
+          60_000 -> flunk("the builder process never handed the client back")
+        end
+
+      Process.demonitor(ref, [:flush])
 
       # Wait for the owner's exit to take the Agent with it, and prove it
       # did: without a dead cell this test asserts nothing.
@@ -840,6 +946,7 @@ defmodule VoxgigSolardemo.SecretsTest do
   # buys nothing, which is the subject of its own test at the end.
   describe "secrets exchange" do
     if @noauth, do: @describetag(skip: @noauth)
+    if @keyless, do: @describetag(skip: @keyless)
 
     @refresh "REFRESH01"
 
@@ -874,11 +981,11 @@ defmodule VoxgigSolardemo.SecretsTest do
       auth_is(hd(api(r)), "ACCESS01")
     end
 
-    test "an explicit exchange.refresh wins over the chain" do
+    test "an explicit refresh option wins over the chain" do
       System.put_env(@envprefix <> "REFRESH_TOKEN", "FROMCHAIN")
 
       r = recorder()
-      VoxgigSolardemo.direct(exchange_sdk(r, [{"refresh", "EXPLICIT01"}]), S.jm(["path", "/thing"]))
+      VoxgigSolardemo.direct(exchange_sdk(r, [], [{"refresh", "EXPLICIT01"}]), S.jm(["path", "/thing"]))
 
       assert S.getprop(VoxgigSolardemo.Json.parse(hd(token(r)).body), "refresh_token") == "EXPLICIT01"
     end
@@ -892,7 +999,7 @@ defmodule VoxgigSolardemo.SecretsTest do
 
       r = recorder()
       client = exchange_sdk(r)
-      before = S.getprop(VoxgigSolardemo.options_map(client), "apikey")
+      before = held(client, @credid)
 
       VoxgigSolardemo.direct(client, S.jm(["path", "/thing"]))
 
@@ -902,10 +1009,10 @@ defmodule VoxgigSolardemo.SecretsTest do
       auth_is(hd(api(r)), "ACCESS01")
       assert Secrets.credential(client) == "ACCESS01"
 
-      after_ = S.getprop(VoxgigSolardemo.options_map(client), "apikey")
+      after_ = held(client, @credid)
 
       assert after_ == before,
-             "the token purchase changed options.apikey from " <> inspect(before) <>
+             "the token purchase changed options." <> @credid <> " from " <> inspect(before) <>
                " to " <> inspect(after_)
 
       refute credential?(after_, "ACCESS01"),
@@ -948,11 +1055,123 @@ defmodule VoxgigSolardemo.SecretsTest do
       System.put_env(@envprefix <> "REFRESH_TOKEN", @refresh)
 
       r = recorder(%{api: [401, 200]})
-      VoxgigSolardemo.direct(exchange_sdk(r, [], [{"secret", "PASS01"}]), S.jm(["path", "/thing"]))
+      VoxgigSolardemo.direct(exchange_sdk(r, [], cred(nil, "PASS01")), S.jm(["path", "/thing"]))
 
       assert length(api(r)) == 2, "expected the request to be retried"
       auth_is(Enum.at(api(r), 0), "ACCESS01", "PASS01")
       auth_is(Enum.at(api(r), 1), "ACCESS02", "PASS01")
+    end
+
+    # Whichever scheme the client chose, the re-placed token is what
+    # prepare_auth places with it as the credential.
+    test "a token bought on a refusal is re-placed as prepare_auth places it for the same options" do
+      System.put_env(@envprefix <> "REFRESH_TOKEN", @refresh)
+      found = S.getprop(VoxgigSolardemo.Config.shared_config(), "schemes")
+      schemes = if S.islist(found), do: for(i <- 0..(S.size(found) - 1)//1, do: S.getelem(found, i)), else: []
+      where = fn s -> S.getpath(s, "auth.in") || "header" end
+
+      # The client's own scheme, then each other one placing a credential
+      # where the primary does, chosen by name.
+      auths =
+        [{S.jm([]), @scheme.ids}] ++
+          for s <- schemes,
+              S.getprop(s, "name") not in ["", nil, @scheme.name],
+              S.getprop(s, "kind") in ["apikey", "bearer", "basic"],
+              where.(s) == where.(List.first(schemes)),
+              do: {S.jm(["scheme", S.getprop(s, "name")]), VoxgigSolardemo.Omni.slot_ids(s)}
+
+      at = fn ids, values ->
+        values
+        |> Enum.zip(ids ++ [nil, nil])
+        |> Enum.flat_map(fn
+          {v, id} when v != nil and id != nil -> [{VoxgigSolardemo.Omni.id_home(id), v}]
+          _ -> []
+        end)
+      end
+
+      Enum.each(auths, fn {auth, ids} ->
+        r = recorder(%{api: [401, 200]})
+        sdkopts = at.(ids, [nil, "PASS01"]) ++ [{"auth", S.clone(auth)}]
+        VoxgigSolardemo.direct(exchange_sdk(r, [], sdkopts), S.jm(["path", "/thing"]))
+
+        prepared = S.jm([])
+        Enum.each(sdkopts ++ at.(ids, ["ACCESS02", "PASS01"]), fn {k, v} -> S.setpath(prepared, k, S.clone(v)) end)
+        fetchdef = VoxgigSolardemo.prepare(VoxgigSolardemo.test(nil, keyed(prepared)), S.jm(["path", "/"]))
+        expected = placed(S.getprop(fetchdef, "url"), S.getprop(fetchdef, "headers"))
+
+        assert Enum.at(api(r), 1).auth == expected,
+               "auth " <> S.jsonify(auth) <> ": the re-placed token differs from prepare_auth's"
+      end)
+
+      IO.puts("\nsecrets: re-placed #{length(auths)} bought token(s) in the #{@credin} " <>
+                "as prepareAuth places one")
+    end
+
+    # The refresh grant renews a token past its expires_in before it is sent,
+    # as the client grant does, and keeps one still in its life.
+    test "a token past its expires_in is renewed before it is sent, and one in its life is not" do
+      System.put_env(@envprefix <> "REFRESH_TOKEN", @refresh)
+
+      r = recorder(%{expires: 3600})
+      client = exchange_sdk(r)
+      VoxgigSolardemo.direct(client, S.jm(["path", "/one"]))
+      VoxgigSolardemo.direct(client, S.jm(["path", "/two"]))
+      assert length(token(r)) == 1, "a token still in its life was rebought"
+
+      r = recorder(%{expires: 1})
+      client = exchange_sdk(r)
+      VoxgigSolardemo.direct(client, S.jm(["path", "/one"]))
+      before = length(token(r))
+      Process.sleep(1100)
+      VoxgigSolardemo.direct(client, S.jm(["path", "/two"]))
+      renewed = length(token(r)) - before
+      assert renewed > 0, "an expired token went out instead of a new one"
+
+      Enum.each(token(r), fn call ->
+        assert S.getprop(VoxgigSolardemo.Json.parse(call.body), "refresh_token") == @refresh,
+               "the renewal is bought with the refresh token"
+      end)
+
+      assert length(api(r)) == 2, "the renewal waited for a refusal"
+      auth_is(Enum.at(api(r), 1), "ACCESS0" <> Integer.to_string(length(token(r))))
+      IO.puts("\nsecrets: refresh grant renewed #{renewed} token(s) on expiry")
+    end
+
+    # exchange.url is the token endpoint and path is not read, and a client
+    # cannot be built with a url that is not absolute http(s).
+    test "exchange.url is the token endpoint, and one not absolute http(s) is refused" do
+      System.put_env(@envprefix <> "REFRESH_TOKEN", @refresh)
+
+      url = "https://auth.example.com/auth/token"
+      r = recorder()
+      client = exchange_sdk(r, [{"url", url}, {"path", "not/here"}])
+      VoxgigSolardemo.direct(client, S.jm(["path", "/thing"]))
+
+      assert Enum.map(token(r), & &1.url) == [url], "the purchase did not go to exchange.url: " <> wire(r)
+      assert length(api(r)) == 1, "expected one API call: " <> wire(r)
+      assert String.starts_with?(hd(api(r)).url, @base <> "/"), "the API left the base: " <> wire(r)
+      auth_is(hd(api(r)), "ACCESS01")
+
+      spare = recorder()
+
+      bad = ["auth/token", "/auth/token", "ftp://auth.example.com/token", "https://",
+             "auth.example.com/token", "http://?x"]
+
+      Enum.each(bad, fn b ->
+        message =
+          try do
+            exchange_sdk(spare, [{"url", b}])
+            ""
+          rescue
+            e -> Exception.message(e)
+          end
+
+        assert String.contains?(message, "feature.secrets") and String.contains?(message, "url:" <> b),
+               "exchange.url #{b} was not refused at construction: " <> message
+      end)
+
+      IO.puts("\nsecrets: exchange.url bought #{length(token(r))} token(s) at its endpoint, " <>
+                "and construction refused #{length(bad)} url(s)")
     end
 
     test "the retry happens once, not in a loop" do
@@ -1009,23 +1228,23 @@ defmodule VoxgigSolardemo.SecretsTest do
       auth_is(hd(api(r)), "ACCESS01")
     end
 
-    test "an explicit apikey is spent before anything is bought" do
+    test "an explicit credential is spent before anything is bought" do
       System.put_env(@envprefix <> "REFRESH_TOKEN", @refresh)
 
       # A caller who already holds an access token should use it; expiry is
       # what moves them onto the exchange, and the API is what says so.
       r = recorder()
-      VoxgigSolardemo.direct(exchange_sdk(r, [], [{"apikey", "HELDTOKEN01"}]), S.jm(["path", "/thing"]))
+      VoxgigSolardemo.direct(exchange_sdk(r, [], cred("HELDTOKEN01")), S.jm(["path", "/thing"]))
 
       assert token(r) == [], "nothing needed buying"
       auth_is(hd(api(r)), "HELDTOKEN01")
     end
 
-    test "a held apikey that has expired falls through to the exchange" do
+    test "a held credential that has expired falls through to the exchange" do
       System.put_env(@envprefix <> "REFRESH_TOKEN", @refresh)
 
       r = recorder(%{api: [401, 200]})
-      VoxgigSolardemo.direct(exchange_sdk(r, [], [{"apikey", "STALETOKEN01"}]), S.jm(["path", "/thing"]))
+      VoxgigSolardemo.direct(exchange_sdk(r, [], cred("STALETOKEN01")), S.jm(["path", "/thing"]))
 
       auth_is(Enum.at(api(r), 0), "STALETOKEN01")
       auth_is(Enum.at(api(r), 1), "ACCESS01")
@@ -1073,15 +1292,16 @@ defmodule VoxgigSolardemo.SecretsTest do
             base = "http://127.0.0.1:#{elem(origin, 1)}/api"
 
             client =
-              VoxgigSolardemo.new(S.jm([
+              VoxgigSolardemo.new(keyed(S.jm([
                 "base", base,
-                "allow", S.jm(["op", "direct,graphql,list,load"]),
+                "allow", S.jm(["op", allowed()]),
+                "refresh", @refresh,
                 "feature",
                 secrets([
                   {"name", "refresh_token"},
-                  {"exchange", S.jm(["active", true, "refresh", @refresh])}
+                  {"exchange", S.jm(["active", true])}
                 ])
-              ]))
+              ])))
 
             res = VoxgigSolardemo.direct(client, S.jm(["path", "/thing"]))
             :gen_tcp.close(elem(origin, 0))
@@ -1147,16 +1367,16 @@ defmodule VoxgigSolardemo.SecretsTest do
             Agent.update(answer, fn _ -> {status, location} end)
 
             client =
-              VoxgigSolardemo.new(S.jm([
+              VoxgigSolardemo.new(keyed(S.jm([
                 "base", base,
-                "allow", S.jm(["op", "direct,graphql,list,load"]),
+                "allow", S.jm(["op", allowed()]),
+                "refresh", @refresh,
                 "feature",
                 secrets([
                   {"name", "refresh_token"},
-                  {"exchange",
-                   S.jm(["active", true, "refresh", @refresh, "redirect", "same-origin"])}
+                  {"exchange", S.jm(["active", true, "redirect", "same-origin"])}
                 ])
-              ]))
+              ])))
 
             res = VoxgigSolardemo.direct(client, S.jm(["path", "/thing"]))
             seen = received([])
@@ -1205,15 +1425,15 @@ defmodule VoxgigSolardemo.SecretsTest do
       end
     end
 
-    test "auth nil suppresses the credential and buys nothing" do
+    test "auth switched off suppresses the credential, refusal or not" do
       System.put_env(@envprefix <> "REFRESH_TOKEN", @refresh)
 
-      # `auth: nil` is the documented way to send no credential at all. A
+      # `auth.active: false` is the way to send no credential at all. A
       # refusal of a deliberately unauthenticated request is not an expired
       # token: buying one and retrying would transmit exactly the credential
       # the caller suppressed.
       r = recorder(%{api: [401]})
-      VoxgigSolardemo.direct(exchange_sdk(r, [], [{"auth", nil}]), S.jm(["path", "/thing"]))
+      VoxgigSolardemo.direct(exchange_sdk(r, [], [{"auth", VoxgigSolardemo.Omni.auth_off()}]), S.jm(["path", "/thing"]))
 
       assert length(api(r)) == 1, "a suppressed request must not be retried"
       assert hd(api(r)).auth == nil, "no credential may be sent when auth is suppressed"
@@ -1221,7 +1441,7 @@ defmodule VoxgigSolardemo.SecretsTest do
     end
 
     test "exchange off leaves the feature exactly as it was" do
-      System.put_env(@envprefix <> "APIKEY", "PLAINKEY01")
+      System.put_env(@credenv, "PLAINKEY01")
 
       r = recorder()
       VoxgigSolardemo.direct(sdk(r, [{"feature", envchain()}]), S.jm(["path", "/thing"]))
@@ -1236,9 +1456,9 @@ defmodule VoxgigSolardemo.SecretsTest do
       r = recorder()
 
       client =
-        VoxgigSolardemo.test(S.jm([]), S.jm([
+        VoxgigSolardemo.test(S.jm([]), keyed(S.jm([
           "base", @base,
-          "allow", S.jm(["op", "direct,graphql,list,load"]),
+          "allow", S.jm(["op", allowed()]),
           "system", S.jm(["fetch", r.fetch]),
           "feature",
           secrets([
@@ -1246,7 +1466,7 @@ defmodule VoxgigSolardemo.SecretsTest do
             {"providers", providers([S.jm(["kind", "env", "prefix", @envprefix])])},
             {"exchange", S.jm(["active", true])}
           ])
-        ]))
+        ])))
 
       VoxgigSolardemo.direct(client, S.jm(["path", "/thing"]))
 
@@ -1257,21 +1477,249 @@ defmodule VoxgigSolardemo.SecretsTest do
     end
   end
 
+  # The client-credentials grant: a form body, the client's own Basic
+  # credentials, and the token renewed on a refusal or once its life is spent.
+  describe "secrets client credentials" do
+    if @noauth, do: @describetag(skip: @noauth)
+    if @keyless, do: @describetag(skip: @keyless)
+
+    @clientid "CLIENT01"
+    # Each half is form-encoded before the pair is joined: the colon, the
+    # slash and the space must not reach the Basic value as they are.
+    @clientsecret "S3CR:ET/01 x"
+    @clientpair "CLIENT01:S3CR%3AET%2F01+x"
+    @grantform "grant_type=client_credentials"
+
+    # A store of its own, so the options the caller set do not carry the pair.
+    defp client_store do
+      %{
+        lookup: fn
+          "client.id" -> @clientid
+          "client.secret" -> @clientsecret
+          _ -> nil
+        end,
+        describe: fn -> "client:test" end
+      }
+    end
+
+    defp grant_feature(xextra, chain \\ nil) do
+      x = S.jm(["active", true, "grant", "client_credentials"])
+      Enum.each(xextra, fn {k, v} -> S.setprop(x, k, v) end)
+      secrets([{"providers", providers(chain || [client_store()])}, {"exchange", x}])
+    end
+
+    defp grant_sdk(r, xextra \\ [], extra \\ []), do: sdk(r, extra ++ [{"feature", grant_feature(xextra)}])
+
+    # Every purchase was the grant: this form body, and the client's own Basic
+    # credentials. Answers how many there were.
+    defp granted(r, body, basic, what) do
+      for c <- token(r) do
+        assert c.ctype == "application/x-www-form-urlencoded", what <> ": form-encoded"
+        assert c.authz == "Basic " <> Base.encode64(basic), what <> ": the client's Basic credentials"
+        assert c.body == body, what <> ": the form body, got " <> inspect(c.body)
+        assert c.redirect == "manual", what <> ": no redirect followed"
+      end
+
+      length(token(r))
+    end
+
+    test "the grant buys a token with the client's own credentials, renewed on a refusal and on expiry" do
+      path = S.jm(["path", "/thing"])
+
+      r = recorder()
+      res = VoxgigSolardemo.direct(grant_sdk(r, [], [{"client.scope", "payments:read accounts"}]), path)
+      assert S.getprop(res, "ok") == true, "grant: " <> err_message(res)
+      assert length(token(r)) == 1, "grant: one purchase"
+      bought = granted(r, @grantform <> "&scope=payments%3Aread+accounts", @clientpair, "with a scope")
+      assert length(api(r)) == 1
+      auth_is(hd(api(r)), "ACCESS01")
+
+      r = recorder(%{expires: 3600})
+      client = grant_sdk(r)
+      VoxgigSolardemo.direct(client, path)
+      VoxgigSolardemo.direct(client, path)
+      assert length(token(r)) == 1, "a token still in its life is not rebought"
+      bought = bought + granted(r, @grantform, @clientpair, "without a scope")
+      auth_is(Enum.at(api(r), 1), "ACCESS01")
+
+      r = recorder()
+      client = grant_sdk(r, [], [{"client.id", "EXPLICITID01"}, {"client.secret", "EXPLICITSECRET01"}])
+      VoxgigSolardemo.direct(client, path)
+      bought = bought + granted(r, @grantform, "EXPLICITID01:EXPLICITSECRET01", "explicit options")
+      assert Sekreto.getfrom(Secrets.sekreto(client), "options", "client.id") == "EXPLICITID01"
+
+      r = recorder(%{api: [401, 200]})
+      res = VoxgigSolardemo.direct(grant_sdk(r), path)
+      assert S.getprop(res, "ok") == true, "the retried request succeeds"
+      assert length(token(r)) == 2, "a refusal buys another token"
+      assert length(api(r)) == 2, "the request is retried"
+      auth_is(Enum.at(api(r), 1), "ACCESS02")
+      bought = bought + granted(r, @grantform, @clientpair, "on a refusal")
+      refusal = length(token(r)) - 1
+
+      r = recorder(%{expires: 1})
+      client = grant_sdk(r)
+      VoxgigSolardemo.direct(client, path)
+      Process.sleep(1100)
+      VoxgigSolardemo.direct(client, path)
+      assert length(token(r)) == 2, "an expired token is renewed before it is sent"
+      assert length(api(r)) == 2, "the renewal waits for no refusal"
+      auth_is(Enum.at(api(r), 1), "ACCESS02")
+      bought = bought + granted(r, @grantform, @clientpair, "on expiry")
+      expiry = length(token(r)) - 1
+
+      r = recorder()
+      res = VoxgigSolardemo.direct(sdk(r, [{"feature", grant_feature([], [])}]), path)
+      assert S.getprop(res, "ok") == false, "no client credentials fails the request"
+
+      assert err_message(res) =~
+               "no client credentials: the provider chain has no 'client.id', " <>
+                 "and " <> VoxgigSolardemo.Option.feature_path("secrets", "exchange.clientid") <> " is unset"
+
+      assert calls(r) == [], "nothing went out: " <> wire(r)
+
+      # No system.fetch: a supplied one is the caller's, and is not guarded.
+      # Nothing listens on port 9, so a purchase the guard let through fails
+      # there.
+      prior = System.get_env("VOXGIG_GETONLY_GUARD")
+      System.put_env("VOXGIG_GETONLY_GUARD", "TRUE")
+
+      res =
+        try do
+          VoxgigSolardemo.direct(
+            VoxgigSolardemo.new(keyed(S.jm([
+              "base", "http://127.0.0.1:9/api",
+              "allow", S.jm(["op", allowed()]),
+              "feature", grant_feature([])
+            ]))),
+            path
+          )
+        after
+          if prior,
+            do: System.put_env("VOXGIG_GETONLY_GUARD", prior),
+            else: System.delete_env("VOXGIG_GETONLY_GUARD")
+        end
+
+      assert S.getprop(res, "ok") == false
+      assert err_message(res) =~ "[GET-ONLY GUARD] blocked POST /api/auth/token"
+      getonly = 1
+
+      # Bought, refused, and the second purchase fails: the refusal is the
+      # answer. Then the first purchase fails.
+      r = recorder(%{api: [401], tokenfail: 2})
+      client = grant_sdk(r)
+      failed = VoxgigSolardemo.direct(client, path)
+      assert length(token(r)) == 2
+      assert S.getprop(failed, "ok") == false
+      rb = recorder(%{tokenfail: 1})
+      broken = VoxgigSolardemo.direct(grant_sdk(rb), path)
+      assert err_message(broken) =~ "token exchange failed: 500"
+
+      basic = Base.encode64(@clientpair)
+      rootctx = S.getprop(client, "_rootctx")
+      cleaned = VoxgigSolardemo.Feature.clean(rootctx, "id #{@clientid}, secret #{@clientsecret}, basic #{basic}")
+
+      surfaces = [
+        S.jsonify(VoxgigSolardemo.options(client)),
+        err_message(failed),
+        err_message(broken),
+        to_string(cleaned)
+      ]
+
+      leaks =
+        Enum.count(surfaces, fn text ->
+          Enum.any?([@clientid, @clientsecret, basic], &String.contains?(text, &1))
+        end)
+
+      assert leaks == 0, "a client credential was carried out: " <> inspect(surfaces)
+
+      IO.puts(
+        "\nsecrets: client credentials grant bought #{bought} token(s), renewed #{refusal} on a " <>
+          "refusal and #{expiry} on expiry, refused #{getonly} under GET-only, #{leaks} leak(s)"
+      )
+    end
+  end
+
+  # With the feature active the auth step leaves no mark, since the
+  # credential is placed later, at the transport: a refusal reads as the
+  # server sent it.
+  describe "secrets refusal" do
+    if @noauth, do: @describetag(skip: @noauth)
+    if @keyless, do: @describetag(skip: @keyless)
+
+    test "reads bare with the feature active" do
+      refused = fn env, fextra, statuses ->
+        Enum.each(env, fn {k, v} -> System.put_env(@envprefix <> k, v) end)
+        r = recorder(%{api: statuses})
+        client = sdk(r, [{"feature", envchain(fextra)}])
+        op = list_op(client) || entity_op(client, "load")
+
+        if op == nil,
+          do: IO.puts("SKIP secrets refusal: this SDK has no list or load op callable without a match")
+
+        msg = if op == nil, do: nil, else: opfail(op)
+        Enum.each(env, fn {k, _v} -> System.delete_env(@envprefix <> k) end)
+
+        if msg != nil do
+          assert msg =~ ~r/request: 401: [^:]*$/, "expected a bare message, got: " <> msg
+        end
+
+        {r, msg != nil}
+      end
+
+      {r, ran} = refused.([{@credkey, "BAREKEY01"}], [], [401])
+      if ran, do: auth_is(hd(api(r)), "BAREKEY01")
+      resolved = if ran, do: 1, else: 0
+
+      {r, ran} =
+        refused.([{"REFRESH_TOKEN", "BAREREFRESH01"}],
+          [{"name", "refresh_token"}, {"exchange", S.jm(["active", true])}], [401, 401])
+
+      if ran do
+        assert length(token(r)) == 2, "expected the first purchase and one on the refusal"
+        assert length(api(r)) == 2, "expected the request to be retried once"
+        auth_is(Enum.at(api(r), 1), "ACCESS02")
+      end
+
+      purchased = if ran, do: 1, else: 0
+
+      {r, ran} = refused.([], [], [401])
+      if ran, do: assert(hd(api(r)).auth == nil, "nothing resolved, yet a credential went out")
+      none = if ran, do: 1, else: 0
+
+      IO.puts(
+        "\nsecrets: 401 bare with a resolved credential: #{resolved}, " <>
+          "after a purchase: #{purchased}, with none: #{none}"
+      )
+    end
+  end
+
   # ---- listeners -----------------------------------------------------------
 
   # A listener on 127.0.0.1 that answers by `route` and sends the test
   # {:req, tag, method, path, body} for each request. {socket, port}.
-  # Off by the config where it declares no auth, else by `auth: nil`: either
-  # way the feature places no credential, buys no token and retries nothing.
+  # Off by the config where it declares no auth, else by the auth.active
+  # option: either way the feature places no credential, buys no token and
+  # retries nothing.
   describe "secrets with auth off" do
     test "places no credential and buys no token" do
-      off = if @noauth, do: [], else: [{"auth", nil}]
+      off = if @noauth, do: [], else: [{"auth", VoxgigSolardemo.Omni.auth_off()}]
       secrets = ["OFFKEY01", "OFFKEY02", "OFFREFRESH01", "ACCESS01"]
-      carries = fn c -> c.auth != nil or Enum.any?(secrets, &String.contains?(c.values, &1)) end
+      # The credential prepare_auth places, or a header or the URL holding a secret.
+      carries = fn c ->
+        c.auth != nil or Enum.any?(secrets, &String.contains?(c.url <> "\n" <> c.values, &1))
+      end
+
+      # The credential at the option the API's first scheme binds.
+      bound =
+        case VoxgigSolardemo.Omni.credential_id() do
+          nil -> []
+          id -> [{VoxgigSolardemo.Omni.id_home(id), "OFFKEY02"}]
+        end
 
       scenarios = [
-        {"a key the chain resolves", [{"APIKEY", "OFFKEY01"}], [], [], [200]},
-        {"an explicit apikey", [], [{"apikey", "OFFKEY02"}], [], [200]},
+        {"a key the chain resolves", [{@credkey, "OFFKEY01"}], [], [], [200]},
+        {"an explicit credential", [], bound, [], [200]},
         {"a refusal", [{"REFRESH_TOKEN", "OFFREFRESH01"}], [],
          [{"name", "refresh_token"}, {"exchange", S.jm(["active", true])}], [401]}
       ]
@@ -1374,37 +1822,55 @@ defmodule VoxgigSolardemo.SecretsTest do
   # SEARCH for a usable op rather than taking the first entity and hoping: an
   # API's first entity by name need not have a `list`, and a template cannot
   # know which does.
-  defp list_op(client) do
+  defp list_op(client), do: entity_op(client, "list")
+
+  # nil only where the config gives no entity that op without a match: one it
+  # declares that no entity module answers fails, so a broken search cannot
+  # read as an SDK without the op.
+  defp entity_op(client, opname) do
     ents = S.getprop(VoxgigSolardemo.Config.make_config(), "entity")
+    op = String.to_atom(opname)
 
-    if not S.ismap(ents) do
-      nil
-    else
-      Enum.find_value(S.keysof(ents), fn name ->
-        if S.ismap(S.getpath(ents, name <> ".op.list")) and
-             unrouted?(S.getpath(ents, name <> ".op.list.points")) do
-          factory = existing_atom(name)
+    names =
+      if S.ismap(ents) do
+        Enum.filter(S.keysof(ents), fn name ->
+          S.ismap(S.getpath(ents, name <> ".op." <> opname)) and
+            unrouted?(S.getpath(ents, name <> ".op." <> opname <> ".points"))
+        end)
+      else
+        []
+      end
 
-          if factory != nil and
-               Enum.member?(VoxgigSolardemo.__info__(:functions), {factory, 2}) do
-            ent = apply(VoxgigSolardemo, factory, [client, nil])
-            mod = S.getprop(ent, "_module")
+    found =
+      Enum.find_value(names, fn name ->
+        factory = existing_atom(name)
 
-            if mod != nil and Code.ensure_loaded?(mod) and function_exported?(mod, :list, 3) do
-              fn -> apply(mod, :list, [ent, nil, nil]) end
-            end
+        if factory != nil and
+             Enum.member?(VoxgigSolardemo.__info__(:functions), {factory, 2}) do
+          ent = apply(VoxgigSolardemo, factory, [client, nil])
+          mod = S.getprop(ent, "_module")
+
+          if mod != nil and Code.ensure_loaded?(mod) and function_exported?(mod, op, 3) do
+            fn -> apply(mod, op, [ent, nil, nil]) end
           end
         end
       end)
+
+    if names != [] and found == nil do
+      flunk("the config gives " <> Enum.join(names, ", ") <> " a " <> opname <>
+              " op, but no entity module answers it")
     end
+
+    found
   end
 
-  # A list called with no match can take only a route naming no path parameter.
+  # An op called with no match can take only a route naming no path parameter.
+  # The config holds struct lists, which `is_list` never matches.
   defp unrouted?(points) do
-    is_list(points) and
-      Enum.any?(points, fn pt ->
+    S.islist(points) and
+      Enum.any?(VoxgigSolardemo.Helpers.entries(points), fn {_i, pt} ->
         params = S.getpath(pt, "args.params")
-        not is_list(params) or params == []
+        not S.islist(params) or S.size(params) == 0
       end)
   end
 

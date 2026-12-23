@@ -11,6 +11,7 @@ import pandas as pd
 from . import auth
 from .entity_frames import EntityFrames
 from .frames import records_df
+from .options import OPTION, feature_path, option_at, with_default
 
 # The sibling SDK is a separate distribution, so this import stays absolute.
 from voxgigsolardemo_sdk import VoxgigSolardemoSDK
@@ -24,9 +25,10 @@ class VoxgigSolardemoData(EntityFrames):
     cover (writes, non-entity endpoints, per-call control).
     """
 
-    def __init__(self, sdk: VoxgigSolardemoSDK, base_url: str | None = None):
+    def __init__(self, sdk: VoxgigSolardemoSDK, base_url: str | None = None, options: dict | None = None):
         self.sdk = sdk
         self.base_url = base_url
+        self._options = None if options is None else dict(options)
 
     # ---- escape hatches ---------------------------------------------------
 
@@ -72,14 +74,11 @@ def data(
     """
     base_url = auth.resolve("VOXGIG_SOLARDEMO", None, base_url)[1]
 
-    opts: dict = {}
+    opts: dict = dict(options)
     if base_url:
-        opts["base"] = base_url
-    opts.update(options)
-    feature = opts.get("feature")
-    if feature is None or isinstance(feature, dict):
-        feature = dict(feature or {})
-        feature.setdefault("paging", {"active": True})
-        opts["feature"] = feature
+        opts = with_default(opts, OPTION["base"]["path"], base_url)
+    feature = option_at(opts, OPTION["feature"]["path"])
+    if feature is None or (isinstance(feature, dict) and "paging" not in feature):
+        opts = with_default(opts, feature_path("paging", "active"), True)
 
-    return VoxgigSolardemoData(VoxgigSolardemoSDK(opts), base_url)
+    return VoxgigSolardemoData(VoxgigSolardemoSDK(opts), base_url, opts)
