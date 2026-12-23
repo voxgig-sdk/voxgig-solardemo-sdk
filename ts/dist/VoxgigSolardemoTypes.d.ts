@@ -5,6 +5,13 @@ export interface Moon {
     name: string;
     planet_id: string;
 }
+export interface MoonMatch {
+    diameter?: number;
+    id?: string;
+    kind?: string;
+    name?: string;
+    planet_id?: string;
+}
 export interface MoonLoadMatch {
     id: string;
     planet_id: string;
@@ -37,6 +44,15 @@ export interface Planet {
     id: string;
     kind: string;
     name: string;
+    terraformState?: string;
+}
+export interface PlanetMatch {
+    diameter?: number;
+    forbidReason?: string;
+    forbidState?: string;
+    id?: string;
+    kind?: string;
+    name?: string;
     terraformState?: string;
 }
 export interface PlanetLoadMatch {
