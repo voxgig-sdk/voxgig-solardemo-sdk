@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use common::*;
-use omni_resolver::{entrycount, jpath, tostruct, Json, Run};
+use omni_resolver::{entrycount, jpath, toomni, tostruct, Json, Run};
 
 use voxgig_solardemo_sdk::core::helpers::{get_str, getp, ja, jo, setp, to_map, vfn};
 use voxgig_solardemo_sdk::utility::voxgigstruct as vs;
 use voxgig_solardemo_sdk::{
-    new as new_sdk, test_sdk, BaseFeature, Context, CtxSpec, Feature, FeatureRef, Operation,
-    VoxgigSolardemoError, VoxgigSolardemoSDK, SdkResult, Spec, Utility, Value,
+    bytes_value, new as new_sdk, test_sdk, BaseFeature, BinarySource, Context, CtxSpec, Feature,
+    FeatureRef, Operation, ParamDef, VoxgigSolardemoError, VoxgigSolardemoSDK, SdkResult, Sources, Spec,
+    Utility, Value,
 };
 
 const PENDING_SECTIONS: &[&str] = &[
@@ -22,12 +23,55 @@ const PENDING_SECTIONS: &[&str] = &[
 ];
 
 fn primary_run() -> Run {
-    let run = Run::section("primary");
+    let mut run = Run::section("primary");
     assert!(
         run.spec.ismap(),
         "primary section not found in test.json"
     );
+    let spec = tostruct(&run.spec);
+    translated_corpus(&spec);
+    run.spec = toomni(&spec);
     run
+}
+
+// The options a case gives, by id or by a former path, where this SDK sets
+// them, with what make_options returns; an error naming an option by a former
+// name names it by today's.
+fn translated_corpus(spec: &Value) {
+    let sections: Vec<(String, Value)> = match spec {
+        Value::Map(map) => map.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        _ => return,
+    };
+    for (name, section) in sections {
+        let setup = getp(&getp(&section, "DEF"), "setup");
+        let keys: Vec<String> = setup.as_map().map_or_else(Vec::new, |m| m.borrow().keys().cloned().collect());
+        for key in keys {
+            let opts = getp(&setup, &key);
+            setp(&setup, &key, translated(&opts));
+        }
+        let groups: Vec<Value> = section.as_map().map_or_else(Vec::new, |m| m.borrow().values().cloned().collect());
+        for group in groups {
+            let cases: Vec<Value> = match getp(&group, "set") {
+                Value::List(list) => list.borrow().clone(),
+                _ => continue,
+            };
+            for kase in cases {
+                for keys in [&["ctx"][..], &["in"], &["in", "config"]] {
+                    let holder = keys.iter().fold(kase.clone(), |node, key| getp(&node, key));
+                    if let opts @ Value::Map(_) = getp(&holder, "options") {
+                        setp(&holder, "options", translated(&opts));
+                    }
+                }
+                let matched = getp(&kase, "match");
+                if let ("makeOptions", out @ Value::Map(_)) = (name.as_str(), getp(&matched, "out")) {
+                    setp(&matched, "out", translated(&out));
+                }
+                if let Value::Str(err) = getp(&kase, "err") {
+                    setp(&kase, "err", Value::str(renamed_text(&err)));
+                }
+            }
+        }
+    }
 }
 
 fn runsection<F>(run: &mut Run, name: &str, subject: F)
@@ -114,7 +158,19 @@ fn primary_utility_exists() {
     assert!(matches!(utility.prepare_headers(&ctx), Value::Map(_)));
     assert!(matches!(utility.prepare_query(&ctx), Value::Map(_)));
     assert!(matches!(utility.prepare_params(&ctx), Value::Map(_)));
-    assert!(matches!(utility.make_options(&ctx), Ok(Value::Map(_))));
+    let optctx = utility.make_context(
+        CtxSpec {
+            options: Some(at_path(&jo(vec![
+                ("base", Value::str("http://localhost:8080")),
+                ("auth", jo(vec![("active", Value::Bool(false))])),
+            ]))),
+            client: Some(client.clone()),
+            utility: Some(utility.clone()),
+            ..Default::default()
+        },
+        Some(&client.get_root_ctx()),
+    );
+    assert!(matches!(utility.make_options(&optctx), Ok(Value::Map(_))));
     let _ = utility.clean(&ctx, &Value::str("x"));
 }
 
@@ -136,7 +192,6 @@ fn primary_done_basic() {
     let mut run = primary_run();
     runsection(&mut run, "done", move |args| {
         let ctx = make_ctx_from_map(&args[0], &client, &utility);
-        fixctx(&ctx, &client);
         utility.done(&ctx)
     });
 }
@@ -149,7 +204,6 @@ fn primary_make_error_basic() {
         let arglist = Value::list(args.clone());
         let ctxmap = vs::get_elem(&arglist, &Value::Num(0.0), Value::empty_map());
         let ctx = make_ctx_from_map(&ctxmap, &client, &utility);
-        fixctx(&ctx, &client);
 
         let err = match vs::get_elem(&arglist, &Value::Num(1.0), Value::Noval) {
             Value::Map(m) => err_from_map(&Value::Map(m)),
@@ -247,14 +301,27 @@ impl Feature for TestInitFeature {
     }
 }
 
+// A context built by hand reads its own options, not its client's table.
+fn feature_ctx(client: &Rc<VoxgigSolardemoSDK>, utility: &Rc<Utility>, feature: Value) -> Rc<Context> {
+    utility.make_context(
+        CtxSpec {
+            opname: Some("load".to_string()),
+            client: Some(client.clone()),
+            utility: Some(utility.clone()),
+            options: Some(at_path(&jo(vec![("feature", feature)]))),
+            ..Default::default()
+        },
+        None,
+    )
+}
+
 #[test]
 fn primary_feature_init_basic() {
     let client = test_sdk(Value::Noval, Value::Noval);
     let utility = client.get_utility();
-    let ctx = make_test_ctx(&client, &utility);
-    setp(
-        &ctx.options.borrow(),
-        "feature",
+    let ctx = feature_ctx(
+        &client,
+        &utility,
         jo(vec![(
             "initfeat",
             jo(vec![("active", Value::Bool(true))]),
@@ -276,10 +343,9 @@ fn primary_feature_init_basic() {
 fn primary_feature_init_inactive() {
     let client = test_sdk(Value::Noval, Value::Noval);
     let utility = client.get_utility();
-    let ctx = make_test_ctx(&client, &utility);
-    setp(
-        &ctx.options.borrow(),
-        "feature",
+    let ctx = feature_ctx(
+        &client,
+        &utility,
         jo(vec![(
             "nofeat",
             jo(vec![("active", Value::Bool(false))]),
@@ -304,7 +370,7 @@ fn primary_feature_init_inactive() {
 fn primary_fetcher_live() {
     let calls: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
     let c = calls.clone();
-    let live_client = VoxgigSolardemoSDK::new(jo(vec![("base", Value::str("http://localhost:8080")), (
+    let live_client = VoxgigSolardemoSDK::new(at_path(&jo(vec![("auth", jo(vec![("active", Value::Bool(false))])), ("base", Value::str("http://localhost:8080")), (
         "system",
         jo(vec![(
             "fetch",
@@ -316,7 +382,7 @@ fn primary_fetcher_live() {
                 ])
             }),
         )]),
-    )])).unwrap();
+    )]))).unwrap();
     let live_utility = live_client.get_utility();
     let ctx = live_utility.make_context(
         CtxSpec {
@@ -344,10 +410,11 @@ fn primary_fetcher_live() {
 fn primary_fetcher_blocked_test_mode() {
     // A live SDK then set mode to test (not using test_sdk, which installs
     // the test feature's mock transport).
-    let blocked_client = VoxgigSolardemoSDK::new(jo(vec![
+    let blocked_client = VoxgigSolardemoSDK::new(at_path(&jo(vec![
+        ("auth", jo(vec![("active", Value::Bool(false))])),
         ("base", Value::str("http://localhost:8080")),
         ("system", jo(vec![("fetch", vfn(|_args| Value::empty_map()))])),
-    ])).unwrap();
+    ]))).unwrap();
     *blocked_client.mode.borrow_mut() = "test".to_string();
 
     let blocked_utility = blocked_client.get_utility();
@@ -412,7 +479,7 @@ fn primary_fetcher_redirect() {
         }
     });
 
-    let live_client = VoxgigSolardemoSDK::new(jo(vec![("base", Value::str(&base))])).unwrap();
+    let live_client = VoxgigSolardemoSDK::new(at_path(&jo(vec![("base", Value::str(&base)), ("auth", jo(vec![("active", Value::Bool(false))]))]))).unwrap();
     let live_utility = live_client.get_utility();
     let ctx = live_utility.make_context(
         CtxSpec {
@@ -534,8 +601,21 @@ fn redirect_origins() -> (String, Arrivals) {
     (apibase, log)
 }
 
-// A live client holding the secret as its apikey, as a caller's would, sends
-// it under each name a credential travels by.
+// Options holding the secret as a caller's credential, or among the values
+// clean masks where this SDK takes no credential.
+fn holding_secret(others: Vec<(&str, Value)>) -> Value {
+    let opts = credential(Value::str(REDIRECT_SECRET), Value::Noval, None);
+    if opts.as_map().is_some_and(|map| map.borrow().is_empty()) {
+        place(&opts, "clean.values", ja(vec![Value::str(REDIRECT_SECRET)]), false);
+    }
+    for (path, value) in others {
+        place(&opts, path, value, false);
+    }
+    at_path(&opts)
+}
+
+// A live client holding the secret, as a caller's would, sends it under each
+// name a credential travels by.
 fn redirect_fetch(
     base: &str,
     clean: bool,
@@ -543,10 +623,10 @@ fn redirect_fetch(
     path: &str,
     body: Option<&str>,
 ) -> Result<Value, VoxgigSolardemoError> {
-    let client = VoxgigSolardemoSDK::new(jo(vec![
+    let client = VoxgigSolardemoSDK::new(holding_secret(vec![
         ("base", Value::str(base)),
-        ("apikey", Value::str(REDIRECT_SECRET)),
-        ("clean", jo(vec![("active", Value::Bool(clean))])),
+        ("auth.active", Value::Bool(false)),
+        ("clean.active", Value::Bool(clean)),
     ])).unwrap();
     let utility = client.get_utility();
     let ctx = utility.make_context(
@@ -683,10 +763,10 @@ fn primary_fetcher_redirect_limit() {
 fn primary_clean_secret() {
     let encoded = voxgig_solardemo_sdk::utility::clean::base64_encode(REDIRECT_SECRET.as_bytes());
     for clean in [true, false] {
-        let client = VoxgigSolardemoSDK::new(jo(vec![
+        let client = VoxgigSolardemoSDK::new(holding_secret(vec![
             ("base", Value::str("http://localhost:8080")),
-            ("apikey", Value::str(REDIRECT_SECRET)),
-            ("clean", jo(vec![("active", Value::Bool(clean))])),
+            ("auth.active", Value::Bool(false)),
+            ("clean.active", Value::Bool(clean)),
         ])).unwrap();
         let utility = client.get_utility();
         let ctx = client.get_root_ctx();
@@ -701,7 +781,7 @@ fn primary_clean_secret() {
 #[test]
 fn primary_fetcher_getonly_guard() {
     let _env = GETONLY_ENV.lock().unwrap_or_else(|held| held.into_inner());
-    let live_client = VoxgigSolardemoSDK::new(jo(vec![("base", Value::str("http://127.0.0.1:9"))])).unwrap();
+    let live_client = VoxgigSolardemoSDK::new(at_path(&jo(vec![("base", Value::str("http://127.0.0.1:9")), ("auth", jo(vec![("active", Value::Bool(false))]))]))).unwrap();
     let live_utility = live_client.get_utility();
     let ctx = live_utility.make_context(
         CtxSpec {
@@ -824,27 +904,102 @@ fn primary_make_fetch_def_with_body() {
 }
 
 #[test]
+fn primary_make_fetch_def_compact_body() {
+    let (client, utility) = base_client();
+    let ctx = make_test_full_ctx(&client, &utility);
+    let item = jo(vec![("box", Value::str("a  b"))]);
+    let body = jo(vec![(
+        "thing",
+        jo(vec![("items", ja(vec![Value::Num(1.0), Value::Bool(true), item]))]),
+    )]);
+    *ctx.spec.borrow_mut() = Some(Rc::new(RefCell::new(Spec::new(&jo(vec![
+        ("base", Value::str("http://localhost:8080")),
+        ("prefix", Value::str("")),
+        ("path", Value::str("items")),
+        ("suffix", Value::str("")),
+        ("params", Value::empty_map()),
+        ("query", Value::empty_map()),
+        ("headers", Value::empty_map()),
+        ("method", Value::str("POST")),
+        ("step", Value::str("start")),
+        ("body", body),
+    ])))));
+    *ctx.result.borrow_mut() = Some(Rc::new(RefCell::new(SdkResult::new(
+        &Value::empty_map(),
+    ))));
+
+    let fetchdef = utility.make_fetch_def(&ctx).expect("should not error");
+    assert_eq!(
+        get_str(&fetchdef, "body").as_deref(),
+        Some("{\"thing\":{\"items\":[1,true,{\"box\":\"a  b\"}]}}")
+    );
+
+    // A string goes as given on a point that declares no JSON body, and bytes
+    // on a point that declares a raw one.
+    let bytes = ja(vec![Value::Num(123.0), Value::Num(10.0), Value::Num(125.0)]);
+    for (kind, given) in [("", Value::str("{\n  \"box\": 1\n}")), ("raw", bytes)] {
+        *ctx.point.borrow_mut() = jo(vec![("body", jo(vec![("kind", Value::str(kind))]))]);
+        let spec = ctx.spec.borrow().clone().expect("spec");
+        spec.borrow_mut().body = given.clone();
+        let fetchdef = utility.make_fetch_def(&ctx).expect("should not error");
+        assert_eq!(getp(&fetchdef, "body"), given);
+    }
+}
+
+#[test]
+fn primary_make_fetch_def_number_digits() {
+    let (client, utility) = base_client();
+    let ctx = make_test_full_ctx(&client, &utility);
+    let body = jo(vec![(
+        "n",
+        ja(vec![Value::Num(1234567.89), Value::Num(0.1234567890123456)]),
+    )]);
+    *ctx.spec.borrow_mut() = Some(Rc::new(RefCell::new(Spec::new(&jo(vec![
+        ("base", Value::str("http://localhost:8080")),
+        ("prefix", Value::str("")),
+        ("path", Value::str("items")),
+        ("suffix", Value::str("")),
+        ("params", Value::empty_map()),
+        ("query", Value::empty_map()),
+        ("headers", Value::empty_map()),
+        ("method", Value::str("POST")),
+        ("step", Value::str("start")),
+        ("body", body),
+    ])))));
+    *ctx.result.borrow_mut() = Some(Rc::new(RefCell::new(SdkResult::new(
+        &Value::empty_map(),
+    ))));
+
+    let fetchdef = utility.make_fetch_def(&ctx).expect("should not error");
+    assert_eq!(
+        get_str(&fetchdef, "body").as_deref(),
+        Some("{\"n\":[1234567.89,0.1234567890123456]}")
+    );
+}
+
+#[test]
 fn primary_make_options_basic() {
     let (client, utility) = base_client();
     let mut run = primary_run();
     runsection(&mut run, "makeOptions", move |args| {
         let vin = args[0].clone();
+        let config = match getp(&vin, "config") {
+            Value::Map(m) => Some(vs::clone(&Value::Map(m))),
+            _ => None,
+        };
         let ctx = utility.make_context(
             CtxSpec {
                 options: match getp(&vin, "options") {
                     Value::Map(m) => Some(Value::Map(m)),
                     _ => None,
                 },
-                config: match getp(&vin, "config") {
-                    Value::Map(m) => Some(Value::Map(m)),
-                    _ => None,
-                },
+                config,
+                client: Some(client.clone()),
+                utility: Some(utility.clone()),
                 ..Default::default()
             },
             None,
         );
-        *ctx.client.borrow_mut() = Some(client.clone());
-        *ctx.utility.borrow_mut() = Some(utility.clone());
         utility.make_options(&ctx)
     });
 }
@@ -855,8 +1010,7 @@ fn primary_make_request_basic() {
     let mut run = primary_run();
     runsection(&mut run, "makeRequest", move |args| {
         let ctxmap = args[0].clone();
-        let ctx = make_ctx_from_map(&ctxmap, &client, &utility);
-        *ctx.options.borrow_mut() = client.options_map();
+        let ctx = make_ctx_with(&ctxmap, &client, &utility, Some(client.options()));
 
         utility.make_request(&ctx)?;
 
@@ -881,7 +1035,6 @@ fn primary_make_response_basic() {
     runsection(&mut run, "makeResponse", move |args| {
         let ctxmap = args[0].clone();
         let ctx = make_ctx_from_map(&ctxmap, &client, &utility);
-        fixctx(&ctx, &client);
 
         utility.make_response(&ctx)?;
 
@@ -976,8 +1129,7 @@ fn primary_make_spec_basic() {
 
     runsection(&mut run, "makeSpec", move |args| {
         let ctxmap = args[0].clone();
-        let ctx = make_ctx_from_map(&ctxmap, &spec_client, &spec_utility);
-        *ctx.options.borrow_mut() = spec_client.options_map();
+        let ctx = make_ctx_with(&ctxmap, &spec_client, &spec_utility, Some(spec_client.options()));
 
         spec_utility.make_spec(&ctx)?;
 
@@ -1030,6 +1182,39 @@ fn primary_make_point_basic() {
     );
 }
 
+// The context takes no entity from a map, so the op is resolved here as
+// Context would resolve it; a refusal is read as its code.
+#[test]
+fn primary_make_point_corpus() {
+    let (client, utility) = base_client();
+    let mut run = primary_run();
+    runsection(&mut run, "makePoint", move |args| {
+        let ctxmap = args[0].clone();
+        let ctx = make_ctx_from_map(&ctxmap, &client, &utility);
+        let entname = get_str(&getp(&ctxmap, "entity"), "name").unwrap_or_default();
+        let opname = get_str(&ctxmap, "opname").unwrap_or_default();
+        let input = if "update" == opname || "create" == opname || "patch" == opname {
+            "data"
+        } else {
+            "match"
+        };
+        let points = getp(
+            &getp(&getp(&getp(&getp(&ctxmap, "config"), "entity"), &entname), "op"),
+            &opname,
+        );
+        *ctx.op.borrow_mut() = Rc::new(Operation::new(&jo(vec![
+            ("entity", Value::str(&entname)),
+            ("name", Value::str(&opname)),
+            ("input", Value::str(input)),
+            ("points", getp(&points, "points")),
+        ])));
+        match utility.make_point(&ctx) {
+            Ok(point) => Ok(point),
+            Err(err) => Ok(jo(vec![("code", Value::str(&err.code))])),
+        }
+    });
+}
+
 #[test]
 fn primary_make_url_basic() {
     let (client, utility) = base_client();
@@ -1080,7 +1265,11 @@ fn primary_param_basic() {
             }
         };
         let ctx = make_ctx_from_map(&ctxmap, &client, &utility);
-        let paramdef = args[1].clone();
+        // The corpus names the parameter; param takes its record.
+        let paramdef = match &args[1] {
+            Value::Str(name) => ParamDef { name: name.clone(), ..ParamDef::default() },
+            other => ParamDef::from_value(other),
+        };
 
         let result = utility.param(&ctx, &paramdef);
 
@@ -1098,25 +1287,18 @@ fn primary_param_basic() {
     });
 }
 
-// Where this SDK's prepare_auth puts the credential, probed once over empty
-// headers and query. `pair` is the `<scheme>=` lead-in of a cookie
-// credential, which rides the header bag under "cookie".
+// Where a client's prepare_auth puts the credential, probed once over empty
+// headers and query. `pair` is the `<name>=` lead-in of a cookie credential,
+// which rides the header bag under "cookie".
 struct AuthCred {
     query: bool,
     name: String,
     pair: String,
 }
 
-fn auth_credential() -> Option<AuthCred> {
-    let client = test_sdk(
-        Value::Noval,
-        jo(vec![
-            ("apikey", Value::str("PROBE")),
-            ("auth", jo(vec![("prefix", Value::str("")), ("basic", Value::Bool(false))])),
-        ]),
-    );
+fn auth_credential(client: &Rc<VoxgigSolardemoSDK>) -> Option<AuthCred> {
     let utility = client.get_utility();
-    let ctx = make_test_ctx(&client, &utility);
+    let ctx = make_test_ctx(client, &utility);
     let spec = Rc::new(RefCell::new(Spec::new(&jo(vec![("step", Value::str("s"))]))));
     *ctx.spec.borrow_mut() = Some(spec.clone());
     utility.prepare_auth(&ctx).ok()?;
@@ -1126,10 +1308,9 @@ fn auth_credential() -> Option<AuthCred> {
             .map(|k| { let v = vs::lookup(&bag, &vs::Value::str(k.clone())); (k, v) });
         if let Some((name, value)) = first {
             let text = value.as_str().unwrap_or("");
-            let pair = if !query && "cookie" == name && text.ends_with("=PROBE") {
-                text[..text.len() - "PROBE".len()].to_string()
-            } else {
-                String::new()
+            let pair = match text.find('=') {
+                Some(at) if !query && "cookie" == name => text[..=at].to_string(),
+                _ => String::new(),
             };
             return Some(AuthCred { query, name, pair });
         }
@@ -1182,25 +1363,34 @@ fn auth_retarget(node: &Json, cred: &AuthCred) -> Json {
 // is the regression this section exists to catch.
 #[test]
 fn primary_prepare_auth_basic() {
-    if !matches!(getp(&getp(&voxgig_solardemo_sdk::make_config(), "options"), "auth"), Value::Map(_)) {
+    if !matches!(getp(&at_home(&getp(&voxgig_solardemo_sdk::make_config(), "options")), "auth"), Value::Map(_)) {
         println!("SKIP prepareAuth: this SDK's config declares no auth, so it places no credential");
         return;
     }
+    // The case sends its key as given: a scheme that encodes or signs it cannot.
     let mut run = primary_run();
-    let cred = auth_credential().expect("prepare_auth placed no credential in headers or query");
+    let setup = tostruct(&jpath(&run.spec, &["prepareAuth", "DEF", "setup", "a"]));
+    let setup_opts = match keyed(&setup, &RAW) {
+        Some(opts) => opts,
+        None => {
+            println!("SKIP prepareAuth: {}", if keyed(&setup, &PLACING).is_none() { UNKEYED } else { UNRAW });
+            return;
+        }
+    };
+    let auth_client = test_sdk(Value::Noval, setup_opts);
+    let cred = auth_credential(&auth_client)
+        .expect("prepare_auth placed no credential in headers or query");
     if let Json::Map(sections) = &mut run.spec {
         if let Some(section) = sections.get_mut("prepareAuth") {
             *section = auth_retarget(section, &cred);
         }
     }
-    let setup_opts = tostruct(&jpath(&run.spec, &["prepareAuth", "DEF", "setup", "a"]));
-    let auth_client = test_sdk(Value::Noval, setup_opts);
     let auth_utility = auth_client.get_utility();
 
     runsection(&mut run, "prepareAuth", move |args| {
         let ctxmap = args[0].clone();
-        let ctx = make_ctx_from_map(&ctxmap, &auth_client, &auth_utility);
-        fixctx(&ctx, &auth_client);
+        // The client's own option table, scheme and all.
+        let ctx = make_ctx_with(&ctxmap, &auth_client, &auth_utility, Some(Value::Noval));
 
         auth_utility.prepare_auth(&ctx)?;
 
@@ -1224,8 +1414,7 @@ fn primary_prepare_body_basic() {
     let mut run = primary_run();
     runsection(&mut run, "prepareBody", move |args| {
         let ctx = make_ctx_from_map(&args[0].clone(), &client, &utility);
-        fixctx(&ctx, &client);
-        Ok(utility.prepare_body(&ctx))
+        utility.prepare_body(&ctx)
     });
 }
 
@@ -1295,7 +1484,6 @@ fn primary_result_basic_basic() {
     let mut run = primary_run();
     runsection(&mut run, "resultBasic", move |args| {
         let ctx = make_ctx_from_map(&args[0].clone(), &client, &utility);
-        fixctx(&ctx, &client);
 
         let result = utility.result_basic(&ctx);
 
@@ -1413,10 +1601,217 @@ fn primary_transform_response_basic() {
 // keep new_sdk / to_map referenced (parity helpers).
 #[test]
 fn primary_new_sdk_smoke() {
-    // A templated base URL with no default refuses a client with no options.
+    // A client with no options is refused where the base URL is templated with
+    // no default, where the API requires a credential, or where it signs and
+    // the client has no signer switched on.
     match new_sdk() {
         Ok(client) => assert_eq!(*client.mode.borrow(), "live"),
-        Err(err) => assert_eq!(err.code, "server_var_required"),
+        Err(err) => assert!(["server_var_required", "auth_required", "hmac_inactive"].contains(&err.code.as_str()),
+            "{}", err.code),
     }
     let _ = to_map(&Value::Noval);
+}
+
+// Cases a closed value union cannot state: the data and the match are a
+// `Value`, which holds no source, so a source sits only beside the data, by
+// field name. One passed under a field not declared binary is refused, as the
+// sections' other cases check.
+const INEXPRESSIBLE: &[&str] = &[
+    "multipart: a source nested in other data is refused",
+    "multipart: a source in the match is refused",
+    "a source in a record",
+];
+
+// A codec section a project's corpus has not pulled yet is skipped, as is one
+// for a codec this SDK was generated without: its model has no such point.
+fn runcodec<F>(name: &str, kind: &str, codec: Option<&str>, subject: F)
+where
+    F: FnMut(&mut Vec<Value>) -> Result<Value, VoxgigSolardemoError> + 'static,
+{
+    let mut run = primary_run();
+    let section = run.set(&[name, kind]);
+    if section.isabsent() {
+        println!("SKIP {}.{}: this project's test.json has no such section", name, kind);
+        return;
+    }
+    if let Some(codec) = codec {
+        if !voxgig_solardemo_sdk::utility::codec::CODECS.contains(&codec) {
+            println!("SKIP {}.{}: this SDK was generated without a {} codec", name, kind, codec);
+            return;
+        }
+    }
+    let all = section.get("set").aslist().cloned().unwrap_or_default();
+    assert!(!all.is_empty(), "test corpus section '{}.{}' is EMPTY", name, kind);
+    let kept: Vec<Json> = all
+        .into_iter()
+        .filter(|entry| !INEXPRESSIBLE.contains(&entry.get("name").asstr().unwrap_or("")))
+        .collect();
+    let mut entries: Vec<(&str, Json)> = Vec::new();
+    if let Some(m) = section.asmap() {
+        for (k, v) in m.iter().filter(|(k, _)| "set" != k.as_str()) {
+            entries.push((k.as_str(), v.clone()));
+        }
+    }
+    entries.push(("set", Json::list(kept)));
+    let section = Json::map(entries);
+
+    let before = run.failures.len();
+    run.run_set_args(&section, true, &format!("{}.{}", name, kind), subject);
+    if before < run.failures.len() {
+        panic!("{}", run.failures[before..].join("\n"));
+    }
+}
+
+fn marker_bytes(val: &Value, key: &str) -> Option<Vec<u8>> {
+    match getp(val, key) {
+        Value::Str(s) => Some(s.chars().map(|c| c as u32 as u8).collect()),
+        _ => None,
+    }
+}
+
+// `source$` (latin1) is a source built by binary().bytes, `bytes$` bytes.
+fn marked_source(val: &Value) -> Option<BinarySource> {
+    if let Some(data) = marker_bytes(val, "source$") {
+        return Some(BinarySource::bytes(
+            data,
+            get_str(val, "name").as_deref(),
+            get_str(val, "type").as_deref(),
+        ));
+    }
+    marker_bytes(val, "bytes$").map(|data| BinarySource::bytes(data, None, None))
+}
+
+// The data's top-level sources move beside it, as a caller passes them.
+fn sourced_data(data: &Value) -> (Value, Sources) {
+    let out = Value::empty_map();
+    let mut sources = Vec::new();
+    if let Value::Map(m) = data {
+        for (k, v) in m.borrow().iter() {
+            if let Some(src) = marked_source(v) {
+                sources.push((k.clone(), src));
+            } else if let Value::List(items) = v {
+                let srcs: Vec<BinarySource> = items.borrow().iter().filter_map(marked_source).collect();
+                if !srcs.is_empty() && srcs.len() == items.borrow().len() {
+                    sources.extend(srcs.into_iter().map(|s| (k.clone(), s)));
+                } else {
+                    setp(&out, k, v.clone());
+                }
+            } else {
+                setp(&out, k, v.clone());
+            }
+        }
+    }
+    (out, sources)
+}
+
+// Bytes as the pipeline carries them.
+fn sourced_bytes(val: &Value) -> Value {
+    match marker_bytes(val, "bytes$") {
+        Some(data) => bytes_value(&data),
+        None => val.clone(),
+    }
+}
+
+fn latin1_of(body: &Value) -> Value {
+    match body {
+        Value::List(_) => match voxgig_solardemo_sdk::utility::media::body_bytes(body) {
+            Some(bytes) => Value::str(bytes.iter().map(|b| *b as char).collect::<String>()),
+            None => body.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn boundary_client() -> (Rc<VoxgigSolardemoSDK>, Rc<Utility>) {
+    let (client, utility) = base_client();
+    *utility.multipart_boundary.borrow_mut() = Rc::new(|_ctx| "BOUNDARY".to_string());
+    (client, utility)
+}
+
+fn body_codec(kind: &'static str) {
+    let (client, utility) = boundary_client();
+    runcodec("prepareBody", kind, if "raw" == kind { None } else { Some(kind) }, move |args| {
+        let ctxmap = args[0].clone();
+        let (reqdata, sources) = sourced_data(&getp(&ctxmap, "reqdata"));
+        setp(&ctxmap, "reqdata", reqdata);
+        let ctx = make_ctx_from_map(&ctxmap, &client, &utility);
+        *ctx.passed.borrow_mut() = sources;
+        *ctx.spec.borrow_mut() =
+            Some(Rc::new(RefCell::new(Spec::new(&jo(vec![("headers", Value::empty_map())])))));
+        let body = utility.prepare_body(&ctx)?;
+        let out = jo(vec![("body", latin1_of(&body))]);
+        let spec = ctx.spec.borrow().clone().unwrap();
+        if let Value::Str(ty) = getp(&spec.borrow().headers, "content-type") {
+            setp(&out, "type", Value::str(ty));
+        }
+        Ok(out)
+    });
+}
+
+#[test]
+fn primary_body_form() {
+    body_codec("form");
+}
+
+#[test]
+fn primary_body_multipart() {
+    body_codec("multipart");
+}
+
+#[test]
+fn primary_body_raw() {
+    body_codec("raw");
+}
+
+#[test]
+fn primary_resbody_raw() {
+    let (client, utility) = base_client();
+    runcodec("resultBody", "raw", Some("raw"), move |args| {
+        let ctxmap = args[0].clone();
+        let response = getp(&ctxmap, "response");
+        if let Value::Map(_) = response {
+            setp(&response, "body", sourced_bytes(&getp(&response, "body")));
+        }
+        let ctx = make_ctx_from_map(&ctxmap, &client, &utility);
+        let result = utility.result_body(&ctx).expect("a result");
+        if let Some(err) = result.borrow().err.clone() {
+            return Err(err);
+        }
+        setp(&ctxmap, "result", jo(vec![("body", result.borrow().body.clone())]));
+        let transfer = ctx.ctrl.borrow().borrow().transfer.clone();
+        if let Some(bytes) = transfer.and_then(|t| t.borrow().bytes.clone()) {
+            let t = getp(&getp(&ctxmap, "ctrl"), "transfer");
+            setp(&t, "bytes", latin1_of(&bytes_value(&bytes)));
+        }
+        Ok(Value::Noval)
+    });
+}
+
+#[test]
+fn primary_fetchdef_encoded() {
+    let (client, utility) = base_client();
+    runcodec("makeFetchDef", "encoded", None, move |args| {
+        let ctxmap = args[0].clone();
+        let spec = getp(&ctxmap, "spec");
+        setp(&spec, "body", sourced_bytes(&getp(&spec, "body")));
+        let ctx = make_ctx_from_map(&ctxmap, &client, &utility);
+        let fetchdef = utility.make_fetch_def(&ctx)?;
+        setp(&fetchdef, "body", latin1_of(&getp(&fetchdef, "body")));
+        Ok(fetchdef)
+    });
+}
+
+#[test]
+fn primary_clean_binary() {
+    let (client, utility) = base_client();
+    runcodec("clean", "binary", None, move |args| {
+        let ctxmap = args[0].clone();
+        let spec = getp(&ctxmap, "spec");
+        if let Value::Map(_) = spec {
+            setp(&spec, "body", sourced_bytes(&getp(&spec, "body")));
+        }
+        let ctx = make_ctx_from_map(&ctxmap, &client, &utility);
+        let val = if Value::str("spec$") == args[1] { spec } else { args[1].clone() };
+        Ok(utility.clean(&ctx, &val))
+    });
 }

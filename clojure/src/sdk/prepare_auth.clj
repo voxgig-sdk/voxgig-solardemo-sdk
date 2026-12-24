@@ -2,8 +2,8 @@
 ;;
 ;; PART OF THE sdk.core NAMESPACE, not a namespace of its own: core.clj reads
 ;; this file with `(load "prepare_auth")` at the point u-prepare-auth used to
-;; be defined, so oget / ctx-error / client-options-map are already in scope
-;; and base-utility-map's `:prepare-auth u-prepare-auth` still resolves.
+;; be defined, so oget / ctx-error / option are already in scope and
+;; base-utility-map's `:prepare-auth u-prepare-auth` still resolves.
 (in-ns 'sdk.core)
 
 ;; This SDK is configured with authentication off, so there is no credential
@@ -11,8 +11,6 @@
 ;; HEADER-AUTH remains part of sdk.core's public surface because
 ;; feature/secrets reads core/HEADER-AUTH.
 (def HEADER-AUTH "authorization")
-(def OPTION-APIKEY "apikey")
-(def NOT-FOUND "__NOTFOUND__")
 
 (defn u-prepare-auth [ctx]
   (let [spec (oget ctx :spec)]

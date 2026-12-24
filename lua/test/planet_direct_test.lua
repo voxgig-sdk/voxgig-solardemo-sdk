@@ -59,6 +59,7 @@ describe("PlanetDirect", function()
       assert.are.equal(200, helpers.to_int(result["status"]))
       assert.is_table(result["data"])
       assert.are.equal(2, #result["data"])
+      assert.are.equal(setup.body, result["text"])
       assert.are.equal(1, #setup.calls)
     end
   end)
@@ -125,6 +126,7 @@ describe("PlanetDirect", function()
       if type(result["data"]) == "table" then
         assert.are.equal("direct01", result["data"]["id"])
       end
+      assert.are.equal(setup.body, result["text"])
       assert.are.equal(1, #setup.calls)
     end
   end)
@@ -154,7 +156,7 @@ function planet_direct_setup(mockres)
         merged_opts[_k] = _v
       end
     end
-    local client = sdk.new(merged_opts)
+    local client = sdk.new(runner.at_path(merged_opts))
     local idmap = env["VOXGIG_SOLARDEMO_TEST_PLANET_ENTID"]
     return {
       client = client,
@@ -164,6 +166,11 @@ function planet_direct_setup(mockres)
     }
   end
 
+  if mockres == nil then
+    mockres = { id = "direct01" }
+  end
+  local body = json.encode(mockres)
+
   local function mock_fetch(url, init)
     table.insert(calls, { url = url, init = init })
     return {
@@ -171,26 +178,25 @@ function planet_direct_setup(mockres)
       statusText = "OK",
       headers = {},
       json = function()
-        if mockres ~= nil then
-          return mockres
-        end
-        return { id = "direct01" }
+        return mockres
       end,
-      body = "mock",
+      body = body,
     }, nil
   end
 
-  local client = sdk.new({
+  local client = sdk.new(runner.at_path({
+    auth = { active = false },
     base = "http://localhost:8080",
     system = {
       fetch = mock_fetch,
     },
-  })
+  }))
 
   return {
     client = client,
     calls = calls,
     live = false,
     idmap = {},
+    body = body,
   }
 end

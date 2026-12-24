@@ -17,6 +17,33 @@ object Media {
     m == "application/json" || m == "text/json" || m.endsWith("+json")
   }
 
+  // Every response type a point declares, in model order.
+  def declaredMedia(point: Object): JList[String] = {
+    val res = Struct.getprop(point, "response")
+    val types = new ArrayList[String]()
+    Struct.getprop(res, "media") match { case m: String if m.nonEmpty => types.add(m); case _ => }
+    Struct.getprop(res, "alternatives") match {
+      case alts: JList[_] =>
+        alts.forEach { alt =>
+          Struct.getprop(alt, "media") match { case m: String if m.nonEmpty => types.add(m); case _ => }
+        }
+      case _ =>
+    }
+    types
+  }
+
+  // The declared type a call names with ctrl.accept, in its declared spelling.
+  def chosenMedia(point: Object, accept: String): String = {
+    val want = accept.trim.toLowerCase(java.util.Locale.ROOT)
+    val it = declaredMedia(point).iterator()
+    var found: String = null
+    while (found == null && it.hasNext) {
+      val media = it.next()
+      if (want == media.toLowerCase(java.util.Locale.ROOT)) found = media
+    }
+    found
+  }
+
   // The declared JSON type alone, else every declared type in the model's
   // order; null when no success response declares a body.
   def acceptOf(point: Object): String = {
@@ -53,7 +80,7 @@ object Media {
   // on a point that declares a JSON body.
   def requestBody(point: Object, body: Object): Object = body match {
     case _: Array[Byte] | _: java.io.InputStream => body
-    case _ if Struct.isnode(body) || isJsonRequest(point) => Struct.jsonify(body)
+    case _ if Struct.isnode(body) || isJsonRequest(point) => Struct.jsonify(body, java.util.Map.of("indent", 0))
     case _ => body
   }
 
@@ -83,14 +110,38 @@ object Media {
     headers
   }
 
-  // Bytes, an InputStream or a String, sent as they are. An InputStream can be
-  // read once, so it is read here, before the first attempt, and a retry sends
-  // the same bytes again.
-  def rawBody(reqdata: JMap[String, Object]): Object = {
-    val body = if (reqdata == null) null else reqdata.get(RawBody)
+  // Bytes, an InputStream, a source or a String, sent as they are. An
+  // InputStream can be read once, so it is read here, before the first
+  // attempt, and a retry sends the same bytes again.
+  def rawBody(ctx: SCALAPACKAGE.core.Context, sources: JMap[String, Object]): Object = {
+    val body = if (sources == null) null else sources.get(RawBody)
     body match {
-      case stream: java.io.InputStream => stream.readAllBytes()
+      case source: SCALAPACKAGE.core.BinarySource => source.data
+      case source: SCALAPACKAGE.core.BinarySourceBase =>
+        new SCALAPACKAGE.core.BodyPlan(Seq(source), source.mediaType)
+      case stream: java.io.InputStream => readWithin(ctx, stream)
       case other => other
     }
+  }
+
+  // A caller's bare stream, read whole within limit.buffer; past it the read
+  // stops, the stream is closed, and nothing is sent.
+  private def readWithin(ctx: SCALAPACKAGE.core.Context, stream: java.io.InputStream): Array[Byte] = {
+    val max = Transfer.numericOption(OptionUtility.option(ctx, OptionUtility.OPTION.get("limit.buffer")), 16777216L)
+    val out = new java.io.ByteArrayOutputStream()
+    val buf = new Array[Byte](8192)
+    var n = stream.read(buf)
+    while (0 <= n) {
+      if (max < out.size().toLong + n) {
+        try stream.close() catch { case _: Exception => }
+        throw ctx.makeError("binary_too_large", "A stream given as the body is read into memory " +
+          "before it is sent, and this one is longer than " + OptionUtility.path("limit.buffer") +
+          " (" + max + " bytes): " +
+          "send it as client.binary.stream(...), which the binary feature streams.")
+      }
+      out.write(buf, 0, n)
+      n = stream.read(buf)
+    }
+    out.toByteArray
   }
 }

@@ -1,7 +1,8 @@
 # VoxgigSolardemo SDK metrics feature
 #
 # Statistics capture. Records per-operation counters and latency for every
-# call: totals plus a breakdown keyed by "<entity>.<op>". Timing starts at
+# call: totals plus a breakdown keyed by "<entity>.<op>", or
+# "<entity>.<op>:<action>" for a custom action. Timing starts at
 # endpoint resolution (PrePoint) and stops when the call returns (PreDone)
 # or fails (PreUnexpected) - exactly once per operation. The clock is
 # injectable ("now", ms) for deterministic tests.
@@ -18,6 +19,8 @@ BEGIN { $__dir = File::Basename::dirname(Cwd::abs_path(__FILE__)) }
 require(Cwd::abs_path("$__dir/../lib/Voxgig/Struct.pm"));
 require(Cwd::abs_path("$__dir/../core/helpers.pm"));
 require(Cwd::abs_path("$__dir/base_feature.pm"));
+require(Cwd::abs_path("$__dir/../utility/transfer.pm"));
+require(Cwd::abs_path("$__dir/../utility/op_key.pm"));
 
 package VoxgigSolardemoMetricsFeature;
 
@@ -91,8 +94,7 @@ sub _record {
 
   my $m = $self->{client}{_metrics};
   return unless $m;
-  my $key = ($ctx->{op} ? $ctx->{op}{entity} : '_') . '.'
-    . ($ctx->{op} ? $ctx->{op}{name} : '_');
+  my $key = VoxgigSolardemoUtilities::op_file_key($ctx);
 
   my $op = $m->{ops}{$key};
   if (!$op) {
@@ -102,7 +104,31 @@ sub _record {
 
   $self->_bump($m->{total}, $ok, $dur);
   $self->_bump($op, $ok, $dur);
+
+  # Bytes a file transfer moved, beside the counts; never the bytes.
+  my $moved = VoxgigSolardemoUtilities::transfer_moved($ctx);
+  if ($moved && defined $moved->{bytes}) {
+    my $way = 'read' eq $moved->{direction} ? 'read' : 'written';
+    for my $bucket ($m->{total}, $op) {
+      $bucket->{bytes} //= { 'read' => 0, 'written' => 0 };
+      $bucket->{bytes}{$way} += $moved->{bytes};
+    }
+  }
+
+  my $sink = $self->{options}{sink};
+  if (ref $sink eq 'CODE') {
+    eval { $sink->($self->_counters($ctx, $m)) };
+  }
   return;
+}
+
+# Each bucket is cleaned on its own, so a sensitive word in an operation name
+# cannot mask the counters filed under it.
+sub _counters {
+  my ($self, $ctx, $m) = @_;
+  my $clean = $ctx->{utility}{clean};
+  my %ops = map { $_ => $clean->($ctx, $m->{ops}{$_}) } keys %{ $m->{ops} };
+  return { 'total' => $clean->($ctx, $m->{total}), 'ops' => \%ops };
 }
 
 sub _bump {

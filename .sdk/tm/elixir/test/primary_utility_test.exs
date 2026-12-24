@@ -38,7 +38,8 @@ defmodule VoxgigSolardemo.PrimaryUtilityTest do
     testfile = Path.join(File.cwd!(), "SDKREL/.sdk/test/test.json")
     sdk = VoxgigSolardemo.test()
     runner = O.make_runner(testfile, sdk)
-    {:ok, run: runner.("primary"), sdk: sdk}
+    run = runner.("primary")
+    {:ok, run: %{run | spec: O.translated_corpus(run.spec)}, sdk: sdk}
   end
 
   # --- corpus plumbing -----------------------------------------------------
@@ -105,12 +106,21 @@ defmodule VoxgigSolardemo.PrimaryUtilityTest do
 
     ctx = VoxgigSolardemo.Context.new(ctxmap, nil)
     S.setprop(ctx, "utility", util)
+
     S.setprop(ctx, "config", S.getprop(rootctx, "config"))
 
     if Keyword.get(opts, :client, false), do: S.setprop(ctx, "client", sdk)
 
     if S.getprop(ctx, "options") == nil do
       S.setprop(ctx, "options", Keyword.get(opts, :options) || S.getprop(rootctx, "options"))
+    end
+
+    # A context starts with no step output; a case may set some, such as the auth step's mark.
+    outmap = S.getprop(ctxmap, "out")
+
+    if S.ismap(outmap) do
+      out = S.getprop(ctx, "out")
+      Enum.each(S.keysof(outmap), fn k -> S.setprop(out, k, S.getprop(outmap, k)) end)
     end
 
     specmap = S.getprop(ctxmap, "spec")
@@ -224,11 +234,11 @@ defmodule VoxgigSolardemo.PrimaryUtilityTest do
     out
   end
 
-  # Where this SDK's prepare_auth puts the credential, probed once over empty
-  # headers and query. `pair` is the `<scheme>=` lead-in of a cookie
-  # credential, which rides the header bag under "cookie".
-  defp auth_credential do
-    probe = VoxgigSolardemo.test(nil, S.jm(["apikey", "PROBE", "auth", S.jm(["prefix", "", "basic", false])]))
+  # Where prepare_auth puts the credential of a client of these options,
+  # probed once over empty headers and query. `pair` is the `<scheme>=`
+  # lead-in of a cookie credential, which rides the header bag under "cookie".
+  defp auth_credential(authopts) do
+    probe = VoxgigSolardemo.test(nil, O.at_path(O.bound(authopts, key: "PROBE")))
     specmap = S.jm(["headers", S.jm([]), "query", S.jm([]), "step", "s"])
     ctx = livectx(S.jm(["spec", specmap]), sdk: probe, client: true)
     U.prepare_auth(ctx)
@@ -353,6 +363,27 @@ defmodule VoxgigSolardemo.PrimaryUtilityTest do
 
     runsection.("makeUrl", fn args -> ctxrun.(args, base, &U.make_url/1) end)
 
+    # livectx gives the client's config, so the corpus's own config and the op
+    # it names are put back; a refusal is read as its code.
+    runsection.("makePoint", fn args ->
+      node = argnode(args, 0)
+      ctx = livectx(node, base)
+      config = S.getprop(node, "config")
+      S.setprop(ctx, "config", config)
+      entname = S.getprop(S.getprop(node, "entity"), "name") || ""
+      opname = S.getprop(node, "opname") || ""
+      inpt = if opname in ["update", "create", "patch"], do: "data", else: "match"
+      points = S.getprop(S.getpath(config, "entity." <> entname <> ".op." <> opname), "points")
+
+      S.setprop(ctx, "op", VoxgigSolardemo.Operation.new(
+        S.jm(["entity", entname, "name", opname, "input", inpt, "points", points])))
+
+      case U.make_point(ctx) do
+        {_, err} when err != nil -> S.jm(["code", err.code])
+        {point, _} -> point
+      end
+    end)
+
     runsection.("operator", fn args ->
       op = VoxgigSolardemo.Operation.new(argnode(args, 0))
 
@@ -367,7 +398,9 @@ defmodule VoxgigSolardemo.PrimaryUtilityTest do
     runsection.("param", fn args ->
       node = argnode(args, 0)
       ctx = livectx(node, base)
-      out = unwrap(U.param(ctx, Enum.at(args, 1)))
+      name = Enum.at(args, 1)
+      paramdef = if is_binary(name), do: S.jm(["name", name]), else: name
+      out = unwrap(U.param(ctx, paramdef))
       sync(node, ctx)
       out
     end)
@@ -415,7 +448,7 @@ defmodule VoxgigSolardemo.PrimaryUtilityTest do
   # none is the regression this section exists to catch.
   @tag :prepare_auth
   test "the prepareAuth corpus section, on this SDK's own credential", %{run: run} do
-    if nil == S.getprop(S.getprop(VoxgigSolardemo.Config.shared_config(), "options"), "auth") do
+    if nil == S.getprop(O.at_home(S.getprop(VoxgigSolardemo.Config.shared_config(), "options")), "auth") do
       IO.puts("SKIP the prepareAuth corpus section, on this SDK's own credential: " <>
         "this SDK's config declares no auth, so it places no credential")
     else
@@ -426,18 +459,28 @@ defmodule VoxgigSolardemo.PrimaryUtilityTest do
   defp prepare_auth_section(run) do
     O.reset_cases()
 
-    cred = auth_credential()
-    assert cred != nil, "prepare_auth placed no credential in headers or query"
+    # The case sends its key as given: a scheme that encodes or signs it cannot.
+    # Omni keys options where the generator sets them, so the setup goes there and back.
+    setup = O.at_home(setup_opts(run.spec, "prepareAuth"))
+    authopts = O.keyed(setup, O.raw())
 
-    authsdk = VoxgigSolardemo.test(nil, setup_opts(run.spec, "prepareAuth"))
-    node = auth_retarget(section(run.spec, "prepareAuth"), cred)
+    if authopts == nil do
+      IO.puts("SKIP the prepareAuth corpus section, on this SDK's own credential: " <>
+        if(nil == O.keyed(setup), do: O.unkeyed(), else: O.unraw()))
+    else
+      cred = auth_credential(authopts)
+      assert cred != nil, "prepare_auth placed no credential in headers or query"
 
-    run.runsetflags.(node, %{name: "primary.prepareAuth"}, fn args ->
-      ctxrun(args, [sdk: authsdk, client: true], &U.prepare_auth/1)
-    end)
+      authsdk = VoxgigSolardemo.test(nil, O.at_path(authopts))
+      node = auth_retarget(section(run.spec, "prepareAuth"), cred)
 
-    ran = O.cases()
-    IO.puts("\nPRIMARY prepareAuth: CASES #{ran} (vendored omni)")
-    assert ran > 0, "the prepareAuth section executed no cases"
+      run.runsetflags.(node, %{name: "primary.prepareAuth"}, fn args ->
+        ctxrun(args, [sdk: authsdk, client: true], &U.prepare_auth/1)
+      end)
+
+      ran = O.cases()
+      IO.puts("\nPRIMARY prepareAuth: CASES #{ran} (vendored omni)")
+      assert ran > 0, "the prepareAuth section executed no cases"
+    end
   end
 end

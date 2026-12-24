@@ -7,6 +7,7 @@ use Test::More;
 use FindBin;
 use lib "$FindBin::Bin/../lib";
 use Cwd ();
+use JSON::PP ();
 
 use VoxgigSolardemoSDK;
 require(Cwd::abs_path("$FindBin::Bin/runner.pm"));
@@ -64,6 +65,7 @@ DIRECT_LIST: {
     is(VoxgigSolardemoHelpers::to_int($result->{status}), 200, 'direct-list-planet: status');
     ok(Voxgig::Struct::islist($result->{data}), 'direct-list-planet: data is array');
     is(scalar @{ $result->{data} }, 2, 'direct-list-planet: data length');
+    is($result->{text}, $setup->{body}, 'direct-list-planet: text is the body sent');
     is(scalar @{ $setup->{calls} }, 1, 'direct-list-planet: 1 call');
   }
 }
@@ -138,6 +140,7 @@ DIRECT_LOAD: {
     if (Voxgig::Struct::ismap($result->{data})) {
       is($result->{data}{id}, 'direct01', 'direct-load-planet: id');
     }
+    is($result->{text}, $setup->{body}, 'direct-load-planet: text is the body sent');
     is(scalar @{ $setup->{calls} }, 1, 'direct-load-planet: 1 call');
   }
 }
@@ -160,9 +163,9 @@ sub planet_direct_setup {
     # live_client_options() FIRST so the generated fields below win:
     # sdk-test-control.json's test.client.options adds to the live client,
     # it does not redirect it (a later key wins in a Perl hash literal).
-    my $client = VoxgigSolardemoSDK->new({
+    my $client = VoxgigSolardemoSDK->new(VoxgigSolardemoTestRunner::at_path({
       %{ VoxgigSolardemoTestRunner::live_client_options() },
-    });
+    }));
     my $idmap = $env->{'VOXGIG_SOLARDEMO_TEST_PLANET_ENTID'};
     return {
       'client' => $client,
@@ -172,6 +175,9 @@ sub planet_direct_setup {
     };
   }
 
+  $mockres = { 'id' => 'direct01' } unless defined $mockres;
+  my $body = JSON::PP->new->canonical->encode($mockres);
+
   my $mock_fetch = sub {
     my ($url, $init) = @_;
     push @$calls, { 'url' => $url, 'init' => $init };
@@ -179,25 +185,25 @@ sub planet_direct_setup {
       'status' => 200,
       'statusText' => 'OK',
       'headers' => {},
-      'json' => sub {
-        return defined $mockres ? $mockres : { 'id' => 'direct01' };
-      },
-      'body' => 'mock',
+      'json' => sub { return $mockres; },
+      'body' => $body,
     }, undef);
   };
 
-  my $client = VoxgigSolardemoSDK->new({
+  my $client = VoxgigSolardemoSDK->new(VoxgigSolardemoTestRunner::at_path({
+    'auth' => { 'active' => 0 },
     'base' => 'http://localhost:8080',
     'system' => {
       'fetch' => $mock_fetch,
     },
-  });
+  }));
 
   return {
     'client' => $client,
     'calls' => $calls,
     'live' => 0,
     'idmap' => {},
+    'body' => $body,
   };
 }
 

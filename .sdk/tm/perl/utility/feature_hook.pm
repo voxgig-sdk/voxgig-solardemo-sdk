@@ -9,6 +9,7 @@ package VoxgigSolardemoUtilities;
 
 our %REGISTRY;
 
+# (VoxgigSolardemoContext $ctx, Str $name) -> undef
 $REGISTRY{feature_hook} = sub {
   my ($ctx, $name) = @_;
   return unless $ctx->{client};

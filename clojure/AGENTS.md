@@ -51,13 +51,13 @@ run from the runtime under `.sdk/tm/clojure/`: customise them there.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | — | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | — | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | — | `PreRequest` |
 | **metrics** — Metrics | — | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | — | `PreRequest`, `PreResult` |
 | **ratelimit** — Rate limiting | — | — |
 | **retry** — Retry | — | — |
-| **secrets** — Secrets | `.sdk/tm/clojure/feature/secrets/` | `PreSpec` |
+| **secrets** — Secrets | `.sdk/tm/clojure/test/sdk/test/feature/secrets.clj` | `PreSpec` |
 | **test** — Test transport | — | `GetData`, `GetMatch`, `PostConstruct`, `PostConstructEntity`, `PrePoint`, `PreRequest`, `PreResponse`, `PreResult`, `PreSpec`, `SetData`, `SetMatch` |
 | **timeout** — Timeout | — | — |
 

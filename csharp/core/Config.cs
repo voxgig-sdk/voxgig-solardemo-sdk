@@ -34,13 +34,14 @@ public static class SdkConfig
                             "x-api-key",
                             "idempotency-key",
                         },
+                        ["trace"] = false,
                     },
                     ["optspec"] = new Dictionary<string, object?>
                     {
                         ["now"] = "`$FUNCTION`",
                         ["onEntry"] = "`$FUNCTION`",
                     },
-                    ["strict"] = false,
+                    ["strict"] = true,
                     ["transport"] = "none",
                 },
                 ["idempotency"] = new Dictionary<string, object?>
@@ -67,7 +68,7 @@ public static class SdkConfig
                     {
                         ["keygen"] = "`$FUNCTION`",
                     },
-                    ["strict"] = false,
+                    ["strict"] = true,
                     ["transport"] = "none",
                 },
                 ["metrics"] = new Dictionary<string, object?>
@@ -79,8 +80,9 @@ public static class SdkConfig
                     ["optspec"] = new Dictionary<string, object?>
                     {
                         ["now"] = "`$FUNCTION`",
+                        ["sink"] = "`$FUNCTION`",
                     },
-                    ["strict"] = false,
+                    ["strict"] = true,
                     ["transport"] = "none",
                 },
                 ["paging"] = new Dictionary<string, object?>
@@ -88,19 +90,30 @@ public static class SdkConfig
                     ["options"] = new Dictionary<string, object?>
                     {
                         ["active"] = false,
-                        ["afterVar"] = "after",
-                        ["cursorParam"] = "cursor",
-                        ["firstVar"] = "first",
-                        ["limitParam"] = "limit",
-                        ["pageParam"] = "page",
-                        ["startPage"] = 1,
+                        ["next"] = "auto",
+                        ["ops"] = new List<object?>
+                        {
+                            "list",
+                        },
+                        ["variable"] = new Dictionary<string, object?>
+                        {
+                            ["after"] = "after",
+                            ["first"] = "first",
+                        },
+                        ["param"] = new Dictionary<string, object?>
+                        {
+                            ["cursor"] = "cursor",
+                            ["limit"] = "limit",
+                            ["page"] = "page",
+                        },
+                        ["start"] = 1,
                     },
                     ["optspec"] = new Dictionary<string, object?>
                     {
                         ["limit"] = "`$NUMBER`",
                         ["ops"] = "`$LIST`",
                     },
-                    ["strict"] = false,
+                    ["strict"] = true,
                     ["transport"] = "none",
                 },
                 ["ratelimit"] = new Dictionary<string, object?>
@@ -108,15 +121,15 @@ public static class SdkConfig
                     ["options"] = new Dictionary<string, object?>
                     {
                         ["active"] = false,
-                        ["burst"] = 5,
                         ["rate"] = 5,
                     },
                     ["optspec"] = new Dictionary<string, object?>
                     {
+                        ["burst"] = "`$NUMBER`",
                         ["now"] = "`$FUNCTION`",
                         ["sleep"] = "`$FUNCTION`",
                     },
-                    ["strict"] = false,
+                    ["strict"] = true,
                     ["transport"] = "wrap",
                 },
                 ["retry"] = new Dictionary<string, object?>
@@ -125,9 +138,6 @@ public static class SdkConfig
                     {
                         ["active"] = false,
                         ["factor"] = 2,
-                        ["maxDelay"] = 2000,
-                        ["minDelay"] = 50,
-                        ["retries"] = 2,
                         ["statuses"] = new List<object?>
                         {
                             408,
@@ -138,13 +148,19 @@ public static class SdkConfig
                             503,
                             504,
                         },
+                        ["delay"] = new Dictionary<string, object?>
+                        {
+                            ["max"] = 2000,
+                            ["min"] = 50,
+                        },
+                        ["count"] = 2,
                     },
                     ["optspec"] = new Dictionary<string, object?>
                     {
                         ["jitter"] = "`$BOOLEAN`",
                         ["sleep"] = "`$FUNCTION`",
                     },
-                    ["strict"] = false,
+                    ["strict"] = true,
                     ["transport"] = "wrap",
                 },
                 ["secrets"] = new Dictionary<string, object?>
@@ -156,10 +172,10 @@ public static class SdkConfig
                         ["exchange"] = new Dictionary<string, object?>
                         {
                             ["active"] = false,
+                            ["grant"] = "refresh_token",
                             ["method"] = "POST",
                             ["path"] = "auth/token",
                             ["redirect"] = "refuse",
-                            ["refresh"] = "",
                             ["request"] = "refresh_token",
                             ["response"] = "access_token",
                             ["retries"] = 1,
@@ -167,12 +183,37 @@ public static class SdkConfig
                             {
                                 401,
                             },
+                            ["url"] = "",
                         },
-                        ["name"] = "apikey",
+                        ["name"] = "",
                         ["providers"] = new List<object?>(),
                     },
-                    ["optspec"] = new Dictionary<string, object?>(),
-                    ["strict"] = false,
+                    ["optspec"] = new Dictionary<string, object?>
+                    {
+                        ["exchange"] = new Dictionary<string, object?>
+                        {
+                            ["url"] = new List<object?>
+                            {
+                                "`$NOF`",
+                                new Dictionary<string, object?>
+                                {
+                                    ["min"] = 1,
+                                },
+                                new List<object?>
+                                {
+                                    "`$EXACT`",
+                                    "",
+                                },
+                                new List<object?>
+                                {
+                                    "`$LIKE`",
+                                    "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]",
+                                },
+                                "`$NIL`",
+                            },
+                        },
+                    },
+                    ["strict"] = true,
                     ["transport"] = "wrap",
                 },
                 ["test"] = new Dictionary<string, object?>
@@ -183,10 +224,24 @@ public static class SdkConfig
                     },
                     ["optspec"] = new Dictionary<string, object?>
                     {
+                        ["binary"] = "`$MAP`",
                         ["entity"] = "`$MAP`",
-                        ["net"] = "`$MAP`",
+                        ["net"] = new Dictionary<string, object?>
+                        {
+                            ["body"] = "`$MAP`",
+                            ["errorTimes"] = "`$NUMBER`",
+                            ["failStatus"] = "`$NUMBER`",
+                            ["failTimes"] = "`$NUMBER`",
+                            ["latency"] = new Dictionary<string, object?>
+                            {
+                                ["max"] = "`$NUMBER`",
+                                ["min"] = "`$NUMBER`",
+                            },
+                            ["offline"] = "`$BOOLEAN`",
+                            ["sleep"] = "`$FUNCTION`",
+                        },
                     },
-                    ["strict"] = false,
+                    ["strict"] = true,
                     ["transport"] = "base",
                 },
                 ["timeout"] = new Dictionary<string, object?>
@@ -202,7 +257,7 @@ public static class SdkConfig
                         ["now"] = "`$FUNCTION`",
                         ["setTimer"] = "`$FUNCTION`",
                     },
-                    ["strict"] = false,
+                    ["strict"] = true,
                     ["transport"] = "wrap",
                 },
             },
@@ -212,11 +267,6 @@ public static class SdkConfig
                 ["headers"] = new Dictionary<string, object?>
                 {
                     ["content-type"] = "application/json",
-                },
-                ["entity"] = new Dictionary<string, object?>
-                {
-                    ["moon"] = new Dictionary<string, object?>(),
-                    ["planet"] = new Dictionary<string, object?>(),
                 },
             },
             ["entity"] = new Dictionary<string, object?>
@@ -334,6 +384,7 @@ public static class SdkConfig
                                             "planet_id",
                                         },
                                     },
+                                    ["credential"] = "none",
                                     ["response"] = new Dictionary<string, object?>
                                     {
                                         ["kind"] = "json",
@@ -406,6 +457,7 @@ public static class SdkConfig
                                             "planet_id",
                                         },
                                     },
+                                    ["credential"] = "none",
                                     ["response"] = new Dictionary<string, object?>
                                     {
                                         ["kind"] = "json",
@@ -498,6 +550,7 @@ public static class SdkConfig
                                             "planet_id",
                                         },
                                     },
+                                    ["credential"] = "none",
                                     ["response"] = new Dictionary<string, object?>
                                     {
                                         ["kind"] = "json",
@@ -590,6 +643,7 @@ public static class SdkConfig
                                             "planet_id",
                                         },
                                     },
+                                    ["credential"] = "none",
                                 },
                             },
                         },
@@ -677,6 +731,7 @@ public static class SdkConfig
                                             "planet_id",
                                         },
                                     },
+                                    ["credential"] = "none",
                                     ["response"] = new Dictionary<string, object?>
                                     {
                                         ["kind"] = "json",
@@ -692,7 +747,11 @@ public static class SdkConfig
                         {
                             new List<object?>
                             {
-                                "$.main.kit.entity.planet",
+                                new Dictionary<string, object?>
+                                {
+                                    ["entity"] = "$.main.kit.entity.planet",
+                                    ["kind"] = "param",
+                                },
                             },
                         },
                     },
@@ -825,6 +884,13 @@ public static class SdkConfig
                                                 ["reqd"] = true,
                                             },
                                         },
+                                        ["path"] = new List<object?>
+                                        {
+                                            new Dictionary<string, object?>
+                                            {
+                                                ["name"] = "id",
+                                            },
+                                        },
                                     },
                                     ["select"] = new Dictionary<string, object?>
                                     {
@@ -834,6 +900,7 @@ public static class SdkConfig
                                             "id",
                                         },
                                     },
+                                    ["credential"] = "none",
                                     ["response"] = new Dictionary<string, object?>
                                     {
                                         ["kind"] = "json",
@@ -896,6 +963,13 @@ public static class SdkConfig
                                                 ["reqd"] = true,
                                             },
                                         },
+                                        ["path"] = new List<object?>
+                                        {
+                                            new Dictionary<string, object?>
+                                            {
+                                                ["name"] = "id",
+                                            },
+                                        },
                                     },
                                     ["select"] = new Dictionary<string, object?>
                                     {
@@ -905,6 +979,7 @@ public static class SdkConfig
                                             "id",
                                         },
                                     },
+                                    ["credential"] = "none",
                                     ["response"] = new Dictionary<string, object?>
                                     {
                                         ["kind"] = "json",
@@ -940,6 +1015,7 @@ public static class SdkConfig
                                     },
                                     ["args"] = new Dictionary<string, object?>(),
                                     ["select"] = new Dictionary<string, object?>(),
+                                    ["credential"] = "none",
                                     ["response"] = new Dictionary<string, object?>
                                     {
                                         ["kind"] = "json",
@@ -983,6 +1059,7 @@ public static class SdkConfig
                                     },
                                     ["args"] = new Dictionary<string, object?>(),
                                     ["select"] = new Dictionary<string, object?>(),
+                                    ["credential"] = "none",
                                     ["response"] = new Dictionary<string, object?>
                                     {
                                         ["kind"] = "json",
@@ -1056,6 +1133,7 @@ public static class SdkConfig
                                             "id",
                                         },
                                     },
+                                    ["credential"] = "none",
                                     ["response"] = new Dictionary<string, object?>
                                     {
                                         ["kind"] = "json",
@@ -1129,6 +1207,7 @@ public static class SdkConfig
                                             "id",
                                         },
                                     },
+                                    ["credential"] = "none",
                                 },
                             },
                         },
@@ -1197,6 +1276,7 @@ public static class SdkConfig
                                             "id",
                                         },
                                     },
+                                    ["credential"] = "none",
                                     ["response"] = new Dictionary<string, object?>
                                     {
                                         ["kind"] = "json",
@@ -1210,6 +1290,14 @@ public static class SdkConfig
                     {
                         ["ancestors"] = new List<object?>(),
                     },
+                },
+            },
+            ["servers"] = new List<object?>
+            {
+                new Dictionary<string, object?>
+                {
+                    ["name"] = "0",
+                    ["url"] = "http://localhost:8901",
                 },
             },
         };

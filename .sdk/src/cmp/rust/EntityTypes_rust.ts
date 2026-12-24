@@ -6,7 +6,7 @@ import {
   File, Content, Folder,
 } from '@voxgig/sdkgen'
 
-import { canonToType, opTypeName, opRequestShape, warnEntityTypeCollisions , deriveEntityNames } from '@voxgig/sdkgen'
+import { canonToType, opTypeName, opTypeShape, warnEntityTypeCollisions , deriveEntityNames, entityCollection } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -15,8 +15,7 @@ import {
 
 import { rustVarName } from './utility_rust'
 
-
-const LANG = 'rust'
+import { LANG, rustTypeName } from './Language_rust'
 
 
 // One rust struct field line. `optional` -> Option<T>. Field names are
@@ -81,12 +80,13 @@ use crate::utility::voxgigstruct::Value;
 
       entityList.forEach((ent: any) => {
         const Name = ent.Name
+        const TypeName = rustTypeName(ent, entityCollection(model))
         const fields = (ent.fields ? each(ent.fields) : [])
           .filter((f: any) => f.a !== false)
 
         emitStruct(
-          `/// ${Name} is the typed data model for the ${ent.name} entity.`,
-          Name,
+          `/// ${TypeName} is the typed data model for the ${ent.name} entity.`,
+          TypeName,
           fields.map((f: any) => ({ name: f.n, type: f.t, optional: false === f.r }))
         )
 
@@ -97,7 +97,7 @@ use crate::utility::voxgigstruct::Value;
           }
 
           const typeName = opTypeName(Name, opname)
-          const { items } = opRequestShape(ent, opname)
+          const { items } = opTypeShape(ent, opname)
 
           emitStruct(
             `/// ${typeName} is the typed request payload for ${Name}.${opname}.`,

@@ -50,13 +50,13 @@ listed here: customise that and regenerate.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | `.sdk/tm/perl/feature/debug_feature.pm` | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | `.sdk/tm/perl/feature/debug_feature.pm` | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | `.sdk/tm/perl/feature/idempotency_feature.pm` | `PreRequest` |
 | **metrics** — Metrics | `.sdk/tm/perl/feature/metrics_feature.pm` | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | `.sdk/tm/perl/feature/paging_feature.pm` | `PreRequest`, `PreResult` |
 | **ratelimit** — Rate limiting | `.sdk/tm/perl/feature/ratelimit_feature.pm` | — |
 | **retry** — Retry | `.sdk/tm/perl/feature/retry_feature.pm` | — |
-| **secrets** — Secrets | `.sdk/tm/perl/feature/secrets/` | `PreSpec` |
+| **secrets** — Secrets | `.sdk/tm/perl/feature/secrets_feature.pm` | `PreSpec` |
 | **test** — Test transport | `.sdk/tm/perl/feature/test_feature.pm` | `GetData`, `GetMatch`, `PostConstruct`, `PostConstructEntity`, `PrePoint`, `PreRequest`, `PreResponse`, `PreResult`, `PreSpec`, `SetData`, `SetMatch` |
 | **timeout** — Timeout | `.sdk/tm/perl/feature/timeout_feature.pm` | — |
 

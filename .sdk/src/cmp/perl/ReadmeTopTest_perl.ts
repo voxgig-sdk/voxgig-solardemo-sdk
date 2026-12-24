@@ -1,5 +1,5 @@
 
-import { cmp, Content, canonKey, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, entityListVar } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,6 +8,8 @@ import {
 } from '@voxgig/apidef'
 
 import { perlStringLiteral } from './utility_perl'
+
+import { LANG } from './Language_perl'
 
 
 // A type-correct Perl literal for a field's canonical type.
@@ -62,7 +64,7 @@ my $client = ${model.const.Name}SDK->test(undef, undef);
       arg = `{ ${chosen.map((it: any) => `${perlStringLiteral(it.name)} => ${perlLit(it.type)}`).join(', ')} }`
     }
     // A list() result is an arrayref — name the variable accordingly.
-    const eVar = eName.toLowerCase() + ('list' === primaryOp ? 's' : '')
+    const eVar = 'list' === primaryOp ? entityListVar(eName.toLowerCase(), LANG) : eName.toLowerCase()
     Content(`my $${eVar} = $client->${eName}->${primaryOp}(${arg});
 `)
     if ('list' === primaryOp) {

@@ -47,6 +47,14 @@ sub new {
     $self->{ctrl}{explain} = $ctrl_raw->{explain} if Voxgig::Struct::ismap($ctrl_raw->{explain});
     $self->{ctrl}{actor} = $ctrl_raw->{actor} if exists $ctrl_raw->{actor};
     $self->{ctrl}{paging} = $ctrl_raw->{paging} if Voxgig::Struct::ismap($ctrl_raw->{paging});
+    $self->{ctrl}{transfer} = $ctrl_raw->{transfer} if Voxgig::Struct::ismap($ctrl_raw->{transfer});
+    $self->{ctrl}{progress} = $ctrl_raw->{progress} if ref $ctrl_raw->{progress} eq 'CODE';
+    # Perl's cancellation primitive: a coderef answering true once the call
+    # is to stop, asked between chunks.
+    $self->{ctrl}{signal} = $ctrl_raw->{signal} if ref $ctrl_raw->{signal} eq 'CODE';
+    $self->{ctrl}{accept} = $ctrl_raw->{accept}
+      if defined $ctrl_raw->{accept} && !ref $ctrl_raw->{accept};
+    $self->{ctrl}{headers} = $ctrl_raw->{headers} if Voxgig::Struct::ismap($ctrl_raw->{headers});
   }
   elsif ($basectx && $basectx->{ctrl}
       && !defined VoxgigSolardemoHelpers::get_ctx_prop($ctxmap, 'opname')) {
@@ -65,6 +73,13 @@ sub new {
   my $o = $gcp->($ctxmap, 'options');
   $self->{options} = Voxgig::Struct::ismap($o) ? $o : ($basectx ? $basectx->{options} : undef);
 
+  # The options read once, by slot, when make_options built them.
+  my $ot = $gcp->($ctxmap, 'optable');
+  $self->{optable} = Voxgig::Struct::islist($ot) ? $ot : ($basectx ? $basectx->{optable} : undef);
+
+  # The clean registry, beside the options rather than in them.
+  $self->{cleancfg} = $gcp->($ctxmap, 'cleancfg') // ($basectx ? $basectx->{cleancfg} : undef);
+
   my $e = $gcp->($ctxmap, 'entity');
   $self->{entity} = defined $e ? $e : ($basectx ? $basectx->{entity} : undef);
 
@@ -78,6 +93,13 @@ sub new {
   $self->{reqdata} = VoxgigSolardemoHelpers::to_map($gcp->($ctxmap, 'reqdata')) || {};
   $self->{match} = VoxgigSolardemoHelpers::to_map($gcp->($ctxmap, 'match')) || {};
   $self->{reqmatch} = VoxgigSolardemoHelpers::to_map($gcp->($ctxmap, 'reqmatch')) || {};
+
+  # The values of the point's binary fields, lifted out of reqdata.
+  my $src = $gcp->($ctxmap, 'sources');
+  $self->{sources} = Voxgig::Struct::ismap($src) ? $src : undef;
+
+  # A binary handle's transfer: the control's own record, counted in place.
+  $self->{transfer} = $self->{ctrl}{transfer};
 
   my $pt = $gcp->($ctxmap, 'point');
   $self->{point} = Voxgig::Struct::ismap($pt) ? $pt : ($basectx ? $basectx->{point} : undef);
@@ -137,6 +159,14 @@ sub resolve_op {
 sub make_error {
   my ($self, $code, $msg) = @_;
   return VoxgigSolardemoError->new($code, $msg, $self);
+}
+
+# A built client's root context keeps the options it holds: assigning
+# another map dies.
+sub fix_options {
+  my ($self) = @_;
+  Internals::SvREADONLY($self->{options}, 1);
+  return $self;
 }
 
 # The serialised context leaves the pipeline (a logger, an error dump), so

@@ -13,10 +13,9 @@ using Voxgig.Struct;
 
 namespace VoxgigSolardemoSdk.Util;
 
-// The derived clean block, MUTABLE after MakeOptions since features register
+// The clean registry, MUTABLE after MakeOptions since features register
 // values later. Fields rather than properties: System.Text.Json serialises
-// properties, so a JSON of the options shows this block as {} and never the
-// registry it holds.
+// properties, so a JSON of a context never shows the registry it holds.
 public sealed class CleanConfig
 {
     public bool Active = true;
@@ -60,49 +59,37 @@ public static partial class SdkUtility
         return key.ToLowerInvariant().Replace("-", "").Replace("_", "");
     }
 
-    private static List<string> CleanSplitKeys(object? keys)
+    // The names a list of keys gives, each as a key is compared.
+    private static List<string> CleanKeys(object? keys)
     {
-        return (Convert.ToString(keys) ?? "")
-            .Split(',')
-            .Select(k => CleanNormKey(k.Trim()))
-            .Where(k => k != "")
-            .ToList();
+        return CleanValues(keys).Select(CleanNormKey).Where(k => k != "").ToList();
     }
 
-    internal static List<string> CleanSplitValues(object? values)
+    internal static List<string> CleanValues(object? values)
     {
-        if (values is IList list && values is not string)
-        {
-            return list.OfType<string>().ToList();
-        }
-        return (Convert.ToString(values) ?? "")
-            .Split(',')
-            .Select(v => v.Trim())
-            .Where(v => v != "")
-            .ToList();
+        return values is IList list ? list.OfType<string>().ToList() : new List<string>();
     }
 
     private static int CleanCount(object? val, int dflt)
     {
-        double n;
-        if (val is string s)
-        {
-            if (!double.TryParse(s.Trim(), System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out n))
-            {
-                return dflt;
-            }
-        }
-        else if (val is int or long or double or float or short or byte or decimal)
-        {
-            n = Convert.ToDouble(val);
-        }
-        else
+        if (val is not (int or long or double or float or short or byte or decimal))
         {
             return dflt;
         }
-        n = Math.Floor(n);
-        return double.IsFinite(n) && 0 <= n ? (int)n : dflt;
+        var n = Convert.ToDouble(val);
+        return n == Math.Floor(n) && 0 <= n && n <= int.MaxValue ? (int)n : dflt;
+    }
+
+    // Each clean setting's default: the table's where the spec holds a type, else the spec's.
+    internal static Dictionary<string, object?> CleanDefaults()
+    {
+        var out_ = new Dictionary<string, object?>();
+        foreach (var key in new[] { "active", "keys", "values", "mask", "hint", "min" })
+        {
+            var entry = SdkOption.OPTION["clean." + key];
+            out_[key] = entry?.Default ?? SdkOption.Walk(SdkSchema.Optspec, entry?.Path ?? "clean." + key);
+        }
+        return out_;
     }
 
     internal static CleanConfig MakeCleanConfig(object? cleanopts)
@@ -111,7 +98,7 @@ public static partial class SdkUtility
         return new CleanConfig
         {
             Active = !(opts.TryGetValue("active", out var a) && a is bool ab && !ab),
-            Keys = CleanSplitKeys(opts.TryGetValue("keys", out var k) ? k : null),
+            Keys = CleanKeys(opts.TryGetValue("keys", out var k) ? k : null),
             Values = new List<string>(),
             Mask = opts.TryGetValue("mask", out var m) && m is string ms ? ms : "[redacted]",
             Hint = CleanCount(opts.TryGetValue("hint", out var h) ? h : null, 0),
@@ -119,19 +106,15 @@ public static partial class SdkUtility
         };
     }
 
-    // A context without options (MakeError accepts a bare one) still masks by
-    // the schema defaults.
+    // A context without a registry (MakeError accepts a bare one) still masks
+    // by the defaults.
     internal static CleanConfig CleanConfigOf(Context? ctx)
     {
-        if (ctx?.Options != null &&
-            ctx.Options.TryGetValue("__derived__", out var draw) &&
-            draw is Dictionary<string, object?> derived &&
-            derived.TryGetValue("clean", out var craw) &&
-            craw is CleanConfig cfg)
+        if (ctx?.CleanCfg is CleanConfig cfg)
         {
             return cfg;
         }
-        return MakeCleanConfig(StructUtils.GetProp(SdkSchema.Optspec, "clean"));
+        return MakeCleanConfig(CleanDefaults());
     }
 
     // The encoded forms a value travels in.
@@ -261,11 +244,27 @@ public static partial class SdkUtility
         if ("raw".Equals(StructUtils.GetProp(body, "kind")) &&
             StructUtils.GetProp(body, "binary") is true)
         {
+            var raw = ctx!.Sources?.GetValueOrDefault(RawBody) ?? ctx.Reqdata?.GetValueOrDefault(RawBody);
             bodies.Add(new CleanBinaryBody
             {
                 // The same value twice, unless it was a Stream: the spec holds what was read.
-                Live = Known(ctx!.Spec?.Body, ctx.Reqdata?.GetValueOrDefault(RawBody)),
+                Live = Known(ctx.Spec?.Body, raw, (raw as BinarySource)?.Data),
                 Type = StructUtils.GetProp(body, "media") as string,
+                Sized = true,
+            });
+        }
+
+        // An encoded multipart body, and a form body that carries a file.
+        var kind = StructUtils.GetProp(body, "kind");
+        var files = StructUtils.GetProp(body, "fields") is List<object?> fields &&
+            fields.Exists(f => StructUtils.GetProp(f, "binary") is true);
+        if ("multipart".Equals(kind) || ("form".Equals(kind) && files))
+        {
+            var sent = Response.HeaderValue(ctx!.Spec?.Headers, "content-type");
+            bodies.Add(new CleanBinaryBody
+            {
+                Live = Known(ctx.Spec?.Body),
+                Type = "" == sent ? null : sent,
                 Sized = true,
             });
         }
@@ -276,7 +275,7 @@ public static partial class SdkUtility
         {
             bodies.Add(new CleanBinaryBody
             {
-                Live = Known(response.Body), Type = "" == type ? null : type,
+                Live = Known(response.Body, ctx!.Result?.Text), Type = "" == type ? null : type,
             });
         }
 
@@ -383,6 +382,16 @@ public static partial class SdkUtility
         if (CleanSensitiveKey(cfg, key))
         {
             return cfg.Mask;
+        }
+
+        if (val is BinarySourceBase source)
+        {
+            return source.Describe();
+        }
+
+        if (val is BodyPlan plan)
+        {
+            return plan.Describe();
         }
 
         var desc = CleanDescribeBinary(val, bin);
@@ -522,9 +531,10 @@ public static partial class SdkUtility
     // Every scalar under a sensitive name, at any depth and of any shape: a
     // credential mistyped as a map or a number is still a credential, and the
     // validation error that rejects it quotes it.
-    internal static void CleanAddSensitive(Context ctx, object? val)
+    // Under a credential's own record, every scalar it holds is one, whatever its key.
+    internal static void CleanAddSensitive(Context ctx, object? val, bool under = false)
     {
-        CleanAddSensitiveIn(CleanConfigOf(ctx), val, false, 0, new List<object>());
+        CleanAddSensitiveIn(CleanConfigOf(ctx), val, under, 0, new List<object>());
     }
 
     private static void CleanAddSensitiveIn(CleanConfig cfg, object? val, bool under,

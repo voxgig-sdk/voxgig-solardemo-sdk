@@ -1,6 +1,6 @@
 
-import { cmp, each, Content, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, entityClassName, entityCollection, matchExampleItems, requestExampleItems, featureDocs, fact, clientOptions, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, codecTier, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, entityClassName, entityCollection, matchExampleItems, requestExampleItems, featureDocs, fact, optionDocs, requiredItems } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefFiles, ReadmeRefOptions, ReadmeRefServers } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,6 +8,7 @@ import {
 } from '@voxgig/apidef'
 
 import { perlListArgs, perlStringLiteral } from './utility_perl'
+import { fileLang } from './fileexample_perl'
 
 
 // A type-correct, executable Perl literal for a field's canonical type.
@@ -91,9 +92,8 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 `)
 
-    const OPTION_KIND: Record<string, string> = { string: 'string', map: 'hashref', list: 'arrayref' }
-    const optionRows = clientOptions(model)
-      .map((o: any) => '| `$options->{' + o.name + '}` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const listed = 0 === optionDocs(model, [], target).length ? '' :
+      ', listed under [Client options](#client-options)'
 
     Content(`\`\`\`perl
 use lib 'lib';
@@ -108,9 +108,10 @@ Create a new SDK client instance.
 
 | Name | Type | Description |
 | --- | --- | --- |
-| \`$options\` | \`hashref\` | SDK configuration options. |
-${optionRows}
+| \`$options\` | \`hashref\` | SDK configuration options${listed}. |
 `)
+
+    ReadmeRefServers({ target })
 
 
     Content(`
@@ -137,15 +138,17 @@ my $client = ${model.const.Name}SDK->test();
 
     // Entity factory methods
     publishedEntities.map((ent: any) => {
-      Content(`#### \`${ent.Name}($data)\`
+      Content(`#### \`${ent.Name}($entopts)\`
 
-Create a new \`${ent.Name}\` entity instance. Pass \`undef\` for no initial data.
+Create a new \`${ent.Name}\` entity instance. Pass \`undef\` for none.
+Its \`active\` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 `)
     })
 
 
-    Content(`#### \`options_map() -> hashref\`
+    Content(`#### \`options() -> hashref\`
 
 Return a deep copy of the current SDK options.
 
@@ -155,7 +158,7 @@ Return a copy of the SDK utility object.
 
 #### \`direct($fetchargs) -> hashref\`
 
-Make a direct HTTP request to any API endpoint. Returns a result \`hashref\` with \`ok\`, \`status\`, \`headers\`, and \`data\` (or \`err\` on failure). This escape hatch never dies — branch on \`$result->{ok}\`.
+Make a direct HTTP request to any API endpoint. Returns a result \`hashref\` with \`ok\`, \`status\`, \`headers\`, \`data\`, and \`text\` (or \`err\` on failure). This escape hatch never dies — branch on \`$result->{ok}\`.
 
 **Parameters:**
 
@@ -330,14 +333,19 @@ ${updateLines}    # ${'patch' === opname ? 'Only the fields to change' : 'Fields
 
           if ('create' === opname || 'update' === opname || 'patch' === opname) {
             const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
               values: 'a byte string, a character string, sent as UTF-8, or a filehandle',
               once: 'a filehandle',
+              source: 'a source made by `$client->binary->bytes($data, { name => ..., type => ... })`',
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
             })
             if ('' !== note) Content(note)
           }
         })
       }
 
+
+      ReadmeRefFiles({ target, entity: ent, lang: fileLang(model, ent, target) })
 
       // Common methods
       Content(`### Common Methods
@@ -368,6 +376,9 @@ Return the entity name.
 
 `)
     })
+
+
+    ReadmeRefOptions({ target })
 
 
     // Features section

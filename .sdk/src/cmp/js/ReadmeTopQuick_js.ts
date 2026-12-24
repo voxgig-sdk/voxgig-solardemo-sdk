@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, packageName, envName, entityIdField, entityOps, opRequestShape, safeVarName, exampleVarName, jsKey, listMatchArg, matchExampleItems, fact } from '@voxgig/sdkgen'
+import { cmp, Content, packageName, entityIdField, entityOps, opRequestShape, safeVarName, exampleVarName, listMatchArg, matchExampleItems, fact, entityListVar, entityItemsPhrase, hasParamAncestors } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,26 +7,20 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { exampleValue } from './utility_js'
+import { exampleValue, quickClient } from './utility_js'
+
+import { LANG, jsKey } from './Language_js'
 
 
 const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
   const { target, ctx$: { model } } = props
+  const showKey = fact(model.main[KIT], 'quick').top.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
 
   const entity = getModelPath(model, `main.${KIT}.entity`)
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const serverField = 0 === svars.length ? '' :
-    `\n  // Required: this API's server URL is templated on these.\n  server: {` +
-    svars.map((v: any) => `\n    ${v.name}: '<${v.name}>',`).join('') + `\n  },`
-  const ctorFields = (isAuthActive(model)
-    ? `\n  apikey: process.env.${envName(model)}_APIKEY,${
-      fact(model.main[KIT], 'auth').secret ? `\n  secret: process.env.${envName(model)}_SECRET,` : ''}`
-    : '') + serverField
-  const ctor = '' === ctorFields
-    ? `new ${model.const.Name}SDK()`
-    : `new ${model.const.Name}SDK({${ctorFields}\n})`
+  const ctor = quickClient(model, showKey, showSecret)
 
   Content(`\`\`\`js
 const { ${model.const.Name}SDK } = require('${packageName(model, target.name)}')
@@ -37,15 +31,15 @@ const client = ${ctor}
 
   if (exampleEntity) {
     const eName = nom(exampleEntity, 'Name')
-    const eVar = exampleVarName(eName.toLowerCase(), 'js')
+    const eVar = exampleVarName(eName.toLowerCase(), LANG)
     const opnames = entityOps(exampleEntity)
 
     let hasCall = false
 
     if (opnames.includes('list')) {
-      Content(`// List all ${eName.toLowerCase()}s (an array of entities, one per record)
-const ${eVar}s = await client.${eName}().list(${listMatchArg('js', exampleEntity)})
-for (const ${eVar} of ${eVar}s) {
+      Content(`// List all ${entityItemsPhrase(eName)} (an array of entities, one per record)
+const ${entityListVar(eVar, LANG)} = await client.${eName}().list(${listMatchArg(LANG, exampleEntity)})
+for (const ${eVar} of ${entityListVar(eVar, LANG)}) {
   console.log(${eVar}.data())
 }
 `)
@@ -58,7 +52,7 @@ for (const ${eVar} of ${eVar}s) {
     // page_id).
     const nestedEntity = Object.values(entity).find((e: any) =>
       e.active !== false &&
-      e.relations && e.relations.ancestors && 0 < e.relations.ancestors.length &&
+      hasParamAncestors(e) &&
       entityOps(e).includes('load') &&
       opRequestShape(e, 'load').items.some((it: any) =>
         !it.optional && it.name !== entityIdField(e))
@@ -66,7 +60,7 @@ for (const ${eVar} of ${eVar}s) {
 
     if (nestedEntity) {
       const neName = nom(nestedEntity, 'Name')
-      const neVar = exampleVarName(neName.toLowerCase(), 'js')
+      const neVar = exampleVarName(neName.toLowerCase(), LANG)
       const loadOp = nestedEntity.op && nestedEntity.op.load
 
       // Every REQUIRED load-match key (parent keys like page_id first, the

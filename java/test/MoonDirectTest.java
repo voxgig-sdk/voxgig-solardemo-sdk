@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import voxgig.voxgigsolardemosdk.core.Helpers;
 import voxgig.voxgigsolardemosdk.core.VoxgigSolardemoSDK;
 import voxgig.voxgigsolardemosdk.utility.Json;
+import voxgig.voxgigsolardemosdk.utility.struct.Struct;
 
 @SuppressWarnings({"unchecked", "unused"})
 public class MoonDirectTest {
@@ -95,6 +96,7 @@ public class MoonDirectTest {
       assertTrue(result.get("data") instanceof List,
           "expected data to be an array, got " + result.get("data"));
       assertEquals(2, ((List<Object>) result.get("data")).size(), "expected 2 items");
+      assertEquals(setup.body, result.get("text"), "expected text to be the body sent");
 
       assertEquals(1, setup.calls.size(), "expected 1 call");
       Map<String, Object> call = setup.calls.get(0);
@@ -183,6 +185,7 @@ public class MoonDirectTest {
       if (dataMap != null) {
         assertEquals("direct01", dataMap.get("id"), "expected data.id to be direct01");
       }
+      assertEquals(setup.body, result.get("text"), "expected text to be the body sent");
 
       assertEquals(1, setup.calls.size(), "expected 1 call");
       Map<String, Object> call = setup.calls.get(0);
@@ -203,6 +206,7 @@ public class MoonDirectTest {
     List<Map<String, Object>> calls;
     boolean live;
     Map<String, Object> idmap;
+    String body;
   }
 
   static DirectSetup directSetup(Object mockres) {
@@ -225,7 +229,7 @@ public class MoonDirectTest {
       // client; the generated fields below overwrite anything they name.
       Map<String, Object> mergedOpts =
           new LinkedHashMap<>(RunnerSupport.liveClientOptions());
-      setup.client = new VoxgigSolardemoSDK(mergedOpts);
+      setup.client = new VoxgigSolardemoSDK(RunnerSupport.atPath(mergedOpts));
       setup.live = true;
 
       Map<String, Object> idmap = new LinkedHashMap<>();
@@ -244,6 +248,7 @@ public class MoonDirectTest {
     }
 
     final Object mockdata = mockres != null ? mockres : jm("id", "direct01");
+    final String body = Struct.jsonify(mockdata);
     BiFunction<String, Map<String, Object>, Map<String, Object>> mockFetch =
         (url, init) -> {
           calls.add(jm("url", url, "init", init));
@@ -251,14 +256,17 @@ public class MoonDirectTest {
               "status", 200,
               "statusText", "OK",
               "headers", new LinkedHashMap<>(),
-              "json", (Supplier<Object>) () -> mockdata);
+              "json", (Supplier<Object>) () -> mockdata,
+              "body", body);
         };
 
-    setup.client = new VoxgigSolardemoSDK(jm(
+    setup.client = new VoxgigSolardemoSDK(RunnerSupport.atPath(jm(
+        "auth", jm("active", false),
         "base", "http://localhost:8080",
-        "system", jm("fetch", mockFetch)));
+        "system", jm("fetch", mockFetch))));
     setup.live = false;
     setup.idmap = new LinkedHashMap<>();
+    setup.body = body;
     return setup;
   }
 }

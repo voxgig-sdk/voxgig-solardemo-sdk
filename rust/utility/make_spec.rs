@@ -3,9 +3,10 @@ use std::rc::Rc;
 
 use crate::core::context::Context;
 use crate::core::error::VoxgigSolardemoError;
-use crate::core::helpers::{allowed, getp, getpath, setp};
+use crate::core::helpers::{getp, setp};
 use crate::core::spec::Spec;
 use crate::core::types::OutVal;
+use crate::utility::option::{allow_text, allows, entry, option, path, DERIVED};
 use crate::utility::voxgigstruct::Value;
 
 pub fn make_spec_util(ctx: &Rc<Context>) -> Result<Rc<RefCell<Spec>>, VoxgigSolardemoError> {
@@ -22,12 +23,11 @@ pub fn make_spec_util(ctx: &Rc<Context>) -> Result<Rc<RefCell<Spec>>, VoxgigSola
     }
 
     let point = ctx.point.borrow().clone();
-    let options = ctx.options.borrow().clone();
 
     let specmap = Value::empty_map();
-    setp(&specmap, "base", getp(&options, "base"));
-    setp(&specmap, "prefix", getp(&options, "prefix"));
-    setp(&specmap, "suffix", getp(&options, "suffix"));
+    setp(&specmap, "base", option(ctx, entry("base")));
+    setp(&specmap, "prefix", option(ctx, entry("path.prefix")));
+    setp(&specmap, "suffix", option(ctx, entry("path.suffix")));
     setp(&specmap, "parts", getp(&point, "parts"));
     setp(&specmap, "step", Value::str("start"));
 
@@ -37,17 +37,13 @@ pub fn make_spec_util(ctx: &Rc<Context>) -> Result<Rc<RefCell<Spec>>, VoxgigSola
     let method = crate::utility::prepare_method::prepare_method_util(ctx);
     spec.borrow_mut().method = method.clone();
 
-    let allow_method_val = getpath(&["allow", "method"], &options);
-    let allow_method = match &allow_method_val {
-        Value::Str(s) => s.clone(),
-        _ => String::new(),
-    };
-    if !allowed(&allow_method_val, &method) {
+    if !allows(&option(ctx, &DERIVED.allowmethod), &method) {
+        let allow_method = allow_text(&option(ctx, entry("allow.method")));
         return Err(ctx.make_error(
             "spec_method_allow",
             &format!(
-                "Method \"{}\" not allowed by SDK option allow.method value: \"{}\"",
-                method, allow_method
+                "Method \"{}\" not allowed by SDK option {} value: \"{}\"",
+                method, path("allow.method"), allow_method
             ),
         ));
     }
@@ -57,6 +53,33 @@ pub fn make_spec_util(ctx: &Rc<Context>) -> Result<Rc<RefCell<Spec>>, VoxgigSola
     let query = crate::utility::prepare_query::prepare_query_util(ctx);
     spec.borrow_mut().query = query;
     let headers = crate::utility::prepare_headers::prepare_headers_util(ctx);
+
+    // A call's accept names one declared response type, and wins over the client's.
+    let want = ctx.ctrl.borrow().borrow().accept.clone();
+    if let Some(want) = want {
+        match crate::utility::media::chosen_media(&point, &want) {
+            Some(accept) => {
+                for key in crate::utility::voxgigstruct::keysof_vec(&headers) {
+                    if "accept" == key.to_lowercase() {
+                        crate::utility::voxgigstruct::del_prop(headers.clone(), &Value::str(key));
+                    }
+                }
+                setp(&headers, "accept", Value::str(accept));
+            }
+            None => {
+                let declared = crate::utility::media::declared_media(&point).join(", ");
+                return Err(ctx.make_error(
+                    "spec_accept_undeclared",
+                    &format!(
+                        "Accept \"{}\" is not a response type operation \"{}\" declares (declared: {}).",
+                        want,
+                        ctx.op.borrow().name,
+                        if declared.is_empty() { "none" } else { &declared }
+                    ),
+                ));
+            }
+        }
+    }
     spec.borrow_mut().headers = headers;
 
     let point = ctx.point.borrow().clone();
@@ -81,7 +104,7 @@ pub fn make_spec_util(ctx: &Rc<Context>) -> Result<Rc<RefCell<Spec>>, VoxgigSola
         );
         spec.borrow_mut().headers = headers;
     } else {
-        let body = crate::utility::prepare_body::prepare_body_util(ctx);
+        let body = crate::utility::prepare_body::prepare_body_util(ctx)?;
         spec.borrow_mut().body = body;
         let path = crate::utility::prepare_path::prepare_path_util(ctx);
         spec.borrow_mut().path = path;

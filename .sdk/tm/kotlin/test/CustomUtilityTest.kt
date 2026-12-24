@@ -37,7 +37,9 @@ class CustomUtilityTest {
       customUtils[key] = util(key.uppercase())
     }
 
-    val client = VoxgigSolardemoSDK.testSDK(null, fhMap("apikey", "APIKEY01", "utility", customUtils))
+    val opts = RunnerSupport.credential("APIKEY01")
+    opts["utility"] = customUtils
+    val client = VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(opts))
 
     val u = client.getUtility()
 

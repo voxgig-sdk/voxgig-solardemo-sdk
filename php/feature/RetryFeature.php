@@ -4,6 +4,7 @@ declare(strict_types=1);
 // VoxgigSolardemo SDK retry feature
 
 require_once __DIR__ . '/BaseFeature.php';
+require_once __DIR__ . '/../utility/Transfer.php';
 
 // Automatic retry of transient failures with exponential backoff and
 // jitter. Wraps the active transport so a single operation call may make
@@ -66,17 +67,42 @@ class VoxgigSolardemoRetryFeature extends VoxgigSolardemoBaseFeature
             }
 
             $retryable = $this->_retryable($res, $err);
-            if (!$retryable || $attempt >= $max) {
+            if (VoxgigSolardemoControl::cancelled($fetchdef['signal'] ?? null) || !$retryable || $attempt >= $max) {
                 // Out of attempts: return the last response/error tuple to
                 // preserve pipeline semantics.
                 return [$res, $err];
             }
 
+            // A stream body is sent again only from its reopen, and only
+            // where the method may be repeated.
+            $streamed = VoxgigSolardemoTransfer::isStreamBody($fetchdef['body'] ?? null);
+            if ($streamed && !VoxgigSolardemoTransfer::idempotent($ctx, $fetchdef)) {
+                return [$res, $err];
+            }
+            if ($streamed && !is_callable($fetchdef['reopen'] ?? null)) {
+                return [null, $this->_spent($ctx, $res, $err)];
+            }
+
             $wait = $this->_backoff($res, $attempt, $min_delay, $max_delay, $factor);
             $this->_track($ctx, $attempt + 1, $res, $err, $wait);
-            $this->_sleep($wait);
+            if ($this->_sleep($wait, $fetchdef)) {
+                return [null, $this->_aborted($ctx)];
+            }
+            if ($streamed) {
+                $fetchdef['body'] = VoxgigSolardemoTransfer::resendBody($fetchdef)['body'];
+            }
             $attempt++;
         }
+    }
+
+    private function _spent(VoxgigSolardemoContext $ctx, mixed $res, mixed $err): VoxgigSolardemoError
+    {
+        $failed = null !== $err ? ($err instanceof \Throwable ? $err->getMessage() : (string)$err) :
+            'status ' . (is_array($res) ? ($res['status'] ?? 'none') : 'none');
+        $spent = $ctx->make_error('binary_source_spent', "The request failed ({$failed}) and is not " .
+            'retried: its body is a stream, which cannot be sent again.');
+        $spent->cause = $err ?? $res;
+        return $spent;
     }
 
     private function _retryable(mixed $res, mixed $err): bool
@@ -98,7 +124,7 @@ class VoxgigSolardemoRetryFeature extends VoxgigSolardemoBaseFeature
 
     private function _backoff(mixed $res, int $attempt, float $min_delay, float $max_delay, float $factor): float
     {
-        // Honour a server-provided Retry-After (seconds) when present.
+        // A server-provided Retry-After wins over the computed backoff.
         $ra = $this->_retry_after($res);
         if ($ra !== null) {
             return min($max_delay, $ra);
@@ -122,23 +148,39 @@ class VoxgigSolardemoRetryFeature extends VoxgigSolardemoBaseFeature
                 break;
             }
         }
-        if ($v === null || !is_numeric($v)) {
+        if ($v === null || !is_scalar($v)) {
             return null;
         }
-        return (float)$v * 1000.0;
+        return self::retry_after_ms((string)$v, microtime(true) * 1000.0);
     }
 
-    private function _sleep(mixed $ms): void
+    private const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+        'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+    // RFC 9110 Retry-After: delay-seconds or an IMF-fixdate, else null.
+    public static function retry_after_ms(string $value, float $now): ?float
     {
-        if (!is_numeric($ms) || $ms <= 0) {
-            return;
+        $s = trim($value, " \t");
+        if (preg_match('/^[0-9]+$/D', $s)) {
+            return (float)$s * 1000.0;
         }
-        $sleep = $this->options['sleep'] ?? null;
-        if (is_callable($sleep)) {
-            $sleep($ms);
-            return;
+        $re = '/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), ([0-9]{2}) ([A-Z][a-z]{2}) ([0-9]{4}) '
+            . '([0-9]{2}):([0-9]{2}):([0-9]{2}) GMT$/D';
+        if (!preg_match($re, $s, $m)) {
+            return null;
         }
-        usleep((int)($ms * 1000));
+        $month = array_search($m[2], self::MONTHS, true);
+        [$day, $year, $hour, $min, $sec] = [(int)$m[1], (int)$m[3], (int)$m[4], (int)$m[5], (int)$m[6]];
+        if ($month === false || $day < 1 || $day > 31 || $hour > 23 || $min > 59 || $sec > 60) {
+            return null;
+        }
+        $at = (float)gmmktime($hour, $min, $sec, $month + 1, $day, $year) * 1000.0;
+        return max(0.0, $at - $now);
+    }
+
+    private function _sleep(mixed $ms, array $fetchdef): bool
+    {
+        return $this->_wait($ms, $this->options['sleep'] ?? null, $fetchdef);
     }
 
     private function _track(VoxgigSolardemoContext $_ctx, int $attempt, mixed $res, mixed $err, float $wait): void

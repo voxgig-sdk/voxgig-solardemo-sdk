@@ -1,14 +1,16 @@
 
-import { cmp, each, Content, isAuthActive, elixirAccessor, entityCollection, fact, clientOptions, entityOps, entityPath, introOps } from '@voxgig/sdkgen'
+import { cmp, each, Content, isAuthActive, entityCollection, fact, optionDocs, entityOps, entityPath, introOps } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
+import { elixirAccessor } from './Language_elixir'
+
 
 const ReadmeModel = cmp(function ReadmeModel(props: any) {
-  const { ctx$: { model } } = props
+  const { target, ctx$: { model } } = props
 
   const Name = model.const.Name
   const entity = getModelPath(model, `main.${KIT}.entity`)
@@ -31,9 +33,8 @@ const ReadmeModel = cmp(function ReadmeModel(props: any) {
     .filter((o) => opUnion.has(o)).map((o) => opRowDefs[o] + '\n').join('')
   const listResult = opUnion.has('list') ? ', and `list` a list of entities, one per\nrecord' : ''
 
-  const OPTION_KIND: Record<string, string> = { string: 'String.t()', map: 'map()', list: 'list()' }
-  const optionRows = clientOptions(model)
-    .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+  const optionRows = optionDocs(model, [], target)
+    .map((o: any) => '| `' + o.name + '` | ' + o.typeCell + ' | ' + o.desc + ' |\n').join('')
 
   Content(`### ${Name}
 
@@ -59,7 +60,7 @@ Creates a test-mode client with mock transport. Both arguments may be \`nil\`.
 
 | Function | Signature | Description |
 | --- | --- | --- |
-| \`options_map\` | \`(client) :: map()\` | Deep copy of current SDK options. |
+| \`options\` | \`(client) :: map()\` | Deep copy of current SDK options. |
 | \`get_utility\` | \`(client) :: map()\` | The SDK utility node. |
 | \`prepare\` | \`(client, fetchargs) :: map()\` | Build an HTTP request definition without sending. Raises on error. |
 | \`direct\` | \`(client, fetchargs) :: map()\` | Build and send an HTTP request. Returns a result node (branch on \`ok\`). |
@@ -99,7 +100,10 @@ branch on via \`Voxgig.Struct.getprop(result, "ok")\`:
 | \`status\` | \`integer()\` | HTTP status code. |
 | \`headers\` | \`map()\` | Response headers. |
 | \`data\` | \`any()\` | Parsed JSON response body. |
+| \`text\` | \`String.t()\` | Response body as received, before parsing. |
 
+\`text\` is empty when the response has no body, and absent when the body is
+bytes rather than text or the client is in test mode.
 On error, \`ok\` is \`false\` and \`err\` carries the error value.
 
 `)

@@ -22,6 +22,26 @@ fn text_of(v: &Value) -> Option<String> {
 
 // The declared JSON type alone, else every declared type in the model's
 // order; None when no success response declares a body.
+// Every response type a point declares, in model order.
+pub fn declared_media(point: &Value) -> Vec<String> {
+    let res = getp(point, "response");
+    let mut types: Vec<String> = text_of(&getp(&res, "media")).into_iter().collect();
+    if let Value::List(alts) = getp(&res, "alternatives") {
+        for alt in alts.borrow().iter() {
+            if let Some(m) = text_of(&getp(alt, "media")) {
+                types.push(m);
+            }
+        }
+    }
+    types
+}
+
+// The declared type a call names with ctrl.accept, in its declared spelling.
+pub fn chosen_media(point: &Value, accept: &str) -> Option<String> {
+    let want = accept.trim().to_lowercase();
+    declared_media(point).into_iter().find(|media| want == media.to_lowercase())
+}
+
 pub fn accept_of(point: &Value) -> Option<String> {
     let res = getp(point, "response");
     let media = text_of(&getp(&res, "media"))?;
@@ -41,6 +61,18 @@ pub fn accept_of(point: &Value) -> Option<String> {
 
 pub fn is_raw_request(point: &Value) -> bool {
     text_of(&getp(&getp(point, "body"), "kind")).as_deref() == Some("raw")
+}
+
+// A form or multipart body, which its encoder has already made the wire form.
+pub fn is_encoded_request(point: &Value) -> bool {
+    matches!(
+        text_of(&getp(&getp(point, "body"), "kind")).as_deref(),
+        Some("form") | Some("multipart")
+    )
+}
+
+pub fn is_raw_response(point: &Value) -> bool {
+    text_of(&getp(&getp(point, "response"), "kind")).as_deref() == Some("raw")
 }
 
 pub fn is_json_request(point: &Value) -> bool {
@@ -88,10 +120,6 @@ pub fn media_headers(point: &Value, headers: Value) -> Value {
     }
 
     headers
-}
-
-pub fn raw_body(reqdata: &Value) -> Value {
-    getp(reqdata, RAW_BODY)
 }
 
 // A struct string must be UTF-8, so a binary body is a list of byte values.

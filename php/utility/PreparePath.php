@@ -5,6 +5,10 @@ declare(strict_types=1);
 
 class VoxgigSolardemoPreparePath
 {
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @return string
+     */
     public static function call(VoxgigSolardemoContext $ctx): string
     {
         $point = $ctx->point;

@@ -9,7 +9,11 @@ main: kit: target: elixir: {
   package: '@voxgig/sdkgen'
   srcfeature: false
 
-  provides: { sekreto: true, schema: true }
+  codec: tier: 'resumable'
+
+  # `sign`: it carries the hmac signer.
+  provides: { sekreto: true, schema: true, binary: true, sign: true, option: 5 }
+  sign: digest: ['sha256', 'sha512']
 
   # Files earlier toolchains generated that this target has RETIRED
   # (vendor-tag rollout): the hand-written corpus engine, replaced by the
@@ -40,3 +44,6 @@ main: kit: target: elixir: publish: {
     vault: { recipe: 'hex', alias: 'hex' }
   }
 }
+
+
+main: kit: target: elixir: make: unix: ['clean']

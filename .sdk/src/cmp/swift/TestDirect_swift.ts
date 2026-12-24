@@ -37,9 +37,10 @@ import XCTest
 @testable import ${Name}Sdk
 
 final class ${entity.Name}DirectTest: XCTestCase {
-  func testDirectMock() {
+  func testDirectMock() throws {
     final class CallBox: @unchecked Sendable { var count = 0; var lastUrl = "" }
     let box = CallBox()
+    let body = #"{"id":"direct01"}"#
     let fetch: SystemFetch = { url, _ in
       box.count += 1
       box.lastUrl = url
@@ -48,16 +49,17 @@ final class ${entity.Name}DirectTest: XCTestCase {
       m.entries["statusText"] = .string("OK")
       m.entries["headers"] = .map(VMap())
       m.entries["json"] = .nat({ () -> Value in .map(vm(("id", .string("direct01")))) } as NativeCall0)
-      m.entries["body"] = .string("not-used")
+      m.entries["body"] = .string(body)
       return .map(m)
     }
 
     let system = VMap()
     system.entries["fetch"] = .nat(fetch)
     let opts = VMap()
+    opts.entries["auth"] = .map(vm(("active", .bool(false))))
     opts.entries["base"] = .string("http://localhost:8080")
     opts.entries["system"] = .map(system)
-    let sdk = ${Name}SDK(opts)
+    let sdk = try ${Name}SDK(SdkRunner.atPath(opts))
 
     let args = VMap()
     args.entries["path"] = .string("/${entity.name}")
@@ -66,6 +68,7 @@ final class ${entity.Name}DirectTest: XCTestCase {
 
     XCTAssertEqual(gp(.map(result), "ok"), .bool(true))
     XCTAssertEqual(gp(.map(result), "status"), .int(200))
+    XCTAssertEqual(gp(.map(result), "text"), .string(body))
     XCTAssertEqual(box.count, 1)
     if let data = gp(.map(result), "data").asMap {
       XCTAssertEqual(data.entries["id"], .string("direct01"))

@@ -1,16 +1,20 @@
 
-import { cmp, each, Content, canonToType, canonKey, canonScalarKey, File, entityIdField, opRequestShape, safeVarName, exampleVarName, matchArg, idLiteral, clientOptions, featureDocs, fact, entityOps, entityClassName, entityCollection, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, bodyNote, codecTier, canonToType, canonKey, canonScalarKey, File, entityIdField, opRequestShape, safeVarName, exampleVarName, optionDocs, featureDocs, fact, entityOps, entityClassName, entityCollection, requiredItems } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefOptions } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
+import { dartOpArg, unreadOptions } from './utility_dart'
+
 import { dartPackageName } from './Package_dart'
 
+import { LANG } from './Language_dart'
 
-// Type names come from the shared canonToType 'dart' column (single source of truth).
+
+// Type names are those of `LANG`, which the typed models read too.
 
 // A type-correct Dart literal for a field's canonical type. Strings render
 // the quoted placeholder (single-quoted, matching the generated Dart style).
@@ -24,10 +28,6 @@ function dartLit(type: any, placeholder: string = 'example'): string {
 }
 
 
-function listMatchArg(ent: any): string {
-  const idF = entityIdField(ent)
-  return matchArg('ts', ent, 'list', idF, idLiteral(ent, 'list', idF))
-}
 
 
 const LIST_ALL = ' The match is optional — call `list()` with no argument to list all records.'
@@ -88,9 +88,8 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 `)
 
-    const OPTION_KIND: Record<string, string> = { string: 'String', map: 'Map', list: 'List' }
-    const optionRows = clientOptions(model)
-      .map((o: any) => '| `options[\'' + o.name + '\']` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const listed = 0 === optionDocs(model, unreadOptions(model), target).length ? '' :
+      ', listed under [Client options](#client-options)'
 
     Content(`\`\`\`dart
 import 'package:${pkg}/${model.const.Name}SDK.dart';
@@ -104,8 +103,7 @@ Create a new SDK client instance.
 
 | Name | Type | Description |
 | --- | --- | --- |
-| \`options\` | \`Map\` | SDK configuration options. |
-${optionRows}
+| \`options\` | \`Map\` | SDK configuration options${listed}. |
 `)
 
 
@@ -151,7 +149,7 @@ Return the SDK utility object.
 
 #### \`direct([fetchargs]) -> Future<Map>\`
 
-Make a direct HTTP request to any API endpoint. Returns a result \`Map\` with \`ok\`, \`status\`, \`headers\`, and \`data\` (or \`err\` on failure). This escape hatch never throws — branch on \`result['ok']\`.
+Make a direct HTTP request to any API endpoint. Returns a result \`Map\` with \`ok\`, \`status\`, \`headers\`, \`data\`, and \`text\` (or \`err\` on failure). This escape hatch never throws — branch on \`result['ok']\`.
 
 **Parameters:**
 
@@ -170,6 +168,10 @@ Make a direct HTTP request to any API endpoint. Returns a result \`Map\` with \`
 
 Prepare a fetch definition without sending. Returns the \`fetchdef\` (or an error value on failure).
 
+#### \`close({force}) -> void\`
+
+Close the connections the client keeps open between requests. Idle ones close at once, and one carrying a request closes when its response ends; with \`force: true\`, a request still in flight is cut off. The client stays usable: a later request opens a new connection. A program that never calls \`close()\` still exits, about a second after its last response.
+
 `)
 
 
@@ -178,7 +180,7 @@ Prepare a fetch definition without sending. Returns the \`fetchdef\` (or an erro
       const opnames = entityOps(ent)
       const fields = Object.values(ent.fields || {})
       const idF = entityIdField(ent)
-      const eVar = exampleVarName(ent.name, 'dart')
+      const eVar = exampleVarName(ent.name, LANG)
 
       Content(`
 ---
@@ -210,7 +212,7 @@ final ${eVar} = client.${ent.Name}();
         each(fields, (field: any) => {
           const req = field.r ? 'Yes' : 'No'
           const desc = fact(model.main[KIT], 'field')[ent.name]?.[field.n]?.desc.cell ?? ''
-          Content(`| \`${field.n}\` | \`${canonToType(field.t, 'dart').replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
+          Content(`| \`${field.n}\` | \`${canonToType(field.t, LANG).replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
 `)
         })
 
@@ -284,7 +286,7 @@ final result = await client.${ent.Name}().${opname}(${arg});
           }
           else if ('list' === opname) {
             Content(`\`\`\`dart
-final results = await client.${ent.Name}().list(${listMatchArg(ent)});
+final results = await client.${ent.Name}().list(${dartOpArg(ent, 'list')});
 for (final ${eVar} in results) {
   print(${eVar}.data());
 }
@@ -299,7 +301,7 @@ for (final ${eVar} in results) {
 final result = await client.${ent.Name}().create({
 `)
             createItems.map((it: any) => {
-              Content(`  '${it.name}': ${dartLit(it.type, 'example_' + it.name)},  // ${canonToType(it.type, 'dart')}
+              Content(`  '${it.name}': ${dartLit(it.type, 'example_' + it.name)},  // ${canonToType(it.type, LANG)}
 `)
             })
             Content(`});
@@ -322,6 +324,17 @@ ${updateLines}  // ${'patch' === opname ? 'Only the fields to change' : 'Fields 
 \`\`\`
 
 `)
+          }
+
+          // The transport writes a body as text, so bytes are not sent yet.
+          if ('create' === opname || 'update' === opname || 'patch' === opname) {
+            const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
+              values: 'a `String`',
+              binary: false,
+            })
+            if ('' !== note) Content(note)
           }
         })
       }
@@ -349,6 +362,8 @@ Return the entity options.
 `)
     })
 
+
+    ReadmeRefOptions({ target, omit: unreadOptions(model) })
 
     // Features section
     const activeFeatures = featureDocs(model, target)

@@ -12,10 +12,15 @@ main: kit: target: rust: {
   # Applicability (docs/design/feature-tags.md). A vendored sekreto port
   # lives in this target's feature container (tm/rust/feature/secrets/), so
   # a feature that resolves secrets through sekreto can apply here.
-  provides: { sekreto: true, schema: true }
+  provides: { sekreto: true, schema: true, binary: true, sign: true, option: 5 }
+  sign: digest: ['sha256']
+
+  codec: tier: 'resumable'
 
   superseded: [
     'tests/struct_runner/mod.rs'
+    'tests/{entity}_entity_test.rs'
+    'tests/{entity}_direct_test.rs'
   ]
 
   deps: &: {
@@ -23,8 +28,15 @@ main: kit: target: rust: {
   }
 
   deps: {
-    'ureq': { active: true, version: '2', kind: prod }
+    'ureq': { active: true, version: '2', kind: prod, default: false, features: ['tls'] }
     'flate2': { active: true, version: '1', kind: prod }
+    'getrandom': { active: true, version: '0.2', kind: prod }
+    'ring': { active: true, version: '0.17', kind: prod }
+    # The tls option's verifier; ureq's own rustls, with its features.
+    'rustls': {
+      active: true, version: '0.23', kind: prod
+      default: false, features: ['std', 'ring', 'tls12']
+    }
   }
 }
 
@@ -52,3 +64,6 @@ main: kit: target: rust: feature: {
   trim: true
   fullset: ['tests/feature_test.rs']
 }
+
+
+main: kit: target: rust: make: unix: ['publish']

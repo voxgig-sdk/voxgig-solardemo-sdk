@@ -5,7 +5,8 @@
 # diagnostic feature this SDK ships is switched on with a capturing sink, a
 # real operation runs through every outcome, and every string that leaves
 # is searched for the canaries and their encoded forms; a second sweep does
-# the same for a body of bytes. With clean off the canary MUST show.
+# the same for a body of bytes, a response of bytes and a capability URL.
+# With clean off the canary MUST show.
 
 use strict;
 use warnings;
@@ -18,8 +19,10 @@ use Data::Dumper ();
 use JSON::PP ();
 use File::Temp ();
 use IO::File ();
+use Cwd ();
 
 use VoxgigSolardemoSDK;
+require(Cwd::abs_path("$FindBin::Bin/runner.pm"));
 
 # Generated: the credential's wire placement is fixed when the SDK is built.
 my %AUTH = (
@@ -30,7 +33,7 @@ my %AUTH = (
 );
 
 my %CANARY = (
-  'apikey' => 'CANARY-APIKEY-k9x2m7q4p1',
+  'credential' => 'CANARY-APIKEY-k9x2m7q4p1',
   'secret' => 'CANARY-SECRET-w3e8r5t2y6',
   'header' => 'CANARY-HEADER-z1x4c7v0b3',
   'value' => 'CANARY-VALUE-n5m8b2v9c4',
@@ -52,13 +55,20 @@ my @FORMS;
 for my $v (sort values %CANARY) {
   push @FORMS, $v, MIME::Base64::encode_base64($v, ''), pct($v);
 }
-push @FORMS, MIME::Base64::encode_base64("$CANARY{apikey}:$CANARY{secret}", '');
+push @FORMS, MIME::Base64::encode_base64("$CANARY{credential}:$CANARY{secret}", '');
 
 # The marker a body of bytes carries.
 my $CONTENT = 'CANARY-CONTENT-b7n3v9x1c5';
 
 # The marker a response of bytes carries.
 my $RESPONSE = 'CANARY-RESPONSE-k2m8q4w6z0';
+
+# A capability URL: another origin's presigned address, with a marker in its
+# path and in a query value.
+my $CAP_HOST = 'files.example.net';
+my $CAP_PATH = 'CANARY-CAPPATH-r6t1y8u3i5';
+my $CAP_SIG = 'CANARY-CAPSIG-o2p7a4s9d3';
+my $CAPABILITY = "https://$CAP_HOST/$CAP_PATH/object.bin?sig=$CAP_SIG&x=1";
 
 my $CONTENT_FILE = File::Temp->new;
 print {$CONTENT_FILE} $CONTENT;
@@ -93,6 +103,12 @@ sub header {
 sub leaks {
   my ($text) = @_;
   return grep { index($text, $_) >= 0 } @FORMS;
+}
+
+sub capability_leaks {
+  my ($text) = @_;
+  return grep { index($text, $_) >= 0 }
+    map { ($_, MIME::Base64::encode_base64($_, ''), pct($_)) } ($CAP_PATH, $CAP_SIG);
 }
 
 # The forms bytes travel in once copied: a string prints as its text, and a
@@ -313,7 +329,7 @@ sub unread_response {
 
   sub PreDone {
     my ($s, $ctx) = @_;
-    $ctx->{result}{stream} = sub { die "stream saw $CANARY{apikey}\n" };
+    $ctx->{result}{stream} = sub { die "stream saw $CANARY{credential}\n" };
     return;
   }
 }
@@ -395,7 +411,7 @@ my @SCENARIOS = (
     return (undef, "socket hang up (URL was: \"$url\")");
   }],
   # The SDK's own error, its code quoting a registered value.
-  ['coded', sub { return (undef, VoxgigSolardemoError->new("denied_$CANARY{apikey}", 'coded failure')) }],
+  ['coded', sub { return (undef, VoxgigSolardemoError->new("denied_$CANARY{credential}", 'coded failure')) }],
   ['notjson', sub {
     return ({
       'status' => 200, 'statusText' => 'OK', 'headers' => {},
@@ -418,48 +434,79 @@ sub has_feature {
   return (Voxgig::Struct::ismap($f) && defined $f->{$name}) ? 1 : 0;
 }
 
-# Offline, as every generated suite is: the test OPTION resolves a required
-# server variable to test-<name>, and installs no transport.
+# Offline, as every generated suite is: test mode resolves a required server
+# variable to test-<name>, and with the test feature off the scenario's own
+# transport answers.
 sub offline {
   my ($opts) = @_;
-  return { %$opts, 'test' => { 'active' => 1 } };
+  my %out = ( %$opts, 'test' => { 'active' => 1 } );
+  if (has_feature('test')) {
+    my $feature = 'HASH' eq ref $opts->{feature} ? $opts->{feature} : {};
+    my $test = 'HASH' eq ref $feature->{test} ? $feature->{test} : {};
+    $out{feature} = { %$feature, 'test' => { 'active' => 0, %$test } };
+  }
+  return \%out;
 }
 
 # A client the sweep cannot build leaves nothing swept: a harness error, not a
 # leak.
 sub construct {
   my ($opts) = @_;
-  my $client = eval { VoxgigSolardemoSDK->new(offline($opts)) };
+  my $client = eval { VoxgigSolardemoTestRunner::extended_client(offline($opts)) };
   die "clean harness: the client could not be constructed, so nothing was swept: $@"
     unless defined $client;
   return $client;
 }
 
-sub make_sdk {
-  my ($scenario, $sinks, $cleanopts, $extra, $auth) = @_;
-  my $capture = sub {
-    my ($name) = @_;
-    return sub { push @$sinks, forms($name, $_[0]); return };
-  };
+# The options the client's scheme binds, its credential's first.
+my @KEYS = VoxgigSolardemoTestRunner::slot_ids(VoxgigSolardemoTestRunner::scheme_of());
+
+# The values a client registers to mask: with no credential option, the
+# credential canary too, as the scenarios quote it.
+my @VALUES = ($CANARY{value}, @KEYS ? () : $CANARY{credential});
+
+# A signing scheme places no credential in the request: its signature is
+# written on the transport's own copy, which no diagnostic reads.
+my $SIGNS = do {
+  my $sdk = construct(VoxgigSolardemoTestRunner::credential($CANARY{credential}, $CANARY{secret}));
+  my $name = VoxgigSolardemoHelpers::gpath(VoxgigSolardemoTestRunner::at_home($sdk->options()), 'auth.scheme');
+  my ($scheme) = grep { Voxgig::Struct::ismap($_) && defined $name && ($_->{name} // '') eq $name }
+    @{ $sdk->get_root_ctx()->{config}{schemes} // [] };
+  'hmac' eq ((defined $scheme ? $scheme->{kind} : undef) // '');
+};
+
+# A sink that keeps, in the sinks given, what the named feature hands it.
+sub capture {
+  my ($sinks, $name) = @_;
+  return sub { push @$sinks, forms($name, $_[0]); return };
+}
+
+# Every diagnostic feature this SDK ships, each with a capturing sink.
+sub diagnostics {
+  my ($sinks) = @_;
   my %feature;
   $feature{log} = { 'active' => 1,
     'logger' => sub { push @$sinks, { 'name' => 'log', 'text' => "$_[0]" }; return } }
     if has_feature('log');
-  $feature{debug} = { 'active' => 1, 'on_entry' => $capture->('debug') } if has_feature('debug');
-  $feature{audit} = { 'active' => 1, 'sink' => $capture->('audit') } if has_feature('audit');
-  $feature{telemetry} = { 'active' => 1, 'exporter' => $capture->('telemetry') }
+  $feature{debug} = { 'active' => 1, 'trace' => 1, 'sink' => capture($sinks, 'debug') }
+    if has_feature('debug');
+  $feature{audit} = { 'active' => 1, 'sink' => capture($sinks, 'audit') } if has_feature('audit');
+  $feature{telemetry} = { 'active' => 1, 'exporter' => capture($sinks, 'telemetry') }
     if has_feature('telemetry');
-  $feature{cost} = { 'active' => 1, 'sink' => $capture->('cost') } if has_feature('cost');
+  $feature{cost} = { 'active' => 1, 'sink' => capture($sinks, 'cost') } if has_feature('cost');
   $feature{metrics} = { 'active' => 1 } if has_feature('metrics');
   $feature{clienttrack} = { 'active' => 1 } if has_feature('clienttrack');
+  return \%feature;
+}
 
+sub make_sdk {
+  my ($scenario, $sinks, $cleanopts, $extra, $auth) = @_;
   my $respond = $scenario->[1];
   my $opts = {
-    'apikey' => $CANARY{apikey},
-    'secret' => $CANARY{secret},
+    %{ VoxgigSolardemoTestRunner::credential($CANARY{credential}, $CANARY{secret}) },
     'headers' => { 'X-Custom-Token' => $CANARY{header} },
-    'clean' => { 'values' => $CANARY{value}, %{ $cleanopts || {} } },
-    'feature' => \%feature,
+    'clean' => { 'values' => [@VALUES], %{ $cleanopts || {} } },
+    'feature' => diagnostics($sinks),
     'extend' => [ VoxgigSolardemoCleanCaptureFeature->new($sinks), @{ $extra || [] } ],
     'utility' => { 'fetcher' => sub {
       my (undef, $url, $fetchdef) = @_;
@@ -495,7 +542,7 @@ sub accessors {
 # arguments, else with every path parameter its points declare filled in.
 sub usable_op {
   my $plain = construct({
-    'apikey' => $CANARY{apikey},
+    %{ VoxgigSolardemoTestRunner::credential($CANARY{credential}) },
     'utility' => { 'fetcher' => sub { return (response(200, { 'id' => 'i1' }), undef) } },
   });
 
@@ -528,7 +575,7 @@ sub usable_op {
 # The first operation with a point that sends a raw body the model marks
 # binary, with every path parameter of that point filled in.
 sub binary_op {
-  my $plain = construct({ 'apikey' => $CANARY{apikey} });
+  my $plain = construct(VoxgigSolardemoTestRunner::credential($CANARY{credential}));
   my %found = accessors($plain);
   my $entities = VoxgigSolardemoConfig::shared_config()->{entity} || {};
   for my $entname (sort keys %found) {
@@ -541,11 +588,7 @@ sub binary_op {
         my $body = ref $point eq 'HASH' ? $point->{body} : undef;
         next unless ref $body eq 'HASH' && defined $body->{kind} && 'raw' eq $body->{kind}
           && VoxgigSolardemoHelpers::is_true($body->{binary});
-        my %match;
-        my $params = ref $point->{args} eq 'HASH' ? $point->{args}{params} : undef;
-        for my $p (ref $params eq 'ARRAY' ? @$params : ()) {
-          $match{ $p->{name} } = 'p1' if ref $p eq 'HASH' && defined $p->{name} && !ref $p->{name};
-        }
+        my %match = %{ given($point) };
         my $action = ref $point->{select} eq 'HASH' ? $point->{select}{'$action'} : undef;
         $match{'$action'} = $action if defined $action;
         return { 'accessor' => $accessor, 'op' => $op, 'match' => \%match, 'media' => $body->{media} };
@@ -553,6 +596,20 @@ sub binary_op {
     }
   }
   return undef;
+}
+
+# What a call on a point must give: each path parameter, and each field its
+# selector requires.
+sub given {
+  my ($point) = @_;
+  my %match;
+  my $params = ref $point->{args} eq 'HASH' ? $point->{args}{params} : undef;
+  for my $p (ref $params eq 'ARRAY' ? @$params : ()) {
+    $match{ $p->{name} } = 'p1' if ref $p eq 'HASH' && defined $p->{name} && !ref $p->{name};
+  }
+  my $exist = ref $point->{select} eq 'HASH' ? $point->{select}{exist} : undef;
+  $match{$_} //= 'p1' for ref $exist eq 'ARRAY' ? @$exist : ();
+  return \%match;
 }
 
 sub drive {
@@ -575,10 +632,144 @@ sub drive {
 }
 
 
+# Every slot this SDK has, as the generator defines one: a read is a load
+# whose point answers raw bytes; a write the first of update, patch and
+# create whose point sends them, an unnamed one only beside an unnamed read.
+# Each with what its point needs filled in.
+sub binary_slots {
+  my $plain = construct(VoxgigSolardemoTestRunner::credential($CANARY{credential}));
+  my %found = accessors($plain);
+  my $entities = VoxgigSolardemoConfig::shared_config()->{entity} || {};
+  my $raw = sub {
+    my ($part) = @_;
+    return ref $part eq 'HASH' && 'raw' eq ($part->{kind} // '')
+      && VoxgigSolardemoHelpers::is_true($part->{binary}) ? 1 : 0;
+  };
+  my $named = sub {
+    my ($point) = @_;
+    my $action = ref $point->{select} eq 'HASH' ? $point->{select}{'$action'} : undef;
+    return defined $action ? "$action" : '';
+  };
+  my @out;
+  for my $entname (sort keys %found) {
+    my $ops = eval { $entities->{$entname}{op} };
+    next unless ref $ops eq 'HASH';
+    my $points = sub {
+      my $list = ref $ops->{$_[0]} eq 'HASH' ? $ops->{$_[0]}{points} : undef;
+      return grep { ref $_ eq 'HASH' } (ref $list eq 'ARRAY' ? @$list : ());
+    };
+    my (%read, %write);
+    for my $point ($points->('load')) {
+      $read{ $named->($point) } //= $point if $raw->($point->{response});
+    }
+    for my $op (qw(update patch create)) {
+      for my $point ($points->($op)) {
+        my $slot = $named->($point);
+        $write{$slot} //= $point if $raw->($point->{body}) && ('' ne $slot || $read{''});
+      }
+    }
+    for my $way (qw(read write)) {
+      my $by = 'read' eq $way ? \%read : \%write;
+      for my $slot (sort keys %$by) {
+        my $point = $by->{$slot};
+        push @out, { 'accessor' => $found{$entname}, 'slot' => $slot, 'way' => $way,
+          'match' => given($point),
+          'media' => ('read' eq $way ? $point->{response}{media} : $point->{body}{media}) };
+      }
+    }
+  }
+  return @out;
+}
+
+# The transport's HTTP exchange, scripted for one transfer: the API redirects
+# every request to the capability URL, and that origin answers as far says,
+# in the shape the default transport hands on: a download as a stream of
+# chunks, anything else read whole, and a request that got no answer as the
+# message the transport gives. The SDK's own redirect loop runs around it.
+sub with_transport {
+  my ($far, $slot, $hops, $run) = @_;
+  no warnings 'redefine';
+  local *VoxgigSolardemoUtilities::_send_once = sub {
+    my ($url, $fetchdef, $method) = @_;
+    push @$hops, $url;
+    return ({ 'status' => ('GET' eq $method ? 302 : 307), 'statusText' => 'Found',
+      'headers' => { 'location' => $CAPABILITY }, 'json' => sub { undef }, 'body' => '' }, undef)
+      unless 0 == index($url, "https://$CAP_HOST/");
+    return (undef, "Could not connect to '$CAP_HOST:443': no such host (URL was: \"$url\")")
+      if 'transport' eq $far;
+    my $transfer = $fetchdef->{transfer};
+    my $download = ref $transfer eq 'HASH' && 'read' eq ($transfer->{direction} // '');
+    my $res = 'denied' eq $far
+      # Written unescaped, as the other origin sends it.
+      ? { %{ response(403, { 'error' => 'signature expired', 'url' => $url }) },
+        'body' => '{"error":"signature expired","url":"' . $url . '"}' }
+      : 'read' eq $slot->{way}
+      ? { 'status' => 200, 'statusText' => 'OK', 'json' => sub { undef }, 'body' => $CONTENT,
+        'headers' => { 'content-type' => ($slot->{media} // 'application/octet-stream') } }
+      : response(200, { 'id' => 'p1' });
+    $res->{headers}{'content-location'} = $url;
+    $res->{url} = $url;
+    if ($download) {
+      my @chunks = (delete $res->{body});
+      $res->{stream} = sub { shift @chunks };
+      $res->{cancel} = sub { @chunks = () };
+      $res->{json} = sub { undef };
+    }
+    return ($res, undef);
+  };
+  return $run->();
+}
+
+# A live client, as a transfer's redirect is followed only live; the other
+# origin is one a write may follow to when listed.
+sub capability_sdk {
+  my ($sinks, $listed, $cleanopts) = @_;
+  my $feature = diagnostics($sinks);
+  $feature->{binary} = { 'active' => 0, 'hosts' => ($listed ? [$CAP_HOST] : []) };
+  # Live, a signing scheme is refused without its feature.
+  $feature->{hmac} = { 'active' => 1 } if $SIGNS;
+  my $client = eval { VoxgigSolardemoTestRunner::extended_client({
+    'base' => 'https://api.example.test',
+    %{ VoxgigSolardemoTestRunner::credential($CANARY{credential}, $CANARY{secret}) },
+    'feature' => $feature,
+    'extend' => [ VoxgigSolardemoCleanCaptureFeature->new($sinks) ],
+    'clean' => { 'values' => [@VALUES], %{ $cleanopts || {} } },
+  }) };
+  die "clean harness: the client could not be constructed, so nothing was swept: $@"
+    unless defined $client;
+  return $client;
+}
+
+sub transfer {
+  my ($sdk, $slot, $ctrl, $sinks) = @_;
+  my $held = $ctrl->{explain};
+  my $acc = $slot->{accessor};
+  my $entity = $sdk->$acc();
+  $entity->data_set({ %{ $slot->{match} } });
+  $entity->match_set({ %{ $slot->{match} } });
+  my $handle = '' eq $slot->{slot} ? $entity->binary : $entity->binary($slot->{slot});
+  my $out;
+  my $ok = eval {
+    $out = 'read' eq $slot->{way} ? $handle->bytes(undef, $ctrl) : $handle->put($CONTENT, undef, $ctrl);
+    1;
+  };
+  my $err = $ok ? undef : $@;
+  push @$sinks, forms('error', $err) if defined $err;
+  push @$sinks, forms('result', $out) if defined $out;
+  push @$sinks, forms('match', $entity->match_get());
+  push @$sinks, forms('explain', $ctrl->{explain}) if defined $ctrl->{explain};
+  push @$sinks, forms('explain:held', $held) if defined $held && (!defined $ctrl->{explain}
+    || Scalar::Util::refaddr($held) != Scalar::Util::refaddr($ctrl->{explain}));
+  push @$sinks, forms('sdk', $sdk);
+  return $err;
+}
+
+
 my $target = usable_op();
 my $binary = binary_op();
+my @SLOTS = binary_slots();
 plan skip_all => 'no operation of this SDK completes against a plain 200; nothing to sweep'
-  unless defined $target || defined $binary;
+  unless defined $target || defined $binary || @SLOTS;
 
 SKIP: {
   skip 'no operation of this SDK completes against a plain 200; nothing to sweep', 1
@@ -608,16 +799,18 @@ SKIP: {
 
   # A credential mistyped as a map is rejected by validation, whose message
   # quotes the value it rejected.
-  my $rejected;
-  eval {
-    VoxgigSolardemoSDK->new(offline({
-      'apikey' => { 'value' => $CANARY{apikey} },
-      'clean' => { 'values' => $CANARY{value} },
-    }));
-    1;
-  } or $rejected = $@;
-  ok(defined $rejected, 'a credential mistyped as a map is rejected');
-  push @sinks, forms('rejected', $rejected) if defined $rejected;
+  if (@KEYS) {
+    my $rejected;
+    eval {
+      VoxgigSolardemoSDK->new(VoxgigSolardemoTestRunner::at_path(offline({
+        %{ VoxgigSolardemoTestRunner::credential({ 'value' => $CANARY{credential} }) },
+        'clean' => { 'values' => [$CANARY{value}] },
+      })));
+      1;
+    } or $rejected = $@;
+    ok(defined $rejected, 'a credential mistyped as a map is rejected');
+    push @sinks, forms('rejected', $rejected) if defined $rejected;
+  }
 
   # An error a feature hook dies with, quoting the request, skips make_error.
   # The variant dying only in PreUnexpected reaches make_error's own firing
@@ -663,7 +856,7 @@ SKIP: {
   # An exception object of another class, its message quoting the key,
   # leaves an operation and a stream as the SDK's error with that message
   # cleaned; the object is its cause. direct() hands back a fetcher's own.
-  my $own = VoxgigSolardemoCleanOwnError->new("hook saw $CANARY{apikey}");
+  my $own = VoxgigSolardemoCleanOwnError->new("hook saw $CANARY{credential}");
   my $same = sub { return (ref $_[0] && Scalar::Util::refaddr($_[0]) == Scalar::Util::refaddr($own)) ? 1 : 0 };
   my $wraps = sub {
     my ($err) = @_;
@@ -705,25 +898,36 @@ SKIP: {
   # The generated config's own clean block is read beside the caller's, and
   # is not changed by it.
   my $util = $hooked->get_utility();
-  my $cfgclean = { 'keys' => 'zzsens', 'values' => $CANARY{config} };
-  my $built = $util->{make_options}->($util->{make_context}->({
+  my $cfgclean = { 'keys' => ['zzsens'], 'values' => [$CANARY{config}] };
+  my $cfgctx = $util->{make_context}->({
     'utility' => $util,
-    'config' => { 'options' => { 'clean' => $cfgclean } },
-    'options' => { 'clean' => { 'values' => $CANARY{value} } },
-  }, undef));
-  my $cfgctx = $util->{make_context}->({ 'options' => $built }, undef);
+    'config' => { 'options' => VoxgigSolardemoTestRunner::at_path({ 'clean' => $cfgclean }) },
+    'options' => VoxgigSolardemoTestRunner::at_path({ 'clean' => { 'values' => [$CANARY{value}] } }),
+  }, undef);
+  $cfgctx->{options} = $util->{make_options}->($cfgctx);
   my $seeded = $util->{clean}->($cfgctx, "config $CANARY{config} caller $CANARY{value}");
   push @sinks, { 'name' => 'config-clean', 'text' => "$seeded" };
   is($seeded, "config $MASK caller $MASK", "the config's clean values are registered");
   is_deeply($util->{clean}->($cfgctx, { 'my_zzsens' => 'x', 'other' => 'y' }),
     { 'my_zzsens' => $MASK, 'other' => 'y' }, "the config's clean keys apply");
-  is_deeply($cfgclean, { 'keys' => 'zzsens', 'values' => $CANARY{config} },
+  is_deeply($cfgclean, { 'keys' => ['zzsens'], 'values' => [$CANARY{config}] },
     "the config's clean block is unchanged");
+
+  # A clean setting registers nothing, wherever the model places it.
+  my $keysctx = $util->{make_context}->({
+    'utility' => $util,
+    'config' => { 'options' => {} },
+    'options' => VoxgigSolardemoTestRunner::at_path({ 'clean' => { 'keys' => ['key', 'pass'] } }),
+  }, undef);
+  $keysctx->{options} = $util->{make_options}->($keysctx);
+  is($util->{clean}->($keysctx, 'a key pass b'), 'a key pass b',
+    'a clean keys list is not registered as a secret');
+  is_deeply($util->{clean}->($keysctx, { 'pass' => 'v' }), { 'pass' => $MASK },
+    'the clean keys list applies');
 
   # With no clean option at all, the schema defaults still apply.
   my $bare = construct({
-    'apikey' => $CANARY{apikey},
-    'secret' => $CANARY{secret},
+    %{ VoxgigSolardemoTestRunner::credential($CANARY{credential}, $CANARY{secret}) },
     'headers' => { 'X-Custom-Token' => $CANARY{header} },
     'utility' => { 'fetcher' => sub {
       my (undef, $url, $fetchdef) = @_;
@@ -734,11 +938,10 @@ SKIP: {
     'the 404 fails without a clean option');
 
   # A feature's name is not a field name: only the sensitive names inside
-  # its settings register. An entity block, of per-entity settings or seeded
-  # records keyed by entity name and id, is not read at all, and nor are
-  # rbac's rules, keyed by entity and operation names.
+  # its settings register. Seeded records keyed by entity name and id are
+  # not read at all, and nor are rbac's rules, keyed by entity and operation names.
   my $featured = construct({
-    'apikey' => $CANARY{apikey},
+    %{ VoxgigSolardemoTestRunner::credential($CANARY{credential}) },
     'feature' => {
       'zzsecrets' => { 'active' => 0, 'kind' => 'PLAINSETTING-q8w2e4r6' },
       'zzfeat' => { 'active' => 0, 'apitoken' => 'FEATTOKEN-z9y8x7w6' },
@@ -746,14 +949,23 @@ SKIP: {
       'test' => { 'active' => 0, 'entity' => {
         'zztoken' => { 'ZZTOKEN01' => { 'note' => 'PLAINRECORD-t5r3e1w9' } } } },
     },
-    'entity' => { 'zztoken' => { 'alias' => { 'zzkey' => 'PLAINALIAS-m2n4b6v8' } } },
   });
   my $fclean = $featured->get_utility()->{clean};
   my $fplain = $fclean->($featured->get_root_ctx(), 'kind PLAINSETTING-q8w2e4r6');
   my $ftoken = $fclean->($featured->get_root_ctx(), 'token FEATTOKEN-z9y8x7w6');
   my $frecord = $fclean->($featured->get_root_ctx(), 'record PLAINRECORD-t5r3e1w9');
-  my $falias = $fclean->($featured->get_root_ctx(), 'alias PLAINALIAS-m2n4b6v8');
   my $frule = $fclean->($featured->get_root_ctx(), 'rule PLAINRULE-k7j5h3g1');
+
+  # The clean registry holds every credential in plain form, and is no option.
+  my $held = VoxgigSolardemoTestRunner::at_home(
+    construct(VoxgigSolardemoTestRunner::credential($CANARY{credential}))->options());
+  my $heldjson = $JSON->encode($held);
+  my $heldquoted = $JSON->encode([$CANARY{credential}]) =~ s/^\[|\]$//gr;
+  is(@KEYS ? VoxgigSolardemoTestRunner::walk($held, $KEYS[0]) : undef, @KEYS ? $CANARY{credential} : undef,
+    'options keeps the credential the caller set');
+  is_deeply([ leaks($heldjson =~ s/\Q$heldquoted\E//r) ], [],
+    'options carries no credential beyond the option the caller set')
+    or diag($heldjson);
 
   my @leaked = grep { @{ $_->{found} } }
     map { { 'name' => $_->{name}, 'found' => [ leaks($_->{text}) ] } } @sinks;
@@ -770,7 +982,7 @@ SKIP: {
   ok(Scalar::Util::blessed($notfound) && $notfound->isa('VoxgigSolardemoError'),
     'the 404 scenario dies with the SDK error');
   is($notfound->{status}, 404, 'the error carries the status');
-  unless ($AUTH{suppressed}) {
+  unless ($AUTH{suppressed} || $SIGNS) {
     my $spec = ref $notfound->{spec} ? $notfound->{spec} : {};
     if ('query' eq $AUTH{where}) {
       is(header($spec->{query}, $AUTH{name}), $MASK, "$AUTH{name} is masked");
@@ -802,7 +1014,6 @@ SKIP: {
   is($fplain, 'kind PLAINSETTING-q8w2e4r6', "a feature's name does not register its settings");
   is($ftoken, "token $MASK", 'a sensitive setting inside a feature registers');
   is($frecord, 'record PLAINRECORD-t5r3e1w9', 'the records a test entity block seeds do not register');
-  is($falias, 'alias PLAINALIAS-m2n4b6v8', 'a per-entity setting does not register');
   is($frule, 'rule PLAINRULE-k7j5h3g1', 'an rbac rule keyed by entity and operation does not register');
 
   my $explained = $explains{'ok/explain'} || {};
@@ -828,12 +1039,12 @@ SKIP: {
   my @leaked = grep { leaks($_->{text}) } @sinks;
   ok(scalar(@leaked) > 0, 'with clean off, the canary shows: the sweep is not blind');
 
-  unless ($AUTH{suppressed}) {
+  unless ($AUTH{suppressed} || $SIGNS) {
     # With clean off the spec is the live object; the struct's own
     # serialiser prints every field.
     my $text = Voxgig::Struct::stringify($err->{spec});
-    my $pair = MIME::Base64::encode_base64("$CANARY{apikey}:$CANARY{secret}", '');
-    ok(index($text, $CANARY{apikey}) >= 0 || index($text, $pair) >= 0,
+    my $pair = MIME::Base64::encode_base64("$CANARY{credential}:$CANARY{secret}", '');
+    ok(index($text, $CANARY{credential}) >= 0 || index($text, $pair) >= 0,
       'the raw spec carries the credential when clean is off');
   }
 }
@@ -899,16 +1110,19 @@ SKIP: {
     is_deeply($failed->{spec}{body}, $desc, "$cname: the thrown spec describes the body");
     my $explained = $explains{"$cname/ok/explain"} || {};
     is_deeply($explained->{spec}{body}, $desc, "$cname: the explain record describes the body");
-    is_deeply($explained->{fetchdef}{body}, $desc,
-      "$cname: the explained fetch definition describes the body");
+    # The explained fetch keeps the size of what was sent, never the body.
+    my $fetched = $explained->{fetchdef} || {};
+    ok(!exists $fetched->{body}, "$cname: the explained fetch definition keeps no body");
+    is($fetched->{bodySize}, length($CONTENT), "$cname: the explained fetch definition keeps its size");
 
-    # The request data holds what the caller gave: a filehandle is a stream
-    # there, and an equal string is the body wherever it sits.
+    # The body lifted out of the request data holds what the caller gave: a
+    # filehandle is a stream there, and an equal string is the body wherever
+    # it sits.
     my $ctx = $watch{$key}{ctx};
     my $body = $given{$key};
-    my $live = $ctx->{reqdata}{'$body'};
-    my $held = $ctx->{utility}{clean}->($ctx, { 'reqdata' => $ctx->{reqdata}, 'copy' => "$CONTENT" });
-    is_deeply($held->{reqdata}{'$body'}, (ref $body ? $stream : $desc),
+    my $live = $ctx->{sources}{'$body'};
+    my $held = $ctx->{utility}{clean}->($ctx, { 'sources' => $ctx->{sources}, 'copy' => "$CONTENT" });
+    is_deeply($held->{sources}{'$body'}, (ref $body ? $stream : $desc),
       "$cname: the request data describes the body");
     is_deeply($held->{copy}, $desc, "$cname: an equal string is described");
     ok((ref $body ? ref $live && Scalar::Util::refaddr($live) == Scalar::Util::refaddr($body)
@@ -980,6 +1194,64 @@ SKIP: {
   ok(defined $err, 'clean off: a response of bytes still fails the operation');
   my @leaked = grep { content_leaks($_->{text}, $RESPONSE) } @sinks;
   ok(scalar(@leaked) > 0, 'with clean off, the response shows: the sweep is not blind');
+}
+
+# No capability URL leaves the SDK in any form.
+unless (@SLOTS) {
+  note('clean: capability skipped, this SDK declares no binary slot');
+  note('clean: capability swept 0 surface(s), 0 leak(s)');
+}
+SKIP: {
+  skip 'no slot of this SDK moves bytes; nothing to sweep', 1 unless @SLOTS;
+
+  my (@sinks, @hops, %errors);
+  for my $slot (@SLOTS) {
+    # A write follows to another origin only where its host is listed.
+    for my $listed ('write' eq $slot->{way} ? (1, 0) : (0)) {
+      for my $far (qw(ok denied transport)) {
+        for my $variant (@VARIANTS) {
+          my ($vname, $make_ctrl) = @$variant;
+          my $key = join('/', $slot->{way}, $slot->{slot}, ($listed ? 'listed' : 'unlisted'), $far, $vname);
+          my $err = with_transport($far, $slot, \@hops, sub {
+            transfer(capability_sdk(\@sinks, $listed), $slot, $make_ctrl->(), \@sinks);
+          });
+          $errors{$key} = $err if defined $err;
+        }
+      }
+    }
+  }
+
+  my @leaked = grep { @{ $_->{found} } }
+    map { { 'name' => $_->{name}, 'found' => [ capability_leaks($_->{text}) ] } } @sinks;
+
+  note(sprintf('clean: capability swept %d surface(s), %d leak(s)', scalar(@sinks), scalar(@leaked)));
+
+  my %named;
+  is(scalar(@leaked), 0, 'no capability URL leaves the SDK in any form')
+    or diag('a capability URL leaked through: ' . join('; ', grep { !$named{$_}++ }
+      map { "$_->{name} [" . join(', ', @{ $_->{found} }) . ']' } @leaked));
+
+  # The positive half: the redirect was followed, and what was refused says so.
+  ok((grep { $_ eq $CAPABILITY } @hops) ? 1 : 0, 'a transfer reached the other origin')
+    or diag('no transfer reached the other origin: the sweep followed nothing');
+  for my $slot (grep { 'write' eq $_->{way} } @SLOTS) {
+    my $refused = $errors{"write/$slot->{slot}/unlisted/ok/throw"};
+    is(Scalar::Util::blessed($refused) ? $refused->{code} : ($refused // 'no error'),
+      'binary_redirect_refused', 'an unlisted write refuses the redirect');
+  }
+}
+
+# The sweep can see a capability URL: clean switched off shows it.
+SKIP: {
+  skip 'no slot of this SDK moves bytes; nothing to sweep', 1 unless @SLOTS;
+
+  my @sinks;
+  my $err = with_transport('transport', $SLOTS[0], [], sub {
+    transfer(capability_sdk(\@sinks, 1, { 'active' => 0 }), $SLOTS[0], { 'explain' => {} }, \@sinks);
+  });
+  ok(defined $err, 'clean off: a transport failure at the other origin fails the transfer');
+  my @leaked = grep { capability_leaks($_->{text}) } @sinks;
+  ok(scalar(@leaked) > 0, 'with clean off, the capability URL shows: the sweep is not blind');
 }
 
 done_testing();

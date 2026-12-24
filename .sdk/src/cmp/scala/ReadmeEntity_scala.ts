@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, canonToType, canonKey, entityIdField, entityOps, javaMap, javaMapOf, matchExampleItems, javaMapItems, requestExampleItems, fact } from '@voxgig/sdkgen'
+import { cmp, each, Content, canonToType, canonKey, entityIdField, entityOps, matchExampleItems, requestExampleItems, fact, entitySlots, ReadmeEntityFiles } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,6 +7,9 @@ import {
 } from '@voxgig/apidef'
 
 import { scalaVarName, scalaListMatch, scalaLit } from './utility_scala'
+import { fileLang } from './fileexample_scala'
+
+import { LANG, javaMap, javaMapItems, javaMapOf } from './Language_scala'
 
 
 // Type names come from the shared canonToType 'scala' column (single source of truth).
@@ -41,6 +44,8 @@ const ReadmeEntity = cmp(function ReadmeEntity(props: any) {
 ## Entities
 
 `)
+
+  const filer = publishedEntities.find((e: any) => 0 < entitySlots(e).length)
 
   publishedEntities.map((entity: any) => {
     const opnames = entityOps(entity)
@@ -93,7 +98,7 @@ const ReadmeEntity = cmp(function ReadmeEntity(props: any) {
 
       each(fields, (field: any) => {
         const desc = fact(model.main[KIT], 'field')[entity.name]?.[field.n]?.desc.cell ?? ''
-        Content(`| \`${field.n}\` | \`${canonToType(field.t, 'scala').replace(/\|/g, '\\|')}\` | ${desc} |
+        Content(`| \`${field.n}\` | \`${canonToType(field.t, LANG).replace(/\|/g, '\\|')}\` | ${desc} |
 `)
       })
 
@@ -146,13 +151,17 @@ val ${eVar} = client.${accessor}(null).create(${createMap.open}
 `)
       createItems.map((it: any, i: number) => {
         const comma = i < createItems.length - 1 ? ',' : ''
-        Content(`    ${createMap.pair(`${JSON.stringify(it.name)}, ${scalaLit(it.type, 'example_' + it.name)}`)}${comma}  // ${canonToType(it.type, 'scala')}
+        Content(`    ${createMap.pair(`${JSON.stringify(it.name)}, ${scalaLit(it.type, 'example_' + it.name)}`)}${comma}  // ${canonToType(it.type, LANG)}
 `)
       })
       Content(`), null)
 \`\`\`
 
 `)
+    }
+
+    if (entity === filer) {
+      ReadmeEntityFiles({ target, entity, lang: fileLang(model, entity, target) })
     }
   })
 })

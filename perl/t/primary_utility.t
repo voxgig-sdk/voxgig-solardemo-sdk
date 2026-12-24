@@ -33,6 +33,7 @@ use Cwd ();
 use VoxgigSolardemoSDK;
 
 require(Cwd::abs_path("$FindBin::Bin/omni.pm"));
+require(Cwd::abs_path("$FindBin::Bin/runner.pm"));
 
 my $TEST_JSON = Cwd::abs_path("$FindBin::Bin/../../.sdk/test/test.json");
 
@@ -46,6 +47,7 @@ my $_run = $_runner->('primary');
 my $spec = $_run->{spec};
 my $runset = $_run->{runset};
 my $runsetflags = $_run->{runsetflags};
+translated_corpus($spec);
 
 # Under the old inline runner the suite drove the SDK directly; under omni
 # the runpack's client is the provider wrapping it. This suite treats the
@@ -106,6 +108,40 @@ my %PENDING = map { $_ => 1 } qw(
 
 
 # === Helpers ===
+
+# The options a case gives, by id or by an earlier path, where this SDK sets
+# them (D36), with what make_options returns; an error naming an option by an
+# earlier name names it by today's.
+sub translated_corpus {
+  my ($corpus) = @_;
+  return unless ref($corpus) eq 'HASH';
+  for my $name (sort keys %$corpus) {
+    my $section = $corpus->{$name};
+    next unless ref($section) eq 'HASH';
+    my $setup = ref($section->{DEF}) eq 'HASH' ? $section->{DEF}{setup} : undef;
+    if (ref($setup) eq 'HASH') {
+      $setup->{$_} = VoxgigSolardemoTestRunner::translated($setup->{$_}) for sort keys %$setup;
+    }
+    for my $group (values %$section) {
+      next unless ref($group) eq 'HASH' && ref($group->{set}) eq 'ARRAY';
+      for my $kase (grep { ref($_) eq 'HASH' } @{ $group->{set} }) {
+        my $in = $kase->{in};
+        # Read by value: a foreach alias would create the keys a case lacks.
+        my @holders = grep { ref($_) eq 'HASH' }
+          map { $_->[0] } [$kase->{ctx}], [$in], [ref($in) eq 'HASH' ? $in->{config} : undef];
+        for my $holder (@holders) {
+          $holder->{options} = VoxgigSolardemoTestRunner::translated($holder->{options})
+            if ref($holder->{options}) eq 'HASH';
+        }
+        $kase->{match}{out} = VoxgigSolardemoTestRunner::translated($kase->{match}{out})
+          if 'makeOptions' eq $name && ref($kase->{match}) eq 'HASH' && defined $kase->{match}{out};
+        $kase->{err} = VoxgigSolardemoTestRunner::renamed_text($kase->{err})
+          if defined $kase->{err} && !ref $kase->{err};
+      }
+    }
+  }
+  return;
+}
 
 # Run one corpus section, failing loudly when it would run ZERO cases. A
 # renamed section or a fixture that compiled to an empty `set` used to
@@ -211,8 +247,6 @@ sub _auth_credential {
     'utility' => $auth_utility,
     'opname' => 'load',
   }, undef);
-  # The DEF setup this client is built from carries `auth.basic: false`, so
-  # the single-token branch runs and there is a credential to find.
   $ctx->{spec} = VoxgigSolardemoSpec->new({
     'headers' => {}, 'query' => {}, 'step' => 's' });
   my (undef, $err) = $auth_utility->{prepare_auth}->($ctx);
@@ -350,9 +384,8 @@ runsection('makeError', sub {
   my $init_client = VoxgigSolardemoSDK->test(undef, undef);
   my $init_utility = $init_client->get_utility;
   my $ctx = make_test_ctx($init_client, $init_utility, undef);
-  $ctx->{options}{feature} = {
-    'initfeat' => { 'active' => Voxgig::Struct::JTRUE() },
-  };
+  VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::OPTION{feature})->{initfeat} =
+    { 'active' => Voxgig::Struct::JTRUE() };
 
   my $init_called = 0;
   my $feature = TestInitFeature->new('initfeat', 1, sub { $init_called = 1 });
@@ -365,9 +398,8 @@ runsection('makeError', sub {
   my $init_client = VoxgigSolardemoSDK->test(undef, undef);
   my $init_utility = $init_client->get_utility;
   my $ctx = make_test_ctx($init_client, $init_utility, undef);
-  $ctx->{options}{feature} = {
-    'nofeat' => { 'active' => Voxgig::Struct::JFALSE() },
-  };
+  VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::OPTION{feature})->{nofeat} =
+    { 'active' => Voxgig::Struct::JFALSE() };
 
   my $init_called = 0;
   my $feature = TestInitFeature->new('nofeat', 0, sub { $init_called = 1 });
@@ -381,7 +413,8 @@ runsection('makeError', sub {
 
 {
   my $calls = [];
-  my $live_client = VoxgigSolardemoSDK->new({
+  my $live_client = VoxgigSolardemoSDK->new(VoxgigSolardemoTestRunner::at_path({
+    'auth' => { 'active' => 0 },
     # Concrete base: a live construction must satisfy any server variables
     # a templated base URL declares; a literal base sidesteps the
     # requirement.
@@ -393,7 +426,7 @@ runsection('makeError', sub {
         return ({ 'status' => 200, 'statusText' => 'OK' }, undef);
       },
     },
-  });
+  }));
   my $live_utility = $live_client->get_utility;
   my $ctx = $live_utility->{make_context}->({
     'opname' => 'load',
@@ -409,12 +442,13 @@ runsection('makeError', sub {
 }
 
 {
-  my $blocked_client = VoxgigSolardemoSDK->new({
+  my $blocked_client = VoxgigSolardemoSDK->new(VoxgigSolardemoTestRunner::at_path({
+    'auth' => { 'active' => 0 },
     'base' => 'http://localhost:8080',
     'system' => {
       'fetch' => sub { return ({}, undef) },
     },
-  });
+  }));
   $blocked_client->{mode} = 'test';
 
   my $blocked_utility = $blocked_client->get_utility;
@@ -462,7 +496,7 @@ SKIP: {
   my $base = 'http://127.0.0.1:' . $server->sockport;
   close $server;
 
-  my $live_client = VoxgigSolardemoSDK->new({ 'base' => $base });
+  my $live_client = VoxgigSolardemoSDK->new(VoxgigSolardemoTestRunner::at_path({ 'base' => $base, 'auth' => { 'active' => 0 } }));
   my $live_utility = $live_client->get_utility;
   my $ctx = $live_utility->{make_context}->({
     'opname' => 'load',
@@ -501,9 +535,10 @@ sub redirect_headers {
 }
 
 # The API's origin redirects; the other origin, another port, records what
-# reaches it. One child serves both, printing each request before it answers,
-# until it is told to stop. The secret is registered as a caller's is: as the
-# apikey. Answers the response, the error and what arrived.
+# reaches it. One child serves both, recording each request, until it is told
+# to stop. The secret is registered as a caller registers a value to mask, in
+# clean.values, which every SDK takes. Answers the response, the error and
+# what arrived.
 sub redirect_fetch {
   my ($options, $path, $fetchdef) = @_;
   require IO::Socket::INET;
@@ -522,6 +557,7 @@ sub redirect_fetch {
     my %routes = ('/out' => [302, "$otherbase/landed"], '/out307' => [307, "$otherbase/landed"],
       '/in' => [302, '/landed']);
     my $select = IO::Select->new($api, $other);
+    my @records;
     SERVE: while (my @ready = $select->can_read(20)) {
       for my $srv (@ready) {
         my $sock = $srv->accept or next;
@@ -534,7 +570,7 @@ sub redirect_fetch {
           $length = $value if 'content-length' eq lc $name;
         }
         read($sock, $sent, $length) if $length;
-        print {$seen_w} join("\t", $srv == $api ? 'api' : 'other', $method, $rpath, $sent, @headers), "\n";
+        push @records, join("\t", $srv == $api ? 'api' : 'other', $method, $rpath, $sent, @headers);
         my $hop = $srv == $api ? $routes{$rpath} : undef;
         my $body = $hop ? '' : '{"id":"r1"}';
         print {$sock} 'HTTP/1.1 ' . ($hop ? $hop->[0] : 200) . " X\r\n"
@@ -543,13 +579,20 @@ sub redirect_fetch {
         close $sock;
       }
     }
+    # Written once told to stop: perl's Windows pipe holds 512 bytes, and a
+    # record written before the answer blocks the child until the parent
+    # reads, which it does only after the stop.
+    print {$seen_w} "$_\n" for @records;
+    close $seen_w;
     # Windows forks a thread, where _exit ends the whole test process.
     $^O eq 'MSWin32' ? exit(0) : POSIX::_exit(0);
   }
   close $_ for $seen_w, $api, $other;
 
   my $base = "http://127.0.0.1:$apiport";
-  my $live_client = VoxgigSolardemoSDK->new({ 'base' => $base, 'apikey' => $REDIRECT_SECRET, %$options });
+  my $live_client = VoxgigSolardemoSDK->new(VoxgigSolardemoTestRunner::at_path({ 'base' => $base,
+    'auth' => { 'active' => 0 }, %$options,
+    'clean' => { %{ $options->{clean} || {} }, 'values' => [$REDIRECT_SECRET] } }));
   my $live_utility = $live_client->get_utility;
   my $ctx = $live_utility->{make_context}->({ 'opname' => 'load' }, $live_client->get_root_ctx);
   my ($res, $err) = $live_utility->{fetcher}->($ctx, "$base$path", $fetchdef);
@@ -619,7 +662,8 @@ for my $method ('PUT', 'GET') {
 
 # Nothing listens on port 9: a request the guard let through fails there.
 {
-  my $live_client = VoxgigSolardemoSDK->new({ 'base' => 'http://127.0.0.1:9' });
+  my $live_client = VoxgigSolardemoSDK->new(VoxgigSolardemoTestRunner::at_path(
+    { 'base' => 'http://127.0.0.1:9', 'auth' => { 'active' => 0 } }));
   my $live_utility = $live_client->get_utility;
   my $ctx = $live_utility->{make_context}->({
     'opname' => 'create',
@@ -707,16 +751,50 @@ runsection('makeContext', sub {
   like($body_str, qr/"name"/, 'make_fetch_def body: body content');
 }
 
+{
+  my $ctx = make_test_full_ctx($client, $utility);
+  $ctx->{spec} = VoxgigSolardemoSpec->new({
+    'base' => 'http://localhost:8080', 'prefix' => '', 'path' => 'items', 'suffix' => '',
+    'params' => {}, 'query' => {}, 'headers' => {}, 'method' => 'POST', 'step' => 'start',
+    'body' => { 'thing' => { 'items' => [1, Voxgig::Struct::JTRUE(), { 'box' => 'a  b' }] } },
+  });
+  $ctx->{result} = VoxgigSolardemoResult->new({});
+
+  my ($fetchdef, $err) = $utility->{make_fetch_def}->($ctx);
+  ok(!defined $err, 'make_fetch_def compact body: no error');
+  is($fetchdef->{body}, '{"thing":{"items":[1,true,{"box":"a  b"}]}}',
+    'make_fetch_def compact body: no indentation');
+
+  # A string on a point that declares no JSON body goes as given.
+  my $given = qq({\n  "box": 1\n});
+  $ctx->{spec}{body} = $given;
+  ($fetchdef, $err) = $utility->{make_fetch_def}->($ctx);
+  ok(!defined $err, 'make_fetch_def string body: no error');
+  is($fetchdef->{body}, $given, 'make_fetch_def string body: as given');
+}
+
+{
+  my $ctx = make_test_full_ctx($client, $utility);
+  $ctx->{spec} = VoxgigSolardemoSpec->new({
+    'base' => 'http://localhost:8080', 'prefix' => '', 'path' => 'items', 'suffix' => '',
+    'params' => {}, 'query' => {}, 'headers' => {}, 'method' => 'POST', 'step' => 'start',
+    'body' => { 'n' => [1234567.89, 0.1234567890123456, 9007199254740993] },
+  });
+  $ctx->{result} = VoxgigSolardemoResult->new({});
+
+  my ($fetchdef, $err) = $utility->{make_fetch_def}->($ctx);
+  ok(!defined $err, 'make_fetch_def number digits: no error');
+  is($fetchdef->{body}, '{"n":[1234567.89,0.1234567890123456,9007199254740993]}',
+    'make_fetch_def number digits: every digit');
+}
+
 
 # === makeOptions ===
 
 runsection('makeOptions', sub {
   my ($vin) = @_;
   $vin = {} unless ref($vin) eq 'HASH';
-  my $ctx = $utility->{make_context}->({
-    'options' => $vin->{options},
-    'config' => $vin->{config},
-  }, undef);
+  my $ctx = $utility->{make_context}->({ 'options' => $vin->{options}, 'config' => $vin->{config} }, undef);
   $ctx->{client} = $client;
   $ctx->{utility} = $utility;
   return $utility->{make_options}->($ctx);
@@ -728,7 +806,7 @@ runsection('makeOptions', sub {
 runsection('makeRequest', sub {
   my ($view) = @_;
   my $ctx = VoxgigSolardemoOmni::livectx($view);
-  $ctx->{options} = $client->options_map;
+  $ctx->{options} = $client->options;
   return _unwrap($utility->{make_request}->($ctx));
 });
 
@@ -797,7 +875,7 @@ runsection('makeResponse', sub {
     my ($view) = @_;
     my $ctx = VoxgigSolardemoOmni::livectx($view);
     $ctx->{client} = $spec_client;
-    $ctx->{options} = $spec_client->options_map;
+    $ctx->{options} = $spec_client->options;
     return _unwrap($utility->{make_spec}->($ctx));
   });
 }
@@ -809,7 +887,8 @@ runsection('makeResponse', sub {
 # sanity case is kept below.
 runsection('makePoint', sub {
   my ($view) = @_;
-  my ($point, $err) = $utility->{make_point}->(VoxgigSolardemoOmni::livectx($view));
+  my $ctx = VoxgigSolardemoOmni::livectx($view);
+  my ($point, $err) = $utility->{make_point}->($ctx);
   # The corpus asserts refusals by code (`match: {out: {code: ...}}`), so
   # an error is the RESULT here, flattened to the map the corpus reads.
   return VoxgigSolardemoOmni::errify($err) if defined $err;
@@ -863,7 +942,8 @@ runsection('operator', sub {
 # === param ===
 
 runsection('param', sub {
-  my ($view, $paramdef) = @_;
+  my ($view, $name) = @_;
+  my $paramdef = defined $name && !ref $name ? { name => $name } : $name;
   return $utility->{param}->(VoxgigSolardemoOmni::livectx($view), $paramdef);
 });
 
@@ -874,9 +954,14 @@ SKIP: {
   # Read from the config, never from a probe: a probe that finds no
   # credential is the regression this section exists to catch.
   skip("this SDK's config declares no auth, so it places no credential", 2)
-    unless exists VoxgigSolardemoConfig::make_config()->{options}{auth};
+    unless exists VoxgigSolardemoTestRunner::at_home(VoxgigSolardemoConfig::make_config()->{options} // {})->{auth};
 
-  my $auth_client = VoxgigSolardemoSDK->test(undef, _def_setup('prepareAuth'));
+  # The case sends its key as given: a scheme that encodes or signs it cannot.
+  my $given = _def_setup('prepareAuth') // {};
+  my $setup = VoxgigSolardemoTestRunner::keyed($given, VoxgigSolardemoTestRunner::RAW());
+  skip(defined VoxgigSolardemoTestRunner::keyed($given) ? VoxgigSolardemoTestRunner::UNRAW()
+    : VoxgigSolardemoTestRunner::UNKEYED(), 2) unless defined $setup;
+  my $auth_client = VoxgigSolardemoSDK->test(undef, $setup);
 
   # The corpus writes the credential as `headers.authorization`: a
   # PLACEHOLDER each runner points at the container and name this API
@@ -894,7 +979,10 @@ SKIP: {
   runsection('prepareAuth', sub {
     my ($view) = @_;
     my $ctx = VoxgigSolardemoOmni::livectx($view);
+    # The client's own option table, scheme and all, not the options the
+    # harness filled in from its own client.
     $ctx->{client} = $auth_client;
+    $ctx->{options} = undef;
     return _unwrap($utility->{prepare_auth}->($ctx));
   });
 
@@ -907,6 +995,113 @@ SKIP: {
 runsection('prepareBody', sub {
   my ($view) = @_;
   return $utility->{prepare_body}->(VoxgigSolardemoOmni::livectx($view));
+});
+
+
+# === body codecs ===
+
+# A codec section a project's corpus has not pulled yet is skipped, as is one
+# for a codec this SDK was generated without: its model has no such point.
+sub runcodec {
+  my ($name, $kind, $codec, $subject) = @_;
+  my $label = "$name.$kind";
+  SKIP: {
+    my $section = ref($spec) eq 'HASH' && ref($spec->{$name}) eq 'HASH'
+      ? $spec->{$name}{$kind} : undef;
+    skip("this project's test.json has no $label section", 1) unless ref($section) eq 'HASH';
+    skip("this SDK was generated without a $codec codec", 1)
+      if defined $codec && ref $utility->{codec}{$codec} ne 'CODE';
+    unless (ref($section->{set}) eq 'ARRAY' && @{ $section->{set} }) {
+      fail("test corpus section '$label' is EMPTY");
+      return;
+    }
+    my $ok = eval { $runset->($section, $subject); 1 };
+    if ($ok) { pass($label) }
+    else { fail($label); diag("$label: $@") }
+  }
+  return;
+}
+
+sub _latin1_bytes {
+  my ($text) = @_;
+  my $bytes = "$text";
+  utf8::downgrade($bytes);
+  return $bytes;
+}
+
+sub _latin1_text {
+  my ($bytes) = @_;
+  return $bytes unless defined $bytes && !ref $bytes;
+  my $text = "$bytes";
+  utf8::upgrade($text);
+  return $text;
+}
+
+# `source$` is a source built by binary->bytes, `bytes$` bytes; both latin1.
+# A `blob` flag builds the same source: perl has no blob type.
+sub sourced {
+  my ($val) = @_;
+  return [ map { sourced($_) } @$val ] if ref($val) eq 'ARRAY';
+  return $val unless ref($val) eq 'HASH' && !VoxgigSolardemoOmni::isview($val);
+  if (defined $val->{'source$'} && !ref $val->{'source$'}) {
+    return $client->binary->bytes(_latin1_bytes($val->{'source$'}),
+      { name => $val->{name}, type => $val->{type} });
+  }
+  return _latin1_bytes($val->{'bytes$'}) if defined $val->{'bytes$'} && !ref $val->{'bytes$'};
+  return { map { ($_ => sourced($val->{$_})) } keys %$val };
+}
+
+sub _raise {
+  my ($val) = @_;
+  die $val if Scalar::Util::blessed($val) && $val->isa('VoxgigSolardemoError');
+  return $val;
+}
+
+for my $kind (qw(form multipart raw)) {
+  runcodec('prepareBody', $kind, ('raw' eq $kind ? undef : $kind), sub {
+    my ($view) = @_;
+    my $ctx = VoxgigSolardemoOmni::livectx($view);
+    local $ctx->{utility}{multipart_boundary} = sub { 'BOUNDARY' };
+    $ctx->{reqdata} = sourced($ctx->{reqdata});
+    $ctx->{reqmatch} = sourced($ctx->{reqmatch});
+    $ctx->{spec} = { 'headers' => {} };
+    my $body = _latin1_text(_raise($ctx->{utility}{prepare_body}->($ctx)));
+    my $type = $ctx->{spec}{headers}{'content-type'};
+    return defined $type ? { 'type' => $type, 'body' => $body } : { 'body' => $body };
+  });
+}
+
+runcodec('resultBody', 'raw', 'raw', sub {
+  my ($view) = @_;
+  my $ctx = VoxgigSolardemoOmni::livectx($view);
+  $ctx->{response}{body} = sourced($ctx->{response}{body});
+  my $result = $ctx->{utility}{result_body}->($ctx);
+  _raise($result->{err});
+  my $transfer = $ctx->{ctrl}{transfer};
+  $transfer->{bytes} = _latin1_text($transfer->{bytes})
+    if ref $transfer eq 'HASH' && defined $transfer->{bytes};
+  return $result;
+});
+
+runcodec('makeFetchDef', 'encoded', undef, sub {
+  my ($view) = @_;
+  my $ctx = VoxgigSolardemoOmni::livectx($view);
+  $ctx->{spec}{body} = sourced($ctx->{spec}{body});
+  local $ctx->{utility}{make_url} = sub { ($ctx->{spec}{url}, undef) };
+  my $fetchdef = _unwrap($ctx->{utility}{make_fetch_def}->($ctx));
+  return { %$fetchdef, 'body' => _latin1_text($fetchdef->{body}) };
+});
+
+runcodec('clean', 'binary', undef, sub {
+  my ($cview, $val) = @_;
+  my $live = VoxgigSolardemoOmni::livectx($cview);
+  # The corpus writes a spec as its body and headers; the context's own spec
+  # object adds every other field with its default.
+  my $spec = $live->{spec};
+  local $live->{spec} = { 'body' => sourced($spec->{body}), 'headers' => $spec->{headers} }
+    if defined $spec;
+  return $utility->{clean}->($live,
+    (defined $val && !ref $val && 'spec$' eq $val) ? $live->{spec} : sourced($val));
 });
 
 

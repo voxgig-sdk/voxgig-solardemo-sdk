@@ -18,11 +18,24 @@ type MoonEntity struct {
 	match   map[string]any
 	entctx  *core.Context
 	deleted bool
+	// What the last transfer of each binary slot recorded, and the token of
+	// its last kept partial.
+	binaryInfo  map[string]map[string]any
+	binaryToken map[string]map[string]any
 }
 
-func NewMoonEntity(client *core.VoxgigSolardemoSDK, entopts map[string]any) *MoonEntity {
-	if entopts == nil {
-		entopts = map[string]any{}
+// `active` is the one entity option; any other member of the accessor's
+// argument starts the match, so `client.Moon(map[string]any{"planet_id": ...})`
+// names the parent.
+func NewMoonEntity(client *core.VoxgigSolardemoSDK, entarg map[string]any) *MoonEntity {
+	entopts := map[string]any{}
+	match := map[string]any{}
+	for k, v := range entarg {
+		if k == "active" {
+			entopts[k] = v
+		} else {
+			match[k] = v
+		}
 	}
 	if _, ok := entopts["active"]; !ok {
 		entopts["active"] = true
@@ -33,12 +46,16 @@ func NewMoonEntity(client *core.VoxgigSolardemoSDK, entopts map[string]any) *Moo
 	}
 
 	e := &MoonEntity{
-		name:    "moon",
-		client:  client,
-		utility: client.GetUtility(),
+		name:   "moon",
+		client: client,
+		// The client's own utility, as every context of the client holds it.
+		utility: client.GetRootCtx().Utility,
 		entopts: entopts,
 		data:    map[string]any{},
-		match:   map[string]any{},
+		match:   match,
+	}
+	if cloned := core.ToMapAny(vs.Clone(match)); cloned != nil {
+		e.match = cloned
 	}
 
 	e.entctx = e.utility.MakeContext(map[string]any{
@@ -81,6 +98,32 @@ func (e *MoonEntity) MarkDeleted() {
 }
 
 
+func (e *MoonEntity) BinaryInfo(slot string) map[string]any {
+	return e.binaryInfo[slot]
+}
+
+func (e *MoonEntity) SetBinaryInfo(slot string, info map[string]any) {
+	if nil == e.binaryInfo {
+		e.binaryInfo = map[string]map[string]any{}
+	}
+	e.binaryInfo[slot] = info
+}
+
+func (e *MoonEntity) BinaryToken(slot string) map[string]any {
+	return e.binaryToken[slot]
+}
+
+func (e *MoonEntity) SetBinaryToken(slot string, token map[string]any) {
+	if nil == token {
+		delete(e.binaryToken, slot)
+		return
+	}
+	if nil == e.binaryToken {
+		e.binaryToken = map[string]map[string]any{}
+	}
+	e.binaryToken[slot] = token
+}
+
 // Deleted reports whether a remove has marked this instance deleted.
 func (e *MoonEntity) Deleted() bool {
 	return e.deleted
@@ -95,8 +138,17 @@ func (e *MoonEntity) Make() core.Entity {
 	return NewMoonEntity(e.client, opts)
 }
 
+
+
+// A record never holds a binary source: setting one panics with the SDK's
+// binary_source_refused, Go's form of the throw, and leaves the record as it was.
 func (e *MoonEntity) Data(args ...any) any {
 	if len(args) > 0 && args[0] != nil {
+		if at, found := core.SourceAt(args[0]); found {
+			panic(e.entctx.MakeError("binary_source_refused", "A binary source was passed to "+
+				"Data() in \""+at+"\": a record never holds one. Send it with the operation that "+
+				"declares the field, or with entity.Binary(slot).Put()."))
+		}
 		e.data = vs.Clone(args[0])
 		e.utility.FeatureHook(e.entctx, "SetData")
 	}
@@ -131,14 +183,13 @@ func (e *MoonEntity) DataTyped(data ...Moon) Moon {
 	return typedFrom[Moon](e.Data())
 }
 
-// MatchTyped mirrors DataTyped for the entity's match filter. The match is a
-// partial of the entity, so it round-trips through Moon (all fields
-// optional at the wire level).
-func (e *MoonEntity) MatchTyped(match ...Moon) Moon {
+// MatchTyped mirrors DataTyped for the entity's match: a field of the record or
+// a path parameter of a route, each optional, as MoonMatch declares them.
+func (e *MoonEntity) MatchTyped(match ...MoonMatch) MoonMatch {
 	if len(match) > 0 {
-		return typedFrom[Moon](e.Match(asMap(match[0])))
+		return typedFrom[MoonMatch](e.Match(asMap(match[0])))
 	}
-	return typedFrom[Moon](e.Match())
+	return typedFrom[MoonMatch](e.Match())
 }
 
 func (e *MoonEntity) Stream(action string, args map[string]any, callopts map[string]any) <-chan core.StreamItem {
@@ -175,7 +226,15 @@ func (e *MoonEntity) Stream(action string, args map[string]any, callopts map[str
 
 	utility := e.utility
 	ctx := utility.MakeContext(ctxmap, e.entctx)
-	ctx.Meta["stream"] = callopts
+
+	// The meta it takes is the map every context of the client shares, so
+	// the call's options go in a copy of its own.
+	meta := make(map[string]any, len(ctx.Meta)+1)
+	for k, v := range ctx.Meta {
+		meta[k] = v
+	}
+	meta["stream"] = callopts
+	ctx.Meta = meta
 
 	send := func(item core.StreamItem) bool {
 		select {
@@ -210,11 +269,18 @@ func (e *MoonEntity) Stream(action string, args map[string]any, callopts map[str
 	go func() {
 		defer close(out)
 
+		predone := false
+
 		// A panicking hook or stream function leaves through MakeError, as
 		// runOp's does. A goroutine the stream function starts is out of reach.
 		defer func() {
 			if r := recover(); r != nil {
 				sendData(e.recovered(ctx, r))
+			}
+			if !predone {
+				if herr := e.lateDone(ctx); herr != nil {
+					send(core.StreamItem{Err: herr})
+				}
 			}
 		}()
 
@@ -223,6 +289,9 @@ func (e *MoonEntity) Stream(action string, args map[string]any, callopts map[str
 			sendData(utility.MakeError(ctx, err))
 			return
 		}
+
+		predone = true
+		utility.FeatureHook(ctx, "PreDone")
 
 		// Inbound: prefer the streaming feature's incremental iterator; else
 		// fall back to the materialised items so Stream always yields.
@@ -243,7 +312,7 @@ func (e *MoonEntity) Stream(action string, args map[string]any, callopts map[str
 	return out
 }
 
-// The steps an operation runs, with their hooks; the first that fails hands
+// The steps before PreDone, with their hooks; the first that fails hands
 // back its error.
 func (e *MoonEntity) streamSteps(ctx *core.Context) error {
 	utility := e.utility
@@ -283,7 +352,6 @@ func (e *MoonEntity) streamSteps(ctx *core.Context) error {
 		return err
 	}
 
-	utility.FeatureHook(ctx, "PreDone")
 	return nil
 }
 
@@ -481,9 +549,17 @@ func (e *MoonEntity) RemoveTyped(reqmatch MoonRemoveMatch, ctrl map[string]any) 
 func (e *MoonEntity) runOp(ctx *core.Context, postDone func()) (out any, err error) {
 	utility := e.utility
 
+	predone := false
+
 	defer func() {
 		if r := recover(); r != nil {
 			out, err = e.recovered(ctx, r)
+		}
+		// A refusal, a failed step or a panic left before PreDone.
+		if !predone {
+			if herr := e.lateDone(ctx); herr != nil {
+				out, err = nil, herr
+			}
 		}
 	}()
 
@@ -522,6 +598,7 @@ func (e *MoonEntity) runOp(ctx *core.Context, postDone func()) (out any, err err
 		return utility.MakeError(ctx, err)
 	}
 
+	predone = true
 	utility.FeatureHook(ctx, "PreDone")
 	postDone()
 
@@ -543,6 +620,28 @@ func (e *MoonEntity) runOp(ctx *core.Context, postDone func()) (out any, err err
 	}
 
 	return out, nil
+}
+
+// PreDone on an exit that left before it. What the hook panics with leaves
+// cleaned, in place of the error already on its way out; nil under
+// `throw: false`.
+func (e *MoonEntity) lateDone(ctx *core.Context) (herr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			var ok bool
+			if herr, ok = r.(error); !ok {
+				herr = fmt.Errorf("%v", r)
+			}
+			if cerr, ok := e.utility.Clean(ctx, herr).(error); ok {
+				herr = cerr
+			}
+			if ctx.Ctrl.Throw != nil && !*ctx.Ctrl.Throw {
+				herr = nil
+			}
+		}
+	}()
+	e.utility.FeatureHook(ctx, "PreDone")
+	return nil
 }
 
 // A hook, fetcher or parser that panics never reached MakeError, and its

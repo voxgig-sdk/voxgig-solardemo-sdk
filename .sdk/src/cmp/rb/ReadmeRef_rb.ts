@@ -1,6 +1,6 @@
 
-import { cmp, each, Content, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, safeVarName, exampleVarName, entityOps, bodyNote, matchExampleItems, litString, requestExampleItems, entityClassName, entityCollection, featureDocs, fact, clientOptions, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, codecTier, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, safeVarName, exampleVarName, entityOps, bodyNote, matchExampleItems, litString, requestExampleItems, entityClassName, entityCollection, featureDocs, fact, optionDocs, requiredItems } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefFiles, ReadmeRefOptions, ReadmeRefServers } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,6 +8,9 @@ import {
 } from '@voxgig/apidef'
 
 import { rbListArgs } from './utility_rb'
+import { fileLang } from './fileexample_rb'
+
+import { LANG } from './Language_rb'
 
 
 // A type-correct Ruby literal for a field's canonical type — the create body
@@ -20,7 +23,7 @@ function rbLit(type: any, placeholder: string = 'example'): string {
   if ('BOOLEAN' === k) return 'true'
   if ('ARRAY' === k) return '[]'
   if ('OBJECT' === k) return '{}'
-  return litString('rb', placeholder)
+  return litString(LANG, placeholder)
 }
 
 
@@ -82,9 +85,8 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 `)
 
-    const OPTION_KIND: Record<string, string> = { string: 'String', map: 'Hash', list: 'Array' }
-    const optionRows = clientOptions(model)
-      .map((o: any) => '| `options["' + o.name + '"]` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const listed = 0 === optionDocs(model, [], target).length ? '' :
+      ', listed under [Client options](#client-options)'
 
     Content(`\`\`\`ruby
 require_relative '${model.const.Name}_sdk'
@@ -98,9 +100,10 @@ Create a new SDK client instance.
 
 | Name | Type | Description |
 | --- | --- | --- |
-| \`options\` | \`Hash\` | SDK configuration options. |
-${optionRows}
+| \`options\` | \`Hash\` | SDK configuration options${listed}. |
 `)
+
+    ReadmeRefServers({ target })
 
 
     Content(`
@@ -129,15 +132,17 @@ client = ${model.const.Name}SDK.test
     publishedEntities.map((ent: any) => {
       Content(`#### \`${ent.Name}(data = nil)\`
 
-Create a new \`${ent.Name}\` entity instance. Pass \`nil\` for no initial data.
+Create a new \`${ent.Name}\` entity instance. Pass \`nil\` for none.
+Its \`active\` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 `)
     })
 
 
-    Content(`#### \`options_map -> Hash\`
+    Content(`#### \`options -> Hash\`
 
-Return a deep copy of the current SDK options.
+Return a deep copy of the current SDK options, made on each call.
 
 #### \`get_utility -> Utility\`
 
@@ -146,7 +151,7 @@ Return a copy of the SDK utility object.
 #### \`direct(fetchargs = {}) -> Hash\`
 
 Make a direct HTTP request to any API endpoint. Returns a result hash
-(\`{ "ok" => ..., "status" => ..., "data" => ..., "err" => ... }\`); it
+(\`{ "ok" => ..., "status" => ..., "data" => ..., "text" => ..., "err" => ... }\`); it
 does not raise — inspect \`result["ok"]\`.
 
 **Parameters:**
@@ -182,7 +187,7 @@ same parameters as \`direct()\`. Raises on error.
       const idF = entityIdField(ent)
       // Sanitise the local variable name — an entity whose lowercased name is
       // a Ruby keyword (e.g. `self`) would otherwise emit uncompilable code.
-      const eVar = exampleVarName(ent.name, 'rb')
+      const eVar = exampleVarName(ent.name, LANG)
 
       Content(`
 ---
@@ -213,7 +218,7 @@ ${eVar} = client.${ent.Name}
         each(fields, (field: any) => {
           const req = field.r ? 'Yes' : 'No'
           const desc = fact(model.main[KIT], 'field')[ent.name]?.[field.n]?.desc.cell ?? ''
-          Content(`| \`${field.n}\` | \`${canonToType(field.t, 'rb').replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
+          Content(`| \`${field.n}\` | \`${canonToType(field.t, LANG).replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
 `)
         })
 
@@ -278,7 +283,7 @@ ${desc}
                 (a.name === idF ? 0 : 1) - (b.name === idF ? 0 : 1))
             const arg = 0 < matchItems.length
               ? `{ ${matchItems.map((it: any) =>
-                `${litString('rb', it.name)} => ${rbLit(it.type,
+                `${litString(LANG, it.name)} => ${rbLit(it.type,
                   it.name === idF ? ent.name + '_id' : it.name)}`).join(', ')} }`
               : ''
             Content(`\`\`\`ruby
@@ -307,7 +312,7 @@ results.each { |item| puts item.data_get }
 result = client.${ent.Name}.create({
 `)
             createItems.map((it: any) => {
-              Content(`  ${litString('rb', it.name)} => ${rbLit(it.type, 'example_' + it.name)}, # ${canonToType(it.type, 'rb')}
+              Content(`  ${litString(LANG, it.name)} => ${rbLit(it.type, 'example_' + it.name)}, # ${canonToType(it.type, LANG)}
 `)
             })
             Content(`})
@@ -323,7 +328,7 @@ result = client.${ent.Name}.create({
               .sort((a: any, b: any) =>
                 (a.name === idF ? 0 : 1) - (b.name === idF ? 0 : 1))
             const updateLines = updateItems.map((it: any) =>
-              `  ${litString('rb', it.name)} => ${rbLit(it.type,
+              `  ${litString(LANG, it.name)} => ${rbLit(it.type,
                 it.name === idF ? ent.name + '_id' : it.name)},\n`).join('')
 
             Content(`\`\`\`ruby
@@ -337,14 +342,19 @@ ${updateLines}  # ${'patch' === opname ? 'Only the fields to change' : 'Fields t
 
           if ('create' === opname || 'update' === opname || 'patch' === opname) {
             const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
               values: 'a `String`, or an IO that responds to `read`',
               once: 'an IO',
+              source: 'a source made by `client.binary.bytes(data, { "name" => name, "type" => type })`',
             })
             if ('' !== note) Content(note)
           }
         })
       }
 
+
+      ReadmeRefFiles({ target, entity: ent, lang: fileLang(model, ent, target) })
 
       Content(`### Common Methods
 
@@ -376,6 +386,8 @@ Return the entity name.
 `)
     })
 
+
+    ReadmeRefOptions({ target })
 
     const activeFeatures = featureDocs(model, target)
     if (activeFeatures.length > 0) {

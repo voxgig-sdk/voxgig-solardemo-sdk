@@ -17,6 +17,7 @@ class RetryFeature : BaseFeature("retry", "0.0.1", true) {
   private var options: MutableMap<String, Any?>? = null
 
   // Activity tracking (mirrors the ts client._retry record).
+  private val lock = Any()
   var attempts = 0
   var retries: MutableList<MutableMap<String, Any?>> = mutableListOf()
 
@@ -34,7 +35,8 @@ class RetryFeature : BaseFeature("retry", "0.0.1", true) {
     ctx.utility!!.fetcher = { ctx2, url, fetchdef -> withRetry(ctx2, url, fetchdef, inner) }
   }
 
-  private fun withRetry(ctx: Context, url: String, fetchdef: MutableMap<String, Any?>, inner: FetcherFn): Any? {
+  private fun withRetry(ctx: Context, url: String, given: MutableMap<String, Any?>, inner: FetcherFn): Any? {
+    var fetchdef = given
     val max = FeatureOptions.foptInt(this.options, "retries", 2)
     val minDelay = FeatureOptions.foptInt(this.options, "minDelay", 50)
     val maxDelay = FeatureOptions.foptInt(this.options, "maxDelay", 2000)
@@ -51,18 +53,52 @@ class RetryFeature : BaseFeature("retry", "0.0.1", true) {
         err = e
       }
 
-      if (!retryable(res, err) || attempt >= max) {
+      if (FeatureOptions.fcancelled(fetchdef) || !retryable(res, err) || attempt >= max) {
         if (err != null) {
           throw err
         }
         return res
       }
 
+      // A stream body is sent again only from its reopen, and only where the
+      // method may be repeated; nothing buffers it to make it so.
+      val streamed = fetchdef["body"] is java.io.InputStream
+      if (streamed && !KOTLINPACKAGE.utility.Transfer.idempotent(ctx, fetchdef)) {
+        if (err != null) {
+          throw err
+        }
+        return res
+      }
+      if (streamed && fetchdef["reopen"] !is Function0<*>) {
+        throw spent(ctx, res, err)
+      }
+
       val wait = backoff(res, attempt, minDelay, maxDelay, factor)
       track(attempt + 1, res, err, wait)
-      sleep(wait)
+      sleep(ctx, fetchdef, wait)
       attempt++
+
+      if (streamed) {
+        val next = LinkedHashMap(fetchdef)
+        next["body"] = KOTLINPACKAGE.utility.Transfer.resendBody(fetchdef)!![0]
+        fetchdef = next
+      }
     }
+  }
+
+  private fun spent(ctx: Context, res: Any?, err: RuntimeException?): RuntimeException {
+    val status = FeatureOptions.fresStatus(res)
+    val failed = if (err != null) err.message.toString() else "status $status"
+    val out = ctx.makeError("binary_source_spent", "The request failed (" + failed +
+      ") and is not retried: its body is a stream, which cannot be sent again.")
+    if (err != null) {
+      out.initCause(err)
+    } else {
+      val cause = KOTLINPACKAGE.core.SdkError("request_status", "status $status", null)
+      cause.status = status
+      out.initCause(cause)
+    }
+    return out
   }
 
   private fun retryable(res: Any?, err: RuntimeException?): Boolean {
@@ -76,10 +112,9 @@ class RetryFeature : BaseFeature("retry", "0.0.1", true) {
     if (status < 0) {
       return false
     }
-    var statuses: List<Any?>? = FeatureOptions.foptList(this.options, "statuses")
-    if (statuses == null) {
-      statuses = listOf(408, 425, 429, 500, 502, 503, 504)
-    }
+    // Any list as given, read-only ones included; only absent or null is unset.
+    val statuses = this.options?.get("statuses") as? List<*>
+      ?: listOf(408, 425, 429, 500, 502, 503, 504)
     for (s in statuses) {
       if (s is Number && s.toInt() == status) {
         return true
@@ -89,7 +124,7 @@ class RetryFeature : BaseFeature("retry", "0.0.1", true) {
   }
 
   private fun backoff(res: Any?, attempt: Int, minDelay: Int, maxDelay: Int, factor: Double): Int {
-    // Honour a server-provided Retry-After (seconds) when present.
+    // A server-provided Retry-After wins over the computed backoff.
     val ra = retryAfter(res)
     if (ra >= 0) {
       return minOf(ra, maxDelay)
@@ -103,28 +138,48 @@ class RetryFeature : BaseFeature("retry", "0.0.1", true) {
     return minOf(wait, maxDelay)
   }
 
-  private fun retryAfter(res: Any?): Int {
-    val v = FeatureOptions.fresHeader(res, "retry-after")
-    if ("" == v) {
-      return -1
+  private fun retryAfter(res: Any?): Int =
+    retryAfterMs(FeatureOptions.fresHeader(res, "retry-after"), System.currentTimeMillis())
+
+  companion object {
+    private const val MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+    private val IMF_FIXDATE = Regex(
+      "(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), ([0-9]{2}) ([A-Z][a-z]{2}) ([0-9]{4}) " +
+        "([0-9]{2}):([0-9]{2}):([0-9]{2}) GMT")
+
+    // RFC 9110 Retry-After: delay-seconds or an IMF-fixdate, else -1.
+    fun retryAfterMs(value: String, now: Long): Int {
+      val s = value.trim(' ', '\t')
+      if (s.isNotEmpty() && s.all { it in '0'..'9' }) {
+        return if (s.length > 6) Int.MAX_VALUE else s.toInt() * 1000
+      }
+      val m = IMF_FIXDATE.matchEntire(s) ?: return -1
+      val g = m.groupValues
+      val month = MONTHS.indexOf(g[2])
+      if (month < 0 || month % 3 != 0) {
+        return -1
+      }
+      val sec = g[6].toInt()
+      return try {
+        val at = java.time.LocalDateTime.of(g[3].toInt(), month / 3 + 1, g[1].toInt(),
+          g[4].toInt(), g[5].toInt(), minOf(sec, 59))
+          .toEpochSecond(java.time.ZoneOffset.UTC) * 1000 + (if (sec > 59) 1000 else 0)
+        minOf(Int.MAX_VALUE.toLong(), maxOf(0L, at - now)).toInt()
+      }
+      catch (e: java.time.DateTimeException) {
+        -1
+      }
     }
-    val seconds = FeatureOptions.fparseInt(v, -1)
-    if (seconds < 0) {
-      return -1
-    }
-    return seconds * 1000
   }
 
-  private fun sleep(ms: Int) {
-    if (ms <= 0) {
-      return
+  private fun sleep(ctx: Context, fetchdef: MutableMap<String, Any?>, ms: Int) {
+    if (FeatureOptions.fwait(this.options, fetchdef, ms)) {
+      throw ctx.makeError("request_aborted", "request aborted")
     }
-    FeatureOptions.foptSleep(this.options).accept(ms)
   }
 
   private fun track(attempt: Int, res: Any?, err: RuntimeException?, wait: Int) {
-    this.attempts++
-
     val entry = linkedMapOf<String, Any?>()
     entry["attempt"] = attempt
     entry["wait"] = wait
@@ -135,6 +190,10 @@ class RetryFeature : BaseFeature("retry", "0.0.1", true) {
     if (err != null) {
       entry["error"] = err.message
     }
-    this.retries.add(entry)
+
+    synchronized(this.lock) {
+      this.attempts++
+      this.retries.add(entry)
+    }
   }
 }

@@ -63,16 +63,41 @@ final class PrimaryUtilityTest: XCTestCase {
   private var client: VoxgigSolardemoSDK!
   private var utility: Utility!
 
-  override func setUp() {
-    super.setUp()
-    client = VoxgigSolardemoSDK.testSDK(nil, nil)
+  override func setUpWithError() throws {
+    try super.setUpWithError()
+    client = try VoxgigSolardemoSDK.testSDK(nil, nil)
     utility = client.getUtility()
   }
 
+  // The options a case gives, by id or by an earlier path, where this SDK sets
+  // them, with what makeOptions returns; an error naming an option by an
+  // earlier name names it by today's.
+  private static func translated(_ name: String, _ group: Value) -> Value {
+    for kase in group.asMap?.entries["set"]?.asList?.items.compactMap({ $0.asMap }) ?? [] {
+      for keys in [["ctx"], ["in"], ["in", "config"]] {
+        var holder: VMap? = kase
+        for key in keys { holder = holder?.entries[key]?.asMap }
+        if let holder = holder, let options = holder.entries["options"]?.asMap {
+          holder.entries["options"] = .map(SdkRunner.translated(options))
+        }
+      }
+      if "makeOptions" == name, let match = kase.entries["match"]?.asMap,
+        let out = match.entries["out"]?.asMap
+      {
+        match.entries["out"] = .map(SdkRunner.translated(out))
+      }
+      if let err = kase.entries["err"]?.asString {
+        kase.entries["err"] = .string(SdkRunner.renamedText(err))
+      }
+    }
+    return group
+  }
+
   // Run one corpus section through the vendored engine, failing loudly when
-  // it would run ZERO cases.
+  // it would run ZERO cases. A `scheme` given is the one the subject's own
+  // client was pinned to.
   private func runsection(
-    _ name: String, _ subject: @escaping OmniResolver.Subject,
+    _ name: String, scheme: Value? = nil, _ subject: @escaping OmniResolver.Subject,
     file: StaticString = #filePath, line: UInt = #line
   ) {
     do {
@@ -94,9 +119,10 @@ final class PrimaryUtilityTest: XCTestCase {
           ".sdk/test/primary/", file: file, line: line)
       }
       if 0 == count { return }
+      basic = basic.mapping { PrimaryUtilityTest.translated(name, $0) }
 
       if "prepareAuth" == name {
-        guard let cred = authCredential() else {
+        guard let cred = try authCredential(scheme) else {
           return XCTFail("prepareAuth placed no credential in headers or query",
             file: file, line: line)
         }
@@ -111,12 +137,16 @@ final class PrimaryUtilityTest: XCTestCase {
     }
   }
 
-  // Where this SDK's prepareAuth puts the credential, probed once over empty
-  // headers and query. `pair` is the `<scheme>=` lead-in of a cookie
-  // credential, which rides the header bag under "cookie".
-  private func authCredential() -> (query: Bool, name: String, pair: String)? {
-    let probe = VoxgigSolardemoSDK.testSDK(nil, vm(("apikey", .string("PROBE")),
-      ("auth", .map(vm(("prefix", .string("")), ("basic", .bool(false)))))))
+  // Where this SDK's prepareAuth puts the credential under `scheme` (the first
+  // by default), probed once over empty headers and query. `pair` is the
+  // `<scheme>=` lead-in of a cookie credential, which rides the header bag
+  // under "cookie".
+  private func authCredential(_ scheme: Value?) throws -> (query: Bool, name: String, pair: String)? {
+    let auth = vm(("prefix", .string("")))
+    if let scheme = scheme { auth.entries["scheme"] = scheme }
+    let probeopts = SdkRunner.credential(.string("PROBE"), .noval, SdkRunner.schemeNamed(scheme))
+    probeopts.entries["auth"] = .map(auth)
+    let probe = try VoxgigSolardemoSDK.testSDK(nil, SdkRunner.atPath(probeopts))
     let utility = probe.getUtility()
     let ctx = utility.makeContext(["opname": "load", "client": probe, "utility": utility],
       probe.getRootCtx())
@@ -134,10 +164,10 @@ final class PrimaryUtilityTest: XCTestCase {
     return nil
   }
 
-  // The DEF.setup options a section names, as SDK options.
-  private func setupOptions(_ name: String, _ key: String) throws -> VMap? {
-    try PrimaryUtilityTest.primaryRun().spec
-      .get([name, "DEF", "setup", key]).value.asMap
+  // The DEF.setup options a section names, where this SDK sets them.
+  private func setupOptions(_ name: String, _ key: String) throws -> VMap {
+    SdkRunner.translated(try PrimaryUtilityTest.primaryRun().spec
+      .get([name, "DEF", "setup", key]).value.asMap)
   }
 
   // MARK: - Local helpers
@@ -177,6 +207,12 @@ final class PrimaryUtilityTest: XCTestCase {
       for (k, v) in overrides { ctxmap[k] = v }
     }
     return utility.makeContext(ctxmap, client.getRootCtx())
+  }
+
+  // Options of its own, read as given: a context with no table.
+  private func ownOptionsCtx(_ client: VoxgigSolardemoSDK, _ utility: Utility, _ feature: VMap) -> Context {
+    utility.makeContext(["opname": "load", "client": client, "utility": utility,
+      "options": SdkRunner.atPath(vm(("feature", .map(feature))))], nil)
   }
 
   // Helper: create full test context with point and match.
@@ -285,8 +321,8 @@ final class PrimaryUtilityTest: XCTestCase {
     XCTAssertEqual(client.features.count, startLen + 1)
   }
 
-  func testFeatureHookBasic() {
-    let hookClient = VoxgigSolardemoSDK.testSDK(nil, nil)
+  func testFeatureHookBasic() throws {
+    let hookClient = try VoxgigSolardemoSDK.testSDK(nil, nil)
     let hookUtility = hookClient.getUtility()
     let ctx = makeTestCtx(hookClient, hookUtility, nil)
 
@@ -299,11 +335,10 @@ final class PrimaryUtilityTest: XCTestCase {
     XCTAssertTrue(called, "expected TestHook to be called")
   }
 
-  func testFeatureInitBasic() {
-    let initClient = VoxgigSolardemoSDK.testSDK(nil, nil)
+  func testFeatureInitBasic() throws {
+    let initClient = try VoxgigSolardemoSDK.testSDK(nil, nil)
     let initUtility = initClient.getUtility()
-    let ctx = makeTestCtx(initClient, initUtility, nil)
-    ctx.options!.entries["feature"] = .map(vm(
+    let ctx = ownOptionsCtx(initClient, initUtility, vm(
       ("initfeat", .map(vm(("active", .bool(true)))))
     ))
 
@@ -326,7 +361,10 @@ final class PrimaryUtilityTest: XCTestCase {
   // never held it. Pinned here, in the ungated suite, so the seam is proven
   // whatever features a project selects. Delete `extend` from
   // `main.kit.optspec` and this goes red.
-  func testExtendOptionInstallsAndInitialisesTheFeature() {
+  func testExtendOptionInstallsAndInitialisesTheFeature() throws {
+    if let reason = OPTION["extend"]?.retired {
+      throw XCTSkip("extend: skipped, this SDK retires the option" + (reason.isEmpty ? "" : ": " + reason))
+    }
     var initCalled = false
     let feature = TestInitFeature()
     feature.name = "extra"
@@ -336,22 +374,21 @@ final class PrimaryUtilityTest: XCTestCase {
     opts.entries["feature"] = .map(vm(("extra", .map(vm(("active", .bool(true)))))))
     opts.entries["extend"] = .list([.nat(feature)])
 
-    let client = VoxgigSolardemoSDK.testSDK(nil, opts)
+    let client = try VoxgigSolardemoSDK.testSDK(nil, SdkRunner.atPath(opts))
 
     XCTAssertTrue(client.features.contains { $0 === feature },
       "options.extend did not install the feature; installed: "
         + client.features.map { $0.getName() }.joined(separator: ","))
     XCTAssertTrue(initCalled,
       "the extended feature was installed but never initialised")
-    XCTAssertFalse(isNil(gp(client.optionsMap(), "extend")),
+    XCTAssertFalse(isNil(gp(SdkRunner.atHome(client.options()), "extend")),
       "options.extend was validated away by makeOptions")
   }
 
-  func testFeatureInitInactive() {
-    let initClient = VoxgigSolardemoSDK.testSDK(nil, nil)
+  func testFeatureInitInactive() throws {
+    let initClient = try VoxgigSolardemoSDK.testSDK(nil, nil)
     let initUtility = initClient.getUtility()
-    let ctx = makeTestCtx(initClient, initUtility, nil)
-    ctx.options!.entries["feature"] = .map(vm(
+    let ctx = ownOptionsCtx(initClient, initUtility, vm(
       ("nofeat", .map(vm(("active", .bool(false)))))
     ))
 
@@ -381,9 +418,10 @@ final class PrimaryUtilityTest: XCTestCase {
     // Concrete base: a live construction must satisfy any server variables a
     // templated base URL declares; a literal base sidesteps the requirement.
     let opts = VMap()
+    opts.entries["auth"] = .map(vm(("active", .bool(false))))
     opts.entries["base"] = .string("http://localhost:8080")
     opts.entries["system"] = .map(vm(("fetch", .nat(fetch))))
-    let liveClient = VoxgigSolardemoSDK(opts)
+    let liveClient = try VoxgigSolardemoSDK(SdkRunner.atPath(opts))
     let liveUtility = liveClient.getUtility()
     let ctx = liveUtility.makeContext(
       ["opname": "load", "client": liveClient, "utility": liveUtility], nil)
@@ -397,16 +435,17 @@ final class PrimaryUtilityTest: XCTestCase {
     XCTAssertEqual(calls.first?.entries["url"], .string("http://example.com/test"))
   }
 
-  func testFetcherBlockedTestMode() {
+  func testFetcherBlockedTestMode() throws {
     // Create a live SDK then set mode to test (not using testSDK, which
     // installs the test feature).
     let fetch: SystemFetch = { _, _ in .map(VMap()) }
     // Concrete base: a live construction must satisfy any server variables a
     // templated base URL declares; a literal base sidesteps the requirement.
     let opts = VMap()
+    opts.entries["auth"] = .map(vm(("active", .bool(false))))
     opts.entries["base"] = .string("http://localhost:8080")
     opts.entries["system"] = .map(vm(("fetch", .nat(fetch))))
-    let blockedClient = VoxgigSolardemoSDK(opts)
+    let blockedClient = try VoxgigSolardemoSDK(SdkRunner.atPath(opts))
     blockedClient.mode = "test"
 
     let blockedUtility = blockedClient.getUtility()
@@ -428,6 +467,8 @@ final class PrimaryUtilityTest: XCTestCase {
   // A Django route answers its slashless form with a relative Location. The
   // transport follows each hop, and answers a "manual" fetch with the 3xx.
   func testFetcherRedirect() throws {
+    // A peer that closes first fails a write, not the process.
+    _ = signal(SIGPIPE, SIG_IGN)
     #if os(Linux)
     let fd = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
     #else
@@ -481,8 +522,9 @@ final class PrimaryUtilityTest: XCTestCase {
     }
 
     let opts = VMap()
+    opts.entries["auth"] = .map(vm(("active", .bool(false))))
     opts.entries["base"] = .string(base)
-    let liveClient = VoxgigSolardemoSDK(opts)
+    let liveClient = try VoxgigSolardemoSDK(SdkRunner.atPath(opts))
     let liveUtility = liveClient.getUtility()
     let ctx = liveUtility.makeContext(
       ["opname": "load", "client": liveClient, "utility": liveUtility], nil)
@@ -525,6 +567,8 @@ final class PrimaryUtilityTest: XCTestCase {
 
   // A listener on a loopback port of its own: its descriptor and its origin.
   private func redirectListener() -> (Int32, String) {
+    // A peer that closes first fails a write, not the process.
+    _ = signal(SIGPIPE, SIG_IGN)
     #if os(Linux)
     let fd = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
     #else
@@ -557,7 +601,7 @@ final class PrimaryUtilityTest: XCTestCase {
   // error and what arrived.
   private func redirectFetch(
     _ options: VMap, _ path: String, _ body: String?
-  ) -> (res: Value, failed: Error?, arrived: [Arrival]) {
+  ) throws -> (res: Value, failed: Error?, arrived: [Arrival]) {
     let (apifd, apibase) = redirectListener()
     let (otherfd, otherbase) = redirectListener()
     let routes = [
@@ -622,10 +666,15 @@ final class PrimaryUtilityTest: XCTestCase {
       close(otherfd)
     }
 
-    let opts = VMap(options.entries)
+    // The secret as a caller's is registered: as the credential, and as a
+    // value to clean where this SDK binds none.
+    let secret = Value.string(PrimaryUtilityTest.redirectSecret)
+    let opts = SdkRunner.credential(secret, secret)
+    SdkRunner.place(opts, "clean", .map(vm(("values", .list([secret])))))
+    for (key, val) in options.entries { SdkRunner.place(opts, key, val) }
     opts.entries["base"] = .string(apibase)
-    opts.entries["apikey"] = .string(PrimaryUtilityTest.redirectSecret)
-    let liveClient = VoxgigSolardemoSDK(opts)
+    opts.entries["auth"] = .map(vm(("active", .bool(false))))
+    let liveClient = try VoxgigSolardemoSDK(SdkRunner.atPath(opts))
     let liveUtility = liveClient.getUtility()
     let ctx = liveUtility.makeContext(["opname": "load"], liveClient.getRootCtx())
     let fetchdef = vm(("method", .string("GET")), ("headers", .map(redirectHeaders())))
@@ -642,8 +691,8 @@ final class PrimaryUtilityTest: XCTestCase {
     return (res: res, failed: failed, arrived: sent)
   }
 
-  private func assertRedirectToAnotherOrigin(_ options: VMap) {
-    let (res, failed, arrived) = redirectFetch(options, "/out", nil)
+  private func assertRedirectToAnotherOrigin(_ options: VMap) throws {
+    let (res, failed, arrived) = try redirectFetch(options, "/out", nil)
     XCTAssertNil(failed)
     XCTAssertEqual(gp(res, "status").asInt, 200)
     XCTAssertEqual(arrived.map { $0.at }, ["api /out", "other /landed"])
@@ -657,16 +706,16 @@ final class PrimaryUtilityTest: XCTestCase {
     XCTAssertEqual(leaked, [], "another origin was sent the secret")
   }
 
-  func testFetcherRedirectToAnotherOriginCarriesNoCredential() {
-    assertRedirectToAnotherOrigin(VMap())
+  func testFetcherRedirectToAnotherOriginCarriesNoCredential() throws {
+    try assertRedirectToAnotherOrigin(VMap())
   }
 
-  func testFetcherRedirectToAnotherOriginWithCleanOff() {
-    assertRedirectToAnotherOrigin(vm(("clean", .map(vm(("active", .bool(false)))))))
+  func testFetcherRedirectToAnotherOriginWithCleanOff() throws {
+    try assertRedirectToAnotherOrigin(vm(("clean", .map(vm(("active", .bool(false)))))))
   }
 
-  func testFetcherRedirectOnTheSameOriginKeepsHeaders() {
-    let (res, failed, arrived) = redirectFetch(VMap(), "/in", nil)
+  func testFetcherRedirectOnTheSameOriginKeepsHeaders() throws {
+    let (res, failed, arrived) = try redirectFetch(VMap(), "/in", nil)
     XCTAssertNil(failed)
     XCTAssertEqual(gp(res, "status").asInt, 200)
     XCTAssertEqual(arrived.map { $0.at }, ["api /in", "api /landed"])
@@ -678,9 +727,9 @@ final class PrimaryUtilityTest: XCTestCase {
 
   // Only a GET or HEAD follows. A platform that sends the body a GET is
   // given answers with the 307; one that refuses to send it reaches no origin.
-  func testFetcherRedirectKeepsABodyOnItsOrigin() {
+  func testFetcherRedirectKeepsABodyOnItsOrigin() throws {
     let body = "BODY-" + PrimaryUtilityTest.redirectSecret
-    let (res, failed, arrived) = redirectFetch(VMap(), "/out307", body)
+    let (res, failed, arrived) = try redirectFetch(VMap(), "/out307", body)
     XCTAssertEqual(arrived.filter { $0.at.hasPrefix("other ") }.map { $0.at }, [])
     if failed == nil {
       XCTAssertEqual(gp(res, "status").asInt, 307)
@@ -689,10 +738,11 @@ final class PrimaryUtilityTest: XCTestCase {
   }
 
   // Nothing listens on port 9: a request the guard let through fails there.
-  func testFetcherGetOnlyGuard() {
+  func testFetcherGetOnlyGuard() throws {
     let opts = VMap()
+    opts.entries["auth"] = .map(vm(("active", .bool(false))))
     opts.entries["base"] = .string("http://127.0.0.1:9")
-    let liveClient = VoxgigSolardemoSDK(opts)
+    let liveClient = try VoxgigSolardemoSDK(SdkRunner.atPath(opts))
     let liveUtility = liveClient.getUtility()
     let ctx = liveUtility.makeContext(
       ["opname": "create", "client": liveClient, "utility": liveUtility], nil)
@@ -789,6 +839,30 @@ final class PrimaryUtilityTest: XCTestCase {
     XCTAssertTrue(bodyStr.contains("\"name\""), "expected \"name\" in \(bodyStr)")
   }
 
+  func testMakeFetchDefNumberDigits() throws {
+    let ctx = makeTestFullCtx(client, utility)
+    ctx.spec = Spec(vm(
+      ("base", .string("http://localhost:8080")),
+      ("prefix", .string("")),
+      ("path", .string("items")),
+      ("suffix", .string("")),
+      ("params", .map(VMap())),
+      ("query", .map(VMap())),
+      ("headers", .map(VMap())),
+      ("method", .string("POST")),
+      ("step", .string("start")),
+      ("body", .map(vm(("n", .list([
+        .double(1234567.89), .double(0.1234567890123456), .int(9007199254740993),
+      ])))))
+    ))
+    ctx.result = Result(VMap())
+
+    let fetchdef = try utility.makeFetchDef(ctx)
+    XCTAssertEqual(
+      fetchdef.entries["body"]?.asString,
+      "{\"n\":[1234567.89,0.1234567890123456,9007199254740993]}")
+  }
+
   func testMakeOptionsBasic() {
     runsection("makeOptions") { args in
       let inMap = args.first?.asMap ?? VMap()
@@ -798,14 +872,14 @@ final class PrimaryUtilityTest: XCTestCase {
       let ctx = self.utility.makeContext(nctx, nil)
       ctx.client = self.client
       ctx.utility = self.utility
-      return .map(self.utility.makeOptions(ctx))
+      return .map(try self.utility.makeOptions(ctx))
     }
   }
 
   func testMakeRequestBasic() {
     runsection("makeRequest") { args in
       let ctx = OmniResolver.omniCtx(args[0], self.client, self.utility)
-      ctx.options = self.client.optionsMap()
+      ctx.options = self.client.options()
 
       _ = try self.utility.makeRequest(ctx)
 
@@ -873,12 +947,12 @@ final class PrimaryUtilityTest: XCTestCase {
 
   func testMakeSpecBasic() throws {
     let setupOpts = try setupOptions("makeSpec", "a")
-    let specClient = VoxgigSolardemoSDK.testSDK(nil, setupOpts)
+    let specClient = try VoxgigSolardemoSDK.testSDK(nil, SdkRunner.atPath(setupOpts))
     let specUtility = specClient.getUtility()
 
     runsection("makeSpec") { args in
       let ctx = OmniResolver.omniCtx(args[0], specClient, specUtility)
-      ctx.options = specClient.optionsMap()
+      ctx.options = specClient.options()
 
       _ = try specUtility.makeSpec(ctx)
 
@@ -902,6 +976,29 @@ final class PrimaryUtilityTest: XCTestCase {
 
     _ = try utility.makePoint(ctx)
     XCTAssertNotNil(ctx.point)
+  }
+
+  // makePoint throws a refusal; the corpus reads its code.
+  func testMakePointCorpus() {
+    runsection("makePoint") { args in
+      let ctx = OmniResolver.omniCtx(args[0], self.client, self.utility)
+      // The case names its entity by a map, which the context cannot resolve an op from.
+      let entname = getpath(args[0], jtp("entity", "name")).asString ?? ""
+      let opname = getpath(args[0], jtp("opname")).asString ?? ""
+      let points = ctx.config.map { getpath(.map($0), jtp("entity", entname, "op", opname, "points")) }
+      ctx.op = Operation(vm(
+        ("entity", .string(entname)),
+        ("name", .string(opname)),
+        ("input", .string(["create", "update", "patch"].contains(opname) ? "data" : "match")),
+        ("points", points ?? .list(VList()))
+      ))
+      do {
+        guard let point = try self.utility.makePoint(ctx) else { return .noval }
+        return .map(point)
+      } catch let err as VoxgigSolardemoError {
+        return .map(vm(("code", .string(err.code))))
+      }
+    }
   }
 
   func testMakeUrlBasic() {
@@ -932,7 +1029,9 @@ final class PrimaryUtilityTest: XCTestCase {
       guard 2 <= args.count else { return .noval }
 
       let ctx = OmniResolver.omniCtx(args[0], self.client, self.utility)
-      let result = self.utility.param(ctx, args[1])
+      // The corpus names the parameter; param takes its record.
+      let paramdef = args[1].asString.map { ParamDef(name: $0) } ?? ParamDef(args[1].asMap ?? VMap())
+      let result = self.utility.param(ctx, paramdef)
 
       OmniResolver.omniSyncCtx(args[0], ctx)
       return result
@@ -942,16 +1041,24 @@ final class PrimaryUtilityTest: XCTestCase {
   // Read from the config, never from a probe: a probe that finds no
   // credential is the regression this section exists to catch.
   func testPrepareAuthBasic() throws {
-    guard nil != gp(SdkConfig.sharedConfig(), "options").asMap?.entries["auth"] else {
+    guard nil != SdkRunner.atHome(gp(SdkConfig.sharedConfig(), "options").asMap).entries["auth"] else {
       throw XCTSkip("this SDK's config declares no auth, so it places no credential")
     }
 
-    let setupOpts = try setupOptions("prepareAuth", "a")
-    let authClient = VoxgigSolardemoSDK.testSDK(nil, setupOpts)
+    // The case sends its key as given: a scheme that encodes or signs it cannot.
+    let setup = try setupOptions("prepareAuth", "a")
+    guard let setupOpts = SdkRunner.keyed(setup, SdkRunner.RAW) else {
+      throw XCTSkip(nil == SdkRunner.keyed(setup) ? SdkRunner.UNKEYED : SdkRunner.UNRAW)
+    }
+    let authClient = try VoxgigSolardemoSDK.testSDK(nil, SdkRunner.atPath(setupOpts))
     let authUtility = authClient.getUtility()
 
-    runsection("prepareAuth") { args in
+    // The probe asks prepareAuth under the scheme this client chose.
+    let scheme = optionWalk(.map(authClient.options()), SdkRunner.pathOf("auth.scheme"))
+    runsection("prepareAuth", scheme: scheme.isNoval ? nil : scheme) { args in
       let ctx = OmniResolver.omniCtx(args[0], authClient, authUtility)
+      // The client's own option table, scheme and all.
+      ctx.optable = authClient.getRootCtx().optable
 
       _ = try authUtility.prepareAuth(ctx)
 
@@ -963,7 +1070,7 @@ final class PrimaryUtilityTest: XCTestCase {
   func testPrepareBodyBasic() {
     runsection("prepareBody") { args in
       let ctx = OmniResolver.omniCtx(args[0], self.client, self.utility)
-      return self.utility.prepareBody(ctx)
+      return try self.utility.prepareBody(ctx)
     }
   }
 

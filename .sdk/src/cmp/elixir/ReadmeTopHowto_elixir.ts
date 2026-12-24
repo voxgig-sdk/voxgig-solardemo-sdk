@@ -1,5 +1,10 @@
 
-import { cmp, Content, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, directRoute, stringLiteral } from '@voxgig/sdkgen'
+
+import { LANG } from './Language_elixir'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 const ReadmeTopHowto = cmp(function ReadmeTopHowto(props: any) {
@@ -11,9 +16,9 @@ const ReadmeTopHowto = cmp(function ReadmeTopHowto(props: any) {
   Content(`**Elixir:**
 \`\`\`elixir
 result = ${Name}.direct(sdk, ${Name}.Helpers.deep(%{
-  "path" => "${dx.path}",
+  "path" => ${lit(dx.path)},
   "method" => "${dx.method}",
-  "params" => %{"${dx.param}" => "example"}
+  "params" => %{${lit(dx.param)} => "example"}
 }))
 \`\`\`
 

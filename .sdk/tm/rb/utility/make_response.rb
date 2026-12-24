@@ -1,5 +1,7 @@
 # VoxgigSolardemo SDK utility: make_response
 module VoxgigSolardemoUtilities
+  # @param ctx [VoxgigSolardemoContext]
+  # @return [Array(VoxgigSolardemoResponse, nil), Array(nil, VoxgigSolardemoError)]
   MakeResponse = ->(ctx) {
     return ctx.out["response"], nil if ctx.out["response"]
     utility = ctx.utility

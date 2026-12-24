@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact, entityItemsPhrase } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,12 +7,11 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { swiftVarName, swiftListMatch, swiftString } from './utility_swift'
+import { swiftVarName, swiftListMatch, swiftString, quickClient, quickOptions } from './utility_swift'
 
 
-// A type-correct Swift `Value` literal for a param: numeric/boolean/array/
-// object params render a typed literal; strings render the quoted placeholder.
-// The SDK's loose object model means every value is a `Value` inside a `VMap`.
+// A type-correct Swift `Value` literal for a param: a typed literal for a
+// number, boolean, array or object, else the quoted placeholder.
 function swiftLit(type: any, placeholder: string = 'example'): string {
   const k = canonScalarKey(type)
   if ('NULL' === k) return '.null'
@@ -28,32 +27,22 @@ function swiftLit(type: any, placeholder: string = 'example'): string {
 const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
   const { target, ctx$: { model } } = props
 
-  const SDK = model.const.Name + 'SDK'
   const MODULE = model.const.Name + 'Sdk'
 
   const entity = getModelPath(model, `main.${KIT}.entity`)
 
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
-  const authActive = isAuthActive(model)
+  const showKey = fact(model.main[KIT], 'quick').top.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
 
   // ProcessInfo, which reads the credential, is Foundation's.
   Content(`\`\`\`swift
 import ${MODULE}
-${authActive ? 'import Foundation\n' : ''}
+${showKey ? 'import Foundation\n' : ''}
 `)
 
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorLines = [
-    ...(authActive ? [`options.entries["apikey"] = .string(\n    ProcessInfo.processInfo.environment["${envName(model)}_APIKEY"] ?? "")`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`options.entries["secret"] = .string(\n    ProcessInfo.processInfo.environment["${envName(model)}_SECRET"] ?? "")`] : []),
-    ...(0 === svars.length ? [] : ['let server = VMap()',
-      ...svars.map((v: any) => `server.entries["${v.name}"] = .string("<${v.name}>")`),
-      'options.entries["server"] = .map(server)']),
-  ]
-  const ctor = 0 === ctorLines.length
-    ? `let client = ${SDK}()`
-    : ['let options = VMap()', ...ctorLines, `let client = ${SDK}(options)`].join('\n')
+  const ctor = quickClient(model, quickOptions(model, showKey, showSecret))
 
   Content(`${ctor}
 
@@ -69,7 +58,7 @@ ${authActive ? 'import Foundation\n' : ''}
     const idF = entityIdField(exampleEntity)
 
     if (opnames.includes('list')) {
-      Content(`// List all ${eNameLower}s (a Value list of entities, one per record; throws on error)
+      Content(`// List all ${entityItemsPhrase(eName)} (a Value list of entities, one per record; throws on error)
 let ${eVar}List = try client.${eName}().list(${swiftListMatch(exampleEntity)}, nil)
 for ${eVar}Item in ${eVar}List.asList?.items ?? [] {
     if let ${eVar}Entity = ${eVar}Item.asNative as? Entity {

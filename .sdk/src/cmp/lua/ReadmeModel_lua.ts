@@ -1,10 +1,12 @@
 
-import { cmp, each, Content, isAuthActive, entityIdField, listMatchArg, matchExampleItems, litPair, litFor, entityClassName, entityCollection, fact, clientOptions, entityOps, entityPath, introOps } from '@voxgig/sdkgen'
+import { cmp, each, Content, isAuthActive, entityIdField, listMatchArg, matchExampleItems, litPair, litFor, entityClassName, entityCollection, fact, optionDocs, entityOps, entityPath, introOps } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
+
+import { LANG } from './Language_lua'
 
 
 const ReadmeModel = cmp(function ReadmeModel(props: any) {
@@ -47,11 +49,10 @@ const ReadmeModel = cmp(function ReadmeModel(props: any) {
   const loadItems = hasLoad ? matchExampleItems(exEnt, 'load', idF)
     .sort((a: any, b: any) => (a.name === idF ? 0 : 1) - (b.name === idF ? 0 : 1)) : []
   const loadArg = 0 < loadItems.length ? `{ ${loadItems.map((it: any) =>
-    litPair('lua', it.name, it.name === idF ? '"example_id"' : litFor('lua', it.type))).join(', ')} }` : ''
+    litPair(LANG, it.name, it.name === idF ? '"example_id"' : litFor(LANG, it.type))).join(', ')} }` : ''
 
-  const OPTION_KIND: Record<string, string> = { string: 'string', map: 'table', list: 'table' }
-  const optionRows = clientOptions(model)
-    .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+  const optionRows = optionDocs(model, [], target)
+    .map((o: any) => '| `' + o.name + '` | ' + o.typeCell + ' | ' + o.desc + ' |\n').join('')
 
   Content(`### ${model.const.Name}SDK
 
@@ -77,7 +78,7 @@ Creates a test-mode client with mock transport. Both arguments may be \`nil\`.
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| \`options_map\` | \`() -> table\` | Deep copy of current SDK options. |
+| \`options\` | \`() -> table\` | Deep copy of current SDK options. |
 | \`get_utility\` | \`() -> Utility\` | Copy of the SDK utility object. |
 | \`prepare\` | \`(fetchargs) -> table, err\` | Build an HTTP request definition without sending. |
 | \`direct\` | \`(fetchargs) -> table, err\` | Build and send an HTTP request. |
@@ -114,12 +115,14 @@ ${resultShapeRows}`}
 ${null == exEnt.name ? '' : `Check \`err\` first (it is non-\`nil\` on failure), then use \`value\`:
 
     local ${eLower}, err = client:${eName}():${hasLoad ? 'load' : 'list'}(${
-      hasLoad ? loadArg : listMatchArg('lua', exEnt)})
+      hasLoad ? loadArg : listMatchArg(LANG, exEnt)})
     if err then error(err) end
     -- ${eLower} is ${hasLoad ? 'the loaded entity' : 'an array of entities, one per record'}
 
 `}Only \`direct()\` returns a response envelope — a \`table\` with \`ok\`,
-\`status\`, \`headers\`, and \`data\` keys.
+\`status\`, \`headers\`, \`data\`, and \`text\` keys. \`text\` is the response
+body as received, before parsing: empty when the response has no body, and
+absent when the body is bytes rather than text or the client is in test mode.
 
 `)
 

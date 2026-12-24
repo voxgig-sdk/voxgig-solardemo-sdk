@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, envLocalAt, cdTarget, fact, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, isAuthActive, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, envLocalAt, cdTarget, fact, directRoute, stringLiteral, credentialIds, optionPairs, optionPath } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,12 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { perlStringLiteral } from './utility_perl'
+import { perlObject, perlStringLiteral } from './utility_perl'
+
+import { LANG } from './Language_perl'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 // A type-correct Perl literal for a field's canonical type.
@@ -25,7 +30,19 @@ function perlLit(type: any): string {
 const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const { target, ctx$: { model } } = props
   const dx = directRoute(model)
+
   const ENVVAR = fact(model.main[KIT], 'env')
+  // The options a required credential needs, read as the quick start reads them.
+  const required: string[] = fact(model.main[KIT], 'auth').credential
+  const [credId, secretId] = credentialIds(model)
+  const credential: [string, any][] = [[credId, ENVVAR.apikey], [secretId, ENVVAR.secret]]
+    .filter(([id]) => null != id && required.includes(optionPath(model, id) as string))
+    .map(([id, env]) => [id, `$ENV{'${env}'}`])
+  // One option per line, a nested block on its key's line.
+  const fetchClient = `${model.const.Name}SDK->new({` + optionPairs(model, [...credential,
+    ['base', "'http://localhost:8080'"], ['system.fetch', '$mock_fetch']])
+    .map(([k, v]) => '\n    ' + perlStringLiteral(k) + ' => ' + (Array.isArray(v) ? perlObject(v) : v) + ',')
+    .join('') + '\n})'
 
   const entity = getModelPath(model, `main.${KIT}.entity`)
   // Pick an entity with a real op (prefer a read op). primaryOp is null only
@@ -84,9 +101,9 @@ For endpoints not covered by entity methods:
 
 \`\`\`perl
 my $result = $client->direct({
-    'path' => '${dx.path}',
+    'path' => ${lit(dx.path)},
     'method' => '${dx.method}',
-    'params' => { '${dx.param}' => 'example' },
+    'params' => { ${lit(dx.param)} => 'example' },
 });
 
 if ($result->{ok}) {
@@ -106,9 +123,9 @@ else {
 \`\`\`perl
 # prepare() returns the fetch definition and dies on error.
 my $fetchdef = $client->prepare({
-    'path' => '${dx.path}',
+    'path' => ${lit(dx.path)},
     'method' => '${dx.method}',
-    'params' => { '${dx.param}' => 'example' },
+    'params' => { ${lit(dx.param)} => 'example' },
 });
 
 print $fetchdef->{url}, "\\n";
@@ -141,10 +158,7 @@ my $mock_fetch = sub {
     }, undef);
 };
 
-my $client = ${model.const.Name}SDK->new({
-    'base' => 'http://localhost:8080',
-    'system' => { 'fetch' => $mock_fetch },
-});
+my $client = ${fetchClient};
 \`\`\`
 
 ### Run live tests

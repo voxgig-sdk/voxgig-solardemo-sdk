@@ -82,6 +82,15 @@ name = "${name}_feature"
 path = "${FEATURE_TESTS[name]}"
 `)
     }
+
+    // Cargo reads profiles from the workspace root's manifest alone, so this
+    // sets the SDK's own builds and tests and no build of an application.
+    Content(`
+# The SDK's own debug builds and tests keep file and line in a panic or a
+# backtrace, without full debug information.
+[profile.dev]
+debug = "line-tables-only"
+`)
   })
 })
 
@@ -91,7 +100,9 @@ path = "${FEATURE_TESTS[name]}"
 // cargo fails the whole manifest on a `[[test]]` path it cannot find, so
 // this may only name suites the templates actually carry.
 const FEATURE_TESTS: Record<string, string> = {
+  hmac: 'tests/feature/hmac/main.rs',
   secrets: 'tests/feature/secrets/main.rs',
+  binary: 'tests/feature/binary/test_binary.rs',
 }
 
 

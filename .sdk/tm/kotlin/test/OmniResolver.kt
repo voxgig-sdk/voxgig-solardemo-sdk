@@ -232,7 +232,7 @@ object OmniResolver {
     // constructs it at the call site.)
     client = { options ->
       val opts = toStruct(options) as? MutableMap<String, Any?>
-      sdkProvider(VoxgigSolardemoSDK.testSDK(null, opts ?: linkedMapOf()))
+      sdkProvider(VoxgigSolardemoSDK.testSDK(null, opts?.let { RunnerSupport.atPath(it) } ?: linkedMapOf()))
     },
 
     contextify = null,
@@ -272,6 +272,9 @@ object OmniResolver {
     val ctxmap = Helpers.toMapAny(arg) ?: linkedMapOf()
     val ctx = RunnerSupport.makeCtxFromMap(ctxmap, client, utility)
     RunnerSupport.fixctx(ctx, client)
+
+    // A context starts with no step output; a case may set some, such as the auth step's mark.
+    Helpers.toMapAny(ctxmap["out"])?.let { ctx.out.putAll(it) }
     return ctx
   }
 

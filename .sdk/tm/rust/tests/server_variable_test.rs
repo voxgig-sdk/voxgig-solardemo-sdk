@@ -1,6 +1,9 @@
-// A templated base URL takes each {name} from the `server` option. A missing
-// or empty value refuses construction; test mode fills in test-<name>.
+// A templated base URL takes each {name} from the `server.variable` option. A
+// missing or empty value refuses construction; test mode fills in test-<name>.
 
+mod common;
+
+use common::{at_home, at_path};
 use RUSTCRATE::core::helpers::{get_str, jo};
 use RUSTCRATE::{test_sdk, VoxgigSolardemoSDK, Value};
 
@@ -8,13 +11,14 @@ use RUSTCRATE::{test_sdk, VoxgigSolardemoSDK, Value};
 const BASE: &str = "https://api.example.test/bot{zzvar}";
 
 fn base_of(sdk: &VoxgigSolardemoSDK) -> String {
-    get_str(&sdk.options_map(), "base").unwrap_or_default()
+    get_str(&at_home(&sdk.options()), "base").unwrap_or_default()
 }
 
 #[test]
 fn server_variable_missing_or_empty_refuses_construction() {
-    for server in [Value::empty_map(), jo(vec![("zzvar", Value::str(""))])] {
-        let err = match VoxgigSolardemoSDK::new(jo(vec![("base", Value::str(BASE)), ("server", server)])) {
+    let variable = |pairs| jo(vec![("variable", jo(pairs))]);
+    for server in [Value::empty_map(), variable(vec![]), variable(vec![("zzvar", Value::str(""))])] {
+        let err = match VoxgigSolardemoSDK::new(at_path(&jo(vec![("base", Value::str(BASE)), ("server", server), ("auth", jo(vec![("active", Value::Bool(false))]))]))) {
             Ok(_) => panic!("construction should refuse without a value for zzvar"),
             Err(err) => err,
         };
@@ -26,23 +30,24 @@ fn server_variable_missing_or_empty_refuses_construction() {
 
 #[test]
 fn server_variable_fills_the_base() {
-    let sdk = VoxgigSolardemoSDK::new(jo(vec![
+    let sdk = VoxgigSolardemoSDK::new(at_path(&jo(vec![
         ("base", Value::str(BASE)),
-        ("server", jo(vec![("zzvar", Value::str("T1"))])),
-    ]))
+        ("server", jo(vec![("variable", jo(vec![("zzvar", Value::str("T1"))]))])),
+        ("auth", jo(vec![("active", Value::Bool(false))])),
+    ])))
     .unwrap();
     assert_eq!(base_of(&sdk), "https://api.example.test/botT1");
 }
 
 #[test]
 fn server_variable_test_mode_fills_the_base() {
-    let sdk = VoxgigSolardemoSDK::new(jo(vec![
+    let sdk = VoxgigSolardemoSDK::new(at_path(&jo(vec![
         ("base", Value::str(BASE)),
         ("test", jo(vec![("active", Value::Bool(true))])),
-    ]))
+    ])))
     .unwrap();
     assert_eq!(base_of(&sdk), "https://api.example.test/bottest-zzvar");
 
-    let mock = test_sdk(Value::Noval, jo(vec![("base", Value::str(BASE))]));
+    let mock = test_sdk(Value::Noval, at_path(&jo(vec![("base", Value::str(BASE))])));
     assert_eq!(base_of(&mock), "https://api.example.test/bottest-zzvar");
 }

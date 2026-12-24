@@ -47,6 +47,9 @@ let ctx_from (cl : sdk_client) (ctxmap : value) : ctx =
     | Str s -> { (default_ctxspec ()) with cs_opname = Some s }
     | _ -> default_ctxspec ()
   in
+  (* A control of the case's own: with none, a context with no op name shares
+   * the client's root control, and a case's write there reaches every later one. *)
+  cs.cs_ctrl <- Some (match R.getp ctxmap "ctrl" with Map _ as m -> m | _ -> empty_map ());
   let c = u.u_make_context cs cl.cl_rootctx in
   (match R.getp ctxmap "spec" with
    | Map _ as m -> c.c_spec <- Some (new_spec m)
@@ -62,7 +65,7 @@ let ctx_from (cl : sdk_client) (ctxmap : value) : ctx =
       | Map _ as em ->
         (match R.getp em "message" with
          | Str msg when msg <> "" ->
-           rt.rt_err <- Some { err_code = ""; err_msg = msg; err_result = Noval; err_spec = Noval }
+           rt.rt_err <- Some { err_code = ""; err_msg = msg; err_result = Noval; err_spec = Noval; err_resume = None }
          | _ -> ())
       | _ -> ());
      c.c_result <- Some rt
@@ -95,7 +98,16 @@ let ctx_from (cl : sdk_client) (ctxmap : value) : ctx =
   (match R.getp ctxmap "reqmatch" with Noval -> () | v -> c.c_reqmatch <- v);
   (match R.getp ctxmap "data" with Noval -> () | v -> c.c_data <- v);
   (match R.getp ctxmap "match" with Noval -> () | v -> c.c_match <- v);
+  (* A context starts with no step output; a case may set some, such as the
+   * auth step's mark, which this port keeps in c_scratch. *)
+  (match R.getp ctxmap "out" with
+   | Map om -> List.iter (fun (k, v) -> scratch_set c k v) om.entries
+   | _ -> ());
   c
+
+(* A case's options, read by its context rather than its client's table. *)
+let own_options (c : ctx) (given : value) : ctx =
+  { c with c_options = given; c_optable = None }
 
 (* The corpus speaks camelCase; this port stores rs_status_text / rt_ok. A
  * neutral-named view is what the match assertions read. *)
@@ -134,12 +146,15 @@ let publish (ctxmap : value) (c : ctx) =
 
 (* Where this SDK's prepare_auth puts the credential, probed once over empty
  * headers and query. `ac_pair` is the `<scheme>=` lead-in of a cookie
- * credential, which rides the header bag under "cookie". *)
+ * credential, which rides the header bag under "cookie". A `scheme` given is
+ * the one the section's own client was pinned to. *)
 type auth_cred = { ac_query : bool; ac_name : string; ac_pair : string }
 
-let auth_credential () : auth_cred option =
+let auth_credential (scheme : value) : auth_cred option =
+  let auth = jo [("prefix", Str "")] in
+  if not (is_noval scheme) then setp auth "scheme" scheme;
   let cl = Sdk_client.test_with Noval
-      (jo [("apikey", Str "PROBE"); ("auth", jo [("prefix", Str ""); ("basic", Bool false)])]) in
+      (Testutil.at_path (Testutil.bound ~key:"PROBE" (jo [("auth", auth)]))) in
   let c = ctx_from cl (jo []) in
   let sp = new_spec (jo [("headers", empty_map ()); ("query", empty_map ())]) in
   c.c_spec <- Some sp;
@@ -184,9 +199,121 @@ let rec auth_retarget (cred : auth_cred) (node : O.json) : O.json =
                @ [(dest, O.JMap (List.remove_assoc cred.ac_name bag @ [(cred.ac_name, v)]))]))
   | other -> other
 
+
+(* ---- the body codec sections ---- *)
+
+(* The corpus writes bytes as latin1 characters; a JSON string reads as UTF-8. *)
+let to_latin1 (s : string) : string =
+  let b = Buffer.create (String.length s) in
+  let i = ref 0 in
+  while !i < String.length s do
+    let c = Char.code s.[!i] in
+    if c land 0xE0 = 0xC0 && !i + 1 < String.length s then begin
+      Buffer.add_char b (Char.chr (((c land 0x1F) lsl 6) lor (Char.code s.[!i + 1] land 0x3F)));
+      i := !i + 2
+    end
+    else (Buffer.add_char b s.[!i]; incr i)
+  done;
+  Buffer.contents b
+
+let of_latin1 (s : string) : string =
+  let b = Buffer.create (String.length s) in
+  String.iter (fun ch ->
+      let c = Char.code ch in
+      if c < 0x80 then Buffer.add_char b ch
+      else begin
+        Buffer.add_char b (Char.chr (0xC0 lor (c lsr 6)));
+        Buffer.add_char b (Char.chr (0x80 lor (c land 0x3F)))
+      end) s;
+  Buffer.contents b
+
+(* `source$` is a source built by Sdk_binary.bytes, `bytes$` bytes. *)
+let marker_source (v : value) : binary_source option =
+  match getp v "source$", getp v "bytes$" with
+  | Str d, _ -> Some (Sdk_binary.bytes ?name:(get_str v "name") ?type_:(get_str v "type") (to_latin1 d))
+  | _, Str d -> Some (Sdk_binary.bytes (to_latin1 d))
+  | _ -> None
+
+let rec debytes (v : value) : value =
+  match v with
+  | Map m ->
+    (match getp v "bytes$" with
+     | Str d -> Str (to_latin1 d)
+     | _ -> let out = empty_map () in
+       List.iter (fun (k, x) -> setp out k (debytes x)) m.entries; out)
+  | List r -> ja (List.map debytes !r)
+  | v -> v
+
+(* A source has no slot in `value`, so one in the data moves beside it, as a
+ * caller passes it: a top-level field by its name, and any other by its path,
+ * which the lift then refuses. *)
+let rec sources_in (path : string) (v : value) : (string * binary_source) list =
+  match v with
+  | Map _ when getp v "source$" <> Noval -> (match marker_source v with Some s -> [(path, s)] | None -> [])
+  | Map m -> List.concat_map (fun (k, x) -> sources_in (if path = "" then k else path ^ "." ^ k) x) m.entries
+  | List r -> List.concat (List.mapi (fun i x -> sources_in (path ^ "." ^ string_of_int i) x) !r)
+  | _ -> []
+
+let sourced (c : ctx) : unit =
+  let given = ref [] in
+  (match c.c_reqdata with
+   | Map m ->
+     let out = empty_map () in
+     List.iter (fun (k, x) ->
+         match x with
+         | Map _ when getp x "source$" <> Noval ->
+           (match marker_source x with Some s -> given := !given @ [(k, s)] | None -> ())
+         | List r when List.exists (fun e -> getp e "source$" <> Noval) !r ->
+           given := !given @ List.filter_map (fun e ->
+               match marker_source e with
+               | Some s -> Some (k, s)
+               | None -> (match e with Str t -> Some (k, Sdk_binary.bytes t) | _ -> None)) !r
+         | _ ->
+           (match sources_in k x with
+            | [] -> setp out k (debytes x)
+            | found -> given := !given @ found)) m.entries;
+     c.c_reqdata <- out
+   | _ -> ());
+  given := !given @ sources_in "" c.c_reqmatch;
+  c.c_given <- !given
+
+let body_guarded f c =
+  try f c with Body_error e | Sdk_error_exc e -> raise (Failure e.err_msg)
+
+(* The options a case gives, by id or by a former path, where this SDK sets
+ * them, with what make_options returns; an error naming an option by a former
+ * name names it by today's. *)
+let translated_corpus (spec : value) : unit =
+  List.iter (fun (name, section) ->
+      (match getp (getp section "DEF") "setup" with
+       | Map _ as setup ->
+         List.iter (fun (key, opts) -> match opts with
+             | Map _ -> setp setup key (Testutil.translated opts)
+             | _ -> ()) (Testutil.entries_of setup)
+       | _ -> ());
+      List.iter (fun (_, group) ->
+          match getp group "set" with
+          | List r ->
+            List.iter (fun kase ->
+                List.iter (fun keys ->
+                    let holder = List.fold_left getp kase keys in
+                    match getp holder "options" with
+                    | Map _ as opts -> setp holder "options" (Testutil.translated opts)
+                    | _ -> ()) [["ctx"]; ["in"]; ["in"; "config"]];
+                (match name, getp (getp kase "match") "out" with
+                 | "makeOptions", (Map _ as out) -> setp (getp kase "match") "out" (Testutil.translated out)
+                 | _ -> ());
+                (match getp kase "err" with
+                 | Str err -> setp kase "err" (Str (Testutil.renamed_text err))
+                 | _ -> ())) !r
+          | _ -> ()) (Testutil.entries_of section)) (Testutil.entries_of spec)
+
 let () =
   let testfile = if Array.length Sys.argv > 1 then Sys.argv.(1) else "../.sdk/test/test.json" in
-  let r = R.make_run testfile "primary" in
+  let r =
+    let whole = R.tostruct (O.loadspec testfile) in
+    translated_corpus (getp whole "primary");
+    R.make_run_spec (R.toomni whole) "primary" in
 
   let cl = client () in
   let u = cl.cl_utility in
@@ -206,6 +333,34 @@ let () =
 
   primary_ctx "done" (fun c -> u.u_done c);
   primary_ctx "makeUrl" (fun c -> match make_url_util c with (s, _) -> Str s);
+  (* ctx_from carries no options, config or entity, so the op is resolved here
+   * as the context resolves it; a refusal, returned or raised, is read as its code. *)
+  R.runset_args r "makePoint" (R.getset r ["makePoint"; "basic"])
+    (fun args ->
+       let ctxmap = arg args 0 in
+       let c = ctx_from cl ctxmap in
+       let c = match R.getp ctxmap "options" with Map _ as m -> own_options c m | _ -> c in
+       let config = R.getp ctxmap "config" in
+       (match config with Map _ -> c.c_config <- config | _ -> ());
+       let str v = match v with Str s -> s | _ -> "" in
+       let entname = str (R.getp (R.getp ctxmap "entity") "name") in
+       let opname = str (R.getp ctxmap "opname") in
+       let input = if List.mem opname ["update"; "create"; "patch"] then "data" else "match" in
+       let opmap = empty_map () in
+       ignore (setprop opmap (Str "entity") (Str entname));
+       ignore (setprop opmap (Str "name") (Str opname));
+       ignore (setprop opmap (Str "input") (Str input));
+       ignore (setprop opmap (Str "points")
+                 (getp (getp (getp (getp (getp config "entity") entname) "op") opname) "points"));
+       c.c_op <- new_operation opmap;
+       let code e =
+         let m = empty_map () in
+         ignore (setprop m (Str "code") (Str e.err_code));
+         m in
+       match make_point_util c with
+       | (_, Some e) -> code e
+       | (p, None) -> p
+       | exception Sdk_error_exc e -> code e);
   primary_ctx "makeRequest"
     (fun c -> ignore (make_request_util c); result_value c.c_result);
   primary_ctx "makeResponse"
@@ -215,17 +370,29 @@ let () =
        | (Some s, _) -> spec_to_value s | _ -> Noval);
   (* Read from the config, never from a probe: a probe that finds no
    * credential is the regression this section exists to catch. *)
-  (match getp (getp (Sdk_config.make_config ()) "options") "auth" with
+  (match getp (Testutil.at_home (getp (Sdk_config.make_config ()) "options")) "auth" with
    | Map _ ->
-     (match auth_credential () with
+     (* Testutil keys options where the generator sets them, so the setup goes there and back. *)
+     let setup = match R.tostruct (R.getset r ["prepareAuth"; "DEF"; "setup"; "a"]) with
+       | Map _ as m -> Testutil.at_home m | _ -> empty_map () in
+     (* The case sends its key as given: a scheme that encodes or signs it cannot. *)
+     (match Testutil.keyed ~kinds:Testutil.raw setup with
       | None ->
-        r.R.failures <- "prepareAuth: prepare_auth placed no credential in headers or query"
-                        :: r.R.failures
-      | Some cred ->
-        primary_ctx_with ~prep:(auth_retarget cred) (client_for r "prepareAuth") "prepareAuth"
-          (fun c -> ignore (prepare_auth_util c);
-            match c.c_spec with Some s -> spec_to_value s | None -> Noval))
-   | _ -> r.R.skipped <- "prepareAuth (this SDK's config declares no auth, so it places no credential)" :: r.R.skipped);
+        R.withhold r "prepareAuth"
+          (if Option.is_none (Testutil.keyed setup) then Testutil.unkeyed else Testutil.unraw)
+          (R.getset r ["prepareAuth"; "basic"])
+      | Some setup ->
+        match auth_credential (getpath_s setup (Testutil.id_home "auth.scheme")) with
+        | None ->
+          r.R.failures <- "prepareAuth: prepare_auth placed no credential in headers or query"
+                          :: r.R.failures
+        | Some cred ->
+          let client = Sdk_client.test_with Noval (Testutil.at_path setup) in
+          primary_ctx_with ~prep:(auth_retarget cred) client "prepareAuth"
+            (fun c -> ignore (prepare_auth_util c);
+              match c.c_spec with Some s -> spec_to_value s | None -> Noval))
+   | _ -> R.withhold r "prepareAuth" "this SDK's config declares no auth, so it places no credential"
+            (R.getset r ["prepareAuth"; "basic"]));
   primary_ctx "prepareBody" (fun c -> prepare_body_util c);
   primary_ctx "prepareHeaders" (fun c -> prepare_headers_util c);
   primary_ctx "prepareMethod"
@@ -238,6 +405,75 @@ let () =
   primary_ctx "resultHeaders" (fun c -> result_headers_util c; result_value c.c_result);
   primary_ctx "transformRequest" (fun c -> transform_request_util c);
   primary_ctx "transformResponse" (fun c -> transform_response_util c);
+
+
+  (* A codec section a project's corpus has not pulled yet is skipped, as is
+   * one for a codec this SDK was generated without. *)
+  let runcodec name kind (present : bool) f =
+    if not present then
+      R.withhold r (name ^ "." ^ kind) "this SDK was generated without that codec" (R.getset r [name; kind])
+    else
+      R.runset_args r (name ^ "." ^ kind) (R.getset r [name; kind])
+        (fun args ->
+           let ctxmap = arg args 0 in
+           let c = ctx_from cl ctxmap in
+           let c = match R.getp ctxmap "options" with Map _ as o -> own_options c o | _ -> c in
+           let out = body_guarded f c in
+           publish ctxmap c;
+           out)
+  in
+  let boundary = u.u_multipart_boundary in
+  u.u_multipart_boundary <- Some (fun _ -> "BOUNDARY");
+  List.iter (fun (kind, present) ->
+      runcodec "prepareBody" kind present (fun c ->
+          sourced c;
+          let sp = new_spec (jo [("headers", empty_map ())]) in
+          c.c_spec <- Some sp;
+          let body = match prepare_body_util c with Str b -> Str (of_latin1 b) | v -> v in
+          match Sdk_binary.header_value sp.sp_headers "content-type" with
+          | "" -> jo [("body", body)]
+          | t -> jo [("type", Str t); ("body", body)]))
+    [("form", Option.is_some u.u_codec.cd_form);
+     ("multipart", Option.is_some u.u_codec.cd_multipart);
+     ("raw", true)];
+  u.u_multipart_boundary <- boundary;
+  runcodec "resultBody" "raw" (Option.is_some u.u_codec.cd_raw) (fun c ->
+      (match c.c_response with Some rs -> rs.rs_body <- debytes rs.rs_body | None -> ());
+      result_body_util c;
+      (match getp c.c_ctrl.ctrl_transfer "bytes" with
+       | Str b -> setp c.c_ctrl.ctrl_transfer "bytes" (Str (of_latin1 b))
+       | _ -> ());
+      result_value c.c_result);
+  runcodec "makeFetchDef" "encoded" true (fun c ->
+      (match c.c_spec with
+       | Some sp ->
+         sp.sp_body <- debytes sp.sp_body;
+         c.c_utility <- Some { u with u_make_url = (fun _ -> (sp.sp_url, None)) }
+       | None -> ());
+      match make_fetch_def_util c with
+      | (fd, None) -> (match getp fd "body" with Str b -> setp fd "body" (Str (of_latin1 b)) | _ -> ()); fd
+      | (_, Some e) -> raise (Failure e.err_msg));
+  (* A source serialises as its description here, so that is what clean meets. *)
+  let described v =
+    let rec walk v = match v with
+      | Map _ when getp v "source$" <> Noval ->
+        (match marker_source v with Some s -> Sdk_binary.describe s | None -> v)
+      | Map m -> let out = empty_map () in List.iter (fun (k, x) -> setp out k (walk x)) m.entries; out
+      | List r -> ja (List.map walk !r)
+      | v -> v in
+    walk v in
+  R.runset_args r "clean.binary" (R.getset r ["clean"; "binary"]) (fun args ->
+        let ctxmap = arg args 0 in
+        let c = ctx_from cl ctxmap in
+        (match c.c_spec with Some sp -> sp.sp_body <- debytes sp.sp_body | None -> ());
+        let v = arg args 1 in
+        let v = match v with
+          | Str "spec$" ->
+            (* The spec as the corpus gives it: spec_to_value adds this port's defaults. *)
+            (match c.c_spec with Some sp -> jo [("body", sp.sp_body); ("headers", sp.sp_headers)]
+                                | None -> Noval)
+          | v -> described v in
+        u.u_clean c v);
 
   (* Sections that take a bare map or explicit args rather than a ctx. *)
   let primary_args name f =
@@ -252,9 +488,8 @@ let () =
 
   primary_args "makeOptions" (fun args ->
       let inv = arg args 0 in
-      let c = ctx_from cl (jo []) in
+      let c = { (ctx_from cl (jo [])) with c_options = R.getp inv "options" } in
       c.c_config <- R.getp inv "config";
-      c.c_options <- R.getp inv "options";
       make_options_util c);
 
   primary_args "makeError" (fun args ->
@@ -262,7 +497,7 @@ let () =
       let a1 = arg args 1 in
       let c = ctx_from cl a0 in
       let msg = (match R.getp a1 "message" with Str m -> m | _ -> "") in
-      let e = { err_code = ""; err_msg = msg; err_result = Noval; err_spec = Noval } in
+      let e = { err_code = ""; err_msg = msg; err_result = Noval; err_spec = Noval; err_resume = None } in
       let out = make_error_util c (if msg = "" then None else Some e) in
       publish a0 c;
       out);
@@ -277,7 +512,11 @@ let () =
       let a0 = arg args 0 in
       let a1 = arg args 1 in
       let c = ctx_from cl a0 in
-      let out = param_util c a1 in
+      (* The corpus names the parameter; param takes its record. *)
+      let pd = match a1 with
+        | Str name -> param_def_of_value (jo [("name", Str name)])
+        | v -> param_def_of_value v in
+      let out = param_util c pd in
       publish a0 c;
       out);
 

@@ -25,13 +25,14 @@ defmodule VoxgigSolardemo.Config do
               "apikey",
               "x-api-key",
               "idempotency-key"
-            ]
+            ],
+            "trace" => false
           },
           "optspec" => %{
             "now" => "`$FUNCTION`",
             "onEntry" => "`$FUNCTION`"
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "none"
         },
         "idempotency" => %{
@@ -53,7 +54,7 @@ defmodule VoxgigSolardemo.Config do
           "optspec" => %{
             "keygen" => "`$FUNCTION`"
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "none"
         },
         "metrics" => %{
@@ -61,48 +62,54 @@ defmodule VoxgigSolardemo.Config do
             "active" => false
           },
           "optspec" => %{
-            "now" => "`$FUNCTION`"
+            "now" => "`$FUNCTION`",
+            "sink" => "`$FUNCTION`"
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "none"
         },
         "paging" => %{
           "options" => %{
             "active" => false,
-            "afterVar" => "after",
-            "cursorParam" => "cursor",
-            "firstVar" => "first",
-            "limitParam" => "limit",
-            "pageParam" => "page",
-            "startPage" => 1
+            "next" => "auto",
+            "ops" => [
+              "list"
+            ],
+            "variable" => %{
+              "after" => "after",
+              "first" => "first"
+            },
+            "param" => %{
+              "cursor" => "cursor",
+              "limit" => "limit",
+              "page" => "page"
+            },
+            "start" => 1
           },
           "optspec" => %{
             "limit" => "`$NUMBER`",
             "ops" => "`$LIST`"
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "none"
         },
         "ratelimit" => %{
           "options" => %{
             "active" => false,
-            "burst" => 5,
             "rate" => 5
           },
           "optspec" => %{
+            "burst" => "`$NUMBER`",
             "now" => "`$FUNCTION`",
             "sleep" => "`$FUNCTION`"
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "wrap"
         },
         "retry" => %{
           "options" => %{
             "active" => false,
             "factor" => 2,
-            "maxDelay" => 2000,
-            "minDelay" => 50,
-            "retries" => 2,
             "statuses" => [
               408,
               425,
@@ -111,13 +118,18 @@ defmodule VoxgigSolardemo.Config do
               502,
               503,
               504
-            ]
+            ],
+            "delay" => %{
+              "max" => 2000,
+              "min" => 50
+            },
+            "count" => 2
           },
           "optspec" => %{
             "jitter" => "`$BOOLEAN`",
             "sleep" => "`$FUNCTION`"
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "wrap"
         },
         "secrets" => %{
@@ -126,22 +138,41 @@ defmodule VoxgigSolardemo.Config do
             "cache" => true,
             "exchange" => %{
               "active" => false,
+              "grant" => "refresh_token",
               "method" => "POST",
               "path" => "auth/token",
               "redirect" => "refuse",
-              "refresh" => "",
               "request" => "refresh_token",
               "response" => "access_token",
               "retries" => 1,
               "statuses" => [
                 401
-              ]
+              ],
+              "url" => ""
             },
-            "name" => "apikey",
+            "name" => "",
             "providers" => []
           },
-          "optspec" => %{},
-          "strict" => false,
+          "optspec" => %{
+            "exchange" => %{
+              "url" => [
+                "`$NOF`",
+                %{
+                  "min" => 1
+                },
+                [
+                  "`$EXACT`",
+                  ""
+                ],
+                [
+                  "`$LIKE`",
+                  "^[Hh][Tt][Tt][Pp][Ss]?://[^/?\#]"
+                ],
+                "`$NIL`"
+              ]
+            }
+          },
+          "strict" => true,
           "transport" => "wrap"
         },
         "test" => %{
@@ -149,10 +180,22 @@ defmodule VoxgigSolardemo.Config do
             "active" => false
           },
           "optspec" => %{
+            "binary" => "`$MAP`",
             "entity" => "`$MAP`",
-            "net" => "`$MAP`"
+            "net" => %{
+              "body" => "`$MAP`",
+              "errorTimes" => "`$NUMBER`",
+              "failStatus" => "`$NUMBER`",
+              "failTimes" => "`$NUMBER`",
+              "latency" => %{
+                "max" => "`$NUMBER`",
+                "min" => "`$NUMBER`"
+              },
+              "offline" => "`$BOOLEAN`",
+              "sleep" => "`$FUNCTION`"
+            }
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "base"
         },
         "timeout" => %{
@@ -165,7 +208,7 @@ defmodule VoxgigSolardemo.Config do
             "now" => "`$FUNCTION`",
             "setTimer" => "`$FUNCTION`"
           },
-          "strict" => false,
+          "strict" => true,
           "transport" => "wrap"
         },
       },
@@ -173,10 +216,6 @@ defmodule VoxgigSolardemo.Config do
         "base" => "http://localhost:8901",
         "headers" => %{
           "content-type" => "application/json"
-        },
-        "entity" => %{
-          "moon" => %{},
-          "planet" => %{}
         }
       },
       "entity" => %{
@@ -269,6 +308,7 @@ defmodule VoxgigSolardemo.Config do
                       "planet_id"
                     ]
                   },
+                  "credential" => "none",
                   "response" => %{
                     "kind" => "json",
                     "media" => "application/json"
@@ -325,6 +365,7 @@ defmodule VoxgigSolardemo.Config do
                       "planet_id"
                     ]
                   },
+                  "credential" => "none",
                   "response" => %{
                     "kind" => "json",
                     "media" => "application/json"
@@ -397,6 +438,7 @@ defmodule VoxgigSolardemo.Config do
                       "planet_id"
                     ]
                   },
+                  "credential" => "none",
                   "response" => %{
                     "kind" => "json",
                     "media" => "application/json"
@@ -468,7 +510,8 @@ defmodule VoxgigSolardemo.Config do
                       "id",
                       "planet_id"
                     ]
-                  }
+                  },
+                  "credential" => "none"
                 }
               ]
             },
@@ -537,6 +580,7 @@ defmodule VoxgigSolardemo.Config do
                       "planet_id"
                     ]
                   },
+                  "credential" => "none",
                   "response" => %{
                     "kind" => "json",
                     "media" => "application/json"
@@ -548,7 +592,10 @@ defmodule VoxgigSolardemo.Config do
           "relations" => %{
             "ancestors" => [
               [
-                "$.main.kit.entity.planet"
+                %{
+                  "entity" => "$.main.kit.entity.planet",
+                  "kind" => "param"
+                }
               ]
             ]
           }
@@ -654,6 +701,11 @@ defmodule VoxgigSolardemo.Config do
                         "kind" => "param",
                         "reqd" => true
                       }
+                    ],
+                    "path" => [
+                      %{
+                        "name" => "id"
+                      }
                     ]
                   },
                   "select" => %{
@@ -662,6 +714,7 @@ defmodule VoxgigSolardemo.Config do
                       "id"
                     ]
                   },
+                  "credential" => "none",
                   "response" => %{
                     "kind" => "json",
                     "media" => "application/json"
@@ -709,6 +762,11 @@ defmodule VoxgigSolardemo.Config do
                         "kind" => "param",
                         "reqd" => true
                       }
+                    ],
+                    "path" => [
+                      %{
+                        "name" => "id"
+                      }
                     ]
                   },
                   "select" => %{
@@ -717,6 +775,7 @@ defmodule VoxgigSolardemo.Config do
                       "id"
                     ]
                   },
+                  "credential" => "none",
                   "response" => %{
                     "kind" => "json",
                     "media" => "application/json"
@@ -745,6 +804,7 @@ defmodule VoxgigSolardemo.Config do
                   },
                   "args" => %{},
                   "select" => %{},
+                  "credential" => "none",
                   "response" => %{
                     "kind" => "json",
                     "media" => "application/json"
@@ -779,6 +839,7 @@ defmodule VoxgigSolardemo.Config do
                   },
                   "args" => %{},
                   "select" => %{},
+                  "credential" => "none",
                   "response" => %{
                     "kind" => "json",
                     "media" => "application/json"
@@ -835,6 +896,7 @@ defmodule VoxgigSolardemo.Config do
                       "id"
                     ]
                   },
+                  "credential" => "none",
                   "response" => %{
                     "kind" => "json",
                     "media" => "application/json"
@@ -890,7 +952,8 @@ defmodule VoxgigSolardemo.Config do
                     "exist" => [
                       "id"
                     ]
-                  }
+                  },
+                  "credential" => "none"
                 }
               ]
             },
@@ -943,6 +1006,7 @@ defmodule VoxgigSolardemo.Config do
                       "id"
                     ]
                   },
+                  "credential" => "none",
                   "response" => %{
                     "kind" => "json",
                     "media" => "application/json"
@@ -955,7 +1019,13 @@ defmodule VoxgigSolardemo.Config do
             "ancestors" => []
           }
         }
-      }
+      },
+      "servers" => [
+        %{
+          "name" => "0",
+          "url" => "http://localhost:8901"
+        }
+      ]
     })
   end
 
@@ -972,7 +1042,8 @@ defmodule VoxgigSolardemo.Config do
     if cached != nil and usable?(cached) do
       cached
     else
-      cfg = make_config()
+      # Kept: built inside a caller's struct scope, it would be freed with it.
+      cfg = Voxgig.Struct.keep(make_config())
       :persistent_term.put(@shared_key, cfg)
       cfg
     end

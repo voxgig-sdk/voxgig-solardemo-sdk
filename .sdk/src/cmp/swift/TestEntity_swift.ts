@@ -5,6 +5,7 @@ import {
   cmp,
   invalidRequest,
   opReachable,
+  routeParams,
 } from '@voxgig/sdkgen'
 
 
@@ -29,24 +30,24 @@ import XCTest
 @testable import ${Name}Sdk
 
 final class ${entity.Name}EntityTest: XCTestCase {
-  func testInstance() {
-    let sdk = ${Name}SDK.testSDK(nil, nil)
+  func testInstance() throws {
+    let sdk = try ${Name}SDK.testSDK(nil, nil)
     let ent = sdk.${entity.Name}()
     XCTAssertEqual(ent.getName(), "${entity.name}")
   }
-`)
+${freedTest(Name, entity)}`)
 
     if (hasList) {
       Content(`
   func testStream() async throws {
     // Seed two records (under the test feature's entity key) and activate
-    // the streaming feature.
+    // the streaming feature where this SDK generates it.
     let fixtures = vm(("entity", .map(vm(("${entity.name}", .map(vm(
       ("s1", .map(vm(("id", .string("s1"))))),
       ("s2", .map(vm(("id", .string("s2"))))))))))))
-    let sdkopts = vm(
-      ("feature", .map(vm(("streaming", .map(vm(("active", .bool(true)))))))))
-    let sdk = ${Name}SDK.testSDK(fixtures, sdkopts)
+    let sdkopts: VMap? = !${entity.Name}EntityTest.hasFeature("streaming") ? nil : SdkRunner.atPath(vm(
+      ("feature", .map(vm(("streaming", .map(vm(("active", .bool(true))))))))))
+    let sdk = try ${Name}SDK.testSDK(fixtures, sdkopts)
     let ent = sdk.${entity.Name}()
 
     // Materialised list result for the same op.
@@ -62,7 +63,7 @@ final class ${entity.Name}EntityTest: XCTestCase {
 
     // Fallback: with streaming inactive, stream still yields the materialised
     // items.
-    let sdk2 = ${Name}SDK.testSDK(fixtures, nil)
+    let sdk2 = try ${Name}SDK.testSDK(fixtures, nil)
     let ent2 = sdk2.${entity.Name}()
     var streamed2: [Value] = []
     let seq2 = try ent2.stream("list", VMap(), nil)
@@ -86,8 +87,8 @@ final class ${entity.Name}EntityTest: XCTestCase {
     XCTAssertEqual(quiet.count, 0, "throw false should end the stream quietly")
 
     if ${entity.Name}EntityTest.hasFeature("rbac") {
-      let denied = ${Name}SDK.testSDK(nil,
-        vm(("feature", .map(vm(("rbac", .map(vm(("active", .bool(true)), ("deny", .bool(true))))))))))
+      let denied = try ${Name}SDK.testSDK(nil, SdkRunner.atPath(
+        vm(("feature", .map(vm(("rbac", .map(vm(("active", .bool(true)), ("deny", .bool(true)))))))))))
       var denyerr: Error? = nil
       do { _ = try denied.${entity.Name}().stream("list", VMap(), nil) } catch { denyerr = error }
       XCTAssertEqual((denyerr as? ${Name}Error)?.code, "rbac_denied",
@@ -114,7 +115,7 @@ final class ${entity.Name}EntityTest: XCTestCase {
       override func preUnexpected(_ ctx: Context) { unexpected += 1 }
     }
     let hook = CountHook()
-    let sdk = ${Name}SDK.testSDK(vm(("net", .map(vm(("offline", .bool(true)))))), nil)
+    let sdk = try ${Name}SDK.testSDK(vm(("net", .map(vm(("offline", .bool(true)))))), nil)
     sdk.features.append(hook)
     var err: Error? = nil
     do { _ = try sdk.${entity.Name}().list(VMap(), nil) } catch { err = error }
@@ -137,7 +138,8 @@ final class ${entity.Name}EntityTest: XCTestCase {
   // An invalid request fails with validate's own error, before it is sent.
   func testValidate() throws {
     try XCTSkipUnless(${entity.Name}EntityTest.hasFeature("validate"), "feature not present in this SDK: validate")
-    let client = ${Name}SDK.testSDK(nil, vm(("feature", .map(vm(("validate", .map(vm(("active", .bool(true))))))))))
+    let client = try ${Name}SDK.testSDK(nil, SdkRunner.atPath(
+      vm(("feature", .map(vm(("validate", .map(vm(("active", .bool(true)))))))))))
     var err: Error? = nil
     do { _ = try client.${entity.Name}().${bad.op}(vm(${args}), nil) } catch { err = error }
     XCTAssertEqual((err as? ${Name}Error)?.code, "validate_failed",
@@ -155,6 +157,66 @@ final class ${entity.Name}EntityTest: XCTestCase {
 `)
   })
 })
+
+
+// An entity the caller lets go is freed, and so is one that ran the first of
+// list and load its route parameters reach, with each entity a list made, under
+// the streaming feature where the SDK has it. An entity keeps its client, which
+// goes with the last entity.
+function freedTest(Name: string, entity: any): string {
+  const freed = ['list', 'load'].map((op) => ({ op, params: routeParams(entity.op?.[op]) }))
+    .find(({ op, params }) => opReachable(entity.op?.[op], params.map((p) => p.name)))
+  const args = null == freed || 0 === freed.params.length ? 'VMap()' : 'vm(' + freed.params
+    .map((p) => '(' + JSON.stringify(p.name) + ', ' + swiftValue(p.value) + ')').join(', ') + ')'
+  const listed = 'list' === freed?.op
+
+  return `
+  func testFreed() throws {
+    struct Held { weak var ent: ${Name}EntityBase? }
+    let sdkopts: VMap? = !${entity.Name}EntityTest.hasFeature("streaming") ? nil : SdkRunner.atPath(vm(
+      ("feature", .map(vm(("streaming", .map(vm(("active", .bool(true))))))))))
+    let sdk = try ${Name}SDK.testSDK(vm(("entity", .map(vm(("${entity.name}", .map(vm(
+      ("f1", .map(vm(("id", .string("f1"))))),
+      ("f2", .map(vm(("id", .string("f2")))))))))))), sdkopts)
+
+    var made = Held()
+    do {
+      let ent = sdk.${entity.Name}()
+      made.ent = ent
+    }
+    XCTAssertNil(made.ent, "an entity the caller let go outlived its scope")
+` + (null == freed ? '' : `
+    var ran = Held()${listed ? `
+    var items: [Held] = []` : ''}
+    do {
+      let ent = sdk.${entity.Name}()
+      ran.ent = ent
+      ${listed ? 'let out =' : '_ ='} try? ent.${freed.op}(${args}, nil)${listed ? `
+      items = (out?.asList?.items ?? []).map { Held(ent: $0.asNative as? ${Name}EntityBase) }` : ''}
+    }
+    XCTAssertNil(ran.ent, "an entity that ran ${freed.op} outlived its scope")
+` + (!listed ? '' : (0 < freed.params.length ? '' : `    XCTAssertFalse(items.isEmpty, "list made no entity")
+`) + `    XCTAssertTrue(items.allSatisfy { nil == $0.ent }, "an entity list made outlived its scope")
+`)) + `
+    weak var kept: ${Name}SDK? = nil
+    var ent: ${Name}EntityBase? = nil
+    do {
+      let client = try ${Name}SDK.testSDK(nil, nil)
+      kept = client
+      ent = client.${entity.Name}()
+    }
+    XCTAssertNotNil(kept, "an entity let its client go")
+` + (null == freed ? '' : `    do {
+      _ = try ent!.${freed.op}(${args}, nil)
+    } catch {
+      let code = (error as? ${Name}Error)?.code ?? ""
+      XCTAssertFalse(["client_freed", "fetch_no_client"].contains(code), "\\(error)")
+    }
+`) + `    ent = nil
+    XCTAssertNil(kept, "a client outlived its last entity")
+  }
+`
+}
 
 
 function swiftValue(v: any): string {

@@ -34,7 +34,41 @@ private func unfilledParams(_ ctx: Context, _ point: VMap) -> [String] {
   return missing
 }
 
+private func pointParams(_ point: VMap) -> [String] {
+  return (gpath(point, "args", "params").asList?.items ?? []).compactMap { gp($0, "name").asString }
+}
+
+// Whether the call or its entity holds a select.exist key of a point: one of
+// the point's path parameters wherever paramUtil would find it, any other key
+// in the call's argument or the entity's selector.
+private func pointHas(_ ctx: Context, _ reqselector: VMap, _ selector: VMap, _ point: VMap,
+  _ key: String) -> Bool {
+  if pointParams(point).contains(key) {
+    return !isNil(paramValue(ctx, point, key))
+  }
+  return !isNil(getprop(.map(reqselector), .string(key))) ||
+    !isNil(getprop(.map(selector), .string(key)))
+}
+
+// How many of a point's path parameters the call's own argument names, under
+// the parameter's name or the point's alias for it.
+private func pointNamed(_ reqselector: VMap, _ point: VMap) -> Int {
+  return pointParams(point).filter { name in
+    let akey = paramAlias(point, name)
+    return !isNil(gp(reqselector, name)) || (akey != "" && !isNil(gp(reqselector, akey)))
+  }.count
+}
+
+// Once the point is known, a body of bytes it answers is refused and the
+// sources its binary fields carry are lifted out of the data.
 func makePointUtil(_ ctx: Context) throws -> VMap? {
+  let point = try selectPoint(ctx)
+  try bytesRefused(ctx)
+  try liftSources(ctx)
+  return point
+}
+
+private func selectPoint(_ ctx: Context) throws -> VMap? {
   if let stored = ctx.out["point"], let sp = stored {
     // A PrePoint feature hook (e.g. rbac) may short-circuit the operation by
     // storing an error here; surface it before any endpoint resolution.
@@ -43,12 +77,14 @@ func makePointUtil(_ ctx: Context) throws -> VMap? {
   }
 
   let op = ctx.op!
-  let options = ctx.options
 
-  let allowOp = gpath(options, "allow", "op").asString ?? ""
-  if !allowed(gpath(options, "allow", "op"), op.name) {
+  let allowop = option(ctx, DERIVED.allowop)
+  if !opKeys(ctx).contains(where: { allows(allowop, $0) }) {
+    let action = opAction(ctx).map { ":" + $0 } ?? ""
+    let allowOp = listText(option(ctx, OPTION["allow.op"]))
     throw ctx.makeError("point_op_allow",
-      "Operation \"\(op.name)\" not allowed by SDK option allow.op value: \"\(allowOp)\"")
+      "Operation \"\(op.name)\(action)\" not allowed by SDK option " + optionPath("allow.op")
+        + " value: \"\(allowOp)\"")
   }
 
   if op.points.isEmpty {
@@ -72,8 +108,10 @@ func makePointUtil(_ ctx: Context) throws -> VMap? {
     gp(reqselector, "$action") == gp(gp(op.points[0], "select"), "$action") {
     ctx.point = op.points[0]
   } else {
+    // Of the points the call satisfies, the one whose path it names most
+    // closely; the first of equals.
     var point: VMap? = nil
-    var matched = false
+    var best = -1
     for candidate in op.points {
       let selectDef = gp(candidate, "select").asMap
       var found = true
@@ -81,10 +119,9 @@ func makePointUtil(_ ctx: Context) throws -> VMap? {
       if let selectDef = selectDef {
         if let existList = gp(selectDef, "exist").asList {
           for ek in existList.items {
-            let existkey = ek.asString ?? ""
-            let rv = getprop(.map(reqselector), .string(existkey))
-            let sv = getprop(.map(selector), .string(existkey))
-            if isNil(rv) && isNil(sv) { found = false; break }
+            if !pointHas(ctx, reqselector, selector, candidate, ek.asString ?? "") {
+              found = false; break
+            }
           }
         }
       }
@@ -96,11 +133,14 @@ func makePointUtil(_ ctx: Context) throws -> VMap? {
       }
 
       if found {
-        point = candidate
-        matched = true
-        break
+        let score = pointNamed(reqselector, candidate)
+        if best < score {
+          point = candidate
+          best = score
+        }
       }
     }
+    let matched = -1 < best
 
     // select.exist can list more than the params needed to pick a point (for
     // /boards/{id} it is Trello's 17 optional query-includes), so a plain
@@ -113,6 +153,22 @@ func makePointUtil(_ ctx: Context) throws -> VMap? {
       // the chosen point's $action and would wave the request through
       // whenever the fallback lands on the action point itself.
       let unmatchedAction = gp(reqselector, "$action")
+      let acting = isNil(unmatchedAction) ? [] :
+        op.points.filter { unmatchedAction == gp(gp($0, "select"), "$action") }
+      if !acting.isEmpty {
+        var missing: [String] = []
+        for cand in acting {
+          for ek in gp(gp(cand, "select"), "exist").asList?.items ?? [] {
+            let key = ek.asString ?? stringify(ek)
+            if !pointHas(ctx, reqselector, selector, cand, key) && !missing.contains(key) {
+              missing.append(key)
+            }
+          }
+        }
+        throw ctx.makeError("point_no_match",
+          "Operation \"\(op.name)\" action \"\(stringify(unmatchedAction))\" has no endpoint " +
+            "whose required fields are all given (missing: \(missing.joined(separator: ", "))).")
+      }
       if !isNil(unmatchedAction) {
         throw ctx.makeError("point_action_invalid",
           "Operation \"\(op.name)\" action \"\(stringify(unmatchedAction))\" is not valid.")
@@ -195,12 +251,11 @@ func makeSpecUtil(_ ctx: Context) throws -> Spec {
     }
   }
 
-  let options = ctx.options
   let utility = ctx.utility!
 
-  let basev = gp(options, "base").asString ?? ""
-  let prefix = gp(options, "prefix").asString ?? ""
-  let suffix = gp(options, "suffix").asString ?? ""
+  let basev = option(ctx, OPTION["base"]).asString ?? ""
+  let prefix = option(ctx, OPTION["path.prefix"]).asString ?? ""
+  let suffix = option(ctx, OPTION["path.suffix"]).asString ?? ""
   let parts = gp(ctx.point, "parts").asList
 
   let specmap = VMap()
@@ -213,15 +268,30 @@ func makeSpecUtil(_ ctx: Context) throws -> Spec {
   ctx.spec = Spec(specmap)
   ctx.spec!.method = utility.prepareMethod(ctx)
 
-  let allowMethod = gpath(options, "allow", "method").asString ?? ""
-  if !allowed(gpath(options, "allow", "method"), ctx.spec!.method) {
+  if !allows(option(ctx, DERIVED.allowmethod), ctx.spec!.method) {
+    let allowMethod = listText(option(ctx, OPTION["allow.method"]))
     throw ctx.makeError("spec_method_allow",
-      "Method \"\(ctx.spec!.method)\" not allowed by SDK option allow.method value: \"\(allowMethod)\"")
+      "Method \"\(ctx.spec!.method)\" not allowed by SDK option " + optionPath("allow.method")
+        + " value: \"\(allowMethod)\"")
   }
 
   ctx.spec!.params = utility.prepareParams(ctx)
   ctx.spec!.query = utility.prepareQuery(ctx)
   ctx.spec!.headers = utility.prepareHeaders(ctx)
+
+  // A call's accept names one declared response type, and wins over the client's.
+  if let want = ctx.ctrl.accept {
+    guard let accept = chosenMedia(ctx.point, want) else {
+      let declared = declaredMedia(ctx.point).joined(separator: ", ")
+      throw ctx.makeError("spec_accept_undeclared",
+        "Accept \"\(want)\" is not a response type operation \"\(ctx.op?.name ?? "")\" declares " +
+          "(declared: \(declared.isEmpty ? "none" : declared)).")
+    }
+    for key in ctx.spec!.headers.entries.keys where "accept" == key.lowercased() {
+      ctx.spec!.headers.entries[key] = nil
+    }
+    ctx.spec!.headers.entries["accept"] = .string(accept)
+  }
 
   if "graphql" == gp(ctx.point, "kind").asString {
     // GraphQL addresses one endpoint: no path parts, no query string, and
@@ -237,7 +307,7 @@ func makeSpecUtil(_ ctx: Context) throws -> Spec {
     ctx.spec!.headers.entries["content-type"] = .string(graphqlContentType)
   }
   else {
-    ctx.spec!.body = utility.prepareBody(ctx)
+    ctx.spec!.body = try utility.prepareBody(ctx)
     ctx.spec!.path = utility.preparePath(ctx)
   }
 
@@ -271,7 +341,9 @@ func makeUrlUtil(_ ctx: Context) throws -> String {
 
   // A route ending in a slash keeps it, as defined or as passed to direct(), for
   // Django, and a host with no path takes /, or luasocket reads a query as the host.
-  let slashed = (gp(ctx.point, "orig").asString?.hasSuffix("/") ?? false) || spec.path.hasSuffix("/")
+  // A followed link keeps its own ending, whatever the route's.
+  let slashed = (!spec.followed && (gp(ctx.point, "orig").asString?.hasSuffix("/") ?? false)) ||
+    spec.path.hasSuffix("/")
   if slashed, spec.suffix.isEmpty, !url.hasSuffix("/") {
     url += "/"
   }
@@ -311,8 +383,10 @@ func makeUrlUtil(_ ctx: Context) throws -> String {
     let key = item[0].asString ?? ""
     let val = item[1]
     if !isNil(val) {
-      url += qsep + escurl(.string(key)) + "=" + escurl(.string(stringify(val)))
-      qsep = "&"
+      for pair in queryPairs(ctx, key, val) {
+        url += qsep + pair
+        qsep = "&"
+      }
       if !authquery.contains(key) {
         resmatch.entries[key] = val
       }
@@ -321,6 +395,50 @@ func makeUrlUtil(_ ctx: Context) throws -> String {
 
   result.resmatch = resmatch
   return url
+}
+
+private let queryDelimiter: [String: String] = [
+  "spaceDelimited": "%20", "pipeDelimited": "%7C", "tabDelimited": "%09",
+]
+
+private func escKey(_ key: String) -> String { escurl(.string(key)) }
+
+private func escVal(_ val: Value) -> String { escurl(.string(stringify(val))) }
+
+// A query value as its parameter's style and explode send it, where OpenAPI's
+// default is form and exploded. An empty list or map sends nothing.
+private func queryPairs(_ ctx: Context, _ key: String, _ val: Value) -> [String] {
+  let isList = islist(val)
+  let isMap = ismap(val)
+  if !isList && !isMap {
+    return [escKey(key) + "=" + escVal(val)]
+  }
+  let args = gpath(ctx.point, "args", "query").asList?.items ?? []
+  let arg = args.first { gp($0, "orig").asString == key }
+    ?? args.first { gp($0, "name").asString == key }
+    ?? .noval
+  let style = gp(arg, "style").asString ?? "form"
+  let explode = gp(arg, "explode").asBool ?? ("form" == style)
+  var pairs: [String] = []
+  var parts: [String] = []
+  for item in items(val) {
+    let k = item[0].asString ?? ""
+    let v = item[1]
+    if isMap && "deepObject" == style {
+      pairs.append(escKey(key + "[" + k + "]") + "=" + escVal(v))
+    } else if explode {
+      pairs.append(escKey(isList ? key : k) + "=" + escVal(v))
+    } else if isList {
+      parts.append(escVal(v))
+    } else {
+      parts.append(escKey(k))
+      parts.append(escVal(v))
+    }
+  }
+  if !parts.isEmpty {
+    pairs.append(escKey(key) + "=" + parts.joined(separator: queryDelimiter[style] ?? ","))
+  }
+  return pairs
 }
 
 func makeFetchDefUtil(_ ctx: Context) throws -> VMap {
@@ -339,16 +457,65 @@ func makeFetchDefUtil(_ ctx: Context) throws -> VMap {
   fetchdef.entries["url"] = .string(url)
   fetchdef.entries["method"] = .string(spec.method)
   fetchdef.entries["headers"] = .map(spec.headers)
+  if let signal = ctx.ctrl.signal {
+    fetchdef.entries["signal"] = .nat(signal)
+  }
 
-  if !isNil(spec.body) {
+  if let transfer = ctx.transfer {
+    fetchdef.entries["transfer"] = .map(transfer)
+
+    // The core read, without the binary feature, asks for the bytes as stored.
+    if transfer.entries["direction"]?.asString == "read",
+      !(transfer.entries["receive"]?.asNative is (Context, Response) throws -> Void)
+    {
+      let headers = VMap()
+      for (key, value) in spec.headers.entries where key.lowercased() != "accept-encoding" {
+        headers.entries[key] = value
+      }
+      headers.entries["accept-encoding"] = .string("identity")
+      fetchdef.entries["headers"] = .map(headers)
+    }
+  }
+
+  if let plan = spec.body.asNative as? BodyPlan {
+    if plan.spent {
+      throw ctx.makeError("binary_source_spent", "A stream source is read once, and this one " +
+        "has been: build a new one to send it again.")
+    }
+    planBody(ctx, plan, fetchdef)
+  } else if !isNil(spec.body) {
     fetchdef.entries["body"] = requestBody(ctx.point, spec.body)
   }
 
   return fetchdef
 }
 
+// A body streamed from its sources: sized where every part is, and opened
+// again for another attempt only where every source can be read again.
+private func planBody(_ ctx: Context, _ plan: BodyPlan, _ fetchdef: VMap) {
+  let reader: () throws -> Data? = plan.reader(ctx)
+  fetchdef.entries["body"] = .nat(reader)
+  let headers = VMap()
+  for (key, value) in gp(fetchdef, "headers").asMap?.entries ?? [:] where key.lowercased() != "content-length" {
+    headers.entries[key] = value
+  }
+  if let size = plan.size {
+    headers.entries["content-length"] = .string(String(size))
+  }
+  fetchdef.entries["headers"] = .map(headers)
+  if plan.replayable {
+    let reopen: () -> (() throws -> Data?) = { plan.reader(ctx) }
+    fetchdef.entries["reopen"] = .nat(reopen)
+  }
+}
+
 func makeRequestUtil(_ ctx: Context) throws -> Response {
-  if let cached = ctx.out["request"] as? Response { return cached }
+  if let stored = ctx.out["request"], let sp = stored {
+    // A PreRequest feature hook (the binary feature's switches) refuses the
+    // request by storing its error here.
+    if let err = sp as? Error { throw err }
+    if let cached = sp as? Response { return cached }
+  }
 
   let utility = ctx.utility!
 
@@ -370,9 +537,16 @@ func makeRequestUtil(_ ctx: Context) throws -> Response {
     return response
   }
 
+  // Not the transfer record, which later holds an in-memory read's bytes.
   if let explain = ctx.ctrl.explain {
-    explain.entries["fetchdef"] = .map(fetchdef)
+    let shown = VMap(fetchdef.entries)
+    _ = shown.entries.removeValue(forKey: "transfer")
+    _ = shown.entries.removeValue(forKey: "reopen")
+    explain.entries["fetchdef"] = .map(shown)
   }
+
+  // What the transport is handed, for the hooks after this step.
+  ctx.out["fetchdef"] = fetchdef
 
   spec.step = "prerequest"
 
@@ -381,22 +555,41 @@ func makeRequestUtil(_ ctx: Context) throws -> Response {
   var fetched: Value = .noval
   var fetchErr: Error? = nil
   do {
+    if ctx.ctrl.cancelled {
+      throw ctx.makeError("request_aborted", "request aborted")
+    }
     fetched = try utility.fetcher(ctx, url, fetchdef)
   } catch {
     fetchErr = error
   }
 
-  if let fe = fetchErr {
+  // A request that failed once its signal cancelled failed because of it,
+  // whatever the transport threw for it.
+  if fetchErr != nil && ctx.ctrl.cancelled {
+    response.err = ctx.makeError("request_aborted", "request aborted")
+  } else if let fe = fetchErr {
     response.err = fe
   } else if isNil(fetched) {
     let m = VMap()
     m.entries["err"] = .nat(ctx.makeError("request_no_response", "response: undefined"))
     response = Response(m)
   } else if let fm = fetched.asMap {
+    registerLocation(ctx, url, fetched)
     response = Response(fm)
   } else {
     response.err = ctx.makeError("request_invalid_response", "response: invalid type")
   }
+
+  // A source that failed while the transport read it says why; the
+  // transport's own report names only itself.
+  if let plan = spec.body.asNative as? BodyPlan, let failure = plan.failure, response.err != nil,
+    ctx.ctrl.signal?() != true
+  {
+    response.err = failure
+  }
+
+  // Whatever the request ended with, the sources it did not read are let go.
+  (spec.body.asNative as? BodyPlan)?.release()
 
   spec.step = "postrequest"
   ctx.response = response

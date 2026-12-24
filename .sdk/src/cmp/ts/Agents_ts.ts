@@ -71,7 +71,6 @@ import { ${s.sdkClass} } from '${s.npmName}'
 
 const client = new ${s.sdkClass}({
   base: process.env.${s.NAME}_BASE_URL,   // base URL of the API server
-  apikey: process.env.${s.NAME}_APIKEY,   // bearer credential
 })
 \`\`\`
 
@@ -145,10 +144,9 @@ if (result.ok) {
 | Option | Type | Description |
 | --- | --- | --- |
 | \`base\` | \`string\` | Base URL of the API server. |
-| \`apikey\` | \`string\` | Credential sent on each request. |
-| \`prefix\` | \`string\` | Path prefix prepended to every request. |
-| \`suffix\` | \`string\` | Path suffix appended to every request. |
-| \`feature\` | \`object\` | Feature activation flags, e.g. \`{ log: { active: true } }\`. |
+| \`path.prefix\` | \`string\` | Path prefix prepended to every request. |
+| \`path.suffix\` | \`string\` | Path suffix appended to every request. |
+| \`feature\` | \`object\` | Feature activation flags, e.g. \`{ retry: { active: true } }\`. |
 | \`extend\` | \`Feature[]\` | Extra feature instances (custom hooks). |
 
 ## Entities

@@ -1,6 +1,6 @@
 
-import { cmp, each, Content, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, featureDocs, fact, clientOptions, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, codecTier, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, featureDocs, fact, optionDocs, requiredItems } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefFiles, ReadmeRefOptions, ReadmeRefServers } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,6 +8,7 @@ import {
 } from '@voxgig/apidef'
 
 import { ocamlVarName, ocamlListMatch, ocamlString } from './utility_ocaml'
+import { fileLang } from './fileexample_ocaml'
 
 
 // A type-correct OCaml `value` literal. Strings render the quoted placeholder.
@@ -94,10 +95,8 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 `)
 
-    // A closed value union holds no feature instance, so there is no `extend`.
-    const OPTION_KIND: Record<string, string> = { string: 'string', map: 'map', list: '' }
-    const optionRows = clientOptions(model).filter((o: any) => 'extend' !== o.name)
-      .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const listed = 0 === optionDocs(model, ['extend', 'utility'], target).length ? '' :
+      ', listed under [Client options](#client-options)'
 
     Content(`\`\`\`ocaml
 open Voxgig_struct
@@ -114,9 +113,10 @@ Create a new SDK client instance from a \`value\` options map. Use
 
 | Name | Type | Description |
 | --- | --- | --- |
-| \`options\` | \`value\` | SDK configuration options (a Map). |
-${optionRows}
+| \`options\` | \`value\` | SDK configuration options (a Map)${listed}. |
 `)
+
+    ReadmeRefServers({ target })
 
 
     Content(`
@@ -148,7 +148,9 @@ let client = Sdk_client.test ()
       const fn = ocamlVarName(ent.name)
       Content(`#### \`Sdk_client.${fn} client entopts : entity_obj\`
 
-Create a \`${ent.Name}\` entity accessor. Pass \`Noval\` for no initial options.
+Create a \`${ent.Name}\` entity accessor. Pass \`Noval\` for none.
+Its \`active\` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 `)
     })
@@ -157,7 +159,7 @@ Create a \`${ent.Name}\` entity accessor. Pass \`Noval\` for no initial options.
     Content(`#### \`Sdk_client.direct client fetchargs : value\`
 
 Make a direct HTTP request to any API endpoint. Returns a result \`value\` map
-with \`ok\`, \`status\`, \`headers\`, and \`data\` (or \`err\` on failure). This
+with \`ok\`, \`status\`, \`headers\`, \`data\`, and \`text\` (or \`err\` on failure). This
 escape hatch never raises — branch on \`getp result "ok"\`.
 
 **Parameters:**
@@ -335,12 +337,18 @@ let result_data = result.e_data_get ()
 
           if ('create' === opname || 'update' === opname || 'patch' === opname) {
             const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
               values: 'a `Str` holding the bytes',
+              source: 'a source made by `Sdk_binary.bytes ?name ?type_ data`, beside the data in `~sources`',
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
             })
             if ('' !== note) Content(note)
           }
         })
       }
+
+
+      ReadmeRefFiles({ target, entity: ent, lang: fileLang(model, ent, target) })
 
 
       // Common fields
@@ -372,6 +380,11 @@ The entity name.
 
 `)
     })
+
+
+    // A closed value union holds no feature instance or function, so `extend`
+    // and `utility` change nothing here.
+    ReadmeRefOptions({ target, omit: ['extend', 'utility'] })
 
 
     // Features section

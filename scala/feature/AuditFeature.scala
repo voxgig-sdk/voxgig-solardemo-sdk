@@ -2,6 +2,7 @@ package voxgig.voxgigsolardemosdk.feature
 
 import java.util.{ArrayList, LinkedHashMap, List => JList, Map => JMap}
 import voxgig.voxgigsolardemosdk.core.{Context, Helpers, SdkClient}
+import voxgig.voxgigsolardemosdk.utility.Transfer
 
 // Audit trail. Emits a structured record for every operation — who (actor),
 // what (entity + op), the outcome, and a correlation id — suitable for
@@ -16,9 +17,10 @@ class AuditFeature extends BaseFeature("audit", "0.0.1", true) {
 
   private var client: SdkClient = null
   private var options: JMap[String, Object] = null
-  private var seq: Int = 0
 
   // Activity tracking (mirrors the ts client._audit record).
+  private val lock = new Object()
+  private var seq: Int = 0
   var records: JList[JMap[String, Object]] = new ArrayList[JMap[String, Object]]()
 
   private val AUDIT_SEEN_KEY = "audit_seen"
@@ -56,8 +58,6 @@ class AuditFeature extends BaseFeature("audit", "0.0.1", true) {
     }
     ctx.out.put(AUDIT_SEEN_KEY, java.lang.Boolean.TRUE)
 
-    this.seq += 1
-
     var actor = "anonymous"
     val optActor = FeatureOptions.foptStr(this.options, "actor", "")
     if (!"".equals(optActor)) {
@@ -75,7 +75,6 @@ class AuditFeature extends BaseFeature("audit", "0.0.1", true) {
     }
 
     val raw = new LinkedHashMap[String, Object]()
-    raw.put("seq", java.lang.Integer.valueOf(this.seq))
     raw.put("ts", java.lang.Long.valueOf(FeatureOptions.foptNow(this.options).getAsLong()))
     raw.put("actor", actor)
     raw.put("entity", entity)
@@ -85,22 +84,43 @@ class AuditFeature extends BaseFeature("audit", "0.0.1", true) {
     if (ctx.result != null) {
       raw.put("status", java.lang.Integer.valueOf(ctx.result.status))
     }
-    val record =
-      if (ctx.utility == null || ctx.utility.clean == null) raw
-      else {
-        val out = Helpers.toMapAny(ctx.utility.clean(ctx, raw))
-        if (out == null) raw else out
+    val action = Helpers.opAction(ctx)
+    if (action != null) raw.put("action", action)
+    val moved = Transfer.moved(ctx)
+    if (moved != null) {
+      raw.put("slot", moved._1)
+      if (moved._3 < 0) raw.put("streamed", java.lang.Boolean.TRUE)
+      else raw.put("bytes", java.lang.Long.valueOf(moved._3))
+    }
+    // The sequence number is taken with the append, so the records stay in
+    // its order when requests run at once.
+    val record = lock.synchronized {
+      this.seq += 1
+      val numbered = new LinkedHashMap[String, Object]()
+      numbered.put("seq", java.lang.Integer.valueOf(this.seq))
+      numbered.putAll(raw)
+      val cleaned =
+        if (ctx.utility == null || ctx.utility.clean == null) numbered
+        else {
+          val out = Helpers.toMapAny(ctx.utility.clean(ctx, numbered))
+          if (out == null) numbered else out
+        }
+      this.records.add(cleaned)
+      val max = FeatureOptions.foptInt(this.options, "max", 1000)
+      while (this.records.size() > max) {
+        this.records.remove(0)
       }
-
-    this.records.add(record)
-    val max = FeatureOptions.foptInt(this.options, "max", 1000)
-    while (this.records.size() > max) {
-      this.records.remove(0)
+      cleaned
     }
 
     this.options.get("sink") match {
       case c: java.util.function.Consumer[_] =>
-        c.asInstanceOf[java.util.function.Consumer[JMap[String, Object]]].accept(record)
+        // A failing sink never changes the operation's outcome.
+        try {
+          c.asInstanceOf[java.util.function.Consumer[JMap[String, Object]]].accept(record)
+        } catch {
+          case _: Exception =>
+        }
       case _ =>
     }
   }

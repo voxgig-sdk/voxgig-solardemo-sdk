@@ -3,6 +3,8 @@
 
 #include "runner_support.hpp"
 
+namespace planet_entity_test {
+
 using namespace sdk;
 using namespace sdk::rs;
 
@@ -23,7 +25,7 @@ static PlanetSetup planet_basic_setup(const Value& extra) {
   Value entity_data = vs::parse_json(read_file(entity_data_file));
 
   Value options = vmap({{"entity", getp(entity_data, "existing")}});
-  auto client = VoxgigSolardemoSDK::testSDK(options, extra);
+  auto client = VoxgigSolardemoSDK::testSDK(options, sdktest::atPath(extra));
 
   // idmap via transform (upper-cased id name synthetics), matching the donors.
   Value idmap = Struct::transform(
@@ -52,7 +54,7 @@ static PlanetSetup planet_basic_setup(const Value& extra) {
     // generated fields below overwrite anything they name.
     Value liveopts = live_client_options();
     client = std::make_shared<VoxgigSolardemoSDK>(
-        Struct::merge(vlist({liveopts, extra.is_map() ? extra : vmap()})));
+        sdktest::atPath(Struct::merge(vlist({liveopts, extra.is_map() ? extra : vmap()}))));
   }
 
   PlanetSetup s;
@@ -81,13 +83,16 @@ static void planet_entity_stream() {
   Value seed = vmap({{"entity", vmap({{"planet", vmap({
       {"strm01", vmap({{"id", Value("strm01")}})},
       {"strm02", vmap({{"id", Value("strm02")}})}})}})}});
-  Value sdkopts = vmap({{"feature",
-      vmap({{"streaming", vmap({{"active", Value(true)}})}})}});
+  Value fm = Helpers::toMapAny(getp(sharedConfig(), "feature"));
+  if (fm.is_map() && !getp(fm, "streaming").is_undef()) {
+    Value sdkopts = vmap({{"feature",
+        vmap({{"streaming", vmap({{"active", Value(true)}})}})}});
 
-  auto strsdk = VoxgigSolardemoSDK::testSDK(seed, sdkopts);
-  auto se = strsdk->planet();
-  std::vector<Value> items = se->stream("list", Value::undef(), Value::undef());
-  ASSERT_EQ((int)items.size(), 2, "stream yields both seeded items");
+    auto strsdk = VoxgigSolardemoSDK::testSDK(seed, sdktest::atPath(sdkopts));
+    auto se = strsdk->planet();
+    std::vector<Value> items = se->stream("list", Value::undef(), Value::undef());
+    ASSERT_EQ((int)items.size(), 2, "stream yields both seeded items");
+  }
 
   auto plainsdk = VoxgigSolardemoSDK::testSDK(seed, Value::undef());
   auto pe = plainsdk->planet();
@@ -136,8 +141,8 @@ static void planet_entity_stream_error() {
   if (planet_has_feature("rbac")) {
     std::string code;
     try {
-      VoxgigSolardemoSDK::testSDK(Value::undef(), vmap({{"feature", vmap({{"rbac",
-          vmap({{"active", Value(true)}, {"deny", Value(true)}})}})}}))->planet()
+      VoxgigSolardemoSDK::testSDK(Value::undef(), sdktest::atPath(vmap({{"feature", vmap({{"rbac",
+          vmap({{"active", Value(true)}, {"deny", Value(true)}})}})}})))->planet()
           ->stream("list", Value::undef(), Value::undef());
     } catch (const SdkErrorPtr& err) {
       code = err->code;
@@ -178,8 +183,8 @@ static void planet_entity_validate() {
     std::cerr << "skip: feature not present in this SDK: validate\n";
     return;
   }
-  auto vsdk = VoxgigSolardemoSDK::testSDK(Value::undef(), vmap({{"feature",
-      vmap({{"validate", vmap({{"active", Value(true)}})}})}}));
+  auto vsdk = VoxgigSolardemoSDK::testSDK(Value::undef(), sdktest::atPath(vmap({{"feature",
+      vmap({{"validate", vmap({{"active", Value(true)}})}})}})));
   std::string code;
   try {
     vsdk->planet()->list(vmap({{"diameter", Value("x")}}), Value::undef());
@@ -243,7 +248,20 @@ static void planet_entity_basic() {
   // REMOVE
   {
     Value planet_ref01_match_rm0 = vmap({{"id", getp(planet_ref01_data, "id")}});
+    if (!setup.live) {
+      ASSERT_EQ_VAL(getp(Helpers::toMapAny(planet_ref01_ent->load(Struct::clone(planet_ref01_match_rm0), Value::undef())->data()), "id"),
+          getp(planet_ref01_data, "id"), "the record loads before remove");
+    }
     planet_ref01_ent->remove(Struct::clone(planet_ref01_match_rm0), Value::undef());
+    if (!setup.live) {
+      bool planet_ref01_match_rm0_gone = false;
+      try {
+        planet_ref01_ent->load(Struct::clone(planet_ref01_match_rm0), Value::undef());
+      } catch (const SdkErrorPtr& err) {
+        planet_ref01_match_rm0_gone = err->notFound();
+      }
+      ASSERT_TRUE(planet_ref01_match_rm0_gone, "the removed record must not load");
+    }
   }
 
   // LIST
@@ -260,7 +278,7 @@ static void planet_entity_basic() {
 
 }
 
-int main() {
+int suite() {
   T_RUN(planet_entity_instance);
   T_RUN(planet_entity_stream);
   T_RUN(planet_entity_stream_error);
@@ -270,3 +288,9 @@ int main() {
   T_RUN(planet_entity_basic);
   return sdktest::summary("planet_entity_test");
 }
+
+} // namespace planet_entity_test
+
+#ifndef SDK_TEST_GROUPED
+int main() { return planet_entity_test::suite(); }
+#endif

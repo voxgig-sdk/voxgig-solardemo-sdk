@@ -13,6 +13,15 @@ export interface Moon {
   planet_id: string
 }
 
+// What match() holds: a field of the record or a path parameter of a route.
+export interface MoonMatch {
+  diameter?: number
+  id?: string
+  kind?: string
+  name?: string
+  planet_id?: string
+}
+
 export interface MoonLoadMatch {
   id: string
   planet_id: string
@@ -50,6 +59,17 @@ export interface Planet {
   id: string
   kind: string
   name: string
+  terraformState?: string
+}
+
+// What match() holds: a field of the record or a path parameter of a route.
+export interface PlanetMatch {
+  diameter?: number
+  forbidReason?: string
+  forbidState?: string
+  id?: string
+  kind?: string
+  name?: string
   terraformState?: string
 }
 

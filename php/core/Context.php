@@ -21,7 +21,13 @@ class VoxgigSolardemoContext implements \JsonSerializable
     public array $meta;
     public ?array $config;
     public ?array $entopts;
+    // An array is a value, so a write here, or a map assigned here, changes
+    // nothing a built client reads: its option table and its own map.
     public ?array $options;
+    // Each option read once by make_options, by slot: the client's own, inherited.
+    public ?array $optable = null;
+    // The clean registry, beside the options rather than in them.
+    public ?\stdClass $cleancfg = null;
     public mixed $entity;
     public ?array $shared;
     public array $opmap;
@@ -37,6 +43,10 @@ class VoxgigSolardemoContext implements \JsonSerializable
     // Set by make_error as it fires PreUnexpected, which fires once per
     // operation.
     public bool $unexpected_fired = false;
+    // The values of the point's binary fields, lifted out of reqdata.
+    public ?array $sources = null;
+    // A binary handle's transfer: the control's own record, counted in place.
+    public mixed $transfer = null;
 
     public function __construct(array $ctxmap = [], ?self $basectx = null)
     {
@@ -58,8 +68,24 @@ class VoxgigSolardemoContext implements \JsonSerializable
             if (array_key_exists('actor', $ctrl_raw)) {
                 $this->ctrl->actor = $ctrl_raw['actor'];
             }
+            if (isset($ctrl_raw['accept']) && is_string($ctrl_raw['accept'])) {
+                $this->ctrl->accept = $ctrl_raw['accept'];
+            }
             if (isset($ctrl_raw['paging']) && is_array($ctrl_raw['paging'])) {
                 $this->ctrl->paging = $ctrl_raw['paging'];
+            }
+            if (isset($ctrl_raw['transfer']) &&
+                (is_array($ctrl_raw['transfer']) || $ctrl_raw['transfer'] instanceof \ArrayAccess)) {
+                $this->ctrl->transfer = $ctrl_raw['transfer'];
+            }
+            if (isset($ctrl_raw['progress']) && is_callable($ctrl_raw['progress'])) {
+                $this->ctrl->progress = $ctrl_raw['progress'];
+            }
+            if (isset($ctrl_raw['signal'])) {
+                $this->ctrl->signal = $ctrl_raw['signal'];
+            }
+            if (isset($ctrl_raw['headers']) && is_array($ctrl_raw['headers'])) {
+                $this->ctrl->headers = $ctrl_raw['headers'];
             }
         } elseif ($basectx !== null && $basectx->ctrl !== null
             && VoxgigSolardemoHelpers::get_ctx_prop($ctxmap, "opname") === null) {
@@ -77,6 +103,10 @@ class VoxgigSolardemoContext implements \JsonSerializable
 
         $o = VoxgigSolardemoHelpers::get_ctx_prop($ctxmap, 'options');
         $this->options = is_array($o) ? $o : ($basectx ? $basectx->options : null);
+        $ot = VoxgigSolardemoHelpers::get_ctx_prop($ctxmap, 'optable');
+        $this->optable = is_array($ot) ? $ot : ($basectx ? $basectx->optable : null);
+        $cc = VoxgigSolardemoHelpers::get_ctx_prop($ctxmap, 'cleancfg');
+        $this->cleancfg = $cc instanceof \stdClass ? $cc : ($basectx ? $basectx->cleancfg : null);
 
         $e = VoxgigSolardemoHelpers::get_ctx_prop($ctxmap, 'entity');
         $this->entity = $e ?? ($basectx ? $basectx->entity : null);
@@ -103,6 +133,8 @@ class VoxgigSolardemoContext implements \JsonSerializable
 
         $rp = VoxgigSolardemoHelpers::get_ctx_prop($ctxmap, 'response');
         $this->response = ($rp instanceof VoxgigSolardemoResponse) ? $rp : ($basectx ? $basectx->response : null);
+
+        $this->transfer = $this->ctrl->transfer;
 
         $opname = VoxgigSolardemoHelpers::get_ctx_prop($ctxmap, 'opname') ?? '';
         $this->op = $this->resolve_op($opname);

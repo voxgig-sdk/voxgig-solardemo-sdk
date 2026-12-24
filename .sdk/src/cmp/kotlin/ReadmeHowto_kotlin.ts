@@ -1,12 +1,17 @@
 
-import { cmp, Content, isAuthActive, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, envLocalAt, cdTarget, fact, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, isAuthActive, canonScalarKey, credentialIds, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, envLocalAt, cdTarget, fact, directRoute, stringLiteral, optionPairs, optionPath } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
-import { kotlinVarName, kotlinString } from './utility_kotlin'
+import { kotlinVarName, kotlinString, kotlinOptions } from './utility_kotlin'
+
+import { LANG } from './Language_kotlin'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 // A type-correct Kotlin literal for a field's canonical type.
@@ -25,7 +30,17 @@ function kotlinLit(type: any): string {
 const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const { target, ctx$: { model } } = props
   const dx = directRoute(model)
+
   const ENVVAR = fact(model.main[KIT], 'env')
+  // A required credential, read as the quick start reads it.
+  const required: string[] = fact(model.main[KIT], 'auth').credential
+  const fetchOptions = kotlinOptions(optionPairs(model, [
+    ...credentialIds(model).slice(0, 2).map((id, at) => [id, [ENVVAR.apikey, ENVVAR.secret][at]])
+      .filter(([id]) => required.includes(optionPath(model, id) as string))
+      .map(([id, env]) => [id, `System.getenv("${env}")`] as [string, any]),
+    ['base', '"http://localhost:8080"'],
+    ['system.fetch', 'mockFetch'],
+  ]), 'mapOf(', true)
 
   const SDK = model.const.Name + 'SDK'
 
@@ -98,9 +113,9 @@ For endpoints not covered by entity methods:
 
 \`\`\`kotlin
 val result = client.direct(mutableMapOf<String, Any?>(
-    "path" to "${dx.path}",
+    "path" to ${lit(dx.path)},
     "method" to "${dx.method}",
-    "params" to mapOf("${dx.param}" to "example")))
+    "params" to mapOf(${lit(dx.param)} to "example")))
 
 if (result["ok"] == true) {
     println(result["status"])  // 200
@@ -119,9 +134,9 @@ else {
 \`\`\`kotlin
 // prepare() returns the fetch definition and raises on error.
 val fetchdef = client.prepare(mutableMapOf<String, Any?>(
-    "path" to "${dx.path}",
+    "path" to ${lit(dx.path)},
     "method" to "${dx.method}",
-    "params" to mapOf("${dx.param}" to "example")))
+    "params" to mapOf(${lit(dx.param)} to "example")))
 
 println(fetchdef["url"])
 println(fetchdef["method"])
@@ -152,10 +167,7 @@ val mockFetch = java.util.function.BiFunction<String, MutableMap<String, Any?>, 
     )
 }
 
-val client = ${SDK}(mutableMapOf<String, Any?>(
-    "base" to "http://localhost:8080",
-    "system" to mapOf("fetch" to mockFetch),
-))
+val client = ${SDK}(${fetchOptions})
 \`\`\`
 
 ### Run live tests

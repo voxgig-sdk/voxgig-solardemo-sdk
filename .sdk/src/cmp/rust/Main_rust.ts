@@ -3,6 +3,7 @@ import * as Path from 'node:path'
 
 import {
   cmp, each,
+  codecExcludes,
   File, Content, Copy, Folder, Fragment,
   entityClassName,
   inactiveFeatureExcludes,
@@ -11,6 +12,8 @@ import {
   TEST_CONTROL_EXCLUDE,
   TargetLicense,
   TargetVersion,
+  LICENSE_EXCLUDE,
+  VERSION_EXCLUDE,
 } from '@voxgig/sdkgen'
 
 
@@ -35,6 +38,7 @@ import { EntityBase } from './EntityBase_rust'
 import { EntityTypes } from './EntityTypes_rust'
 import { SdkError } from './SdkError_rust'
 import { crateIdent } from './utility_rust'
+import { CodecIndex } from './CodecIndex_rust'
 
 
 const Main = cmp(async function Main(props: any) {
@@ -63,8 +67,9 @@ const Main = cmp(async function Main(props: any) {
     from: 'tm/' + target.name,
     // The generate-time trim: a declared feature that is off, and an inactive
     // plugin group, whose `path` entries are relative to this Copy's root.
-    exclude: [/src\//, TEST_CONTROL_EXCLUDE,
-      ...inactiveFeatureExcludes(props.ctx$, target), ...pluginExcludes(model)],
+    exclude: [LICENSE_EXCLUDE, VERSION_EXCLUDE, /src\//, TEST_CONTROL_EXCLUDE,
+      ...inactiveFeatureExcludes(props.ctx$, target), ...pluginExcludes(model),
+      ...codecExcludes(model)],
     replace: {
       ...props.ctx$.stdrep,
       RUSTCRATE: rustcrate,
@@ -72,6 +77,8 @@ const Main = cmp(async function Main(props: any) {
   })
 
   PrepareAuth({ target })
+
+  CodecIndex({ target })
 
   Folder({ name: 'core' }, () => {
 
@@ -120,6 +127,11 @@ pub mod base;
         { required: false, only_active: false }) || {}
 
       if (0 === Object.keys(declared).length) {
+        return
+      }
+
+      if ('binary' === feat.name) {
+        BinaryPlugins({ target, declared })
         return
       }
 
@@ -199,7 +211,7 @@ pub mod utility;
 // Public API re-exports.
 pub use crate::core::config::{make_config, make_feature};
 pub use crate::core::context::{Context, CtxSpec, OpMap};
-pub use crate::core::control::Control;
+pub use crate::core::control::{Control, Transfer};
 pub use crate::core::error::${model.const.Name}Error;
 pub use crate::core::helpers::{
     call_json, call_vfn, getp, ja, jo, json_thunk, to_map, unsupported_op, vfn,
@@ -211,12 +223,13 @@ pub use crate::core::result::{SdkResult, StreamFn};
 pub use crate::core::sdk::{test_sdk, ${model.const.Name}SDK};
 pub use crate::core::spec::Spec;
 pub use crate::core::types::{
-    Entity, Feature, FeatureRef, FetcherFn, OutVal, ${model.const.Name}EntityBase,
+    Entity, Feature, FeatureRef, FetcherFn, OpWith, OutVal, ParamDef, ${model.const.Name}EntityBase,
 };
 // The trait's former name, kept so code written against it still compiles.
 pub use crate::core::types::${model.const.Name}EntityBase as ${model.const.Name}Entity;
 pub use crate::core::utility_type::Utility;
 pub use crate::feature::base::BaseFeature;
+pub use crate::utility::binary::{Binary, BinarySource, Sources};
 pub use crate::utility::jsonparse::json_parse;
 pub use crate::utility::media::bytes_value;
 pub use crate::utility::voxgigstruct::Value;
@@ -235,6 +248,41 @@ pub fn test() -> Rc<${model.const.Name}SDK> {
 `)
   })
 
+})
+
+
+// feature/binary/plugin/mod.rs: the binary feature's plugin table, one module
+// per ACTIVE plugin, so a trimmed plugin's folder is never named.
+const BinaryPlugins = cmp(function BinaryPlugins(props: any) {
+  const { target, declared } = props
+  const active: Record<string, string> = {}
+  each(declared, (plugin: any) => {
+    if (true !== plugin.active) return
+    for (const one of Object.values(plugin.def?.rust || {})) {
+      active[plugin.key$] = String(one).split('/').slice(-2, -1)[0]
+    }
+  })
+  const slot = (name: string) => null == active[name] ? 'None' :
+    'Some(' + active[name] + '::plugin())'
+
+  Folder({ name: 'binary/plugin' }, () => {
+    File({ name: 'mod.' + target.ext }, () => {
+      Content(`// The binary feature's active plugins (generated - see Main_rust).
+
+${Object.values(active).sort().map((m) => 'pub mod ' + m + ';\n').join('')}
+pub fn plugins() -> super::Plugins {
+    super::Plugins {
+        stream: ${slot('stream')},
+        fs: ${slot('fs')},
+        digest: ${slot('digest')},
+        resume: ${slot('resume')},
+        session_tus: ${slot('session-tus')},
+        session_rufh: ${slot('session-rufh')},
+    }
+}
+`)
+    })
+  })
 })
 
 

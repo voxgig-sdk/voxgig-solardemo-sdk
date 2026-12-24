@@ -10,12 +10,25 @@
 // For each available document it partitions every block into exactly one of
 // {runnable, illustration, compiled-nonrunnable}, asserts the partition adds
 // up, and asserts the doc carries at least one runnable dart example. A
-// missing document is skipped, not failed.
+// missing document is skipped, not failed. The README's custom fetch function
+// is copied below, and an operation's result is checked to read its json.
 
 import 'dart:io';
 
 import 'harness.dart';
 import 'utility.dart';
+
+import '../lib/VoxgigSolardemoSDK.dart' as sdk;
+
+Future<dynamic> mockFetch(dynamic url, dynamic init) async {
+  return {
+    'status': 200,
+    'statusText': 'OK',
+    'headers': <String, dynamic>{},
+    'body': '{"id":"mock01"}',
+    'json': () => {'id': 'mock01'},
+  };
+}
 
 // The triple-backtick markdown code fence (\u0060 == backtick) and newline,
 // built from escapes so the generator template literal stays clean.
@@ -176,5 +189,17 @@ void tests() {
                 ' (a block that constructs the SDK or drives a client)');
       });
     }
+
+    test('the custom fetch function gives an operation its json', (t) async {
+      final client = sdk.VoxgigSolardemoSDK.test();
+      final utility = client.utility();
+      final ctx = utility.makeContext(<String, dynamic>{
+        'opname': 'load',
+        'response': await mockFetch('http://localhost:8080', <String, dynamic>{}),
+        'result': <String, dynamic>{},
+      }, client.rootctx);
+      await utility.resultBody(ctx);
+      deepEqual({'id': 'mock01'}, ctx.result.body);
+    });
   });
 }

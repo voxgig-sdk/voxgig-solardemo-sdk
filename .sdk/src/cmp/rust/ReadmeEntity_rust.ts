@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, canonToType, canonKey, canonScalarKey, entityIdField, entityOps, matchExampleItems, requestExampleItems, fact } from '@voxgig/sdkgen'
+import { cmp, each, Content, canonToType, canonKey, canonScalarKey, entityIdField, entityOps, matchExampleItems, requestExampleItems, fact, entityListVar, entitySlots, ReadmeEntityFiles } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,6 +7,9 @@ import {
 } from '@voxgig/apidef'
 
 import { rustVarName, rustMethodName, rustListMatch } from './utility_rust'
+import { fileLang } from './fileexample_rust'
+
+import { LANG } from './Language_rust'
 
 
 // Type names come from the shared canonToType 'rust' column (single source of truth).
@@ -46,6 +49,8 @@ const ReadmeEntity = cmp(function ReadmeEntity(props: any) {
   if (0 === publishedEntities.length) {
     return
   }
+
+  const filer = publishedEntities.find((e: any) => 0 < entitySlots(e).length)
 
   Content(`
 
@@ -102,7 +107,7 @@ const ReadmeEntity = cmp(function ReadmeEntity(props: any) {
 
       each(fields, (field: any) => {
         const desc = fact(model.main[KIT], 'field')[entity.name]?.[field.n]?.desc.cell ?? ''
-        Content(`| \`${field.n}\` | \`${canonToType(field.t, 'rust').replace(/\|/g, '\\|')}\` | ${desc} |
+        Content(`| \`${field.n}\` | \`${canonToType(field.t, LANG).replace(/\|/g, '\\|')}\` | ${desc} |
 `)
       })
 
@@ -133,8 +138,8 @@ println!("{:?}", ${eVar}.data(None));
       Content(`#### Example: List
 
 \`\`\`rust
-let ${eVar}s = client.${method}(Value::Noval).list(${rustListMatch(entity)}, Value::Noval).unwrap();
-for ${eVar} in &${eVar}s {
+let ${entityListVar(eVar, LANG)} = client.${method}(Value::Noval).list(${rustListMatch(entity)}, Value::Noval).unwrap();
+for ${eVar} in &${entityListVar(eVar, LANG)} {
     println!("{:?}", ${eVar}.data(None));
 }
 \`\`\`
@@ -151,13 +156,17 @@ for ${eVar} in &${eVar}s {
 let ${eVar} = client.${method}(Value::Noval).create(jo(vec![
 `)
       createItems.map((it: any) => {
-        Content(`    (${JSON.stringify(it.name)}, ${rustLit(it.type, 'example_' + it.name)}),  // ${canonToType(it.type, 'rust')}
+        Content(`    (${JSON.stringify(it.name)}, ${rustLit(it.type, 'example_' + it.name)}),  // ${canonToType(it.type, LANG)}
 `)
       })
       Content(`]), Value::Noval).unwrap();
 \`\`\`
 
 `)
+    }
+
+    if (entity === filer) {
+      ReadmeEntityFiles({ target, entity, lang: fileLang(model, entity, target) })
     }
   })
 })

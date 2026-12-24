@@ -8,7 +8,7 @@ main: kit: target: dart: {
   package: '@voxgig/sdkgen-langpack'
   srcfeature: false
 
-  provides: { sekreto: true }
+  provides: { sekreto: true, option: 5 }
 
   superseded: [
     'test/runner.dart'

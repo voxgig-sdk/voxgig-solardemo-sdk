@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact, entityItemsPhrase } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,7 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { kotlinVarName, kotlinPackage, kotlinListMatch, kotlinString } from './utility_kotlin'
+import { kotlinVarName, kotlinPackage, kotlinListMatch, kotlinString, quickClient, quickOptions } from './utility_kotlin'
 
 
 // A type-correct Kotlin literal for a param: numeric/boolean/array/object
@@ -34,7 +34,8 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
 
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
-  const authActive = isAuthActive(model)
+  const showKey = fact(model.main[KIT], 'quick').top.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
 
   const shown = null != exampleEntity &&
     ['list', 'load'].some((op: string) => entityOps(exampleEntity).includes(op))
@@ -44,18 +45,7 @@ import ${kotlinPackage(model)}.core.${SDK}
 ${shown ? `import ${kotlinPackage(model)}.core.SdkEntity\n` : ''}
 `)
 
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`"apikey" to System.getenv("${envName(model)}_APIKEY"),`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`"secret" to System.getenv("${envName(model)}_SECRET"),`] : []),
-    ...(0 === svars.length ? [] : [`"server" to mutableMapOf<String, Any?>(` +
-      svars.map((v: any) => `"${v.name}" to "<${v.name}>"`).join(', ') + `),`]),
-  ]
-  const ctor = 0 === ctorFields.length
-    ? `${SDK}()`
-    : `${SDK}(mutableMapOf<String, Any?>(${ctorFields.map((f: string) => '\n    ' + f).join('')}\n))`
-
-  Content(`val client = ${ctor}
+  Content(`val client = ${quickClient(model, quickOptions(model, showKey, showSecret))}
 
 `)
 
@@ -67,7 +57,7 @@ ${shown ? `import ${kotlinPackage(model)}.core.SdkEntity\n` : ''}
     const idF = entityIdField(exampleEntity)
 
     if (opnames.includes('list')) {
-      Content(`// List all ${eNameLower}s (a list of entities, one per record; raises on error)
+      Content(`// List all ${entityItemsPhrase(nom(exampleEntity, 'Name'))} (a list of entities, one per record; raises on error)
 val ${eVar}List = client.${accessor}(null).list(${kotlinListMatch(exampleEntity)}, null) as List<*>
 for (${eVar}Item in ${eVar}List) {
     println((${eVar}Item as SdkEntity).data())

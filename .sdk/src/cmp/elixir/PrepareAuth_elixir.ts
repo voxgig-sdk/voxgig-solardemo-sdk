@@ -24,6 +24,8 @@ const PrepareAuth = cmp(async function PrepareAuth(props: any) {
   const { target } = props
   const { model } = props.ctx$
   const authFact = fact(model.main[KIT], 'auth')
+  // A scheme the caller may choose instead of the primary needs its branch too.
+  const schemes = fact(model.main[KIT], 'schemes')
 
   Folder({ name: elixirApp(model, target) }, () => {
     File({ name: 'prepare_auth.' + target.ext }, () => {
@@ -32,10 +34,10 @@ const PrepareAuth = cmp(async function PrepareAuth(props: any) {
         active: !authFact.suppressed,
         where: authFact.in,
         name: authFact.name,
-        basic: authFact.basic,
+        basic: authFact.basic || schemes.some((s: any) => 'basic' === s.kind),
+        signed: schemes.some((s: any) => 'hmac' === s.kind),
         // Read so the resolution is visible at generation time even though
-        // the emitted code takes the prefix from options at runtime (the
-        // secrets feature rewrites it there).
+        // the emitted code takes the prefix from options at runtime.
         prefix: authFact.prefix,
       }))
     })
@@ -49,6 +51,7 @@ type AuthSpec = {
   where: string
   name: string
   basic: boolean
+  signed: boolean
   prefix: string
 }
 
@@ -67,6 +70,7 @@ function render(spec: AuthSpec): string {
 defmodule ${spec.Name}.PrepareAuth do
   alias Voxgig.Struct, as: S
   alias ${spec.Name}.Context
+  alias ${spec.Name}.Option, as: O
 
 `
 
@@ -75,6 +79,7 @@ defmodule ${spec.Name}.PrepareAuth do
   # credential to place. The function stays in the pipeline because
   # make_spec calls it unconditionally and Utility registers it
   # unconditionally.
+  @spec prepare_auth_impl(${spec.Name}.Utility.vmap()) :: ${spec.Name}.Utility.pair(${spec.Name}.Utility.vmap())
   def prepare_auth_impl(ctx) do
     spec = S.getprop(ctx, "spec")
 
@@ -90,6 +95,7 @@ end
 
   const query = 'query' === spec.where
   const cookie = 'cookie' === spec.where
+  const header = !query && !cookie
 
   const basicHere = spec.basic && 'header' === spec.where
 
@@ -98,13 +104,7 @@ end
   const attrs = `  @cred_name ${elixirString(credName)}
 ` +
     (cookie ? `  @cookie_header "cookie"
-` : '') +
-    `  @option_apikey "apikey"
-` +
-    (basicHere ? `  @option_secret "secret"
-` : '') +
-    `  @not_found "__NOTFOUND__"
-
+` : '') + `
 `
 
   // The bag the credential lands in. A cookie rides the HEADER bag, because
@@ -119,55 +119,64 @@ end
       ? `apply_cookie(headers, ${name}, nil)`
       : `S.delprop(headers, ${name})`
 
-  const preamble = `  def prepare_auth_impl(ctx) do
+  const preamble = `  @spec prepare_auth_impl(${spec.Name}.Utility.vmap()) :: ${spec.Name}.Utility.pair(${spec.Name}.Utility.vmap())
+  def prepare_auth_impl(ctx) do
     spec = S.getprop(ctx, "spec")
 
     if spec == nil do
       {nil, Context.make_error(ctx, "auth_no_spec", "Expected context spec property to be defined.")}
     else
 ${bag}
-      options = opts_map(S.getprop(ctx, "client"))
+${header ? `
+      # A call passing the credential header, as an argument its operation
+      # declares or among its own headers, sends that value.
+      own = own_header?(ctx)
+` : ''}
+      scheme = O.scheme(ctx)
 
-      # Public APIs that need no auth omit the options.auth block entirely.
-      if S.getprop(options, "auth") == nil do
-        ${clear('@cred_name')}
+      # A client with auth switched off sends no credential, and a signing
+      # scheme's credential is the signature the hmac feature writes on each
+      # attempt.
+      if ${header ? 'own or ' : ''}O.option(ctx, O.entry("auth.active")) == false${spec.signed
+        ? ' or\n           "hmac" == S.getprop(scheme, "kind")' : ''} do
+        ${header ? 'unless own, do: ' : ''}${clear('@cred_name')}
+        ${exitMark(header, spec.signed)}
         {spec, nil}
       else
-        name = auth_name(options)
+        name = auth_name(ctx)
 
         # A credential left under the declared name would travel beside the renamed one.
         if name != @cred_name do
           ${clear('@cred_name')}
         end
 
-        apikey = S.getprop(options, @option_apikey, @not_found)
+        cred = O.slot_option(ctx, scheme)
 
 `
 
   const body = basicHere
-    ? `        # True HTTP Basic Auth joins the two credentials, base64-encoded - a
-        # single token in the header (the branch below) can never
-        # authenticate against an API that actually checks
-        # \`Authorization: Basic base64(user:pass)\`. The password may be
-        # empty (RFC 7617): Lob, for one, documents the key as the user with
-        # a blank password (\`curl -u key:\`).
-        if S.getpath(options, "auth.basic") == true do
-          secret = S.getprop(options, @option_secret, @not_found)
-          no_apikey = not is_binary(apikey) or apikey == @not_found or apikey == ""
-          no_secret = not is_binary(secret) or secret == @not_found or secret == ""
+    ? `        # HTTP Basic joins the user and the password, base64-encoded. The
+        # password may be empty (RFC 7617): Lob, for one, documents the key as
+        # the user with a blank password (\`curl -u key:\`).
+        if "basic" == S.getprop(scheme, "kind") do
+          pass = O.slot_option(ctx, scheme, "pass")
+          none = not is_binary(cred) or cred == ""
+          no_pass = not is_binary(pass) or pass == ""
 
-          if no_apikey do
+          if none do
             S.delprop(headers, name)
           else
-            ap = S.getpath(options, "auth.prefix")
+            ap = O.option(ctx, O.entry("auth.prefix"))
             auth_prefix = if is_binary(ap), do: ap, else: ""
-            b64 = Base.encode64(apikey <> ":" <> if(no_secret, do: "", else: secret))
+            b64 = Base.encode64(cred <> ":" <> if(no_pass, do: "", else: pass))
             # The joined, encoded pair is a wire form neither credential's
             # own registration covers.
             ${spec.Name}.Utility.clean_add(ctx, b64)
             hv = if auth_prefix != "", do: auth_prefix <> " " <> b64, else: b64
             S.setprop(headers, name, hv)
           end
+
+          credential_mark(ctx, not none)
         else
 ${indent(place(spec, clear('name')), 1)}
         end
@@ -186,46 +195,57 @@ ${indent(place(spec, clear('name')), 1)}
 
 
 function place(spec: AuthSpec, clear: string): string {
-  const guard = `        if (is_binary(apikey) and apikey == @not_found) or apikey == nil or apikey == "" do
+  const guard = `        sent = not (cred == nil or cred == "")
+
+        if sent do
+`
+  const unguard = `        else
           ${clear}
-        else
+        end
+
+        credential_mark(ctx, sent)
 `
 
   if ('query' === spec.where) {
-    return guard + `          apikey_val = if is_binary(apikey), do: apikey, else: ""
+    return guard + `          cred_val = if is_binary(cred), do: cred, else: ""
           # NO PREFIX IN A QUERY STRING. \`?${spec.name}=Bearer%20abc\` is not a
           # thing any API reads: the prefix is a header convention, so
           # options.auth.prefix is dropped here deliberately rather than
           # silently concatenated.
-          S.setprop(query, name, apikey_val)
-        end
-`
+          S.setprop(query, name, cred_val)
+` + unguard
   }
 
   if ('cookie' === spec.where) {
-    return guard + `          apikey_val = if is_binary(apikey), do: apikey, else: ""
+    return guard + `          cred_val = if is_binary(cred), do: cred, else: ""
           # NO PREFIX IN A COOKIE either - a cookie carries a bare
           # \`name=value\` pair, not a header's scheme-prefixed credential.
-          apply_cookie(headers, name, apikey_val)
-        end
-`
+          apply_cookie(headers, name, cred_val)
+` + unguard
   }
 
-  return guard + `          ap = S.getpath(options, "auth.prefix")
+  return guard + `          ap = O.option(ctx, O.entry("auth.prefix"))
           auth_prefix = if is_binary(ap), do: ap, else: ""
-          apikey_val = if is_binary(apikey), do: apikey, else: ""
+          cred_val = if is_binary(cred), do: cred, else: ""
           # Empty prefix (raw apiKey credential) must not add a leading space.
-          hv = if auth_prefix != "", do: auth_prefix <> " " <> apikey_val, else: apikey_val
+          hv = if auth_prefix != "", do: auth_prefix <> " " <> cred_val, else: cred_val
           S.setprop(headers, name, hv)
-        end
-`
+` + unguard
+}
+
+
+// The first exit serves the call's own credential header, a client with auth
+// switched off, and a signing scheme, which is marked by none of them.
+function exitMark(header: boolean, signed: boolean): string {
+  const mark = 'credential_mark(ctx, ' + (header ? 'own' : 'false') + ')'
+  return signed ? 'if ' + (header ? 'own or ' : '') + 'O.option(ctx, O.entry("auth.active")) == false, do: ' + mark : mark
 }
 
 
 function helpers(spec: AuthSpec): string {
   const authName = `  # The client's auth.name option, when set, replaces the name the API declares.
-  defp auth_name(options) do
-    case S.getpath(options, "auth.name") do
+  defp auth_name(ctx) do
+    case O.option(ctx, O.entry("auth.name")) do
       given when is_binary(given) and given != "" -> ${'header' === spec.where ? 'String.downcase(given)' : 'given'}
       _ -> @cred_name
     end
@@ -233,26 +253,91 @@ function helpers(spec: AuthSpec): string {
 
 `
 
-  const optsMap = authName + `  # The client's options as a MAP, cloned. The clone is load-bearing: the
-  # secrets feature rewrites options.apikey on the live client, and
-  # prepare_auth must read a snapshot rather than the node the feature is
-  # mutating. Same body as ${spec.Name}.Utility's own private opts_map/1.
-  defp opts_map(client) do
-    o = S.clone(S.getprop(client, "options"))
-    if S.ismap(o), do: o, else: S.jm([])
+  const header = 'header' === spec.where
+  const mark = (!header ? '' : `  # A header the caller set under the scheme's name in another case is not
+  # cleared, and goes out.
+  defp own_spelled?(headers, ctx) do
+    named = [@cred_name, auth_name(ctx)]
+    S.ismap(headers) and Enum.any?(S.keysof(headers), &(String.downcase(&1) in named))
+  end
+
+`) + `  # Whether a credential went onto this request under the scheme's name, kept on
+  # the call's context for the error of a 401 or 403. None where the secrets
+  # feature places the credential, later and perhaps on another thread.
+  defp credential_mark(ctx, sent) do
+    if not O.secrets_active?(ctx)${!header ? '' : ` and
+         (sent or not own_spelled?(S.getpath(ctx, "spec.headers"), ctx))`},
+       do: put_mark(ctx, sent)
+  end
+
+  defp put_mark(ctx, true) do
+    S.setprop(S.getprop(ctx, "out"), "credential", S.jm(["sent", true]))
+  end
+
+  defp put_mark(ctx, false) do
+    needs = S.getprop(O.scheme(ctx), "needs")
+    needs = if S.islist(needs), do: needs, else: S.getprop(S.getprop(ctx, "config"), "needs")
+    count = if S.islist(needs), do: S.size(needs), else: 0
+    names = if count > 0, do: Enum.map(0..(count - 1), &S.getelem(needs, &1)), else: []
+
+    unset =
+      Enum.filter(names, fn need ->
+        value = O.option_at(ctx, need)
+        not (is_binary(value) and value != "")
+      end)
+
+    mark =
+      S.jm([
+        "sent", false,
+        "off", O.option(ctx, O.entry("auth.active")) == false,
+        "needs", if(S.islist(needs), do: S.clone(needs), else: S.jt([])),
+        "unset", S.jt(unset)
+      ])
+
+    S.setprop(S.getprop(ctx, "out"), "credential", mark)
   end
 
 `
 
+  const common = authName + mark
+
+  if ('query' === spec.where) {
+    return common
+  }
+
   if ('cookie' !== spec.where) {
-    return optsMap
+    return common + `  # A call passing the credential header as an argument its operation
+  # declares sends that value, under the declared or the run-time name, and
+  # a call's own header of that name is the caller's credential too.
+  # A redirect to another origin drops what the registry knows.
+  defp own_header?(ctx) do
+    named = [@cred_name, auth_name(ctx)]
+
+    args =
+      for {_name, wire, val} <- ${spec.Name}.Utility.call_args(ctx, "header"),
+          val != nil and String.downcase(wire) in named,
+          do: val
+
+    call = S.getpath(ctx, "ctrl.headers")
+
+    given =
+      if S.ismap(call),
+        do: for({key, val} <- ${spec.Name}.Helpers.entries(call), val != nil and String.downcase(to_string(key)) in named, do: val),
+        else: []
+
+    own = args ++ given
+    Enum.each(own, fn val -> ${spec.Name}.Utility.clean_add(ctx, S.stringify(val)) end)
+    own != []
+  end
+
+`
   }
 
   // A cookie IS a header, and the `cookie` header is SHARED with whatever
   // cookies the caller set - so the pair is spliced in and out rather than
   // the header assigned over. Splicing also makes this idempotent: a
   // retried request cannot end up carrying the credential twice.
-  return optsMap + `  # The cookie header minus the named pair, every other cookie untouched.
+  return common + `  # The cookie header minus the named pair, every other cookie untouched.
   defp cookies_without_cred(headers, name) do
     existing = S.getprop(headers, @cookie_header)
 

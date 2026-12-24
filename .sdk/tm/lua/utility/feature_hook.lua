@@ -1,5 +1,7 @@
 -- VoxgigSolardemo SDK utility: feature_hook
 
+---@param ctx VoxgigSolardemoContext
+---@param name string
 local function feature_hook_util(ctx, name)
   local client = ctx.client
   if client == nil then

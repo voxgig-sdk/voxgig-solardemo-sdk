@@ -13,7 +13,11 @@ main: kit: target: kotlin: {
   # whose `needs` is exactly this tag — applies here. Without it
   # featureApplies() refuses the feature and Config emits neither the
   # import nor the registry entry.
-  provides: { sekreto: true, schema: true }
+  codec: tier: 'resumable'
+
+  # `sign`: it carries the hmac signer.
+  provides: { sekreto: true, schema: true, binary: true, sign: true, option: 5 }
+  sign: digest: ['sha256', 'sha512']
 
   superseded: [
     'test/StructRunner.kt'
@@ -46,3 +50,6 @@ main: kit: target: kotlin: feature: {
   trim: true
   fullset: ['test/FeatureTest.kt']
 }
+
+
+main: kit: target: kotlin: make: unix: ['publish']

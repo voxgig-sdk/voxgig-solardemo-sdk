@@ -12,7 +12,11 @@ main: kit: target: c: {
   # Applicability tags (docs/design/feature-tags.md): this target vendors
   # the c port of @voxgig/sekreto (with voxgig/plugin under it) inside its
   # gated `feature/secrets/` container, so the `secrets` feature applies.
-  provides: { sekreto: true, schema: true }
+  codec: tier: 'resumable'
+
+  # `sign`: it carries the hmac signer, whose vendored crypto has SHA-256 alone.
+  provides: { sekreto: true, schema: true, binary: true, sign: true, option: 5 }
+  sign: digest: ['sha256']
 
   superseded: [
     'tests/runner.h'
@@ -46,3 +50,6 @@ main: kit: target: c: feature: {
   trim: true
   fullset: ['tests/feature_test.c', 'tests/sdk_pipeline_test.c']
 }
+
+
+main: kit: target: c: make: unix: ['all', 'build', 'check-tls', 'clean', 'lib', 'test']

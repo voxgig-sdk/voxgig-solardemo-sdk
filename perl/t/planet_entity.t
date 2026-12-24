@@ -24,6 +24,31 @@ use constant LIVE_STRICT => 1;
 }
 
 {
+  my $client = VoxgigSolardemoSDK->test({ entity => { 'planet' => { f1 => { id => 'f1' }, f2 => { id => 'f2' } } } },
+    undef);
+  my $made;
+  {
+    my $ent = $client->Planet(undef);
+    $made = $ent;
+    Scalar::Util::weaken($made);
+  }
+  ok(!defined $made, 'planet: an entity the caller lets go is freed');
+
+  my ($ran, @items);
+  {
+    my $ent = $client->Planet(undef);
+    $ran = $ent;
+    Scalar::Util::weaken($ran);
+    my $out = eval { $ent->list(undef, undef) };
+    @items = ref $out eq 'ARRAY' ? @$out : ();
+    Scalar::Util::weaken($_) for @items;
+  }
+  ok(!defined $ran, 'planet: an entity that ran list is freed');
+  ok(scalar(@items), 'planet: list made an entity');
+  ok(!grep({ defined } @items), 'planet: each entity list made is freed');
+}
+
+{
   package VoxgigSolardemoEntityTestPlanetFailHook;
   our @ISA = ('VoxgigSolardemoBaseFeature');
 
@@ -57,7 +82,8 @@ use constant LIVE_STRICT => 1;
   }, 'planet: under throw false a failed stream ends');
 
   if (VoxgigSolardemoConfig::shared_config()->{feature}{rbac}) {
-    my $denied = VoxgigSolardemoSDK->test(undef, { feature => { rbac => { active => 1, deny => 1 } } });
+    my $denied = VoxgigSolardemoSDK->test(undef,
+      VoxgigSolardemoTestRunner::at_path({ feature => { rbac => { active => 1, deny => 1 } } }));
     my $denyerr = eval {
       my $next = $denied->Planet(undef)->stream('list', undef, undef);
       1 while defined $next->();
@@ -81,7 +107,7 @@ use constant LIVE_STRICT => 1;
 
 {
   my $hook = VoxgigSolardemoEntityTestPlanetFailHook->new;
-  my $client = VoxgigSolardemoSDK->new({ feature => { test => { active => 1 } }, extend => [$hook] });
+  my $client = VoxgigSolardemoTestRunner::extended_client({ feature => { test => { active => 1 } }, extend => [$hook] });
 
   my $err = eval { $client->Planet(undef)->list(undef, undef); undef } // $@;
   like("$err", qr/hook failed/, 'planet: a dying hook fails the operation');
@@ -107,7 +133,7 @@ use constant LIVE_STRICT => 1;
 SKIP: {
   skip('feature not present in this SDK: validate', 2)
     unless VoxgigSolardemoConfig::shared_config()->{feature}{validate};
-  my $opts = { feature => { validate => { active => 1, request => 0, response => 1 } } };
+  my $opts = VoxgigSolardemoTestRunner::at_path({ feature => { validate => { active => 1, request => 0, response => 1 } } });
   my $listed = eval {
     VoxgigSolardemoSDK->test({ entity => { 'planet' => { v1 => { 'diameter' => 1, 'kind' => 'x', 'name' => 'x' } } } }, $opts)->Planet(undef)->list(undef, undef)
   };
@@ -123,7 +149,7 @@ SKIP: {
 SKIP: {
   skip('feature not present in this SDK: validate', 1)
     unless VoxgigSolardemoConfig::shared_config()->{feature}{validate};
-  my $client = VoxgigSolardemoSDK->test(undef, { feature => { validate => { active => 1 } } });
+  my $client = VoxgigSolardemoSDK->test(undef, VoxgigSolardemoTestRunner::at_path({ feature => { validate => { active => 1 } } }));
   my $err = eval { $client->Planet(undef)->list({ 'diameter' => 'x' }, undef); undef } // $@;
   is(ref $err ? $err->{code} : undef, 'validate_failed',
     'planet: an invalid request fails with validate_failed');
@@ -243,8 +269,15 @@ BASIC_FLOW: {
   $V{planet_ref01_match_rm0} = {
     'id' => $V{planet_ref01_data}{id},
   };
+  if (!$setup->{live}) {
+    is(VoxgigSolardemoHelpers::to_map($V{planet_ref01_ent}->load($V{planet_ref01_match_rm0}, undef)->data_get)->{id}, $V{planet_ref01_data}{id}, 'planet remove: the record loads before');
+  }
   $V{planet_ref01_ent}->remove($V{planet_ref01_match_rm0}, undef);
   pass('planet remove: completed');
+  if (!$setup->{live}) {
+    eval { $V{planet_ref01_ent}->load($V{planet_ref01_match_rm0}, undef); 1 };
+    ok(Scalar::Util::blessed($@) && $@->can('not_found') && $@->not_found, 'planet remove: the removed record must not load');
+  }
 
   VoxgigSolardemoTestRunner::live_pace() if $setup->{live};
   # LIST
@@ -275,7 +308,7 @@ sub planet_basic_setup {
   my $options = {};
   $options->{entity} = $entity_data->{existing};
 
-  my $client = VoxgigSolardemoSDK->test($options, $extra);
+  my $client = VoxgigSolardemoSDK->test($options, VoxgigSolardemoTestRunner::at_path($extra));
 
   # Generate idmap via transform.
   my $idmap = Voxgig::Struct::transform(
@@ -313,7 +346,7 @@ sub planet_basic_setup {
       },
       (Voxgig::Struct::ismap($extra) ? $extra : {}),
     ]);
-    $client = VoxgigSolardemoSDK->new(VoxgigSolardemoHelpers::to_map($merged_opts));
+    $client = VoxgigSolardemoSDK->new(VoxgigSolardemoTestRunner::at_path(VoxgigSolardemoHelpers::to_map($merged_opts)));
   }
 
   my $live = ((($env->{'VOXGIG_SOLARDEMO_TEST_LIVE'}) || '') eq 'TRUE') ? 1 : 0;

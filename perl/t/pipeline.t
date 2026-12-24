@@ -14,8 +14,13 @@ use Test::More;
 use FindBin;
 use lib "$FindBin::Bin/../lib";
 use Scalar::Util ();
+use Data::Dumper ();
+use MIME::Base64 ();
+use Cwd ();
 
 use VoxgigSolardemoSDK;
+
+require(Cwd::abs_path("$FindBin::Bin/runner.pm"));
 
 my $client = VoxgigSolardemoSDK->test(undef, undef);
 my $utility = $client->get_utility;
@@ -29,7 +34,7 @@ my $utility = $client->get_utility;
     return bless { options => $options }, $class;
   }
 
-  sub options_map {
+  sub options {
     my ($self) = @_;
     my $out = Voxgig::Struct::clone($self->{options});
     return Voxgig::Struct::ismap($out) ? $out : {};
@@ -58,8 +63,8 @@ sub make_ctx {
     'client' => $c,
     'utility' => $u,
   }, undef);
-  if (!defined $ctx->{options} && $c->can('options_map')) {
-    $ctx->{options} = $c->options_map;
+  if (!defined $ctx->{options} && $c->can('options')) {
+    $ctx->{options} = $c->options;
   }
   return $ctx;
 }
@@ -106,6 +111,41 @@ sub is_sdk_error {
   my $ctx = make_ctx(opname => 'nope');
   my (undef, $err) = $utility->{make_point}->($ctx);
   is($err->{code}, 'point_op_allow', 'make_point rejects a disallowed operation');
+}
+
+{
+  my $plain = { 'method' => 'GET', 'parts' => ['episode', '{id}'], 'select' => { 'exist' => ['id'] } };
+  my $audio = { 'method' => 'GET', 'parts' => ['episode', '{id}', 'audio'],
+    'select' => { 'exist' => ['id'], '$action' => 'audio' } };
+  my $point = sub {
+    my ($allow, $reqmatch) = @_;
+    my $ctx = make_ctx();
+    $ctx->{op} = VoxgigSolardemoOperation->new({
+      'name' => 'load', 'entity' => 'episode', 'input' => 'match', 'points' => [$plain, $audio] });
+    $ctx->{options} = VoxgigSolardemoTestRunner::at_path({ 'allow' => { 'op' => [$allow] } });
+    $ctx->{reqmatch} = $reqmatch;
+    $ctx->{match} = {};
+    my ($out, $err) = $utility->{make_point}->($ctx);
+    return defined $err ? $err->{code} : $out;
+  };
+  my $AUDIO = { '$action' => 'audio', 'id' => 'e1' };
+  my $RECORD = { 'id' => 'e1' };
+  is($point->('episode.load:audio', $AUDIO), $audio, 'an allow list entry may name an action');
+  is($point->('episode.load:audio', $RECORD), 'point_op_allow', 'an action entry does not admit its operation');
+  is($point->('Episode.Load:AUDIO', $AUDIO), $audio, 'an action entry matches in any case');
+  is($point->('episode.load:video', $AUDIO), 'point_op_allow', 'another action entry does not admit');
+  is($point->('episode.load', $AUDIO), $audio, 'an operation entry admits its actions');
+  is($point->('load', $AUDIO), $audio, 'an op-name entry admits its actions');
+  is($point->('load', $RECORD), $plain, 'an op-name entry admits the operation');
+  is($point->('list', $RECORD), 'point_op_allow', 'another op-name entry does not admit');
+
+  my $ctx = make_ctx();
+  $ctx->{op} = VoxgigSolardemoOperation->new({
+    'name' => 'load', 'entity' => 'episode', 'input' => 'match', 'points' => [{ 'parts' => ['a'] }] });
+  $ctx->{options} = VoxgigSolardemoTestRunner::at_path({ 'allow' => { 'op' => ['list'] } });
+  $ctx->{reqmatch} = { '$action' => 'audio' };
+  my (undef, $err) = $utility->{make_point}->($ctx);
+  like($err->{msg}, qr/Operation "load:audio"/, 'an allow-list refusal names the action');
 }
 
 {
@@ -288,6 +328,63 @@ sub is_sdk_error {
   is($out, $preset, 'make_result short-circuits a preset result');
 }
 
+# The first entity the client makes, whatever this API names it.
+sub an_entity {
+  my ($sdk) = @_;
+  my $pkg = ref $sdk;
+  no strict 'refs';
+  for my $sym (sort keys %{"${pkg}::"}) {
+    next unless $sym =~ /^[A-Z]/ && $sym ne 'TO_JSON';
+    next unless defined &{"${pkg}::${sym}"};
+    my $ent = eval { $sdk->$sym() };
+    return $ent if Scalar::Util::blessed($ent) && $ent->can('make');
+  }
+  return undef;
+}
+
+# A hook that records each name it fires, in front of the client's own.
+sub recording {
+  my ($u, $fired) = @_;
+  my $hook = $u->{feature_hook};
+  $u->{feature_hook} = sub {
+    my ($ctx, $name) = @_;
+    push @$fired, $name;
+    return $hook->($ctx, $name);
+  };
+}
+
+SKIP: {
+  my $sdk = VoxgigSolardemoSDK->test(undef, undef);
+  my $ent = an_entity($sdk);
+  skip 'this SDK has no entity', 3 unless defined $ent;
+  my $u = $sdk->get_root_ctx->{utility};
+  my @fired;
+  recording($u, \@fired);
+
+  my @items = ({ 'id' => 'item0' }, { 'id' => 'item1' }, { 'id' => 'item2' });
+  my $ctx = $u->{make_context}->({ 'opname' => 'list' }, $ent->{_entctx});
+  $ctx->{spec} = spec_of();
+  $ctx->{result} = VoxgigSolardemoResult->new({ 'ok' => 1, 'resdata' => [map { +{ %$_ } } @items] });
+  my ($result, $err) = $u->{make_result}->($ctx);
+  ok(!defined $err, 'make_result listed records: no error');
+
+  my @counts = map { my $name = $_; scalar grep { $_ eq $name } @fired }
+    qw(PostConstructEntity SetData GetData);
+  is_deeply(\@counts, [3, 3, 0], 'make_result fires each entity hook once per listed record');
+  my @apart = grep { $_->{_utility} != $u } @{ $result->{resdata} };
+  is(scalar @apart, 0, 'each listed record holds the client utility');
+}
+
+SKIP: {
+  my $sdk = VoxgigSolardemoSDK->test(undef, undef);
+  my $ent = an_entity($sdk);
+  skip 'this SDK has no entity', 1 unless defined $ent;
+  my @seen;
+  recording($sdk->get_root_ctx->{utility}, \@seen);
+  $ent->data_set({ 'id' => 'item0' });
+  is_deeply(\@seen, ['SetData'], 'an entity sees a utility member the client sets after it was made');
+}
+
 
 # === make_request ===
 
@@ -343,6 +440,33 @@ sub request_spec {
   $ctx->{spec} = request_spec();
   $u->{make_request}->($ctx);
   ok(defined $ctx->{ctrl}{explain}{fetchdef}, 'make_request records the fetchdef to ctrl explain');
+}
+
+{
+  my $field = 'CANARY-PW-j4k8m2n6p0';
+  my $sent;
+  my $u = util_with(sub {
+    my (undef, undef, $fetchdef) = @_;
+    $sent = $fetchdef->{body};
+    return ({ 'status' => 200, 'statusText' => 'OK', 'headers' => {},
+      'json' => sub { undef }, 'body' => 'b' }, undef);
+  });
+  my $ctx = make_ctx(utility => $u);
+  $ctx->{ctrl}{explain} = {};
+  $ctx->{spec} = spec_of('base' => 'http://h', 'path' => 'a', 'method' => 'POST',
+    'body' => { 'password' => $field, 'title' => 't' });
+  $u->{make_request}->($ctx);
+  $ctx->{ctrl}{explain}{spec} = $ctx->{spec};
+  $ctx->{result}{ok} = 1;
+  $u->{done}->($ctx);
+  ok(defined $sent && !ref $sent && index($sent, $field) >= 0,
+    'explain canary: the transport was handed the field');
+  my $record = Data::Dumper->new([$ctx->{ctrl}{explain}])->Indent(0)->Terse(1)->Dump;
+  ok(index($record, $field) < 0, 'explain canary: the cleaned record never carries the field');
+  my $fetchdef = $ctx->{ctrl}{explain}{fetchdef};
+  ok(!exists $fetchdef->{body}, 'explain canary: the cleaned record keeps no body');
+  is($fetchdef->{bodySize}, length($sent), 'explain canary: the cleaned record keeps the body size');
+  is($fetchdef->{method}, 'POST', 'explain canary: the cleaned record keeps the method');
 }
 
 {
@@ -508,48 +632,78 @@ sub named_feature {
 # === feature order ===
 
 {
-  # make_options resolves the feature add-order into
-  # __derived__.featureorder: a map defaults test-first (so the test mock is
+  # make_options resolves the feature add-order into the table's
+  # featureorder: a map defaults test-first (so the test mock is
   # the base transport), an explicit array preserves the developer order, and
-  # a map without test is deterministic (names sorted).
+  # a map without test is deterministic (names sorted). The config declares
+  # each feature named here: make_options refuses any other.
   my $resolve = sub {
     my ($feature) = @_;
     my $ctx = $utility->{make_context}->({
       'client' => $client, 'utility' => $utility,
     }, undef);
-    $ctx->{options} = { 'feature' => $feature };
-    $ctx->{config} = { 'options' => {} };
-    return $utility->{make_options}->($ctx);
+    $ctx->{options} = VoxgigSolardemoTestRunner::at_path({ 'feature' => $feature });
+    $ctx->{config} = { 'options' => {},
+      'feature' => { 'cache' => {}, 'metrics' => {}, 'retry' => {}, 'test' => {} } };
+    $utility->{make_options}->($ctx);
+    return $ctx;
+  };
+  my $order = sub {
+    join(',', @{ VoxgigSolardemoOption::option($_[0], $VoxgigSolardemoOption::DERIVED{featureorder}) });
   };
 
   my $o1 = $resolve->({
     'metrics' => { 'active' => Voxgig::Struct::JTRUE() },
     'test' => { 'active' => Voxgig::Struct::JTRUE() },
   });
-  is(join(',', @{ $o1->{__derived__}{featureorder} }), 'test,metrics',
+  is($order->($o1), 'test,metrics',
     'feature order: map form is ordered test-first');
 
   my $o2 = $resolve->([
     { 'name' => 'metrics', 'active' => Voxgig::Struct::JTRUE() },
     { 'name' => 'test', 'active' => Voxgig::Struct::JTRUE() },
   ]);
-  is(join(',', @{ $o2->{__derived__}{featureorder} }), 'metrics,test',
+  is($order->($o2), 'metrics,test',
     'feature order: array form preserves the explicit developer order');
-  ok(VoxgigSolardemoHelpers::is_true($o2->{feature}{metrics}{active}),
+  ok(VoxgigSolardemoHelpers::is_true(VoxgigSolardemoOption::feature_option($o2, 'metrics', 'active')),
     'feature order: array normalized to a map (metrics opts preserved)');
-  ok(VoxgigSolardemoHelpers::is_true($o2->{feature}{test}{active}),
+  ok(VoxgigSolardemoHelpers::is_true(VoxgigSolardemoOption::feature_option($o2, 'test', 'active')),
     'feature order: array normalized to a map (test opts preserved)');
 
   my $o3 = $resolve->({
     'retry' => { 'active' => Voxgig::Struct::JTRUE() },
     'cache' => { 'active' => Voxgig::Struct::JTRUE() },
   });
-  is(join(',', @{ $o3->{__derived__}{featureorder} }), 'cache,retry',
+  is($order->($o3), 'cache,retry',
     'feature order: map form with no test orders names deterministically');
 }
 
 
 # === prepare_auth ===
+
+# The first scheme decides what goes out: a key or a token as it is, HTTP
+# Basic the user and password joined and base64-encoded (RFC 7617).
+my $AUTH_CONFIG = VoxgigSolardemoConfig::make_config();
+my $BASIC = do {
+  my $schemes = $AUTH_CONFIG->{schemes};
+  my $first = Voxgig::Struct::islist($schemes) ? $schemes->[0] : undef;
+  Voxgig::Struct::ismap($first) && 'basic' eq ($first->{kind} // '') ? 1 : 0;
+};
+# A first scheme that takes a credential option and does not sign places it.
+my $STATIC = do {
+  my $schemes = $AUTH_CONFIG->{schemes};
+  my $first = Voxgig::Struct::islist($schemes) ? $schemes->[0] : undef;
+  Voxgig::Struct::ismap($first) && 'hmac' ne ($first->{kind} // 'hmac')
+    && Voxgig::Struct::islist($first->{needs}) && @{ $first->{needs} } ? 1 : 0;
+};
+sub b64 { return MIME::Base64::encode_base64($_[0], '') }
+sub sent { my ($key, $pass) = @_; return $BASIC ? b64($key . ':' . ($pass // '')) : $key }
+
+# The options that give the first scheme a credential, beside others.
+sub with_credential {
+  my ($value, $second, %rest) = @_;
+  return { %{ VoxgigSolardemoTestRunner::credential($value, $second) }, %rest };
+}
 
 # A cookie credential as prepare_auth writes it: `<scheme>=K` for the probe
 # key, with no scheme prefix and nothing else in the bag.
@@ -561,9 +715,10 @@ sub _is_cookie_pair {
 sub auth_ctx {
   my ($options, $spec) = @_;
   my $ctx = VoxgigSolardemoContext->new({
-    'client' => PipelineOptClient->new($options),
+    'client' => PipelineOptClient->new(VoxgigSolardemoTestRunner::at_path($options)),
     'utility' => $utility,
     'opname' => 'load',
+    'config' => $AUTH_CONFIG,
   }, undef);
   $ctx->{spec} = $spec;
   return $ctx;
@@ -577,15 +732,6 @@ sub auth_bags {
 sub auth_bag {
   my ($spec, $where) = @_;
   return 'query' eq $where ? $spec->{query} : $spec->{headers};
-}
-
-# `basic: false` is explicit: an HTTP Basic API's generated config carries
-# `auth.basic: true`, and a client that merges it in takes a branch that needs
-# a secret as well. With none supplied that branch deliberately writes
-# nothing, which the probe would read as a public API.
-sub auth_block {
-  my ($prefix) = @_;
-  return { 'prefix' => $prefix, 'basic' => 0 };
 }
 
 # Run prepare_auth with both containers present and see which one the
@@ -614,15 +760,13 @@ sub auth_probe {
 }
 
 sub auth_credential {
-  return auth_probe({ 'apikey' => 'K', 'auth' => auth_block('Bearer') });
+  return auth_probe(with_credential('K', undef, 'auth' => { 'prefix' => 'Bearer' }));
 }
 
-# Every credential this SDK could possibly place: both credentials and Basic
-# switched on, so whichever branch the API has, something lands unless the API
-# is public.
+# Every credential this SDK could place: each slot its scheme binds set, so
+# something lands unless the API is public.
 sub auth_any_credential {
-  return auth_probe({ 'apikey' => 'K', 'secret' => 'S',
-    'auth' => { 'prefix' => 'Bearer', 'basic' => 1 } });
+  return auth_probe(with_credential('K', 'S', 'auth' => { 'prefix' => 'Bearer' }));
 }
 
 # Returns the value left in the credential slot, and whether it is there.
@@ -643,7 +787,7 @@ sub auth_placed {
 }
 
 {
-  my $ctx = auth_ctx({ 'auth' => auth_block(''), 'apikey' => 'K' }, undef);
+  my $ctx = auth_ctx(with_credential('K', undef, 'auth' => { 'prefix' => '' }), undef);
   my (undef, $err) = $utility->{prepare_auth}->($ctx);
   is($err->{code}, 'auth_no_spec', 'prepare_auth guards a missing spec');
 }
@@ -653,57 +797,72 @@ sub auth_placed {
 {
   is(defined auth_credential() ? 1 : 0, defined auth_any_credential() ? 1 : 0,
     'prepare_auth probe finds the credential this SDK places');
+  ok(!$STATIC || defined auth_credential(),
+    'prepare_auth probe finds a credential where the first scheme is static and does not sign');
 }
 
 {
   my $cred = auth_credential();
   if (!defined $cred) {
     # A public API places nothing, and that is the whole assertion.
-    my (undef, $has) =
-      auth_placed({ 'apikey' => 'K', 'auth' => auth_block('Bearer') });
+    my (undef, $has) = auth_placed(with_credential('K', undef, 'auth' => { 'prefix' => 'Bearer' }));
     ok(!$has, 'prepare_auth places no credential for a public API');
   }
   elsif ('' ne $cred->{pair}) {
     # A cookie credential is a `<scheme>=<key>` pair, and the scheme name
     # leaves no room for the option's prefix.
     ok(_is_cookie_pair($cred->{value}),
-      'prepare_auth places the apikey as a cookie pair');
+      'prepare_auth places the credential as a cookie pair');
   }
   else {
     ok('headers' eq $cred->{where} || 'query' eq $cred->{where},
       'prepare_auth places the credential in headers or query');
     # A header credential is prefix-joined; a query credential is the raw
     # key, because a query parameter has nowhere to put a scheme name.
-    is($cred->{value}, 'query' eq $cred->{where} ? 'K' : 'Bearer K',
-      'prepare_auth places the apikey where this API puts it');
+    is($cred->{value}, 'query' eq $cred->{where} ? 'K' : 'Bearer ' . sent('K'),
+      'prepare_auth places the credential where this API puts it');
   }
 }
 
 {
-  my ($value, $has) = auth_placed({ 'apikey' => 'K', 'auth' => auth_block('') });
+  my ($value, $has) = auth_placed(with_credential('K', undef, 'auth' => { 'prefix' => '' }));
   my $cred = auth_credential();
   if (defined $cred) {
-    is($value, $cred->{pair} . 'K', 'prepare_auth a raw apikey goes in as-is');
+    is($value, $cred->{pair} . sent('K'), 'prepare_auth a raw credential goes in as-is');
   }
   else {
-    ok(!$has, 'prepare_auth a raw apikey places nothing for a public API');
+    ok(!$has, 'prepare_auth a raw credential places nothing for a public API');
   }
 }
 
 {
-  my (undef, $has) =
-    auth_placed({ 'apikey' => '', 'auth' => auth_block('Bearer') }, 'stale');
-  ok(!$has, 'prepare_auth an empty apikey drops the credential');
+  my (undef, $has) = auth_placed(with_credential('', undef, 'auth' => { 'prefix' => 'Bearer' }), 'stale');
+  ok(!$has, 'prepare_auth an empty credential drops it');
 }
 
 {
-  my (undef, $has) = auth_placed({ 'apikey' => 'K' }, 'stale');
-  ok(!$has, 'prepare_auth a public api drops the credential');
+  my (undef, $has) = auth_placed(with_credential('K', undef, 'auth' => { 'active' => 0 }), 'stale');
+  ok(!$has, 'prepare_auth with auth switched off drops the credential');
 }
 
 {
-  my (undef, $has) = auth_placed({ 'auth' => auth_block('Bearer') }, 'stale');
-  ok(!$has, 'prepare_auth a missing apikey option drops the credential');
+  my (undef, $has) = auth_placed({ 'auth' => { 'prefix' => 'Bearer' } }, 'stale');
+  ok(!$has, 'prepare_auth a missing credential option drops the credential');
+}
+
+# HTTP Basic joins the user with a password, which may be empty (RFC 7617):
+# Lob documents its key as the user with a blank password.
+SKIP: {
+  skip 'prepare_auth: the first scheme is not HTTP Basic', 4 unless $BASIC;
+  my $basic = { 'prefix' => 'Basic' };
+  is((auth_placed(with_credential('K', 'S', 'auth' => $basic)))[0], 'Basic ' . b64('K:S'),
+    'prepare_auth HTTP Basic joins the user and the password');
+  is((auth_placed(with_credential('K', undef, 'auth' => $basic)))[0], 'Basic ' . b64('K:'),
+    'prepare_auth HTTP Basic sends the user with no password');
+  is((auth_placed(with_credential('K', '', 'auth' => $basic)))[0], 'Basic ' . b64('K:'),
+    'prepare_auth HTTP Basic sends the user with an empty password');
+  my (undef, $has) = auth_placed(with_credential('', 'S', 'auth' => $basic), 'stale');
+  ok(!$has, 'prepare_auth HTTP Basic with no user drops the credential');
 }
 
 

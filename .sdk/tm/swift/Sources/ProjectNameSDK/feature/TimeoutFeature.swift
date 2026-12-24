@@ -7,10 +7,11 @@
 import Foundation
 
 public final class TimeoutFeature: BaseFeature {
-  private var client: VoxgigSolardemoSDK?
+  private weak var client: VoxgigSolardemoSDK?
   private var options: VMap?
 
   // Activity tracking (mirrors the ts client._timeout record).
+  private let lock = NSLock()
   public var count = 0
   public var ms = 0
 
@@ -46,8 +47,41 @@ public final class TimeoutFeature: BaseFeature {
     var arrived: Int64 = Int64.max
   }
 
+  // The attempt holds its context, and so the client. The worker takes the
+  // call out of it before it signals, since the queue can release the
+  // worker's block after the caller has woken and let the client go.
+  private final class Attempt: @unchecked Sendable {
+    private var run: (() throws -> Value)?
+
+    init(_ run: @escaping () throws -> Value) {
+      self.run = run
+    }
+
+    func take() -> (() throws -> Value)? {
+      defer { run = nil }
+      return run
+    }
+  }
+
+  private static func perform(_ attempt: Attempt, _ box: Box?, _ now: () -> Int64) {
+    guard let run = attempt.take() else { return }
+    do {
+      let result = try run()
+      box?.result = result
+    } catch {
+      box?.err = error
+    }
+    box?.arrived = now()
+  }
+
   private func withTimeout(_ ctx: Context, _ url: String, _ fetchdef: VMap,
                            _ inner: @escaping FetcherFunc) throws -> Value {
+    // A file transfer is held to its connect and idle limits instead, which
+    // the core fetcher applies.
+    if transferOf(ctx, fetchdef) != nil {
+      return try inner(ctx, url, fetchdef)
+    }
+
     let msLimit = foptInt(options, "ms", 30000)
     if msLimit <= 0 {
       return try inner(ctx, url, fetchdef)
@@ -61,19 +95,19 @@ public final class TimeoutFeature: BaseFeature {
     let start = now()
     let box = Box()
     let sem = DispatchSemaphore(value: 0)
+    let attempt = Attempt { try inner(ctx, url, fetchdef) }
 
-    DispatchQueue.global().async {
-      do {
-        box.result = try inner(ctx, url, fetchdef)
-      } catch {
-        box.err = error
-      }
-      box.arrived = now()
+    // An error in the box holds the context too, so the worker holds the box weakly.
+    DispatchQueue.global().async { [weak box] in
+      TimeoutFeature.perform(attempt, box, now)
       sem.signal()
     }
 
     let remaining = max(Int64(0), Int64(msLimit) - (now() - start))
-    if sem.wait(timeout: .now() + .milliseconds(Int(remaining))) == .timedOut {
+    if waitOrCancel(sem, remaining, fetchdef) {
+      throw ctx.makeError("request_aborted", "request aborted")
+    }
+    if Int64.max == box.arrived {
       throw timeout(ctx, msLimit)
     }
     if Int64(msLimit) < box.arrived - start {
@@ -87,13 +121,32 @@ public final class TimeoutFeature: BaseFeature {
     return box.result
   }
 
+  // Waits for the worker up to ms, or until the caller cancels; true when
+  // the caller did.
+  private func waitOrCancel(_ sem: DispatchSemaphore, _ ms: Int64, _ fetchdef: VMap) -> Bool {
+    guard let signal = fsignal(fetchdef) else {
+      _ = sem.wait(timeout: .now() + .milliseconds(Int(ms)))
+      return false
+    }
+    let end = DispatchTime.now() + .milliseconds(Int(ms))
+    while DispatchTime.now() < end {
+      if signal() { return true }
+      if sem.wait(timeout: Swift.min(end, .now() + .milliseconds(10))) == .success {
+        return false
+      }
+    }
+    return signal()
+  }
+
   private func timeout(_ ctx: Context, _ msLimit: Int) -> Error {
     track(msLimit)
     return ctx.makeError("timeout", "Request exceeded timeout of \(msLimit)ms")
   }
 
   private func track(_ msLimit: Int) {
+    lock.lock()
     count += 1
     ms = msLimit
+    lock.unlock()
   }
 }

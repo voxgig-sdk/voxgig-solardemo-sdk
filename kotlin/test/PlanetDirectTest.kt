@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test
 import voxgig.voxgigsolardemosdk.core.Helpers
 import voxgig.voxgigsolardemosdk.core.VoxgigSolardemoSDK
 import voxgig.voxgigsolardemosdk.utility.Json
+import voxgig.voxgigsolardemosdk.utility.struct.Struct
 
 @Suppress("UNCHECKED_CAST", "UNUSED_VARIABLE")
 class PlanetDirectTest {
@@ -65,6 +66,7 @@ class PlanetDirectTest {
       assertTrue(result["data"] is List<*>,
           "expected data to be an array, got " + result["data"])
       assertEquals(2, (result["data"] as List<Any?>).size, "expected 2 items")
+      assertEquals(setup.body, result["text"], "expected text to be the body sent")
 
       assertEquals(1, setup.calls.size, "expected 1 call")
     }
@@ -134,6 +136,7 @@ class PlanetDirectTest {
       if (dataMap != null) {
         assertEquals("direct01", dataMap["id"], "expected data.id to be direct01")
       }
+      assertEquals(setup.body, result["text"], "expected text to be the body sent")
 
       assertEquals(1, setup.calls.size, "expected 1 call")
       val call = setup.calls[0]
@@ -163,6 +166,7 @@ class PlanetDirectTest {
       var calls: MutableList<MutableMap<String, Any?>> = mutableListOf()
       var live: Boolean = false
       var idmap: MutableMap<String, Any?> = linkedMapOf()
+      var body: String = ""
     }
 
     fun directSetup(mockres: Any?): DirectSetup {
@@ -184,7 +188,7 @@ class PlanetDirectTest {
         // sdk-test-control.json's test.client.options seeds the live
         // client; the generated fields below overwrite anything they name.
         val mergedOpts = RunnerSupport.liveClientOptions()
-        setup.client = VoxgigSolardemoSDK(mergedOpts)
+        setup.client = VoxgigSolardemoSDK(RunnerSupport.atPath(mergedOpts))
         setup.live = true
 
         var idmap: MutableMap<String, Any?> = linkedMapOf()
@@ -202,20 +206,24 @@ class PlanetDirectTest {
       }
 
       val mockdata: Any? = mockres ?: jm("id", "direct01")
+      val body = Struct.jsonify(mockdata)
       val mockFetch = BiFunction<String, MutableMap<String, Any?>, MutableMap<String, Any?>> { url, init ->
         calls.add(jm("url", url, "init", init))
         jm(
             "status", 200,
             "statusText", "OK",
             "headers", linkedMapOf<String, Any?>(),
-            "json", Supplier<Any?> { mockdata })
+            "json", Supplier<Any?> { mockdata },
+            "body", body)
       }
 
-      setup.client = VoxgigSolardemoSDK(jm(
+      setup.client = VoxgigSolardemoSDK(RunnerSupport.atPath(jm(
+          "auth", jm("active", false),
           "base", "http://localhost:8080",
-          "system", jm("fetch", mockFetch)))
+          "system", jm("fetch", mockFetch))))
       setup.live = false
       setup.idmap = linkedMapOf()
+      setup.body = body
       return setup
     }
   }

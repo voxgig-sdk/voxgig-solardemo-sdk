@@ -11,6 +11,7 @@
 // built from each corpus entry and published back for `match` to read.
 
 import voxgig.struct.{clone as sclone, *}
+import voxgig.omni.Json as OJson
 import voxgig.voxgigsolardemosdk.core.*
 
 import java.util.{ArrayList, LinkedHashMap, List as JList, Map as JMap}
@@ -157,8 +158,14 @@ object PrimaryCorpus {
     vget(ctxmap, "reqmatch") match { case Noval => (); case v => ctx.reqmatch = jmap(v) }
     vget(ctxmap, "data") match { case Noval => (); case v => ctx.data = jmap(v) }
     vget(ctxmap, "match") match { case Noval => (); case v => ctx.matchData = jmap(v) }
-    vget(ctxmap, "options") match { case m @ VMap(_) => ctx.options = jmap(m); case _ => }
+    // Options a case names are read as makeOptions would read them, not from the client's table.
+    vget(ctxmap, "options") match {
+      case m @ VMap(_) => ctx.options = SdkTestSupport.atPath(jmap(m)); ctx.optable = null
+      case _ =>
+    }
     vget(ctxmap, "config") match { case m @ VMap(_) => ctx.config = jmap(m); case _ => }
+    // A context starts with no step output; a case may set some, such as the auth step's mark.
+    vget(ctxmap, "out") match { case m @ VMap(_) => ctx.out.putAll(jmap(m)); case _ => }
     ctx
   }
 
@@ -214,9 +221,11 @@ object PrimaryCorpus {
   // rather than `run.set`: the group carries its parent, so a `basic` that
   // has gone missing out of a section this corpus carries FAILS instead of
   // being skipped past (OmniResolver decision 7).
-  private def runset(name: String, client: VoxgigSolardemoSDK)(f: (Context, Seq[Value]) => Value): Unit = {
+  private def runset(name: String, client: VoxgigSolardemoSDK, prep: OJson => OJson = identity)(
+      f: (Context, Seq[Value]) => Value): Unit = {
     val run = sectionRun(name)
-    run.runsetargs(name, run.group("basic")) { args =>
+    val grp = run.group("basic")
+    run.runsetargs(name, grp.copy(node = prep(grp.node))) { args =>
       val ctxmap = argAt(args, 0)
       val ctx = corpusCtx(client, ctxmap)
       val out = f(ctx, args)
@@ -233,12 +242,203 @@ object PrimaryCorpus {
 
   private def clientFor(name: String, shared: VoxgigSolardemoSDK): VoxgigSolardemoSDK =
     sectionSetup(sectionRun(name)) match {
-      case m @ VMap(_) => VoxgigSolardemoSDK.testSDK(null, jmap(m))
+      case m @ VMap(_) => VoxgigSolardemoSDK.testSDK(null, SdkTestSupport.atPath(jmap(m)))
       case _           => shared
     }
 
+  // Where a client's credential goes, as prepareAuth places it on a blank spec.
+  private def placed(client: VoxgigSolardemoSDK): Option[(String, String)] = {
+    val u = client.getUtility()
+    val ctx = u.makeContext(new LinkedHashMap[String, Object](), client.getRootCtx())
+    ctx.spec = new Spec(new LinkedHashMap[String, Object]())
+    val ran = try { u.prepareAuth(ctx); true } catch { case _: RuntimeException => false }
+    if (!ran) None
+    else List("headers" -> ctx.spec.headers, "query" -> ctx.spec.query).collectFirst {
+      case (where, bag) if null != bag && !bag.isEmpty => (where, bag.keySet.iterator.next)
+    }
+  }
+
+  // Rename the corpus's `headers` bag to the real container, and the
+  // `authorization` key inside it to the real credential name.
+  private def retarget(node: OJson, where: String, name: String): OJson = node match {
+    case OJson.JList(items) => OJson.JList(items.map(retarget(_, where, name)))
+    case OJson.JMap(entries) => OJson.JMap(entries.map {
+      case ("headers", OJson.JMap(bag)) => where -> OJson.JMap(bag.map { case (key, value) =>
+        (if ("authorization" == key) name else key) -> retarget(value, where, name)
+      })
+      case (key, value) => key -> retarget(value, where, name)
+    })
+    case other => other
+  }
+
+  // ---- body codec sections -----------------------------------------------
+
+  private val Latin1 = java.nio.charset.StandardCharsets.ISO_8859_1
+
+  // `source$` is a source built by BinarySource.bytes, `bytes$` bytes; both latin1.
+  private def sourced(o: Object): Object = o match {
+    case m: JMap[_, _] =>
+      val jm = m.asInstanceOf[JMap[String, Object]]
+      jm.get("source$") match {
+        case data: String =>
+          BinarySource.bytes(data.getBytes(Latin1), jm.get("name") match { case s: String => s; case _ => null },
+            jm.get("type") match { case s: String => s; case _ => null })
+        case _ => jm.get("bytes$") match {
+          case data: String => data.getBytes(Latin1)
+          case _ =>
+            val out = new LinkedHashMap[String, Object]()
+            jm.forEach((k, v) => out.put(k, sourced(v)))
+            out
+        }
+      }
+    case l: JList[_] =>
+      val out = new ArrayList[Object]()
+      l.forEach(v => out.add(sourced(v.asInstanceOf[Object])))
+      out
+    case other => other
+  }
+
+  private def latin1(body: Object): Value = body match {
+    case null => VNull
+    case s: String => VStr(s)
+    case b: Array[Byte] => VStr(new String(b, Latin1))
+    case other => toValue(other)
+  }
+
+  // A codec group a project's corpus has not pulled yet is skipped, as is one
+  // for a codec this SDK was generated without: its model has no such point.
+  private def runcodec(name: String, kind: String, codec: String, client: VoxgigSolardemoSDK)(
+      f: (Context, Seq[Value]) => Value): Unit = {
+    val run = sectionRun(name)
+    if (run.set(kind).isabsent) REPORT.skip(name + "." + kind, "this project's test.json has no such group")
+    else if (codec != null && null == client.getUtility().codec.get(codec))
+      REPORT.skip(name + "." + kind, "this SDK was generated without a " + codec + " codec")
+    else run.runsetargs(name + "." + kind, run.group(kind)) { args =>
+      val ctxmap = argAt(args, 0)
+      val ctx = corpusCtx(client, ctxmap)
+      val out = f(ctx, args)
+      publishCtx(ctxmap, ctx)
+      out
+    }
+  }
+
+  private def runCodecs(sdk: VoxgigSolardemoSDK): Unit = {
+    val u = sdk.getUtility()
+
+    // The boundary is fixed through the context's own registry seam.
+    for (kind <- Seq("form", "multipart", "raw")) {
+      runcodec("prepareBody", kind, if ("raw" == kind) null else kind, sdk) { (c, _) =>
+        c.utility = c.utility.copy()
+        c.utility.multipartBoundary = _ => "BOUNDARY"
+        c.reqdata = Helpers.toMapAny(sourced(c.reqdata))
+        c.reqmatch = Helpers.toMapAny(sourced(c.reqmatch))
+        c.spec = new Spec(new LinkedHashMap[String, Object]())
+        c.spec.headers = new LinkedHashMap[String, Object]()
+        val body = latin1(c.utility.prepareBody(c))
+        val out = MLinkedHashMap.empty[String, Value]
+        c.spec.headers.get("content-type") match { case t: String => out.put("type", VStr(t)); case _ => }
+        out.put("body", body)
+        VMap(out)
+      }
+    }
+
+    runcodec("resultBody", "raw", "raw", sdk) { (c, args) =>
+      vget(vget(argAt(args, 0), "ctrl"), "transfer") match {
+        case t @ VMap(_) => c.ctrl.transfer = jmap(t)
+        case _ =>
+      }
+      if (c.response != null) c.response.body = sourced(c.response.body)
+      val r = u.resultBody(c); if (r != null) c.result = r
+      if (c.ctrl.transfer != null) argAt(args, 0) match {
+        case VMap(m) =>
+          val t = MLinkedHashMap.empty[String, Value]
+          c.ctrl.transfer.forEach((k, v) => t.put(k, if ("bytes" == k) latin1(v) else toValue(v)))
+          val ctrl = MLinkedHashMap.empty[String, Value]
+          ctrl.put("transfer", VMap(t))
+          m.put("ctrl", VMap(ctrl))
+        case _ =>
+      }
+      resultValue(c.result)
+    }
+
+    runcodec("makeFetchDef", "encoded", null, sdk) { (c, _) =>
+      c.spec.body = sourced(c.spec.body)
+      val url = c.spec.url
+      c.utility = u.copy()
+      c.utility.makeUrl = _ => url
+      val fetchdef = u.makeFetchDef(c)
+      val out = toValue(fetchdef)
+      out match { case VMap(m) => m.put("body", latin1(fetchdef.get("body"))); case _ => }
+      out
+    }
+
+    // `spec$` is the context's own spec: the same live body, not a copy.
+    runcodec("clean", "binary", null, sdk) { (c, args) =>
+      c.reqdata = Helpers.toMapAny(sourced(c.reqdata))
+      if (c.spec != null) c.spec.body = sourced(c.spec.body)
+      val target: Object = argAt(args, 1) match {
+        case VStr("spec$") =>
+          val spec = new LinkedHashMap[String, Object]()
+          vget(argAt(args, 0), "spec") match {
+            case VMap(m) => m.keys.foreach {
+              case "body" => spec.put("body", c.spec.body)
+              case "headers" => spec.put("headers", c.spec.headers)
+              case k => spec.put(k, toJava(m(k)))
+            }
+            case _ =>
+          }
+          spec
+        case v => sourced(toJava(v))
+      }
+      toValue(u.clean(c, target))
+    }
+  }
+
+  // The options a case gives, by id or by an earlier path, where this SDK sets
+  // them, with what makeOptions returns; an error naming an option by an
+  // earlier name names it by today's.
+  private def translatedCorpus(all: OJson): OJson = {
+    def opts(node: OJson): OJson = node match {
+      case OJson.JMap(_) =>
+        OmniResolver.toomni(toValue(SdkTestSupport.translated(jmap(OmniResolver.tostruct(node)))))
+      case other => other
+    }
+    def at(node: OJson, key: String)(f: OJson => OJson): OJson = node match {
+      case OJson.JMap(xs) if xs.contains(key) =>
+        OJson.JMap(xs.map { case (k, v) => (k, if (k == key) f(v) else v) })
+      case other => other
+    }
+    def kase(name: String, node: OJson): OJson = {
+      var out = at(node, "ctx")(at(_, "options")(opts))
+      out = at(out, "in")(at(_, "options")(opts))
+      out = at(out, "in")(at(_, "config")(at(_, "options")(opts)))
+      if ("makeOptions" == name) out = at(out, "match")(at(_, "out")(opts))
+      at(out, "err") {
+        case OJson.Str(text) => OJson.Str(SdkTestSupport.renamedText(text))
+        case other => other
+      }
+    }
+    def section(name: String, node: OJson): OJson = node match {
+      case OJson.JMap(xs) => OJson.JMap(xs.map {
+        case ("DEF", d) => ("DEF", at(d, "setup") {
+          case OJson.JMap(setups) => OJson.JMap(setups.map { case (k, v) => (k, opts(v)) })
+          case other => other
+        })
+        case (key, group) => (key, at(group, "set") {
+          case OJson.JList(cases) => OJson.JList(cases.map(c => kase(name, c)))
+          case other => other
+        })
+      })
+      case other => other
+    }
+    at(all, "primary") {
+      case OJson.JMap(sections) => OJson.JMap(sections.map { case (name, node) => (name, section(name, node)) })
+      case other => other
+    }
+  }
+
   def run(testfile: String): Int = {
-    ALL = OmniResolver.loadspec(testfile)
+    ALL = translatedCorpus(OmniResolver.loadspec(testfile))
     PACK = OmniResolver.makeRunner(ALL)
     REPORT = new OmniReport("PRIMARY CORPUS: ")
 
@@ -247,6 +447,22 @@ object PrimaryCorpus {
 
     runset("done", sdk) { (c, _) => toValue(u.done(c)) }
     runset("makeUrl", sdk) { (c, _) => toValue(u.makeUrl(c)) }
+    // corpusCtx carries no entity, so the op is resolved here as the context
+    // resolves it; a refusal is read as its code.
+    runset("makePoint", sdk) { (c, args) =>
+      val ctxmap = argAt(args, 0)
+      val entname = vget(vget(ctxmap, "entity"), "name") match { case VStr(s) => s; case _ => "" }
+      val opname = vget(ctxmap, "opname") match { case VStr(s) => s; case _ => "" }
+      val input = if (Set("update", "create", "patch").contains(opname)) "data" else "match"
+      val opmap = new LinkedHashMap[String, Object]()
+      opmap.put("entity", entname)
+      opmap.put("name", opname)
+      opmap.put("input", input)
+      opmap.put("points", toJava(vget(vget(vget(vget(vget(vget(ctxmap, "config"), "entity"), entname), "op"), opname), "points")))
+      c.op = new Operation(opmap)
+      try toValue(u.makePoint(c))
+      catch { case e: SdkError => VMap(MLinkedHashMap[String, Value]("code" -> VStr(e.code))) }
+    }
     runset("makeRequest", sdk) { (c, _) => u.makeRequest(c); resultValue(c.result) }
     runset("makeResponse", sdk) { (c, _) => u.makeResponse(c); resultValue(c.result) }
     runset("makeSpec", clientFor("makeSpec", sdk)) { (c, _) =>
@@ -254,10 +470,25 @@ object PrimaryCorpus {
     }
     // Read from the config, never from a probe: a probe that finds no
     // credential is the regression this section exists to catch.
-    if (voxgig.voxgigsolardemosdk.core.Config.sharedConfig().get("options").asInstanceOf[JMap[String, Object]]
+    if (SdkTestSupport.atHome(voxgig.voxgigsolardemosdk.core.Config.sharedConfig().get("options").asInstanceOf[JMap[String, Object]])
       .containsKey("auth")) {
-      runset("prepareAuth", clientFor("prepareAuth", sdk)) { (c, _) =>
-        u.prepareAuth(c); specValue(c.spec)
+      // The case sends its key as given: a scheme that encodes or signs it cannot.
+      val setup = sectionSetup(sectionRun("prepareAuth")) match {
+        case m @ VMap(_) => jmap(m)
+        case _           => null
+      }
+      val pinned = SdkTestSupport.keyed(setup, SdkTestSupport.RAW)
+      if (null == pinned) REPORT.skip("prepareAuth",
+        if (null == SdkTestSupport.keyed(setup)) SdkTestSupport.UNKEYED else SdkTestSupport.UNRAW)
+      else {
+        val authClient = VoxgigSolardemoSDK.testSDK(null, SdkTestSupport.atPath(pinned))
+        placed(authClient) match {
+          case Some((where, name)) =>
+            runset("prepareAuth", authClient, retarget(_, where, name)) { (c, _) =>
+              u.prepareAuth(c); specValue(c.spec)
+            }
+          case None => REPORT.fail("prepareAuth", "prepareAuth placed no credential in headers or query")
+        }
       }
     }
     else REPORT.skip("prepareAuth", "this SDK's config declares no auth, so it places no credential")
@@ -280,7 +511,14 @@ object PrimaryCorpus {
     }
     runset("transformRequest", sdk) { (c, _) => toValue(u.transformRequest(c)) }
     runset("transformResponse", sdk) { (c, _) => toValue(u.transformResponse(c)) }
-    runset("param", sdk) { (c, args) => toValue(u.param(c, toJava(argAt(args, 1)))) }
+    // The corpus names the parameter; param takes its record.
+    runset("param", sdk) { (c, args) =>
+      val paramdef = toJava(argAt(args, 1)) match {
+        case name: String => ParamDef(name)
+        case other => ParamDef.of(other)
+      }
+      toValue(u.param(c, paramdef))
+    }
     runset("makeError", sdk) { (c, args) =>
       val msg = vget(argAt(args, 1), "message") match { case VStr(s) => s; case _ => "" }
       val in = if (msg.isEmpty) null else new SdkError("", msg, null)
@@ -314,6 +552,8 @@ object PrimaryCorpus {
       m.put("points", vget(in, "points") match { case l @ VList(_) => l; case _ => VList(ArrayBuffer.empty[Value]) })
       VMap(m)
     }
+
+    runCodecs(sdk)
 
     REPORT.requireran("primary")
     REPORT.finish()

@@ -10,23 +10,33 @@ public class Context
 {
     public string Id = "";
     public Dictionary<string, object?> Out = new();
-    public Control Ctrl = new();
-    public Dictionary<string, object?> Meta = new();
+    public Control Ctrl;
+    public Dictionary<string, object?> Meta;
     public VoxgigSolardemoSDK? Client;
     public Utility? Utility;
     public Operation? Op;
     public Dictionary<string, object?>? Point;
     public Dictionary<string, object?>? Config;
     public Dictionary<string, object?>? Entopts;
-    public Dictionary<string, object?>? Options;
-    public ConcurrentDictionary<string, Operation> Opmap = new();
+    // Read-only outside this SDK. The root context's is a copy, so a write
+    // into it reaches no request.
+    public Dictionary<string, object?>? Options { get; internal set; }
+    // The option table make-options builds; read it through SdkOption.
+    public object?[]? Optable;
+    // The clean registry, beside the options rather than in them.
+    public VoxgigSolardemoSdk.Util.CleanConfig? CleanCfg;
+    public ConcurrentDictionary<string, Operation> Opmap;
     public Response? Response;
     public Result? Result;
     public Spec? Spec;
-    public Dictionary<string, object?> Data = new();
-    public Dictionary<string, object?> Reqdata = new();
-    public Dictionary<string, object?> Match = new();
-    public Dictionary<string, object?> Reqmatch = new();
+    public Dictionary<string, object?> Data;
+    public Dictionary<string, object?> Reqdata;
+    public Dictionary<string, object?> Match;
+    public Dictionary<string, object?> Reqmatch;
+    // The values of the point's binary fields, lifted out of Reqdata.
+    public Dictionary<string, object?>? Sources;
+    // A binary handle's transfer: the control's own record, counted in place.
+    public Dictionary<string, object?>? Transfer;
     public IEntity? Entity;
     public Dictionary<string, object?>? Shared;
 
@@ -54,11 +64,13 @@ public class Context
             Utility = basectx.Utility;
         }
 
-        // Ctrl
-        Ctrl = new Control();
+        // A control, meta or op map is made only where the base's is not
+        // taken: an entity's context, made for every listed record, takes all
+        // three.
         var rawctrl = Helpers.GetCtxProp(ctxmap, "ctrl");
         if (rawctrl is Dictionary<string, object?> cm)
         {
+            Ctrl = new Control();
             if (cm.TryGetValue("throw", out var t) && t is bool tb)
             {
                 Ctrl.Throw = tb;
@@ -71,9 +83,29 @@ public class Context
             {
                 Ctrl.Actor = actor;
             }
+            if (cm.TryGetValue("accept", out var acc) && acc is string accs)
+            {
+                Ctrl.Accept = accs;
+            }
+            if (cm.TryGetValue("headers", out var hd) && hd is Dictionary<string, object?> hdm)
+            {
+                Ctrl.Headers = hdm;
+            }
             if (cm.TryGetValue("paging", out var p) && p is Dictionary<string, object?> pm)
             {
                 Ctrl.Paging = pm;
+            }
+            if (cm.TryGetValue("transfer", out var tr) && tr is Dictionary<string, object?> trm)
+            {
+                Ctrl.Transfer = trm;
+            }
+            if (cm.TryGetValue("progress", out var pg) && pg is Action<Dictionary<string, object?>> pga)
+            {
+                Ctrl.Progress = pga;
+            }
+            if (cm.TryGetValue("signal", out var s) && s is CancellationToken token)
+            {
+                Ctrl.Signal = token;
             }
         }
         else if (rawctrl is Control ctrl)
@@ -84,9 +116,14 @@ public class Context
         {
             Ctrl = basectx.Ctrl;
         }
+        else
+        {
+            Ctrl = new Control();
+        }
+
+        Transfer = Ctrl.Transfer;
 
         // Meta
-        Meta = new Dictionary<string, object?>();
         if (Helpers.GetCtxProp(ctxmap, "meta") is Dictionary<string, object?> mm)
         {
             Meta = mm;
@@ -94,6 +131,10 @@ public class Context
         else if (basectx?.Meta != null)
         {
             Meta = basectx.Meta;
+        }
+        else
+        {
+            Meta = new Dictionary<string, object?>();
         }
 
         // Config
@@ -125,6 +166,9 @@ public class Context
         {
             Options = basectx.Options;
         }
+        Optable = Helpers.GetCtxProp(ctxmap, "optable") as object?[] ?? basectx?.Optable;
+        CleanCfg = Helpers.GetCtxProp(ctxmap, "cleancfg") as VoxgigSolardemoSdk.Util.CleanConfig
+            ?? basectx?.CleanCfg;
 
         // Entity
         if (Helpers.GetCtxProp(ctxmap, "entity") is IEntity ent)

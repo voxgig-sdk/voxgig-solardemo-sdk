@@ -1,5 +1,5 @@
-// VoxgigSolardemo SDK - a templated base URL takes each {name} from the `server`
-// option. A missing or empty value fails construction; test mode fills in
+// VoxgigSolardemo SDK - a templated base URL takes each {name} from the
+// `server.variable` option. A missing or empty value fails construction; test mode fills in
 // test-<name>.
 
 #include "harness.hpp"
@@ -10,14 +10,15 @@ using namespace sdk;
 static const std::string BASE = "https://api.example.test/bot{zzvar}";
 
 static Value baseOf(const std::shared_ptr<VoxgigSolardemoSDK>& client) {
-  return getp(client->optionsMap(), "base");
+  return getp(sdktest::atHome(client->options()), "base");
 }
 
 static void a_missing_or_empty_value_fails_construction() {
-  for (const Value& server : {vmap(), vmap({{"zzvar", Value("")}})}) {
+  for (const Value& server : {vmap(), vmap({{"variable", vmap({{"zzvar", Value("")}})}})}) {
     SdkErrorPtr err;
     try {
-      std::make_shared<VoxgigSolardemoSDK>(vmap({{"base", Value(BASE)}, {"server", server}}));
+      std::make_shared<VoxgigSolardemoSDK>(sdktest::atPath(vmap({{"base", Value(BASE)}, {"server", server},
+                                                             {"auth", vmap({{"active", Value(false)}})}})));
     } catch (const SdkErrorPtr& e) {
       err = e;
     }
@@ -31,20 +32,21 @@ static void a_missing_or_empty_value_fails_construction() {
 }
 
 static void a_server_value_fills_the_base() {
-  auto client = std::make_shared<VoxgigSolardemoSDK>(vmap({
-    {"base", Value(BASE)}, {"server", vmap({{"zzvar", Value("T1")}})},
-  }));
+  auto client = std::make_shared<VoxgigSolardemoSDK>(sdktest::atPath(vmap({
+    {"base", Value(BASE)}, {"server", vmap({{"variable", vmap({{"zzvar", Value("T1")}})}})},
+    {"auth", vmap({{"active", Value(false)}})},
+  })));
   ASSERT_EQ_VAL(baseOf(client), Value("https://api.example.test/botT1"), "a server value fills the base");
 }
 
 static void test_mode_fills_the_base() {
-  auto client = std::make_shared<VoxgigSolardemoSDK>(vmap({
+  auto client = std::make_shared<VoxgigSolardemoSDK>(sdktest::atPath(vmap({
     {"base", Value(BASE)}, {"test", vmap({{"active", Value(true)}})},
-  }));
+  })));
   ASSERT_EQ_VAL(baseOf(client), Value("https://api.example.test/bottest-zzvar"),
                 "the test option fills test-<name>");
 
-  auto mock = VoxgigSolardemoSDK::testSDK(Value::undef(), vmap({{"base", Value(BASE)}}));
+  auto mock = VoxgigSolardemoSDK::testSDK(Value::undef(), sdktest::atPath(vmap({{"base", Value(BASE)}})));
   ASSERT_EQ_VAL(baseOf(mock), Value("https://api.example.test/bottest-zzvar"),
                 "the test feature fills test-<name>");
 }

@@ -1,7 +1,7 @@
 # Behavioural tests for the secrets feature (vendored voxgig_sekreto) - the
 # ruby port of tm/ts/test/feature/secrets/Secrets.test.ts.
 #
-# The contract under test: the `apikey` OPTION keeps its exact old meaning
+# The contract under test: the credential OPTION keeps its exact old meaning
 # and always wins, because the feature places it FIRST in the provider chain
 # (a `memory` store named 'options') - explicit-beats-lookup falls out of
 # sekreto's first-hit rule rather than from special-case logic. With the
@@ -22,8 +22,10 @@
 require "minitest/autorun"
 require "json"
 require "socket"
+require "uri"
 
 require_relative "../../../VoxgigSolardemo_sdk"
+require_relative "../../runner"
 
 class SecretsFeatureTest < Minitest::Test
   # EVERYTHING BUT THE TEST CLASS IS NESTED. Ruby has ONE constant namespace
@@ -34,23 +36,74 @@ class SecretsFeatureTest < Minitest::Test
   # changes.
   ENVPREFIX = "PROJECTENV_TEST_SECRETS_"
 
-  # The header the credential travels in: the DEFAULT client's auth.name,
-  # lower-cased as prepare_auth sends it. Read from a default client because
-  # a test's `auth: nil` leaves no name to read.
-  CREDHEADER = begin
-    auth = VoxgigSolardemoSDK.test(nil, nil).options_map["auth"]
+  # The scheme these clients use, the option it reads its credential from, and
+  # the name an env provider finds it under.
+  SCHEME = begin
+    pinned = VoxgigSolardemoTestRunner.keyed({})
+    pinned.nil? ? nil : VoxgigSolardemoTestRunner.scheme_of(pinned)
+  end
+  CREDID = VoxgigSolardemoTestRunner.slot_ids(SCHEME)[0] || "apikey"
+  CREDKEY = CREDID.tr(".", "_").upcase
+
+  # Where the credential travels, as the scheme places it.
+  CREDIN = begin
+    where = ((SCHEME || {})["auth"] || {})["in"]
+    where.is_a?(String) && !where.empty? ? where : "header"
+  end
+
+  # The name the credential travels under: the DEFAULT client's auth.name, a
+  # header's lower-cased as prepare_auth sends it. Read from a default client
+  # because a test's auth switched off leaves no name to read.
+  CREDNAME = begin
+    auth = VoxgigSolardemoTestRunner.at_home(VoxgigSolardemoSDK.test(nil,
+      VoxgigSolardemoTestRunner.keyed({}) || {}).options)["auth"]
     name = auth.is_a?(Hash) ? auth["name"] : nil
-    name.is_a?(String) && !name.empty? ? name.downcase : "authorization"
+    if name.is_a?(String) && !name.empty?
+      "header" == CREDIN ? name.downcase : name
+    else
+      "authorization"
+    end
   end
 
   # The form prepare_auth writes, from the DEFAULT client's auth: under Basic
-  # the token is the key half of the encoded pair, and a prefix is
-  # space-joined.
+  # the token is the user half of the encoded pair, and a prefix is
+  # space-joined. The query and the cookie take the key as it is.
   CREDFORM = begin
-    auth = VoxgigSolardemoSDK.test(nil, nil).options_map["auth"]
+    auth = "header" == CREDIN ? VoxgigSolardemoTestRunner.at_home(VoxgigSolardemoSDK.test(nil,
+      VoxgigSolardemoTestRunner.keyed({}) || {}).options)["auth"] : {}
     auth = {} unless auth.is_a?(Hash)
     prefix = auth["prefix"].is_a?(String) ? auth["prefix"] : ""
-    { "prefix" => prefix, "basic" => auth["basic"] == true }
+    { "prefix" => prefix, "basic" => "basic" == (SCHEME || {})["kind"] }
+  end
+
+  # The credential at its option, for the scheme these clients use.
+  def self.cred(value, second = nil)
+    VoxgigSolardemoTestRunner.credential(value, second, SCHEME)
+  end
+
+  OFF = { "active" => false }.freeze
+
+  # The credential a request carries where the scheme places it, nil where
+  # it carries none. A second copy reads as both, joined, so a request still
+  # holding the refused one fails.
+  def self.placed(url, headers)
+    headers = {} unless headers.is_a?(Hash)
+    found = []
+    if "query" == CREDIN
+      query = url.to_s.partition("?")[2]
+      query.split("&").each do |pair|
+        key, val = pair.split("=", 2)
+        found << URI.decode_www_form_component(val.to_s) if CREDNAME == URI.decode_www_form_component(key.to_s)
+      end
+    elsif "cookie" == CREDIN
+      headers["cookie"].to_s.split(";").each do |piece|
+        key, val = piece.strip.split("=", 2)
+        found << val.to_s if CREDNAME == key
+      end
+    elsif headers.key?(CREDNAME)
+      found << headers[CREDNAME].to_s
+    end
+    found.empty? ? nil : found.join(", ")
   end
 
   # ---------------------------------------------------------------------
@@ -59,7 +112,9 @@ class SecretsFeatureTest < Minitest::Test
   # exchange tests.
 
   class Wire
-    attr_accessor :apistatus, :tokens, :tokenpath, :respfield
+    # `expires` is the expires_in on each token, when set; past `tokenok`
+    # purchases the token endpoint answers 500.
+    attr_accessor :apistatus, :tokens, :tokenpath, :respfield, :expires, :tokenok
 
     def initialize
       @calls = []
@@ -69,6 +124,8 @@ class SecretsFeatureTest < Minitest::Test
       @respfield = "access_token"
       @issued = 0
       @apicalls = 0
+      @expires = nil
+      @tokenok = nil
       @lock = Mutex.new
     end
 
@@ -81,19 +138,27 @@ class SecretsFeatureTest < Minitest::Test
     def record(fullurl, fetchdef)
       @lock.synchronize do
         headers = fetchdef["headers"].is_a?(Hash) ? fetchdef["headers"] : {}
+        auth = SecretsFeatureTest.placed(fullurl, headers)
         @calls << {
           "url" => fullurl,
-          "auth" => headers[CREDHEADER],
-          "has" => headers.key?(CREDHEADER),
+          "auth" => auth,
+          "has" => !auth.nil?,
           "values" => headers.values.map(&:to_s).join("\n"),
           "body" => fetchdef["body"],
           "redirect" => fetchdef["redirect"],
+          "ctype" => headers["content-type"],
+          "authz" => headers["authorization"],
         }
 
         if _istoken(fullurl)
+          if !@tokenok.nil? && @tokenok <= @issued
+            return [{ "status" => 500, "statusText" => "X", "headers" => {},
+                      "json" => -> { {} } }, nil]
+          end
           token = @tokens[[@issued, @tokens.length - 1].min]
           @issued += 1
           payload = { @respfield => token }
+          payload["expires_in"] = @expires unless @expires.nil?
           return [{ "status" => 200, "statusText" => "OK", "headers" => {},
                     "json" => -> { payload } }, nil]
         end
@@ -125,7 +190,7 @@ class SecretsFeatureTest < Minitest::Test
   end
 
   # A sekreto provider built in code: the contract is structural (lookup +
-  # describe), and rb's VoxgigStruct.clone preserves a bare object by
+  # describe), and rb's VoxgigSolardemoStruct.clone preserves a bare object by
   # reference, so it reaches the feature as itself.
   class CustomProvider
     def initialize(&lookup)
@@ -214,7 +279,7 @@ class SecretsFeatureTest < Minitest::Test
         @lock.synchronize { @refresh = parsed["refresh_token"] }
         payload = '{"access_token": "RAWTOK01"}'
       else
-        @lock.synchronize { @auth = headers[CREDHEADER] }
+        @lock.synchronize { @auth = SecretsFeatureTest.placed(path, headers) }
         payload = "{}"
       end
 
@@ -236,7 +301,11 @@ class SecretsFeatureTest < Minitest::Test
 
   def assert_credential(header, token, secret = "")
     assert_equal credential(token, secret), header,
-      "expected the #{CREDHEADER} header to carry #{token}"
+      "expected the #{CREDIN} #{CREDNAME} to carry #{token}"
+  end
+
+  def credential_of(fetchdef)
+    SecretsFeatureTest.placed(fetchdef["url"], fetchdef["headers"])
   end
 
   def secrets_feature_of(client)
@@ -274,7 +343,7 @@ class SecretsFeatureTest < Minitest::Test
     with_secrets do |extend_it|
       o = opts.dup
       o["extend"] = [VoxgigSolardemoSecretsFeature.new] if extend_it
-      VoxgigSolardemoSDK.new(o)
+      VoxgigSolardemoTestRunner.extended_client(keyed(o))
     end
   end
 
@@ -368,40 +437,49 @@ class SecretsFeatureTest < Minitest::Test
   # The auth-off test asserts it places none.
   def setup
     return if name.start_with?("test_auth_off_")
-    unless VoxgigSolardemoConfig.shared_config["options"].key?("auth")
+    unless VoxgigSolardemoTestRunner.at_home(VoxgigSolardemoConfig.shared_config["options"] || {}).key?("auth")
       skip("this SDK's config declares no auth, so it places no credential")
     end
+    skip(VoxgigSolardemoTestRunner::UNKEYED) if VoxgigSolardemoTestRunner.keyed({}).nil?
+  end
+
+  # Where the API's scheme signs, each client is pinned to one placing a key.
+  # The options are where the generator sets them, as the clients take them.
+  def keyed(opts)
+    found = VoxgigSolardemoTestRunner.keyed(VoxgigSolardemoTestRunner.at_path(opts))
+    found.nil? ? opts : VoxgigSolardemoTestRunner.at_home(found)
+  end
+
+  def cred(value, second = nil)
+    SecretsFeatureTest.cred(value, second)
   end
 
   # -------------------------------------------------------------------
   # The feature-inactive baseline: bit-identical behaviour.
 
   def test_inactive_apikey_option_behaves_exactly_as_before
-    client = VoxgigSolardemoSDK.test(nil, { "apikey" => "OPTKEY01" })
+    client = VoxgigSolardemoSDK.test(nil, VoxgigSolardemoTestRunner.at_path(keyed(cred("OPTKEY01"))))
     fetchdef = client.prepare({ "path" => "/" })
-    assert_credential(fetchdef["headers"][CREDHEADER], "OPTKEY01")
+    assert_credential(credential_of(fetchdef), "OPTKEY01")
 
     assert_nil secrets_feature_of(client),
       "no activation and no extend: the feature must not be installed"
   end
 
   def test_inactive_no_apikey_means_no_credential_header
-    client = VoxgigSolardemoSDK.test(nil, nil)
+    client = VoxgigSolardemoSDK.test(nil, VoxgigSolardemoTestRunner.at_path(keyed({})))
     fetchdef = client.prepare({ "path" => "/" })
-    refute fetchdef["headers"].key?(CREDHEADER),
-      "unexpected #{CREDHEADER} header: #{fetchdef['headers'][CREDHEADER].inspect}"
+    auth = credential_of(fetchdef)
+    assert_nil auth, "unexpected #{CREDIN} #{CREDNAME}: #{auth.inspect}"
   end
 
   # -------------------------------------------------------------------
   # Active: the provider chain, driven through real entity operations.
 
   def test_apikey_option_still_wins_over_the_chain
-    setenv("APIKEY", "ENVKEY01")
+    setenv(CREDKEY, "ENVKEY01")
     wire = Wire.new
-    client = secrets_client(wire, {
-      "apikey" => "OPTKEY01",
-      "feature" => secrets_opts,
-    })
+    client = secrets_client(wire, cred("OPTKEY01").merge("feature" => secrets_opts))
 
     drive_op(client, wire)
     assert_credential(wire.api[0]["auth"], "OPTKEY01")
@@ -410,18 +488,18 @@ class SecretsFeatureTest < Minitest::Test
     # read names it like any other.
     feature = secrets_feature_of(client)
     refute_nil feature, "the extend seam did not install the feature"
-    assert_equal "OPTKEY01", feature.sekreto.getfrom("options", "apikey")
+    assert_equal "OPTKEY01", feature.sekreto.getfrom("options", CREDID)
   ensure
-    clearenv("APIKEY")
+    clearenv(CREDKEY)
   end
 
   def test_an_omitted_apikey_defers_to_the_chain_at_the_transport_seam
-    setenv("APIKEY", "ENVKEY02")
+    setenv(CREDKEY, "ENVKEY02")
     wire = Wire.new
     client = secrets_client(wire, { "feature" => secrets_opts })
 
     # Before any op, nothing has been resolved.
-    assert_equal "", client.options_map["apikey"]
+    assert_includes [nil, ""], VoxgigSolardemoTestRunner.walk(client.options, VoxgigSolardemoTestRunner.path_of(CREDID))
 
     drive_op(client, wire)
 
@@ -430,18 +508,18 @@ class SecretsFeatureTest < Minitest::Test
     assert_credential(wire.api[0]["auth"], "ENVKEY02")
     assert_equal "ENVKEY02", secrets_feature_of(client).credential
   ensure
-    clearenv("APIKEY")
+    clearenv(CREDKEY)
   end
 
   def test_a_resolved_key_is_placed_as_prepare_auth_places_it_the_secret_kept
-    setenv("APIKEY", "ENVKEY04")
+    setenv(CREDKEY, "ENVKEY04")
     wire = Wire.new
-    client = secrets_client(wire, { "secret" => "PASS01", "feature" => secrets_opts })
+    client = secrets_client(wire, cred(nil, "PASS01").merge("feature" => secrets_opts))
 
     drive_op(client, wire)
     assert_credential(wire.api[0]["auth"], "ENVKEY04", "PASS01")
   ensure
-    clearenv("APIKEY")
+    clearenv(CREDKEY)
   end
 
   def test_custom_provider_objects_are_accepted_verbatim
@@ -459,11 +537,11 @@ class SecretsFeatureTest < Minitest::Test
 
     drive_op(client, wire)
     assert_credential(wire.api[0]["auth"], "CUSTOM01")
-    assert_equal "apikey", asked[0]
+    assert_equal CREDID, asked[0]
   end
 
   def test_a_miss_everywhere_leaves_the_header_off
-    clearenv("APIKEY")
+    clearenv(CREDKEY)
     wire = Wire.new
     client = secrets_client(wire, { "feature" => secrets_opts })
 
@@ -521,7 +599,7 @@ class SecretsFeatureTest < Minitest::Test
   # asserted as a PAIR on the same two-provider chain: a store that does
   # not hold the secret falls through to the next one...
   def test_a_miss_falls_through_to_the_next_provider
-    setenv("APIKEY", "ENVKEY04")
+    setenv(CREDKEY, "ENVKEY04")
     asked = false
     wire = Wire.new
     client = secrets_client(wire, {
@@ -538,7 +616,7 @@ class SecretsFeatureTest < Minitest::Test
     assert asked, "the first provider was never consulted"
     assert_credential(wire.api[0]["auth"], "ENVKEY04")
   ensure
-    clearenv("APIKEY")
+    clearenv(CREDKEY)
   end
 
   # ...while a store that COULD NOT ANSWER fails the operation, even though
@@ -546,10 +624,10 @@ class SecretsFeatureTest < Minitest::Test
   # never degrades into an unauthenticated - or a differently-authenticated
   # - request.
   def test_an_error_fails_the_op_even_though_a_later_provider_has_the_secret
-    setenv("APIKEY", "ENVKEY05")
+    setenv(CREDKEY, "ENVKEY05")
     wire = Wire.new
     client = secrets_client(wire, {
-      "allow" => { "op" => "direct" },
+      "allow" => { "op" => ["direct"] },
       "feature" => { "secrets" => {
         "active" => true,
         "providers" => [
@@ -566,7 +644,7 @@ class SecretsFeatureTest < Minitest::Test
     assert_equal "secrets_provider", res["err"].code
     assert_equal 0, wire.calls.length
   ensure
-    clearenv("APIKEY")
+    clearenv(CREDKEY)
   end
 
   def test_a_provider_recovers_after_a_transient_failure
@@ -594,7 +672,7 @@ class SecretsFeatureTest < Minitest::Test
 
   # With `cache: false`, a provider that answered once and then reports a
   # MISS (a revoked secret) must RETRACT the credential: nothing the feature
-  # published may keep going out on the wire.
+  # held may keep going out on the wire.
   def test_an_uncached_miss_retracts_the_credential
     have = true
     wire = Wire.new
@@ -682,27 +760,23 @@ class SecretsFeatureTest < Minitest::Test
       "a hit must be cached under the default cache: true"
   end
 
-  def test_auth_nil_suppresses_the_credential_chain_or_no_chain
-    setenv("APIKEY", "ENVKEY03")
+  def test_auth_switched_off_suppresses_the_credential_chain_or_no_chain
+    setenv(CREDKEY, "ENVKEY03")
     wire = Wire.new
-    client = secrets_client(wire, {
-      "auth" => nil,
-      "apikey" => "OPTKEY01",
+    client = secrets_client(wire, cred("OPTKEY01").merge(
+      "auth" => OFF,
       "feature" => secrets_opts,
-    })
+    ))
 
     drive_op(client, wire)
 
     refute wire.api[0]["has"],
-      "auth nil must suppress the credential, got #{wire.api[0]['auth'].inspect}"
+      "auth switched off must suppress the credential, got #{wire.api[0]['auth'].inspect}"
 
-    # The suppression survives option validation rather than being replaced
-    # by the optspec's default auth map.
-    opts = client.options_map
-    assert opts.key?("auth"), "options.auth must stay a present nil"
-    assert_nil opts["auth"]
+    # The switch survives option validation.
+    assert_equal false, VoxgigSolardemoTestRunner.walk(client.options, VoxgigSolardemoTestRunner.path_of("auth.active"))
   ensure
-    clearenv("APIKEY")
+    clearenv(CREDKEY)
   end
 
   # -------------------------------------------------------------------
@@ -710,10 +784,10 @@ class SecretsFeatureTest < Minitest::Test
   # them the transport seam is the ONLY place resolution can happen.
 
   def test_direct_carries_the_chain_credential_and_fails_closed
-    setenv("APIKEY", "DIRECTKEY01")
+    setenv(CREDKEY, "DIRECTKEY01")
     wire = Wire.new
     client = secrets_client(wire, {
-      "allow" => { "op" => "direct" },
+      "allow" => { "op" => ["direct"] },
       "feature" => secrets_opts,
     })
 
@@ -726,7 +800,7 @@ class SecretsFeatureTest < Minitest::Test
     # direct call before anything reaches the wire.
     brokenwire = Wire.new
     broken = secrets_client(brokenwire, {
-      "allow" => { "op" => "direct" },
+      "allow" => { "op" => ["direct"] },
       "feature" => { "secrets" => {
         "active" => true,
         "providers" => [CustomProvider.new { |_name|
@@ -741,14 +815,14 @@ class SecretsFeatureTest < Minitest::Test
     assert_equal 0, brokenwire.calls.length,
       "a broken vault must never yield a request on the raw path"
   ensure
-    clearenv("APIKEY")
+    clearenv(CREDKEY)
   end
 
   def test_graphql_carries_the_chain_credential_and_fails_closed
-    setenv("APIKEY", "GQLKEY01")
+    setenv(CREDKEY, "GQLKEY01")
     wire = Wire.new
     client = secrets_client(wire, {
-      "allow" => { "op" => "graphql" },
+      "allow" => { "op" => ["graphql"] },
       "feature" => secrets_opts,
     })
 
@@ -758,7 +832,7 @@ class SecretsFeatureTest < Minitest::Test
 
     brokenwire = Wire.new
     broken = secrets_client(brokenwire, {
-      "allow" => { "op" => "graphql" },
+      "allow" => { "op" => ["graphql"] },
       "feature" => { "secrets" => {
         "active" => true,
         "providers" => [CustomProvider.new { |_name|
@@ -771,7 +845,7 @@ class SecretsFeatureTest < Minitest::Test
     refute res["ok"], "a broken chain must refuse graphql fail-closed"
     assert_equal 0, brokenwire.calls.length
   ensure
-    clearenv("APIKEY")
+    clearenv(CREDKEY)
   end
 
   # -------------------------------------------------------------------
@@ -812,13 +886,12 @@ class SecretsFeatureTest < Minitest::Test
     wire = Wire.new
     wire.apistatus = [401, 200]
 
-    client = secrets_client(wire, {
-      "secret" => "PASS01",
+    client = secrets_client(wire, cred(nil, "PASS01").merge({
       "feature" => secrets_opts({
         "name" => "refresh_token",
         "exchange" => { "active" => true },
       }),
-    })
+    }))
 
     drive_op(client, wire)
 
@@ -830,19 +903,169 @@ class SecretsFeatureTest < Minitest::Test
     clearenv("REFRESH_TOKEN")
   end
 
-  # `auth: nil` SUPPRESSES THE PURCHASE, not just the retry.
+  # Whichever scheme the client chose, and whatever it says of Basic, the
+  # re-placed token is what prepare_auth places with it as the credential.
+  def test_a_token_bought_on_a_refusal_is_re_placed_as_prepare_auth_places_it_for_the_same_options
+    setenv("REFRESH_TOKEN", "REFRESH01")
+    where = ->(scheme) { ((scheme || {})["auth"] || {})["in"] || "header" }
+    schemes = VoxgigSolardemoConfig.shared_config["schemes"] || []
+    auths = [{}] + schemes.select do |s|
+      s["name"] != "" && SCHEME != s && %w[apikey bearer basic].include?(s["kind"]) &&
+        where.call(s) == where.call(schemes[0])
+    end.map { |s| { "scheme" => s["name"] } }
+    auths.each do |auth|
+      chosen = schemes.find { |s| auth["scheme"] == s["name"] } || SCHEME
+      sdkopts = VoxgigSolardemoTestRunner.credential(nil, "PASS01", chosen).merge("auth" => auth)
+      wire = Wire.new
+      wire.apistatus = [401, 200]
+      secrets_client(wire, sdkopts.merge("feature" => secrets_opts({
+        "name" => "refresh_token",
+        "exchange" => { "active" => true },
+      }))).direct({ "path" => "/thing" })
+
+      keyopts = sdkopts.merge(VoxgigSolardemoTestRunner.credential("ACCESS02", "PASS01", chosen))
+      fetchdef = VoxgigSolardemoSDK.test(nil, VoxgigSolardemoTestRunner.at_path(keyed(keyopts)))
+        .prepare({ "path" => "/" })
+
+      assert_equal 2, wire.api.length, "expected the request to be retried"
+      assert_equal credential_of(fetchdef), wire.api[1]["auth"],
+        "auth #{auth}: the re-placed token differs from prepare_auth's"
+    end
+    puts "secrets: re-placed #{auths.length} bought token(s) in the #{CREDIN} as prepareAuth places one"
+  ensure
+    clearenv("REFRESH_TOKEN")
+  end
+
+  # The refresh grant renews a token past its expires_in before it is sent,
+  # as the client grant does, and keeps one still in its life.
+  def test_a_token_past_its_expires_in_is_renewed_before_it_is_sent
+    setenv("REFRESH_TOKEN", "REFRESH01")
+    exchange = lambda do |wire|
+      secrets_client(wire, {
+        "feature" => secrets_opts({
+          "name" => "refresh_token",
+          "exchange" => { "active" => true },
+        }),
+      })
+    end
+
+    wire = Wire.new
+    wire.expires = 3600
+    client = exchange.call(wire)
+    client.direct({ "path" => "/one" })
+    client.direct({ "path" => "/two" })
+    assert_equal 1, wire.token.length, "a token still in its life was rebought"
+
+    wire = Wire.new
+    wire.expires = 1
+    client = exchange.call(wire)
+    client.direct({ "path" => "/one" })
+    before = wire.token.length
+    sleep 1.1
+    client.direct({ "path" => "/two" })
+    renewed = wire.token.length - before
+    assert_operator renewed, :>, 0, "an expired token went out instead of a new one"
+    wire.token.each { |call| assert_includes call["body"].to_s, "REFRESH01" }
+    assert_equal 2, wire.api.length, "the renewal waited for a refusal"
+    assert_credential(wire.api[1]["auth"], "ACCESS0#{wire.token.length}")
+    puts "secrets: refresh grant renewed #{renewed} token(s) on expiry"
+  ensure
+    clearenv("REFRESH_TOKEN")
+  end
+
+  def test_exchange_url_is_the_token_endpoint_and_a_relative_one_is_refused
+    setenv("REFRESH_TOKEN", "REFRESH01")
+    opts = lambda do |wire, exchange|
+      {
+        "base" => "http://secrets.test/api",
+        "system" => { "fetch" => wire.fetch },
+        "feature" => secrets_opts({
+          "name" => "refresh_token",
+          "exchange" => { "active" => true }.merge(exchange),
+        }),
+      }
+    end
+
+    url = "https://auth.example.com/auth/token"
+    wire = Wire.new
+    client = with_secrets do |extend_it|
+      o = opts.call(wire, { "url" => url, "path" => "not/here" })
+      o["extend"] = [VoxgigSolardemoSecretsFeature.new] if extend_it
+      VoxgigSolardemoTestRunner.extended_client(keyed(o))
+    end
+    client.direct({ "path" => "/thing" })
+
+    assert_equal [url], wire.token.map { |c| c["url"] }
+    assert_equal 1, wire.api.length
+    assert wire.api[0]["url"].start_with?("http://secrets.test/api/"),
+           "the API left the base: #{wire.api[0]["url"]}"
+    assert_credential(wire.api[0]["auth"], "ACCESS01")
+
+    refused = 0
+    ["auth/token", "/auth/token", "ftp://auth.example.com/token", "https://",
+     "auth.example.com/token", "http://?x"].each do |bad|
+      message = ""
+      begin
+        VoxgigSolardemoTestRunner.extended_client(keyed(opts.call(Wire.new, { "url" => bad })))
+      rescue StandardError => e
+        message = e.message
+      end
+      assert message.include?("feature.secrets") && message.include?("url:#{bad}"),
+             "exchange.url #{bad.inspect} was not refused at construction: #{message}"
+      refused += 1
+    end
+
+    puts "secrets: exchange.url bought #{wire.token.length} token(s) at its endpoint, " \
+         "and construction refused #{refused} url(s)"
+  ensure
+    clearenv("REFRESH_TOKEN")
+  end
+
+  # options returns what the caller set, and clean still masks every
+  # token the exchange bought.
+  def test_a_bought_token_is_held_by_the_feature_not_the_options
+    setenv("REFRESH_TOKEN", "REFRESH01")
+    wire = Wire.new
+    # Refused once, so the client buys twice.
+    wire.apistatus = [401, 200]
+
+    client = secrets_client(wire, {
+      "feature" => secrets_opts({
+        "name" => "refresh_token",
+        "exchange" => { "active" => true },
+      }),
+    })
+
+    drive_op(client, wire)
+
+    assert_credential(wire.api[1]["auth"], "ACCESS02")
+    assert_equal "ACCESS02", secrets_feature_of(client).credential
+
+    held = client.options
+    heldjson = JSON.generate(held) rescue held.inspect
+    ["REFRESH01", "ACCESS01", "ACCESS02"].each do |secret|
+      refute_includes heldjson, secret, "options carries #{secret}"
+    end
+
+    said = client.get_utility.clean.call(client.get_root_ctx, "bought ACCESS01, then ACCESS02")
+    refute_match(/ACCESS0[12]/, said, "the clean registry lost a bought token")
+  ensure
+    clearenv("REFRESH_TOKEN")
+  end
+
+  # Auth switched off SUPPRESSES THE PURCHASE, not just the retry.
   #
   # resolve runs before _with_refresh's suppression check, so the refresh
   # token used to go to the token endpoint in a request body even here.
   # Stopping the retry does not unsend it - this asserts on the token
   # endpoint, which is the half the API-header assertions cannot see.
-  def test_auth_nil_buys_no_token_at_all
+  def test_auth_switched_off_buys_no_token_at_all
     setenv("REFRESH_TOKEN", "REFRESH01")
     wire = Wire.new
     wire.apistatus = [401]
 
     client = secrets_client(wire, {
-      "auth" => nil,
+      "auth" => OFF,
       "feature" => secrets_opts({
         "name" => "refresh_token",
         "exchange" => { "active" => true },
@@ -852,7 +1075,7 @@ class SecretsFeatureTest < Minitest::Test
     drive_op(client, wire)
 
     assert_equal 0, wire.token.length,
-      "auth nil suppressed the credential but the refresh token was still " \
+      "auth off suppressed the credential but the refresh token was still " \
       "POSTed to the exchange endpoint"
     refute wire.api[0]["has"],
       "no credential may be sent when auth is suppressed"
@@ -897,7 +1120,7 @@ class SecretsFeatureTest < Minitest::Test
         }),
       }
       opts["extend"] = [VoxgigSolardemoSecretsFeature.new] if extend_it
-      VoxgigSolardemoSDK.test(nil, opts)
+      VoxgigSolardemoSDK.test(nil, VoxgigSolardemoTestRunner.at_path(keyed(opts)))
     end
 
     drive_until(client, "resolved the fake token") do
@@ -919,14 +1142,13 @@ class SecretsFeatureTest < Minitest::Test
     wire = Wire.new
     wire.apistatus = [401]
 
-    client = secrets_client(wire, {
-      "allow" => { "op" => "direct" },
-      "apikey" => "STALE01",
+    client = secrets_client(wire, cred("STALE01").merge({
+      "allow" => { "op" => ["direct"] },
       "feature" => secrets_opts({
         "name" => "refresh_token",
         "exchange" => { "active" => true },
       }),
-    })
+    }))
 
     res = client.direct({ "path" => "/probe" })
 
@@ -951,15 +1173,16 @@ class SecretsFeatureTest < Minitest::Test
       client = with_secrets do |extend_it|
         opts = {
           "base" => "http://127.0.0.1:#{port}/api",
-          "allow" => { "op" => "direct" },
+          "allow" => { "op" => ["direct"] },
+          "refresh" => tricky,
           "feature" => { "secrets" => {
             "active" => true,
             "name" => "refresh_token",
-            "exchange" => { "active" => true, "refresh" => tricky },
+            "exchange" => { "active" => true },
           } },
         }
         opts["extend"] = [VoxgigSolardemoSecretsFeature.new] if extend_it
-        VoxgigSolardemoSDK.new(opts)
+        VoxgigSolardemoTestRunner.extended_client(keyed(opts))
       end
 
       # No system.fetch anywhere: the API call takes the SDK's default
@@ -1049,15 +1272,16 @@ class SecretsFeatureTest < Minitest::Test
     with_secrets do |extend_it|
       opts = {
         "base" => o["base"],
-        "allow" => { "op" => "direct" },
+        "allow" => { "op" => ["direct"] },
+        "refresh" => "REFRESH01",
         "feature" => { "secrets" => {
           "active" => true,
           "name" => "refresh_token",
-          "exchange" => { "active" => true, "refresh" => "REFRESH01" }.merge(exchange),
+          "exchange" => { "active" => true }.merge(exchange),
         } },
       }
       opts["extend"] = [VoxgigSolardemoSecretsFeature.new] if extend_it
-      VoxgigSolardemoSDK.new(opts)
+      VoxgigSolardemoTestRunner.extended_client(keyed(opts))
     end
   end
 
@@ -1188,21 +1412,179 @@ class SecretsFeatureTest < Minitest::Test
   end
 
   # -------------------------------------------------------------------
-  # Off by the config where it declares no auth, else by `auth: nil`: either
+  # The client-credentials grant: a form body, the client's own Basic
+  # credentials, and the token renewed on a refusal or once its life is spent.
+
+  def test_the_client_credentials_grant
+    clientid = "CLIENT01"
+    # Each half is form-encoded before the pair is joined: the colon, the
+    # slash and the space must not reach the Basic value as they are.
+    clientsecret = "S3CR:ET/01 x"
+    pair = ["CLIENT01:S3CR%3AET%2F01+x"].pack("m0")
+    grant = "grant_type=client_credentials"
+    setenv("CLIENT_ID", clientid)
+    setenv("CLIENT_SECRET", clientsecret)
+    seen = { "bought" => 0, "refusal" => 0, "expiry" => 0, "getonly" => 0, "leaks" => 0 }
+
+    grant_client = lambda do |wire, exchange = {}, base = "http://grant.test/api", sdkopts = {}|
+      opts = sdkopts.merge(
+        "base" => base,
+        "allow" => { "op" => ["direct"] },
+        "feature" => secrets_opts({
+          "exchange" => { "active" => true, "grant" => "client_credentials" }.merge(exchange),
+        }),
+      )
+      opts["system"] = { "fetch" => wire.fetch } unless wire.nil?
+      with_secrets do |extend_it|
+        o = opts.dup
+        o["extend"] = [VoxgigSolardemoSecretsFeature.new] if extend_it
+        VoxgigSolardemoTestRunner.extended_client(keyed(o))
+      end
+    end
+
+    # Every purchase was the grant: this form body, and the client's own Basic credentials.
+    granted = lambda do |wire, body, basic = pair|
+      wire.token.each do |call|
+        assert_equal "application/x-www-form-urlencoded", call["ctype"]
+        assert_equal "Basic " + basic, call["authz"]
+        assert_equal body, call["body"]
+        assert_equal "manual", call["redirect"]
+      end
+      seen["bought"] += wire.token.length
+    end
+
+    # The grant posts a form body with Basic client authentication, and the
+    # request carries the token.
+    wire = Wire.new
+    grant_client.call(wire, {}, "http://grant.test/api", { "client" => { "scope" => "payments:read accounts" } })
+      .direct({ "path" => "/thing" })
+    assert_equal 1, wire.token.length
+    granted.call(wire, grant + "&scope=payments%3Aread+accounts")
+    assert_equal 1, wire.api.length
+    assert_credential(wire.api[0]["auth"], "ACCESS01")
+
+    # Without a scope the body is the grant alone, and a token with a life
+    # serves the next request.
+    wire = Wire.new
+    wire.expires = 3600
+    client = grant_client.call(wire)
+    client.direct({ "path" => "/one" })
+    client.direct({ "path" => "/two" })
+    assert_equal 1, wire.token.length, "a token still in its life was rebought"
+    granted.call(wire, grant)
+    assert_credential(wire.api[1]["auth"], "ACCESS01")
+
+    # An explicit clientid and clientsecret win over the chain.
+    wire = Wire.new
+    client = grant_client.call(wire, {}, "http://grant.test/api",
+      { "client" => { "id" => "EXPLICITID01", "secret" => "EXPLICITSECRET01" } })
+    client.direct({ "path" => "/thing" })
+    granted.call(wire, grant, ["EXPLICITID01:EXPLICITSECRET01"].pack("m0"))
+    assert_equal "EXPLICITID01", secrets_feature_of(client).sekreto.getfrom("options", "client.id")
+
+    # A 401 buys another token with the grant and retries the request.
+    wire = Wire.new
+    wire.apistatus = [401, 200]
+    res = grant_client.call(wire).direct({ "path" => "/thing" })
+    assert_equal 2, wire.token.length, "expected a second purchase"
+    granted.call(wire, grant)
+    assert_equal 2, wire.api.length, "expected the request to be retried"
+    assert_credential(wire.api[1]["auth"], "ACCESS02")
+    assert res["ok"]
+    seen["refusal"] += 1
+
+    # A token past its expires_in is renewed before it is sent.
+    wire = Wire.new
+    wire.expires = 1
+    client = grant_client.call(wire)
+    client.direct({ "path" => "/one" })
+    before = wire.token.length
+    sleep 1.1
+    client.direct({ "path" => "/two" })
+    assert_operator wire.token.length, :>, before, "an expired token went out instead of a new one"
+    granted.call(wire, grant)
+    assert_equal 2, wire.api.length, "the renewal waited for a refusal"
+    assert_credential(wire.api[1]["auth"], "ACCESS0#{wire.token.length}")
+    seen["expiry"] += 1
+
+    # No client credentials anywhere is an error, not an unauthenticated call.
+    clearenv("CLIENT_SECRET")
+    wire = Wire.new
+    res = grant_client.call(wire).direct({ "path" => "/thing" })
+    refute res["ok"]
+    assert_includes res["err"].to_s,
+      "no client credentials: the provider chain has no 'client.secret'"
+    assert_equal 0, wire.calls.length, "a request went out without the client credentials"
+    setenv("CLIENT_SECRET", clientsecret)
+
+    # A GET-only run refuses the purchase before anything is sent. No
+    # system.fetch: a supplied one is the caller's, and is not guarded.
+    # Nothing listens on port 9, so a purchase the guard let through fails there.
+    kept = ENV["VOXGIG_GETONLY_GUARD"]
+    begin
+      ENV["VOXGIG_GETONLY_GUARD"] = "TRUE"
+      res = grant_client.call(nil, {}, "http://127.0.0.1:9/api").direct({ "path" => "/thing" })
+    ensure
+      kept.nil? ? ENV.delete("VOXGIG_GETONLY_GUARD") : ENV["VOXGIG_GETONLY_GUARD"] = kept
+    end
+    refute res["ok"]
+    assert_equal "fetch_getonly_block", res["err"].code, res["err"].inspect
+    assert_includes res["err"].to_s, "blocked POST /api/auth/token"
+    seen["getonly"] += 1
+
+    # The client credentials stay in the feature: options and an error
+    # hold none of them. Bought, refused, and the second purchase fails:
+    # the refusal is the answer. Then the first purchase fails.
+    wire = Wire.new
+    wire.apistatus = [401]
+    wire.tokenok = 1
+    client = grant_client.call(wire)
+    failed = client.direct({ "path" => "/thing" })
+    assert_equal 2, wire.token.length
+    refute failed["ok"]
+
+    brokenwire = Wire.new
+    brokenwire.tokenok = 0
+    broken = grant_client.call(brokenwire).direct({ "path" => "/thing" })
+    refute broken["ok"]
+    assert_includes broken["err"].to_s, "token exchange failed: 500"
+
+    surfaces = [
+      (JSON.generate(client.options) rescue client.options.inspect),
+      failed.inspect,
+      broken.inspect,
+      broken["err"].to_s,
+      client.get_utility.clean.call(client.get_root_ctx,
+        "id #{clientid}, secret #{clientsecret}, basic #{pair}").to_s,
+    ]
+    leaked = surfaces.select { |s| [clientid, clientsecret, pair].any? { |held| s.include?(held) } }
+    seen["leaks"] += leaked.length
+    assert_equal [], leaked, "a client credential was carried out"
+
+    puts "secrets: client credentials grant bought #{seen["bought"]} token(s), renewed " \
+      "#{seen["refusal"]} on a refusal and #{seen["expiry"]} on expiry, refused " \
+      "#{seen["getonly"]} under GET-only, #{seen["leaks"]} leak(s)"
+  ensure
+    clearenv("CLIENT_ID")
+    clearenv("CLIENT_SECRET")
+  end
+
+  # -------------------------------------------------------------------
+  # Off by the config where it declares no auth, else by auth.active: either
   # way the feature places no credential, buys no token and retries nothing.
 
   def test_auth_off_places_no_credential_and_buys_no_token
-    declared = VoxgigSolardemoConfig.shared_config["options"].key?("auth")
+    declared = VoxgigSolardemoTestRunner.at_home(VoxgigSolardemoConfig.shared_config["options"] || {}).key?("auth")
     by = declared ? "option" : "config"
-    off = declared ? { "auth" => nil } : {}
+    off = declared ? { "auth" => OFF } : {}
     secrets = ["OFFKEY01", "OFFKEY02", "OFFREFRESH01", "ACCESS01"]
-    carries = ->(call) { call["has"] || secrets.any? { |s| call["values"].include?(s) } }
+    carries = ->(call) { call["has"] || secrets.any? { |s| "#{call["url"]}\n#{call["values"]}".include?(s) } }
     sent = []
     bought = 0
 
     scenarios = [
-      ["a key the chain resolves", { "APIKEY" => "OFFKEY01" }, {}, {}, [200]],
-      ["an explicit apikey", {}, { "apikey" => "OFFKEY02" }, {}, [200]],
+      ["a key the chain resolves", { CREDKEY => "OFFKEY01" }, {}, {}, [200]],
+      ["an explicit credential", {}, VoxgigSolardemoTestRunner.credential("OFFKEY02"), {}, [200]],
       ["a refusal", { "REFRESH_TOKEN" => "OFFREFRESH01" }, {},
        { "name" => "refresh_token", "exchange" => { "active" => true } }, [401]],
     ]
@@ -1228,5 +1610,49 @@ class SecretsFeatureTest < Minitest::Test
 
     puts "secrets: auth off by #{by}: #{sent.length} request(s), " \
       "#{sent.count { |c| carries.call(c) }} credential(s), #{bought} token(s)"
+  end
+
+  # With the feature active the auth step leaves no mark, since the
+  # credential is placed later, at the transport: a refusal reads as the
+  # server sent it.
+  def test_with_the_feature_active_a_refusal_reads_bare
+    seen = { "resolved" => 0, "purchased" => 0, "none" => 0 }
+
+    refused = lambda do |wire, fopts|
+      client = secrets_client(wire, "feature" => secrets_opts(fopts))
+      before = wire.api.length
+      err = drive_refusal(client) { before < wire.api.length }
+      refute_nil err, "a 401 did not fail the operation"
+      assert_match(/request: 401: [^:]*\z/, err.message)
+    end
+
+    setenv(CREDKEY, "BAREKEY01")
+    wire = Wire.new
+    wire.apistatus = [401]
+    refused.call(wire, {})
+    assert_credential wire.api[0]["auth"], "BAREKEY01"
+    seen["resolved"] += 1
+    clearenv(CREDKEY)
+
+    setenv("REFRESH_TOKEN", "BAREREFRESH01")
+    wire = Wire.new
+    wire.apistatus = [401, 401]
+    refused.call(wire, { "name" => "refresh_token", "exchange" => { "active" => true } })
+    assert_equal 2, wire.api.length, "expected the request to be retried once"
+    assert_credential wire.api[1]["auth"], "ACCESS02"
+    seen["purchased"] += 1
+    clearenv("REFRESH_TOKEN")
+
+    wire = Wire.new
+    wire.apistatus = [401]
+    refused.call(wire, {})
+    refute wire.api[0]["has"], "nothing resolved, yet the #{CREDIN} #{CREDNAME} went out"
+    seen["none"] += 1
+
+    puts "secrets: 401 bare with a resolved credential: #{seen["resolved"]}, " \
+      "after a purchase: #{seen["purchased"]}, with none: #{seen["none"]}"
+  ensure
+    clearenv(CREDKEY)
+    clearenv("REFRESH_TOKEN")
   end
 end

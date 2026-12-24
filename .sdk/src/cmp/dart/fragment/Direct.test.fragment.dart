@@ -10,12 +10,13 @@ import '../../../lib/ProjectNameSDK.dart';
 void tests() {
   describe('EntityNameDirect', () {
     test('direct-exists', (t) async {
-      final sdk = ProjectNameSDK({
+      final sdk = ProjectNameSDK(live({
+        'auth': {'active': false},
         'system': {
           'fetch': (dynamic url, dynamic init) async => <String, dynamic>{}
         }
-      });
-      ok(null != sdk);
+      }));
+      equal('live', sdk.mode);
     });
 
     // <[SLOT:direct]>

@@ -20,7 +20,7 @@
 (def AUTH {:suppressed true :where "header"
            :name "authorization" :basic false})
 
-(def CANARY {:apikey "CANARY-APIKEY-k9x2m7q4p1"
+(def CANARY {:credential "CANARY-APIKEY-k9x2m7q4p1"
              :secret "CANARY-SECRET-w3e8r5t2y6"
              :header "CANARY-HEADER-z1x4c7v0b3"
              :value "CANARY-VALUE-n5m8b2v9c4"
@@ -34,7 +34,7 @@
 ;; Every form a canary can travel in.
 (def FORMS
   (vec (concat (mapcat (fn [v] [v (b64 v) (vs/escurl v)]) (vals CANARY))
-               [(b64 (str (:apikey CANARY) ":" (:secret CANARY)))])))
+               [(b64 (str (:credential CANARY) ":" (:secret CANARY)))])))
 
 (defn- leaks [^String text] (filterv (fn [^String f] (.contains text f)) FORMS))
 
@@ -136,48 +136,76 @@
                                                      (str "socket hang up (URL was: \"" url "\")"))])}
    ;; The SDK's own error, its code quoting a registered value.
    {:name "coded"
-    :respond (fn [_url _fd] [nil (core/make-error-obj (str "denied_" (:apikey CANARY)) "coded failure")])}
+    :respond (fn [_url _fd] [nil (core/make-error-obj (str "denied_" (:credential CANARY)) "coded failure")])}
    {:name "notjson"
     :respond (fn [_url _fd] [(vs/jm "status" 200 "statusText" "OK" "headers" (vs/jm)
                                     "body" "<html>"
                                     "json" (fn [] (throw (RuntimeException. "Unexpected token < in JSON")))) nil])}])
 
-;; Offline, as every generated suite is: the test OPTION resolves a required
-;; server variable to test-<name>, and installs no transport.
+;; Offline, as every generated suite is: test mode resolves a required server
+;; variable to test-<name>, and with the test feature off the scenario's own
+;; transport answers.
 (defn- offline [opts]
   (.put ^java.util.Map opts "test" (vs/jm "active" true))
+  (when (feature/feature-present? "test")
+    (let [given (.get ^java.util.Map opts "feature")
+          feature (java.util.LinkedHashMap. ^java.util.Map (if (vs/ismap given) given (vs/jm)))
+          own (.get feature "test")]
+      (.put feature "test" (doto (vs/jm "active" false) (.putAll ^java.util.Map (if (vs/ismap own) own (vs/jm)))))
+      (.put ^java.util.Map opts "feature" feature)))
   opts)
+
+;; The options the client's scheme binds, its credential's first.
+(def ^:private KEYS (delay (t/slot-ids (t/scheme-of))))
+
+;; The values a client registers to mask: with no credential option, the
+;; credential canary too, as the scenarios quote it.
+(defn- values [] (into [(:value CANARY)] (when (empty? @KEYS) [(:credential CANARY)])))
+
+;; A client's options with the credential the scheme binds.
+(defn- keyed-opts [& kvs]
+  (doto (t/credential (:credential CANARY) (:secret CANARY)) (.putAll ^java.util.Map (apply vs/jm kvs))))
 
 ;; A client the sweep cannot build leaves nothing swept: a harness error, not
 ;; a leak.
 (defn- construct [opts]
-  (try (api/make-sdk (offline opts))
+  (try (t/extended-client (offline opts))
        (catch Throwable e
          (throw (IllegalStateException.
                  (str "clean harness: the client could not be constructed, so nothing was swept: "
                       (.getMessage e))
                  e)))))
 
-(defn- sdk-opts [scenario sinks cleanopts extra]
+;; Every diagnostic feature this SDK ships, each with a capturing sink.
+(defn- diagnostics [sinks]
   (let [capture (fn [name] (fn [rec] (swap! sinks into (forms name rec))))
         feature (vs/jm)
         on (fn [name & kvs] (when (feature/feature-present? name)
                               (.put ^java.util.Map feature name (apply vs/jm "active" true kvs))))]
     (on "log" "logger" (capture "log"))
-    (on "debug" "onEntry" (capture "debug"))
+    (on "debug" "sink" (capture "debug") "trace" true)
     (on "audit" "sink" (capture "audit"))
     (on "telemetry" "exporter" (capture "telemetry"))
     (on "cost" "sink" (capture "cost"))
     (on "metrics")
     (on "clienttrack")
-    (let [clean (vs/jm "values" (:value CANARY))]
-      (doseq [[k v] (or cleanopts {})] (.put ^java.util.Map clean k v))
-      (vs/jm "apikey" (:apikey CANARY) "secret" (:secret CANARY)
-             "headers" (vs/jm "X-Custom-Token" (:header CANARY))
-             "clean" clean
-             "feature" feature
-             "extend" (apply vs/jt (capture-feature sinks) extra)
-             "utility" (vs/jm "fetcher" (fn [_fctx url fd] ((:respond scenario) url fd)))))))
+    feature))
+
+(defn- clean-opts [cleanopts]
+  (let [clean (vs/jm "values" (apply vs/jt (values)))]
+    (doseq [[k v] (or cleanopts {})] (.put ^java.util.Map clean k v))
+    clean))
+
+(defn- sdk-opts [scenario sinks cleanopts extra]
+  (keyed-opts "headers" (vs/jm "X-Custom-Token" (:header CANARY))
+         "clean" (clean-opts cleanopts)
+         "feature" (diagnostics sinks)
+         "extend" (apply vs/jt (capture-feature sinks) extra)
+         "utility" (vs/jm "fetcher" (fn [_fctx url fd] ((:respond scenario) url fd)))))
+
+;; A signing scheme places no credential in the request: its signature is
+;; written on the transport's own copy, which no diagnostic reads.
+(def ^:private SIGNS (delay (t/signs?)))
 
 (defn- make-sdk [scenario sinks cleanopts & extra]
   (construct (sdk-opts scenario sinks cleanopts extra)))
@@ -247,8 +275,8 @@
 ;; The first operation that completes against a plain 200: with no
 ;; arguments, else with every path parameter its points declare filled in.
 (defn- usable-op []
-  (let [plain (construct (vs/jm "apikey" (:apikey CANARY)
-                                "utility" (vs/jm "fetcher" (fn [_ _ _] [(response 200 (vs/jm "id" "i1") {}) nil]))))]
+  (let [plain (construct (doto (t/credential (:credential CANARY))
+                           (.put "utility" (vs/jm "fetcher" (fn [_ _ _] [(response 200 (vs/jm "id" "i1") {}) nil])))))]
     (some (fn [c]
             (some (fn [match]
                     (try ((:op c) ((:accessor c) plain) match (vs/jm))
@@ -260,7 +288,7 @@
 ;; The first operation with a point that sends a raw body the model marks
 ;; binary, with every path parameter of that point filled in.
 (defn- binary-op []
-  (let [plain (construct (vs/jm "apikey" (:apikey CANARY)))
+  (let [plain (construct (t/credential (:credential CANARY)))
         config (core/oget (core/client-root-ctx plain) :config)]
     (some (fn [c]
             (let [at (str/last-index-of (:name c) ".")
@@ -301,7 +329,7 @@
          "init" (fn [_ctx _opts] nil)
          "PreDone" (fn [ctx]
                      (core/oset! (core/oget ctx :result) :stream
-                                 (fn [] (map (fn [_] (throw (RuntimeException. (str "stream saw " (:apikey CANARY)))))
+                                 (fn [] (map (fn [_] (throw (RuntimeException. (str "stream saw " (:credential CANARY)))))
                                              [1]))))}))
 
 ;; A stream that succeeds, yielding the result's items.
@@ -320,7 +348,7 @@
   (atom {:name "codedhook" :active true :version "0.0.1" :_options nil
          "init" (fn [_ctx _opts] nil)
          "PreResponse" (fn [_ctx]
-                         (core/sdk-throw (core/make-error-obj (str "denied_" (:apikey CANARY))
+                         (core/sdk-throw (core/make-error-obj (str "denied_" (:credential CANARY))
                                                               "coded hook failure")))}))
 
 (defn- drive [sdk target ctrl sinks]
@@ -336,6 +364,133 @@
     (when (some? explain) (swap! sinks into (forms "explain" explain)))
     (when (and (some? held) (not (identical? held explain))) (swap! sinks into (forms "explain:held" held)))
     err))
+
+;; A capability URL: another origin's presigned address, with a marker in its
+;; path and in a query value.
+(def CAP-HOST "files.example.net")
+(def CAP-PATH "CANARY-CAPPATH-r6t1y8u3i5")
+(def CAP-SIG "CANARY-CAPSIG-o2p7a4s9d3")
+(def CAPABILITY (str "https://" CAP-HOST "/" CAP-PATH "/object.bin?sig=" CAP-SIG "&x=1"))
+
+(def CAP-FORMS (vec (mapcat (fn [v] [v (b64 v) (vs/escurl v)]) [CAP-PATH CAP-SIG])))
+
+(defn- capability-leaks [^String text] (filterv (fn [^String f] (.contains text f)) CAP-FORMS))
+
+;; Every transfer this SDK can make: a slot's read and a slot's write, by the
+;; table the generator writes on each entity namespace, with each path
+;; parameter and each field its point's selector requires. The handle is
+;; reached by name, as an SDK with no slot has none.
+(defn- binary-slots []
+  (let [plain (construct (t/credential (:credential CANARY)))
+        entities (vs/getprop (core/oget (core/client-root-ctx plain) :config) "entity")
+        raw? (fn [side] (and (vs/ismap side) (= "raw" (vs/getprop side "kind")) (true? (vs/getprop side "binary"))))
+        named (fn [l] (filterv string? (map #(if (string? %) % (vs/getprop % "name")) (if (vs/islist l) (vec l) []))))]
+    (vec
+     (for [ename (sort (map str (or (vs/keysof entities) [])))
+           :let [entns (find-ns (symbol (str "sdk.entity." ename)))
+                 binary (some-> entns (ns-resolve 'binary))
+                 table (some-> entns (ns-resolve 'BINARY-SLOTS) deref)
+                 accessor (ns-resolve 'sdk.api (symbol ename))]
+           :when (and binary accessor)
+           [slot ops] (sort-by key table)
+           [way op side] [["read" (get ops "read") "response"] ["write" (get ops "write") "body"]]
+           :when op
+           :let [points (vs/getpath entities (str ename ".op." op ".points"))
+                 point (some #(when (and (raw? (vs/getprop % side))
+                                         (= slot (let [a (vs/getprop (vs/getprop % "select") "$action")] (if (string? a) a ""))))
+                                %)
+                             (if (vs/islist points) (vec points) []))]
+           :when point]
+       {:accessor (fn [sdk] (@accessor sdk nil))
+        :binary @binary
+        :slot slot
+        :way way
+        :media (vs/getprop (vs/getprop point side) "media")
+        :match (into {} (map (fn [n] [n "p1"])
+                             (distinct (concat (named (vs/getprop (vs/getprop point "args") "params"))
+                                               (named (vs/getprop (vs/getprop point "select") "exist"))))))}))))
+
+;; What the other origin answers once the redirect is followed, in the shape
+;; the transport hands it on: a 2xx file read as a stream, anything else read
+;; whole; a request that gets no answer fails beneath it.
+(defn- far-head [url ctype] (vs/jm "content-type" ctype "content-location" url))
+
+(defn- far-whole [status ^String text data url]
+  (vs/jm "status" status "statusText" (if (< status 400) "OK" "ERR") "url" url
+         "headers" (far-head url "application/json")
+         "json" (fn [] data) "body" text "bytes" (fn [] (.getBytes text "UTF-8")) "unreadable" false))
+
+(def FAR
+  [{:name "ok"
+    :answer (fn [url slot streamed]
+              (cond
+                (= "write" (:way slot)) [(far-whole 200 "{\"id\":\"p1\"}" (vs/jm "id" "p1") url) nil]
+                streamed (let [in (java.io.ByteArrayInputStream. (content-bytes))]
+                           [(vs/jm "status" 200 "statusText" "OK" "url" url
+                                   "headers" (far-head url (or (:media slot) "application/octet-stream"))
+                                   "json" (fn [] nil) "stream" in "cancel" (fn [] (.close in))) nil])
+                :else [(vs/jm "status" 200 "statusText" "OK" "url" url
+                              "headers" (far-head url (or (:media slot) "application/octet-stream"))
+                              "json" (fn [] nil) "body" CONTENT "bytes" (fn [] (content-bytes)) "unreadable" true) nil]))}
+   {:name "denied"
+    ;; Written unescaped, so the URL appears in the body exactly as it is.
+    :answer (fn [url _slot _streamed]
+              [(far-whole 403 (str "{\"error\":\"signature expired\",\"url\":\"" url "\"}")
+                          (vs/jm "error" "signature expired" "url" url) url) nil])}
+   {:name "transport"
+    :answer (fn [url _slot _streamed]
+              [nil (core/make-error-obj "fetch_transport"
+                                        (str "java.net.ConnectException: Connection refused (URL was: \"" url "\")"))])}])
+
+;; The client's own system.fetch, beneath its redirect loop: the API redirects
+;; every request to the capability URL, and that origin answers as far does.
+(defn- scripted-fetch [far slot hops]
+  (fn [url fetchdef]
+    (swap! hops conj url)
+    (let [method (str/upper-case (str (or (vs/getprop fetchdef "method") "GET")))]
+      (if (str/starts-with? url (str "https://" CAP-HOST "/"))
+        (let [transfer (vs/getprop fetchdef "transfer")]
+          ((:answer far) url slot (and (= "GET" method) (vs/ismap transfer)
+                                       (= "read" (vs/getprop transfer "direction")))))
+        [(vs/jm "status" (if (= "GET" method) 302 307) "statusText" "Found"
+                "headers" (vs/jm "location" CAPABILITY)
+                "json" (fn [] nil) "body" "" "bytes" (fn [] (byte-array 0)) "unreadable" false) nil]))))
+
+;; A live client, as a transfer's redirect is followed only live; the other
+;; origin is one a write may follow to when listed.
+(defn- capability-sdk [sinks listed fetch cleanopts]
+  (let [feature (diagnostics sinks)]
+    (.put ^java.util.Map feature "binary"
+          (vs/jm "active" false "hosts" (apply vs/jt (if listed [CAP-HOST] []))))
+    ;; Live, a signing scheme is refused without its feature.
+    (when @SIGNS (.put ^java.util.Map feature "hmac" (vs/jm "active" true)))
+    (t/extended-client (keyed-opts "base" "https://api.example.test"
+                              "feature" feature
+                              "extend" (vs/jt (capture-feature sinks))
+                              "clean" (clean-opts cleanopts)
+                              "system" (vs/jm "fetch" fetch)))))
+
+(defn- transfer [sdk slot ctrl sinks]
+  (let [held (vs/getprop ctrl "explain")
+        ent ((:accessor slot) sdk)
+        _ ((:data-set ent) (args (:match slot)))
+        _ ((:match-set ent) (args (:match slot)))
+        h (if (= "" (:slot slot)) ((:binary slot) ent) ((:binary slot) ent (:slot slot)))
+        [out err] (try [(if (= "read" (:way slot))
+                          ((requiring-resolve 'sdk.codec.handle/bytes) h nil ctrl)
+                          ((requiring-resolve 'sdk.codec.handle/put) h (content-bytes) nil ctrl))
+                        nil]
+                       (catch Throwable e [nil e]))
+        explain (vs/getprop ctrl "explain")]
+    (when err (swap! sinks into (forms "error" err)))
+    (when (some? out) (swap! sinks into (forms "result" out)))
+    (swap! sinks into (forms "match" ((:match-get ent))))
+    (when (some? explain) (swap! sinks into (forms "explain" explain)))
+    (when (and (some? held) (not (identical? held explain))) (swap! sinks into (forms "explain:held" held)))
+    (swap! sinks into (forms "sdk" sdk))
+    err))
+
+(def ^:private NO-SLOT "no slot of this SDK moves bytes; nothing to sweep")
 
 (def ^:private NO-TARGET "no operation of this SDK completes against a plain 200; nothing to sweep")
 (def ^:private NO-BINARY "no operation of this SDK sends a binary body; nothing to sweep")
@@ -364,12 +519,13 @@
             (drive (construct opts) target (vs/jm) sinks))
           ;; A credential mistyped as a map is rejected by validation, whose
           ;; message quotes the value it rejected.
-          (let [rejected (try (api/make-sdk (offline (vs/jm "apikey" (vs/jm "value" (:apikey CANARY))
-                                                            "clean" (vs/jm "values" (:value CANARY)))))
-                              nil
-                              (catch Throwable e e))]
-            (t/is-some rejected "a credential mistyped as a map should be rejected")
-            (swap! sinks into (forms "rejected" rejected)))
+          (when (seq @KEYS)
+            (let [rejected (try (api/make-sdk (t/at-path (offline (doto (t/credential (vs/jm "value" (:credential CANARY)))
+                                                                    (.put "clean" (vs/jm "values" (vs/jt (:value CANARY))))))))
+                                nil
+                                (catch Throwable e e))]
+              (t/is-some rejected "a credential mistyped as a map should be rejected")
+              (swap! sinks into (forms "rejected" rejected))))
           ;; An error a feature hook throws, quoting the request, skips make-error.
           (doseq [unexpected [false true]]
             (let [hooked (make-sdk (first SCENARIOS) sinks nil (throw-feature unexpected))]
@@ -401,40 +557,51 @@
               (swap! sinks into (forms "direct" (vs/getprop raw "err")))))
           ;; The generated config's own clean block is read beside the
           ;; caller's, and is not changed by it.
-          (let [config (vs/jm "options" (vs/jm "clean" (vs/jm "keys" "zzsens" "values" (:config CANARY))))
-                built (core/u-make-options
-                       (atom {:config config :options (vs/jm "clean" (vs/jm "values" (:value CANARY)))}))
-                cfgctx (atom {:options built})
+          (let [config (vs/jm "options" (t/at-path (vs/jm "clean" (vs/jm "keys" (vs/jt "zzsens") "values" (vs/jt (:config CANARY))))))
+                cfgctx (atom {:config config :options (t/at-path (vs/jm "clean" (vs/jm "values" (vs/jt (:value CANARY)))))})
+                _ (core/oset! cfgctx :options (core/u-make-options cfgctx))
                 seeded (core/u-clean cfgctx (str "config " (:config CANARY) " caller " (:value CANARY)))]
             (swap! sinks conj {:name "config-clean" :text (str seeded)})
             (t/is-eq seeded (str "config " MASK " caller " MASK) "the config's clean values are registered")
             (t/is-deep (core/u-clean cfgctx (vs/jm "my_zzsens" "x" "other" "y"))
                        (vs/jm "my_zzsens" MASK "other" "y") "the config's clean keys apply")
-            (t/is-deep (vs/getpath config "options.clean") (vs/jm "keys" "zzsens" "values" (:config CANARY))
+            (t/is-deep (vs/getprop (t/at-home (vs/getprop config "options")) "clean")
+                       (vs/jm "keys" (vs/jt "zzsens") "values" (vs/jt (:config CANARY)))
                        "the config's clean block is unchanged"))
+          ;; A clean setting registers nothing, wherever the model places it.
+          (let [keysctx (atom {:config (vs/jm "options" (vs/jm))
+                               :options (t/at-path (vs/jm "clean" (vs/jm "keys" (vs/jt "key" "pass"))))})
+                _ (core/oset! keysctx :options (core/u-make-options keysctx))]
+            (t/is-eq (core/u-clean keysctx "a key pass b") "a key pass b"
+                     "a clean keys list is not registered as a secret")
+            (t/is-deep (core/u-clean keysctx (vs/jm "pass" "v")) (vs/jm "pass" MASK) "the clean keys list applies"))
           ;; With no clean option at all, the schema defaults still apply.
-          (let [bare (construct (vs/jm "apikey" (:apikey CANARY) "secret" (:secret CANARY)
-                                       "headers" (vs/jm "X-Custom-Token" (:header CANARY))
+          (let [bare (construct (keyed-opts "headers" (vs/jm "X-Custom-Token" (:header CANARY))
                                        "utility" (vs/jm "fetcher" (fn [_fctx url fd]
                                                                     ((:respond (nth SCENARIOS 1)) url fd)))))]
             (t/is-some (drive bare target (vs/jm "explain" (vs/jm)) sinks) "the 404 should fail without a clean option"))
           ;; A feature's name is not a field name: only the sensitive names
-          ;; inside its settings register. An entity block, of entity settings
-          ;; or seeded records keyed by entity name and id, is not read at all,
-          ;; and nor are rbac's rules, keyed by entity and operation names.
+          ;; inside its settings register. Seeded records keyed by entity name
+          ;; and id are not read at all, and nor are rbac's rules, keyed by
+          ;; entity and operation names.
           (let [record (vs/jm "zztoken" (vs/jm "ZZTOKEN01" (vs/jm "note" "PLAINRECORD-t5r3e1w9")))
-                sdk (construct (vs/jm "apikey" (:apikey CANARY)
-                                      "feature" (vs/jm "zzsecrets" (vs/jm "active" false "kind" "PLAINSETTING-q8w2e4r6")
-                                                       "zzfeat" (vs/jm "active" false "apitoken" "FEATTOKEN-z9y8x7w6")
-                                                       "rbac" (vs/jm "active" false "rules" (vs/jm "zztoken.load" "PLAINRULE-k7j5h3g1"))
-                                                       "test" (vs/jm "active" false "entity" record))
-                                      "entity" (vs/jm "zztoken" (vs/jm "alias" (vs/jm "zzkey" "PLAINALIAS-m2n4b6v8")))))
+                sdk (construct (doto (t/credential (:credential CANARY))
+                                 (.put "feature" (vs/jm "zzsecrets" (vs/jm "active" false "kind" "PLAINSETTING-q8w2e4r6")
+                                                        "zzfeat" (vs/jm "active" false "apitoken" "FEATTOKEN-z9y8x7w6")
+                                                        "rbac" (vs/jm "active" false "rules" (vs/jm "zztoken.load" "PLAINRULE-k7j5h3g1"))
+                                                        "test" (vs/jm "active" false "entity" record)))))
                 root (core/client-root-ctx sdk)]
             (reset! featured {:plain (core/u-clean root "kind PLAINSETTING-q8w2e4r6")
                               :token (core/u-clean root "token FEATTOKEN-z9y8x7w6")
                               :record (core/u-clean root "record PLAINRECORD-t5r3e1w9")
-                              :alias (core/u-clean root "alias PLAINALIAS-m2n4b6v8")
                               :rule (core/u-clean root "rule PLAINRULE-k7j5h3g1")}))
+          ;; The clean registry holds every credential in plain form, and is no option.
+          (let [held (t/at-home (core/client-options (construct (t/credential (:credential CANARY)))))
+                text (pr-str held)]
+            (t/is-eq (when (seq @KEYS) (t/walk held (first @KEYS))) (when (seq @KEYS) (:credential CANARY))
+                     "options keeps the credential the caller set")
+            (t/is-eq (leaks (str/replace-first text (:credential CANARY) "")) []
+                     (str "options carries a credential beyond the option the caller set: " text)))
           (let [leaked (filterv (fn [s] (seq (leaks (:text s)))) @sinks)]
             (println (str "clean: swept " (count @sinks) " surface(s), " (count leaked) " leak(s)"))
             (t/is-eq (count leaked) 0
@@ -450,7 +617,7 @@
             (t/is-some sdkerr "the 404 error is an SDK error")
             (t/is-eq (vs/getprop (:result sdkerr) "status") 404 "status 404")
             (let [spec (:spec sdkerr)]
-              (when-not (:suppressed AUTH)
+              (when-not (or (:suppressed AUTH) @SIGNS)
                 (cond
                   (= "query" (:where AUTH))
                   (t/is-eq (header (vs/getprop spec "query") (:name AUTH)) MASK "query credential masked")
@@ -470,7 +637,6 @@
           (t/is-eq (:plain @featured) "kind PLAINSETTING-q8w2e4r6" "a feature's name does not register its settings")
           (t/is-eq (:token @featured) (str "token " MASK) "a sensitive setting inside a feature registers")
           (t/is-eq (:record @featured) "record PLAINRECORD-t5r3e1w9" "a seeded record does not register")
-          (t/is-eq (:alias @featured) "alias PLAINALIAS-m2n4b6v8" "an entity setting does not register")
           (t/is-eq (:rule @featured) "rule PLAINRULE-k7j5h3g1" "an rbac rule keyed by entity and operation does not register")
           (let [explained (get @explains "ok/explain")
                 result (vs/getprop explained "result")]
@@ -491,17 +657,17 @@
           (t/is-eq (ex-message explained) (ex-message err) "with clean off, explain lost the error")
           (t/is-true (some (fn [s] (seq (leaks (:text s)))) @sinks)
                      "with clean off, nothing showed the canary: the sweep is blind")
-          (when-not (:suppressed AUTH)
+          (when-not (or (:suppressed AUTH) @SIGNS)
             (let [text (pr-str (:spec (core/ex->sdk err)))]
-              (t/is-true (or (str/includes? text (:apikey CANARY))
-                             (str/includes? text (b64 (str (:apikey CANARY) ":" (:secret CANARY)))))
+              (t/is-true (or (str/includes? text (:credential CANARY))
+                             (str/includes? text (b64 (str (:credential CANARY) ":" (:secret CANARY)))))
                          "the raw spec should carry the credential when clean is off"))))
         (println (str "SKIP clean-the-sweep-can-see-a-leak: " NO-TARGET)))))
 
   (t/run-check rec "clean-a-registered-value-used-as-a-property-name"
     (fn []
-      (let [cfg (core/make-clean-config (vs/jm "keys" "key,secret,token"))
-            ctx (atom {:options (vs/jm "__derived__" (vs/jm "clean" cfg))})]
+      (let [cfg (core/make-clean-config (vs/jm "keys" (vs/jt "key" "secret" "token")))
+            ctx (atom {:cleancfg cfg})]
         (core/u-clean-add ctx "ZZVAL-abc123")
         (core/u-clean-add ctx "ZZVAL-xyz789")
         (let [out (core/u-clean ctx (vs/jm "ZZVAL-abc123" 1 "ZZVAL-xyz789" 2 "plain" 3))]
@@ -512,8 +678,8 @@
 
   (t/run-check rec "clean-add-sensitive-registers-every-scalar-under-a-sensitive-name"
     (fn []
-      (let [cfg (core/make-clean-config (vs/jm "keys" "key,secret,token"))
-            ctx (atom {:options (vs/jm "__derived__" (vs/jm "clean" cfg))})
+      (let [cfg (core/make-clean-config (vs/jm "keys" (vs/jt "key" "secret" "token")))
+            ctx (atom {:cleancfg cfg})
             _ (core/u-clean-add-sensitive ctx (vs/jm "apikey" (vs/jm "value" "NESTED-SECRET-1")
                                                      "headers" (vs/jm "X-Api-Token" (vs/jt "LISTED-SECRET-2"))
                                                      "secret" 123456789
@@ -523,6 +689,16 @@
         (t/is-true (.contains ^java.util.List values "LISTED-SECRET-2") "listed under a token header")
         (t/is-true (.contains ^java.util.List values "123456789") "a number, as its text")
         (t/is-false (.contains ^java.util.List values "not-a-secret") "an ordinary name"))))
+
+  ;; A clean setting is configuration, not a credential, wherever the model
+  ;; places it: a list of key names is not masked for holding one.
+  (t/run-check rec "clean-a-clean-setting-registers-nothing-where-the-model-places-it"
+    (fn []
+      (let [ctx (atom {:config (vs/jm "options" (vs/jm))
+                       :options (t/at-path (vs/jm "clean" (vs/jm "keys" (vs/jt "key" "pass"))))})]
+        (core/oset! ctx :options (core/u-make-options ctx))
+        (t/is-eq (core/u-clean ctx "a key pass b") "a key pass b" "the list of key names")
+        (t/is-deep (core/u-clean ctx (vs/jm "pass" "v")) (vs/jm "pass" MASK) "a key the list names"))))
 
   (t/run-check rec "clean-no-body-of-bytes-leaves-the-sdk"
     (fn []
@@ -566,7 +742,7 @@
                 (t/is-deep (vs/getprop explained "body") desc (str cname ": the explain record")))))
           ;; A stream held anywhere else is described by its kind, and not read.
           (let [in (java.io.ByteArrayInputStream. (content-bytes))
-                root (core/client-root-ctx (construct (vs/jm "apikey" (:apikey CANARY))))]
+                root (core/client-root-ctx (construct (t/credential (:credential CANARY))))]
             (t/is-deep (core/u-clean root (vs/jm "in" in)) (vs/jm "in" (vs/jm "binary$" "stream"))
                        "a stream is described by its kind")
             (t/is-eq (.available in) (alength ^bytes (content-bytes)) "the stream was not read")))
@@ -623,4 +799,48 @@
           (t/is-true (some (fn [s] (seq (content-leaks (:text s) RESPONSE))) @sinks)
                      "with clean off, nothing showed the response: the sweep is blind"))
         (println (str "SKIP clean-the-sweep-can-see-a-response: " NO-TARGET)))))
+
+  (t/run-check rec "clean-no-capability-url-leaves-the-sdk"
+    (fn []
+      (let [slots (binary-slots)]
+        (if (empty? slots)
+          (do (println "clean: capability skipped, this SDK declares no binary slot")
+              (println "clean: capability swept 0 surface(s), 0 leak(s)")
+              (println (str "SKIP clean-no-capability-url-leaves-the-sdk: " NO-SLOT)))
+          (let [sinks (atom []) hops (atom []) errors (atom {})]
+            (doseq [slot slots
+                    ;; A write follows to another origin only where its host is listed.
+                    listed (if (= "write" (:way slot)) [true false] [false])
+                    far FAR
+                    variant [{:name "throw" :ctrl (fn [] (vs/jm))}
+                             {:name "explain" :ctrl (fn [] (vs/jm "explain" (vs/jm)))}
+                             {:name "nothrow" :ctrl (fn [] (vs/jm "throw" false "explain" (vs/jm)))}]]
+              (let [key (str/join "/" [(:way slot) (:slot slot) (if listed "listed" "unlisted") (:name far) (:name variant)])
+                    sdk (capability-sdk sinks listed (scripted-fetch far slot hops) nil)
+                    err (transfer sdk slot ((:ctrl variant)) sinks)]
+                (when err (swap! errors assoc key err))))
+            (let [leaked (filterv (fn [s] (seq (capability-leaks (:text s)))) @sinks)]
+              (println (str "clean: capability swept " (count @sinks) " surface(s), " (count leaked) " leak(s)"))
+              (t/is-eq (count leaked) 0
+                       (str "a capability URL leaked through: "
+                            (str/join "; " (map (fn [s] (str (:name s) " [" (str/join ", " (capability-leaks (:text s))) "]"))
+                                                leaked)))))
+            ;; The positive half: the redirect was followed, and what was refused says so.
+            (t/is-true (boolean (some #(= CAPABILITY %) @hops))
+                       "no transfer reached the other origin: the sweep followed nothing")
+            (doseq [slot (filter #(= "write" (:way %)) slots)]
+              (t/is-eq (:code (core/ex->sdk (get @errors (str "write/" (:slot slot) "/unlisted/ok/throw"))))
+                       "binary_redirect_refused" "an unlisted write must refuse the redirect")))))))
+
+  (t/run-check rec "clean-the-sweep-can-see-a-capability-url"
+    (fn []
+      (if-let [slot (first (binary-slots))]
+        (let [sinks (atom [])
+              far (first (filter #(= "transport" (:name %)) FAR))
+              err (transfer (capability-sdk sinks true (scripted-fetch far slot (atom [])) {"active" false})
+                            slot (vs/jm "explain" (vs/jm)) sinks)]
+          (t/is-some err "a transport failure at the other origin must fail the transfer")
+          (t/is-true (some (fn [s] (seq (capability-leaks (:text s)))) @sinks)
+                     "with clean off, nothing showed the capability URL: the sweep is blind"))
+        (println (str "SKIP clean-the-sweep-can-see-a-capability-url: " NO-SLOT)))))
   nil)

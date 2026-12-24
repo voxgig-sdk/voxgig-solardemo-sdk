@@ -4,11 +4,20 @@ import * as Path from 'node:path'
 
 import {
   camelify,
+  credentialIds,
   each,
   safeVarName,
   canonScalarKey,
   requiredItems,
+  envName,
+  fact,
+  optionPairs,
+  serverVariableOption,
 } from '@voxgig/sdkgen'
+
+import type { OptionPairs } from '@voxgig/sdkgen'
+
+import { KIT } from '@voxgig/apidef'
 
 import {
   clone,
@@ -205,6 +214,19 @@ function clean(o: any, dropDefaults?: boolean): any {
 }
 
 // A list's required route and query parameters, as the match it is called with.
+// A type-correct, JSON-serialisable C# literal for a field's canonical type.
+function csLit(type: any, placeholder: string = 'example'): string {
+  const k = canonScalarKey(type)
+  if ('NULL' === k) return 'null'
+  if ('INTEGER' === k) return '1L'
+  if ('NUMBER' === k) return '1.0'
+  if ('BOOLEAN' === k) return 'true'
+  if ('ARRAY' === k) return 'new List<object?>()'
+  if ('OBJECT' === k) return 'new Dictionary<string, object?>()'
+  return csStringLiteral(placeholder)
+}
+
+
 function csListMatch(entity: any): string {
   const lit = (type: any): string =>
     (({ NULL: 'null', INTEGER: '1L', NUMBER: '1.0', BOOLEAN: 'true', ARRAY: 'new List<object?>()', OBJECT: 'new Dictionary<string, object?>()' }) as any)[canonScalarKey(type)] ?? '"example"'
@@ -215,8 +237,52 @@ function csListMatch(entity: any): string {
 }
 
 
+// A Dictionary of option pairs, each at its record's path, nested as the
+// pairs are, `indent` levels in. A block is one line where `inline` says so.
+function csOptionMap(pairs: OptionPairs, indent: number = 0,
+  inline: (block: OptionPairs) => boolean = () => false): string {
+  const value = (v: any, depth: number): string =>
+    Array.isArray(v) ? csOptionMap(v, depth, inline) : v
+  if (inline(pairs)) {
+    return 'new Dictionary<string, object?> { ' + pairs.map(([key, v]) =>
+      '[' + csStringLiteral(key) + '] = ' + value(v, indent)).join(', ') + ' }'
+  }
+  const pad = '    '.repeat(indent)
+  const inner = '    '.repeat(indent + 1)
+  return 'new Dictionary<string, object?>\n' + pad + '{' + pairs.map(([key, v]) =>
+    '\n' + inner + '[' + csStringLiteral(key) + '] = ' + value(v, indent + 1) + ',').join('') +
+    '\n' + pad + '}'
+}
+
+
+// The options a quick start's client is given: its credential read from the
+// environment where the start shows one, and each server variable the URL has
+// no default for.
+function quickOptions(model: any, showKey: boolean, showSecret: boolean): OptionPairs {
+  const env = (name: string) => `Environment.GetEnvironmentVariable("${envName(model)}_${name}")`
+  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
+  const [first, second] = credentialIds(model)
+  return optionPairs(model, [
+    ...(showKey && null != first ? [[first, env('APIKEY')] as [string, any]] : []),
+    ...(showSecret && null != second ? [[second, env('SECRET')] as [string, any]] : []),
+    ...(0 === svars.length ? [] : [[serverVariableOption(model),
+      svars.map((v: any) => [v.name, `"<${v.name}>"`])] as [string, any]]),
+  ])
+}
+
+
+function quickClient(model: any, options: OptionPairs): string {
+  const SDK = model.const.Name + 'SDK'
+  return 0 === options.length ? `new ${SDK}()` : `new ${SDK}(${csOptionMap(options)})`
+}
+
+
 export {
   csListMatch,
+  csOptionMap,
+  quickClient,
+  quickOptions,
+  csLit,
   clean,
   csPascalName,
   csStringLiteral,

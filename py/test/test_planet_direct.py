@@ -56,6 +56,7 @@ class TestPlanetDirect:
             assert helpers.to_int(result["status"]) == 200
             assert isinstance(result["data"], list)
             assert len(result["data"]) == 2
+            assert result["text"] == setup["body"]
             assert len(setup["calls"]) == 1
 
     def test_should_direct_load_planet(self):
@@ -109,6 +110,7 @@ class TestPlanetDirect:
             assert result["data"] is not None
             if isinstance(result["data"], dict):
                 assert result["data"]["id"] == "direct01"
+            assert result["text"] == setup["body"]
             assert len(setup["calls"]) == 1
 
 
@@ -131,7 +133,7 @@ def _planet_direct_setup(mockres):
         merged_opts = dict(runner.live_client_options())
         merged_opts.update({
         })
-        client = VoxgigSolardemoSDK(merged_opts)
+        client = VoxgigSolardemoSDK(runner.at_path(merged_opts))
         idmap = env.get("VOXGIG_SOLARDEMO_TEST_PLANET_ENTID")
         return {
             "client": client,
@@ -140,26 +142,32 @@ def _planet_direct_setup(mockres):
             "idmap": idmap if isinstance(idmap, dict) else {},
         }
 
+    if mockres is None:
+        mockres = {"id": "direct01"}
+    body = json.dumps(mockres)
+
     def mock_fetch(url, init):
         calls.append({"url": url, "init": init})
         return {
             "status": 200,
             "statusText": "OK",
             "headers": {},
-            "json": lambda: mockres if mockres is not None else {"id": "direct01"},
-            "body": "mock",
+            "json": lambda: mockres,
+            "body": body,
         }, None
 
-    client = VoxgigSolardemoSDK({
+    client = VoxgigSolardemoSDK(runner.at_path({
+        "auth": {"active": False},
         "base": "http://localhost:8080",
         "system": {
             "fetch": mock_fetch,
         },
-    })
+    }))
 
     return {
         "client": client,
         "calls": calls,
         "live": False,
         "idmap": {},
+        "body": body,
     }

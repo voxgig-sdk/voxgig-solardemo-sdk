@@ -19,6 +19,7 @@ our %REGISTRY;
 # to place. The entry stays in the registry because make_spec calls it
 # unconditionally, and still guards the spec so the auth_no_spec contract
 # holds for every SDK.
+# (VoxgigSolardemoContext $ctx) -> (VoxgigSolardemoSpec|undef, VoxgigSolardemoError|undef)
 $REGISTRY{prepare_auth} = sub {
   my ($ctx) = @_;
   my $spec = $ctx->{spec};

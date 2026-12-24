@@ -1,5 +1,7 @@
 # VoxgigSolardemo SDK utility: result_basic
 module VoxgigSolardemoUtilities
+  # @param ctx [VoxgigSolardemoContext]
+  # @return [VoxgigSolardemoResult, nil]
   ResultBasic = ->(ctx) {
     response = ctx.response
     result = ctx.result
@@ -7,7 +9,8 @@ module VoxgigSolardemoUtilities
       result.status = response.status
       result.status_text = response.status_text
       if result.status >= 400
-        msg = "request: #{result.status}: #{result.status_text}"
+        msg = "request: #{result.status}: #{result.status_text}" +
+          VoxgigSolardemoUtilities.credential_hint(ctx, result.status)
         if result.err
           prev = result.err.is_a?(VoxgigSolardemoError) ? result.err.msg : result.err.to_s
           result.err = ctx.make_error("request_status", "#{prev}: #{msg}")
@@ -20,4 +23,18 @@ module VoxgigSolardemoUtilities
     end
     result
   }
+
+  # A 401 or 403 to a request the auth step marked as sent without a
+  # credential names the options the scheme takes that the client has not set,
+  # or says auth is switched off. No mark, no hint.
+  def self.credential_hint(ctx, status)
+    mark = ctx.respond_to?(:out) && ctx.out.is_a?(Hash) ? ctx.out["credential"] : nil
+    mark = {} unless mark.is_a?(Hash)
+    needs = mark["needs"].is_a?(Array) ? mark["needs"] : []
+    unset = mark["unset"].is_a?(Array) ? mark["unset"] : []
+    return "" if (401 != status && 403 != status) || false != mark["sent"] || needs.empty?
+    return ": auth is switched off for this client" if true == mark["off"]
+    return "" if unset.empty?
+    ": the #{unset.join(" and ")} #{1 < unset.length ? "options are" : "option is"} not set"
+  end
 end

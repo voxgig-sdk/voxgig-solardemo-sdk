@@ -1,4 +1,5 @@
-import { flowSteps, opReachable, fact } from '@voxgig/sdkgen'
+import { flowSteps, opReachable, fact, fileContentDigest, hasLiveScenarios } from '@voxgig/sdkgen'
+import { flowOwnIdParams, flowRemoveChecked } from '@voxgig/sdkgen'
 
 import {
   flatten,
@@ -25,7 +26,7 @@ import {
   buildIdNames,
   getMatchEntries,
   isAuthActive,
-  entityDataIdField, entityRecordIdField, luaKey,
+  entityDataIdField, entityRecordIdField,
   invalidRequest,
   liveFlowNeeds, liveStrict, liveStrictNote,
   liveRouteExamples, liveStepExamples, flowLoadRoute, flowLoadReadsRecord,
@@ -34,6 +35,8 @@ import {
 } from '@voxgig/sdkgen'
 
 import { formatLuaValue } from './utility_lua'
+
+import { luaKey } from './Language_lua'
 
 
 // See TestEntity_ts.ts for the GenCtx/OpGen contract.
@@ -133,9 +136,15 @@ const TestEntity = cmp(function TestEntity(props: any) {
 
   const basicflow: ModelEntityFlow | undefined =
     getModelPath(model, `main.${KIT}.flow.Basic${nom(entity, 'Name')}Flow`)
-  if (null == basicflow || true !== basicflow.active) {
+  const fileflow: any = getModelPath(model, `main.${KIT}.flow.File${nom(entity, 'Name')}Flow`,
+    { required: false })
+  const dobasic = null != basicflow && true === basicflow.active
+  const dofile = null != fileflow && true === fileflow.active && 'file' === fileflow.kind &&
+    (null == (entity as any).session || false === (entity as any).session.active)
+  if (!dobasic && !dofile) {
     return
   }
+  const setupflow: any = dobasic ? basicflow : fileflow
 
   const ENVVAR = fact(model.main[KIT], 'env')
   const PROJUPPER = ENVVAR.prefix
@@ -146,7 +155,7 @@ const TestEntity = cmp(function TestEntity(props: any) {
     ? `\n    ["${ENVVAR.apikey}"] = "",${authSecret ? `\n    ["${ENVVAR.secret}"] = "",` : ''}`
     : ''
   const apikeyLiveField = authActive
-    ? `\n        apikey = env["${ENVVAR.apikey}"],${authSecret ? `\n        secret = env["${ENVVAR.secret}"],` : ''}`
+    ? `\n      runner.credential(env["${ENVVAR.apikey}"]${authSecret ? `, env["${ENVVAR.secret}"]` : ''}),`
     : ''
 
   // A templated server URL (OpenAPI server variables) makes a LIVE client
@@ -157,21 +166,22 @@ const TestEntity = cmp(function TestEntity(props: any) {
   const serverEnvEntry = svars
     .map((v: any) => `\n    ["${ENVVAR.server[v.name]}"] = ${formatLuaValue(v.dflt)},`).join('')
   const serverLiveField = 0 === svars.length ? '' : `
-        server = {${svars
+        server = { variable = {${svars
       .map((v: any) => `
           ["${v.name}"] = env["${ENVVAR.server[v.name]}"],`).join('')}
-        },`
+        } },`
 
-  const idnames = buildIdNames(entity, basicflow)
+  const idnames = [...new Set([...buildIdNames(entity, setupflow),
+    ...(dofile ? buildIdNames(entity, fileflow) : [])])]
   const idnamesStr = idnames.map(n => `"${n}"`).join(', ')
 
-  const allSteps = Object.values(flowSteps(basicflow)) as any[]
+  const allSteps = Object.values(flowSteps(setupflow)) as any[]
   const updateData = Object.entries(Object.assign({}, ...allSteps
     .filter((s: any) => 'update' === s.o || 'patch' === s.o).map((s: any) => s.d || {})))
     .filter(([k]: any) => k !== 'id' && !k.endsWith('$'))
   const aliases = updateData.map(([k, v]: any) => [k, v])
 
-  const genCtx: GenCtx = { model, entity, flow: basicflow, PROJUPPER }
+  const genCtx: GenCtx = { model, entity, flow: setupflow, PROJUPPER }
 
   const strict = liveStrict(model, target.name)
   const entidEnv = ENVVAR.entid[entity.name]
@@ -198,7 +208,10 @@ describe("${entity.Name}Entity", function()
     local ent = testsdk:${entity.Name}(nil)
     assert.is_not_nil(ent)
   end)
-${hasList ? `
+`)
+
+    if (dobasic) {
+      Content(`${hasList ? `
   -- The entity stream(action, ...) method runs the op pipeline and
   -- returns an iterator over result items. With the streaming feature active it
   -- yields the feature's incremental output; otherwise it falls back to the
@@ -225,7 +238,7 @@ ${hasList ? `
     -- Inbound: streaming active -> yields each item from the feature.
     local config = require("config_shared")()
     if type(config.feature) == "table" and config.feature.streaming ~= nil then
-      local streamsdk = sdk.test(seed, { feature = { streaming = { active = true } } })
+      local streamsdk = sdk.test(seed, runner.at_path({ feature = { streaming = { active = true } } }))
       local got = {}
       for item in streamsdk:${entity.Name}(nil):stream("list", nil, nil) do
         if vs.islist(item) then
@@ -252,6 +265,7 @@ ${failureTests(entity)}` : ''}${validateTest(entity)}
       end
     end
 `)
+    }
 
     const flowBody = (flow: any) => {
       const steps = flowSteps(flow) as any[]
@@ -296,33 +310,41 @@ ${failureTests(entity)}` : ''}${validateTest(entity)}
 `)
     }
 
-    for (const { getOnly, plan, runs } of liveGates(entity, basicflow)) {
-      Content(`    if setup.live${getOnly ? ` and os.getenv(${formatLuaValue(LIVE_GETONLY_ENV)}) == "TRUE"` : ''} then
+    if (dobasic) {
+      for (const { getOnly, plan, runs } of liveGates(entity, basicflow as any)) {
+        Content(`    if setup.live${getOnly ? ` and os.getenv(${formatLuaValue(LIVE_GETONLY_ENV)}) == "TRUE"` : ''} then
 ${liveExcludedLines(plan).map((line) => '      print(' + formatLuaValue(line) + ')\n').join('')}`)
-      if (!runs) {
-        Content(`      pending(${formatLuaValue(liveExcludedSummary(plan))})
+        if (!runs) {
+          Content(`      pending(${formatLuaValue(liveExcludedSummary(plan))})
       return
     end
 
 `)
-      }
-      else {
-        flowBody(plan.flow)
-        Content(`      return
+        }
+        else {
+          flowBody(plan.flow)
+          Content(`      return
     end
 
 `)
+        }
       }
+
+      flowBody(basicflow)
+
+      Content(`  end)
+`)
     }
 
-    flowBody(basicflow)
+    if (dofile) {
+      Content(fileFlowTest(model, entity, fileflow, ENVVAR))
+    }
 
-    Content(`  end)
-end)
+    Content(`end)
 
 `)
 
-    // Generate setup function
+    // The setup both flows share, the file flow's ids included.
     Content(`function ${entity.name}_basic_setup(extra)
   runner.load_env_local()
 
@@ -339,7 +361,7 @@ ${fixtureIdentity(entity)}
   local options = {}
   options["entity"] = entity_data["existing"]
 
-  local client = sdk.test(options, extra)
+  local client = sdk.test(options, runner.at_path(extra))
 
 `)
 
@@ -388,12 +410,12 @@ ${fixtureIdentity(entity)}
     local merged_opts = vs.merge({
       -- FIRST, so the generated fields below win: sdk-test-control.json's
       -- test.client.options adds to the live client, it does not redirect it.
-      runner.live_client_options(),
-      {${apikeyLiveField}${serverLiveField}
+      runner.live_client_options(),${apikeyLiveField}
+      {${serverLiveField}
       },
       extra or {},
     })
-    client = sdk.new(helpers.to_map(merged_opts))
+    client = sdk.new(runner.at_path(helpers.to_map(merged_opts)))
   end
 
   local live = env["${ENVVAR.live}"] == "TRUE"
@@ -411,6 +433,163 @@ end
 `)
   })
 })
+
+
+// The file flow as a test beside the basic flow's, in the entity's describe.
+function fileFlowTest(model: any, entity: any, flow: any, ENVVAR: any): string {
+  const Name = entity.Name
+  const steps: any[] = (flowSteps(flow) as any[]).filter((step: any) => false !== step.a)
+  const writes = steps.some((step: any) => 'create' === step.o ||
+    (step.f || []).some((file: any) => 'put' === file.dir))
+  const ops = [...new Set(steps.map((step: any) => step.o))]
+  const created = steps.some((step: any) => 'create' === step.o)
+  const recid = 'record[' + rid(entity) + ']'
+  const lit = (v: any) => formatLuaValue(v)
+  const content = (file: any) =>
+    `runner.file_content("${file.content}", ${Number(file.size)}, ${Number(file.seed)})`
+  const source = (file: any) => 'bytes' === file.content ?
+    `client.binary.bytes(${content(file)})` : content(file)
+  const select = (file: any) => '' === (file.action ?? '') ? '' : ` ["$action"] = ${lit(file.action)},`
+  const handle = (file: any) => '' === (file.action ?? '') ? 'binary()' : `binary(${lit(file.action)})`
+  const digest = (file: any) => lit(fileContentDigest(file.content, file.size, file.seed))
+
+  const lines: string[] = []
+  for (const step of steps) {
+    const files: any[] = step.f || []
+    const sfx = step.i?.suffix ?? ''
+    const match = '{ ' + Object.entries(step.m || {})
+      .filter(([k]) => !k.endsWith('$'))
+      .map(([k, v]: any) => `[${lit(k)}] = ` + ('id' === k && created ? recid :
+        `(setup.idmap[${lit(v)}] or setup.idmap[${lit(k)}])`))
+      .join(', ') + ' }'
+
+    lines.push(`
+    -- ${step.o.toUpperCase()}${0 < files.length ? ': ' + files.map((f) =>
+      f.via + ' ' + (f.field ?? (f.action || '(own)')) + ' ' + f.dir).join(', ') : ''}`)
+
+    if ('create' === step.o) {
+      lines.push(`    local create${sfx} = vs.clone(helpers.to_map(vs.getpath(setup.data,
+      "new.${entity.name}." .. ${lit(step.i?.ref ?? entity.name + '_ref01')})) or {})`)
+      for (const [k, v] of Object.entries(step.m || {})) {
+        if (!k.endsWith('$')) lines.push(`    create${sfx}[${lit(k)}] = setup.idmap[${lit(v)}]`)
+      }
+      for (const file of files) {
+        const key = 'field' === file.via ? file.field : '$body'
+        lines.push(`    create${sfx}[${lit(key)}] = ${source(file)}`)
+        if ('' !== (file.action ?? '')) lines.push(`    create${sfx}["$action"] = ${lit(file.action)}`)
+      }
+      lines.push(`    local made${sfx} = assert(client:${Name}(nil):create(create${sfx}))
+    record = made${sfx}:data_get()
+    assert.is_not_nil(${recid})
+    moved = moved + ${files.length}`)
+      continue
+    }
+
+    if ('remove' === step.o) {
+      lines.push(`    assert(at(${match}):remove(${match}))`)
+      continue
+    }
+
+    for (const file of files) {
+      if ('put' === file.dir && 'slot' === file.via) {
+        lines.push(`    assert(at(${match}):${handle(file)}:put(${source(file)}))`)
+      }
+      else if ('put' === file.dir && 'text' === file.content) {
+        lines.push(`    if setup.live then
+      assert(at(${match}):${step.o}(merge(${match}, {${select(file)} ["$body"] = ${source(file)} })))
+    end`)
+      }
+      else if ('put' === file.dir) {
+        const key = 'field' === file.via ? lit(file.field) : '"$body"'
+        lines.push(`    assert(at(${match}):${step.o}(merge(${match}, {${select(file)} [${key}] = ${source(file)} })))`)
+      }
+      else if ('slot' === file.via) {
+        if (null == file.size) {
+          lines.push(`    if not setup.live then seed(${match}, ${lit(file.action ?? '')}) end`)
+        }
+        lines.push(`    local got${sfx} = assert(at(${match}):${handle(file)}:bytes())`)
+        lines.push(null == file.size ? `    assert.is_true(0 < #got${sfx})` :
+          `    assert.is_true(got${sfx} == ${content(file)}, "the content read back")
+    assert.are.equal(${digest(file)}, sha256(got${sfx}))`)
+      }
+      else {
+        const got = 'got' + sfx
+        lines.push(`    if setup.live then
+      local ${got} = assert(at(${match}):load(merge(${match}, {${select(file)} }))):data_get()["$body"]
+      ${null == file.size ? `assert.is_true(type(${got}) == "string" and 0 < #${got})` :
+          `assert.are.equal(${content(file)}, ${got})
+      assert.are.equal(${digest(file)}, sha256(${got}))`}
+    end`)
+      }
+      // The mock keeps no text body: a text step runs live only.
+      lines.push('text' === file.content ?
+        '    if setup.live then moved = moved + 1 else offline = offline + 1 end' :
+        '    moved = moved + 1')
+    }
+  }
+
+  return `
+  it("file", function()
+    local setup = ${entity.name}_basic_setup(nil)
+    local _live = setup.live or false
+    for _, _op in ipairs({${ops.map((o) => lit(o)).join(', ')}}) do
+      local _should_skip, _reason = runner.is_control_skipped("entityOp", "${entity.name}." .. _op, _live and "live" or "unit")
+      if _should_skip then
+        pending(_reason or "skipped via sdk-test-control.json")
+        return
+      end
+    end
+${writes ? `    if _live and os.getenv(${lit(LIVE_GETONLY_ENV)}) == "TRUE" then
+      pending("GET-only live run: the ${flow.name} flow writes")
+      return
+    end
+` : ''}${hasLiveScenarios(model) ? `    if _live then
+      pending("Covered by live operation scenarios")
+      return
+    end
+` : ''}    local client = setup.client
+    local record = {}
+    local moved, offline = 0, 0
+
+    local function merge(a, b)
+      local out = {}
+      for k, v in pairs(a) do out[k] = v end
+      for k, v in pairs(b) do out[k] = v end
+      return out
+    end
+
+    -- Each step addresses its record afresh: a read of text replaces an entity's data.
+    local function at(match)
+      local ent = client:${Name}(nil)
+      ent:data_set(merge(record, match))
+      ent:match_set(match)
+      return ent
+    end
+
+    -- The model's digest of what a read must return, independent of file_content.
+    local function sha256(data)
+      local sha = require("utility.sha")
+      return (sha.sha256(data):gsub(".", function(c) return string.format("%02x", c:byte()) end))
+    end
+
+    -- Offline, a read of content the flow did not write reads what the mock is
+    -- seeded with, under the record it names, or with no id the first by key.
+    local function seed(match, slot)
+      local sid = match.id ~= nil and tostring(match.id) or
+        (vs.keysof(vs.getpath(setup.data, "existing.${entity.name}"))[1] or "")
+      for _, f in ipairs(client.features or {}) do
+        if f.name == "test" then
+          f:_seed_slots({ [${lit(entity.name)}] = { [sid] = {
+            [slot == "" and "$body" or slot] = runner.file_content("bytes", 64, 0) } } })
+        end
+      end
+    end
+${lines.join('\n')}
+
+    print("file: ${flow.name} moved " .. moved .. " transfer(s), " .. offline .. " left to a live run")
+  end)
+`
+}
 
 
 const generateCreate: OpGen = (ctx, step, index) => {
@@ -698,9 +877,26 @@ const generateRemove: OpGen = (ctx, step, index) => {
   Content(`    local ${matchvar} = {
       id = ${srcdatavar}[${rid(entity)}],
     }
-${parentMatch(step, matchvar)}    local _, err = ${entvar}:remove(${matchvar}, nil)
+${parentMatch(step, matchvar, entity, srcdatavar)}`)
+  const checked = flowRemoveChecked(entity, step)
+  if (checked) {
+    Content(`    if not setup.live then
+      local ${matchvar}_found, ${matchvar}_err = ${entvar}:load(${matchvar}, nil)
+      assert.is_nil(${matchvar}_err)
+      assert.are.equal(${srcdatavar}[${rid(entity)}], helpers.to_map(${matchvar}_found:data_get())[${rid(entity)}])
+    end
+`)
+  }
+  Content(`    local _, err = ${entvar}:remove(${matchvar}, nil)
     assert.is_nil(err)
 `)
+  if (checked) {
+    Content(`    if not setup.live then
+      local _, ${matchvar}_gone = ${entvar}:load(${matchvar}, nil)
+      assert.is_true(type(${matchvar}_gone) == 'table' and nil ~= ${matchvar}_gone.not_found and ${matchvar}_gone:not_found(), "the removed record must not load")
+    end
+`)
+  }
 }
 
 
@@ -765,10 +961,13 @@ ${indent}end
 }
 
 
-function parentMatch(step: any, matchvar: string): string {
+function parentMatch(step: any, matchvar: string, entity?: any, srcdatavar?: string): string {
+  const own = null == srcdatavar ? [] : flowOwnIdParams(entity, step)
   return Object.entries(step.m || {})
     .filter(([k]: any) => k !== 'id' && !k.endsWith('$'))
-    .map(([key, val]: any) => `    ${matchvar}["${key}"] = setup.idmap["${key}"] or setup.idmap["${val}"]
+    .map(([key, val]: any) => own.includes(key) ?
+      `    ${matchvar}["${key}"] = ${srcdatavar}["${key}"] or ${srcdatavar}[${rid(entity)}]
+` : `    ${matchvar}["${key}"] = setup.idmap["${key}"] or setup.idmap["${val}"]
 `).join('')
 }
 
@@ -778,7 +977,7 @@ function parentMatch(step: any, matchvar: string): string {
 function loadMatch(entity: any, step: any, matchvar: string, srcdatavar: string): string {
   const route = flowLoadRoute(entity, step)
   if (null == route) {
-    return parentMatch(step, matchvar)
+    return parentMatch(step, matchvar, entity, null == entity.id ? undefined : srcdatavar)
   }
   if (route.offline) {
     const own = route.args.filter((arg) => null != arg.field)
@@ -867,7 +1066,7 @@ function failureTests(entity: ModelEntity): string {
 
     local config = require("config_shared")()
     if type(config.feature) == "table" and config.feature.rbac ~= nil then
-      local denied = sdk.test(nil, { feature = { rbac = { active = true, deny = true } } })
+      local denied = sdk.test(nil, runner.at_path({ feature = { rbac = { active = true, deny = true } } }))
       local dok, derr = pcall(function()
         for _ in denied:${Entity}(nil):stream("list", nil, nil) do end
       end)
@@ -887,7 +1086,7 @@ function failureTests(entity: ModelEntity): string {
 
   it("should fire PreUnexpected", function()
     local hook = FailHook.new()
-    local client = sdk.new({ feature = { test = { active = true } }, extend = { hook } })
+    local client = runner.extended_client({ feature = { test = { active = true } }, extend = { hook } })
 
     local out, err = client:${Entity}(nil):list(nil, nil)
     assert.is_nil(out)
@@ -918,7 +1117,7 @@ function validateTest(entity: ModelEntity): string {
       pending("feature not present in this SDK: validate")
       return
     end
-    local client = sdk.test(nil, { feature = { validate = { active = true } } })
+    local client = sdk.test(nil, runner.at_path({ feature = { validate = { active = true } } }))
     local _, err = client:${entity.Name}(nil):${bad.op}({ ${args} }, nil)
     assert.are.equal("validate_failed", type(err) == "table" and err.code or nil)
   end)

@@ -30,16 +30,6 @@ pub fn getp(val: &Value, key: &str) -> Value {
     vs::get_prop(val, &Value::str(key), Value::Noval)
 }
 
-// Whether a comma-separated allow option names the item: whole names, any case.
-pub fn allowed(names: &Value, item: &str) -> bool {
-    match names {
-        Value::Str(list) if !item.is_empty() => list
-            .split(',')
-            .any(|name| name.trim().eq_ignore_ascii_case(item)),
-        _ => false,
-    }
-}
-
 pub fn getpath(path: &[&str], store: &Value) -> Value {
     let p = Value::list(path.iter().map(|s| Value::str(*s)).collect());
     vs::get_path(store, &p, None)
@@ -137,6 +127,10 @@ pub fn rand_int(n: i64) -> i64 {
 /// NativeFn signature is injector-shaped `(inj, val, ref, store)`; SDK
 /// callables (injected clocks, key generators, mock transports, custom
 /// utilities) receive their argument via `val` and ignore the rest.
+pub fn cancelled(signal: &Value) -> bool {
+    matches!(signal, Value::Func(_)) && matches!(call_vfn(signal, &Value::Noval), Value::Bool(true))
+}
+
 pub fn call_vfn(f: &Value, arg: &Value) -> Value {
     match f {
         Value::Func(nf) => {

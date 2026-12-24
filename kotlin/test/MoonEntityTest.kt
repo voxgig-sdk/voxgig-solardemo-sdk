@@ -182,7 +182,19 @@ class MoonEntityTest {
     val moonRef01MatchRm0 = linkedMapOf<String, Any?>()
     moonRef01MatchRm0["id"] = moonRef01Data["id"]
     moonRef01MatchRm0["planet_id"] = setup.idmap?.get("planet_id") ?: setup.idmap?.get("planet01")
+    if (!setup.live) {
+      assertTrue(RunnerSupport.liveSameId(Helpers.toMapAny((moonRef01Ent.load(moonRef01MatchRm0, null) as SdkEntity).data())?.get("id"), moonRef01Data["id"]), "the record loads before remove")
+    }
     moonRef01Ent.remove(moonRef01MatchRm0, null)
+    if (!setup.live) {
+      val moonRef01MatchRm0Gone = try {
+        moonRef01Ent.load(moonRef01MatchRm0, null)
+        false
+      } catch (err: RuntimeException) {
+        err is SdkError && err.notFound
+      }
+      assertTrue(moonRef01MatchRm0Gone, "the removed record must not load")
+    }
 
     if (setup.live) {
       RunnerSupport.livePace()
@@ -211,13 +223,38 @@ class MoonEntityTest {
   @Test
   fun validate() {
     Assumptions.assumeTrue(hasFeature("validate"), "feature not present in this SDK: validate")
-    val client = VoxgigSolardemoSDK.testSDK(null, linkedMapOf<String, Any?>(
+    val client = VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(linkedMapOf<String, Any?>(
       "feature" to linkedMapOf<String, Any?>(
-        "validate" to linkedMapOf<String, Any?>("active" to true))))
+        "validate" to linkedMapOf<String, Any?>("active" to true)))))
     val err = assertThrows(SdkError::class.java) {
       client.moon(null).list(linkedMapOf<String, Any?>("planet_id" to 1), null)
     }
     assertEquals("validate_failed", err.code)
+  }
+
+  @Test
+  fun createRoute() {
+    val client = VoxgigSolardemoSDK.testSDK(null, null)
+    val byOption = VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(linkedMapOf<String, Any?>("params" to linkedMapOf<String, Any?>("planet_id" to "route101"))))
+      .moon(null)
+    for ((ent, data) in listOf(client.moon(linkedMapOf<String, Any?>("planet_id" to "route101")) to linkedMapOf<String, Any?>(),
+        client.moon(null) to linkedMapOf<String, Any?>("planet_id" to "route101"), byOption to linkedMapOf<String, Any?>())) {
+      val explain = linkedMapOf<String, Any?>()
+      assertTrue(ent === ent.create(data, linkedMapOf<String, Any?>("explain" to explain)))
+      val url = ((explain["fetchdef"] as Map<*, *>)["url"]).toString()
+      for (v in linkedMapOf<String, Any?>("planet_id" to "route101").values) assertTrue(url.contains(v.toString()), url)
+    }
+  }
+
+  @Test
+  fun directRoute() {
+    val given = linkedMapOf<String, Any?>("planet_id" to "route101")
+    val fetchdef = VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(linkedMapOf<String, Any?>("params" to given)))
+      .prepare(linkedMapOf<String, Any?>("path" to "/api/planet/{planet_id}/moon", "method" to "GET"))
+    val url = fetchdef["url"].toString()
+    for (v in given.values) {
+      assertTrue(url.contains(v.toString()), url)
+    }
   }
 
   companion object {
@@ -236,7 +273,7 @@ class MoonEntityTest {
       val options = linkedMapOf<String, Any?>()
       options["entity"] = entityData["existing"]
 
-      var client = VoxgigSolardemoSDK.testSDK(options, extra)
+      var client = VoxgigSolardemoSDK.testSDK(options, extra?.let { RunnerSupport.atPath(it) })
 
       // Generate idmap via transform, matching TS pattern.
       val idnames = mutableListOf<Any?>()
@@ -278,7 +315,7 @@ class MoonEntityTest {
         val liveOpts = RunnerSupport.liveClientOptions()
         // An empty map, not null: merge answers null when its last entry is null.
         val mergedOpts = Struct.merge(Struct.jt(liveOpts, extra ?: linkedMapOf<String, Any?>()))
-        client = VoxgigSolardemoSDK(Helpers.toMapAny(mergedOpts))
+        client = VoxgigSolardemoSDK(Helpers.toMapAny(mergedOpts)?.let { RunnerSupport.atPath(it) })
       }
 
       val setup = RunnerSupport.EntityTestSetup()

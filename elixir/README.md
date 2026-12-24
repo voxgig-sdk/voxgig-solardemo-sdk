@@ -40,6 +40,28 @@ end
 Then run `mix deps.get`.
 
 
+### On Windows
+
+The Makefile's `clean` recipe runs Unix shell commands: on Windows, run
+it from Git Bash or WSL. Its other recipes call the toolchain
+directly and run from any shell, and each one names the command it runs.
+
+## Set up with a coding agent
+
+To add this SDK to a project with a coding agent, paste this prompt into
+the agent in that project:
+
+```text
+Add the Solar System API SDK for Elixir to this project.
+Install it from the release tag at https://github.com/voxgig-sdk/voxgig-solardemo-sdk/tags. Its test client is `VoxgigSolardemo.test()`.
+Write one test that builds the test client, which answers from an
+in-memory mock with no network or credentials, calls one entity
+operation and checks the result. Entity operations return the entity,
+not plain data. Run the test until it passes.
+Then show me how to build the live client.
+```
+
+
 ## Tutorial: your first API call
 
 This tutorial walks through creating a client, listing entities, and loading a specific record.
@@ -61,9 +83,9 @@ an entity's record.
 ```elixir
 try do
   moon = VoxgigSolardemo.moon(sdk)
-  moons = VoxgigSolardemo.Entity.Moon.list(moon, VoxgigSolardemo.Helpers.deep(%{"planet_id" => "example"}))
-  for i <- 0..(Voxgig.Struct.size(moons) - 1)//1 do
-    IO.puts(Voxgig.Struct.jsonify(VoxgigSolardemo.Entity.Moon.data_get(Voxgig.Struct.getelem(moons, i))))
+  moon_list = VoxgigSolardemo.Entity.Moon.list(moon, VoxgigSolardemo.Helpers.deep(%{"planet_id" => "example"}))
+  for i <- 0..(Voxgig.Struct.size(moon_list) - 1)//1 do
+    IO.puts(Voxgig.Struct.jsonify(VoxgigSolardemo.Entity.Moon.data_get(Voxgig.Struct.getelem(moon_list, i))))
   end
 rescue
   err -> IO.puts("list failed: " <> inspect(err))
@@ -109,9 +131,9 @@ Entity operations raise on failure, so wrap them in `try` / `rescue`:
 ```elixir
 try do
   planet = VoxgigSolardemo.planet(sdk)
-  planets = VoxgigSolardemo.Entity.Planet.list(planet)
-  for i <- 0..(Voxgig.Struct.size(planets) - 1)//1 do
-    IO.puts(Voxgig.Struct.jsonify(VoxgigSolardemo.Entity.Planet.data_get(Voxgig.Struct.getelem(planets, i))))
+  planet_list = VoxgigSolardemo.Entity.Planet.list(planet)
+  for i <- 0..(Voxgig.Struct.size(planet_list) - 1)//1 do
+    IO.puts(Voxgig.Struct.jsonify(VoxgigSolardemo.Entity.Planet.data_get(Voxgig.Struct.getelem(planet_list, i))))
   end
 rescue
   err -> IO.puts("list failed: " <> inspect(err))
@@ -190,9 +212,9 @@ sdk = VoxgigSolardemo.test()
 
 # Entity ops return the entity, and list one per record (raise on error).
 planet = VoxgigSolardemo.planet(sdk)
-planets = VoxgigSolardemo.Entity.Planet.list(planet, H.deep(%{}))
-for i <- 0..(Voxgig.Struct.size(planets) - 1)//1 do
-  IO.puts(Voxgig.Struct.jsonify(VoxgigSolardemo.Entity.Planet.data_get(Voxgig.Struct.getelem(planets, i))))
+planet_list = VoxgigSolardemo.Entity.Planet.list(planet, H.deep(%{}))
+for i <- 0..(Voxgig.Struct.size(planet_list) - 1)//1 do
+  IO.puts(Voxgig.Struct.jsonify(VoxgigSolardemo.Entity.Planet.data_get(Voxgig.Struct.getelem(planet_list, i))))
 end
 ```
 
@@ -244,13 +266,33 @@ native map with `VoxgigSolardemo.Helpers.deep/1`.
 
 | Option | Type | Description |
 | --- | --- | --- |
-| `base` | `String.t()` | Base URL of the API server. |
-| `prefix` | `String.t()` | URL path prefix prepended to all requests. |
-| `suffix` | `String.t()` | URL path suffix appended to all requests. |
-| `headers` | `map()` | Headers sent with every request. |
-| `feature` | `map()` | Feature activation flags. |
-| `extend` | `list()` | Additional feature instances to load. |
-| `system` | `map()` | System overrides, such as a custom fetch function. |
+| `client.id` | string | The client id an OAuth2 token exchange sends. |
+| `client.scope` | string | The scope an OAuth2 token exchange asks for. |
+| `client.secret` | string | The client secret an OAuth2 token exchange sends. |
+| `refresh` | string | The refresh token an OAuth2 token exchange sends. |
+| `base` | string | The base URL every request path is joined to. |
+| `path.prefix` | string | A path added before every request path. |
+| `path.suffix` | string | A path added after every request path. |
+| `server.name` | string \| nil | The name of a declared server. A non-empty base URL option wins. |
+| `server.variable` | map | Values for the variables in the base URL, keyed by variable name. |
+| `headers` | map | Headers sent with every request, keyed by header name. |
+| `params` | map | Default values for path and query parameters, keyed by parameter name. A value given on the call or the entity wins, and an operation never receives a parameter it does not declare. |
+| `limit.buffer` | number \| nil | The most bytes a response body read into memory may hold. Unset, the client allows 16 MiB. |
+| `system.fetch` | any | A transport function the client sends every request through, in place of its own. |
+| `test.active` | boolean | Whether the client is in test mode, answered by the test feature's mock transport. |
+| `tls.ca` | string | A PEM certificate authority, trusted in place of the system's. |
+| `tls.fingerprint` | string | The SHA-256 fingerprint of the one server certificate to trust. |
+| `allow.method` | list | The HTTP methods the client may send. |
+| `allow.op` | list | The operations the client may call, each an operation key such as `load` or `<entity>.<op>`. |
+| `clean.active` | boolean | Whether the client masks credentials in everything it emits. |
+| `clean.hint` | integer | How many trailing characters of a masked value stay visible. |
+| `clean.keys` | list | Field names whose values are masked, matched by containment ignoring case, `-` and `_`. |
+| `clean.mask` | string | The text that replaces a masked value. |
+| `clean.min` | integer | The length of the shortest value the client registers for masking. |
+| `clean.values` | list | Further values to mask wherever they appear. |
+| `extend` | list \| nil | Feature instances to add to the client, beside those its options switch on. |
+| `feature` | map | Settings per feature, keyed by feature name. Each feature lists its own options. |
+| `utility` | map | Utilities to use in place of the client's own, keyed by utility name. |
 
 ### test
 
@@ -264,7 +306,7 @@ Creates a test-mode client with mock transport. Both arguments may be `nil`.
 
 | Function | Signature | Description |
 | --- | --- | --- |
-| `options_map` | `(client) :: map()` | Deep copy of current SDK options. |
+| `options` | `(client) :: map()` | Deep copy of current SDK options. |
 | `get_utility` | `(client) :: map()` | The SDK utility node. |
 | `prepare` | `(client, fetchargs) :: map()` | Build an HTTP request definition without sending. Raises on error. |
 | `direct` | `(client, fetchargs) :: map()` | Build and send an HTTP request. Returns a result node (branch on `ok`). |
@@ -305,7 +347,10 @@ branch on via `Voxgig.Struct.getprop(result, "ok")`:
 | `status` | `integer()` | HTTP status code. |
 | `headers` | `map()` | Response headers. |
 | `data` | `any()` | Parsed JSON response body. |
+| `text` | `String.t()` | Response body as received, before parsing. |
 
+`text` is empty when the response has no body, and absent when the body is
+bytes rather than text or the client is in test mode.
 On error, `ok` is `false` and `err` carries the error value.
 
 ### Entities
@@ -383,7 +428,7 @@ moon = VoxgigSolardemo.Entity.Moon.load(moon, VoxgigSolardemo.Helpers.deep(%{"id
 
 ```elixir
 moon = VoxgigSolardemo.moon(sdk)
-moons = VoxgigSolardemo.Entity.Moon.list(moon, VoxgigSolardemo.Helpers.deep(%{"planet_id" => "example"}))
+moon_list = VoxgigSolardemo.Entity.Moon.list(moon, VoxgigSolardemo.Helpers.deep(%{"planet_id" => "example"}))
 ```
 
 #### Example: Create
@@ -437,7 +482,7 @@ planet = VoxgigSolardemo.Entity.Planet.load(planet, VoxgigSolardemo.Helpers.deep
 
 ```elixir
 planet = VoxgigSolardemo.planet(sdk)
-planets = VoxgigSolardemo.Entity.Planet.list(planet)
+planet_list = VoxgigSolardemo.Entity.Planet.list(planet)
 ```
 
 #### Example: Create
@@ -486,6 +531,12 @@ Debug capture.
 | `active` | `false` |
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
+| `trace` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `onEntry` | function |
 
 Set `feature.debug.active` to enable it, then override any of the options above.
 
@@ -500,6 +551,10 @@ Idempotency.
 | `methods` | `['POST', 'PUT', 'PATCH', 'DELETE']` |
 | `ops` | `['create', 'update', 'remove']` |
 
+| Option | Type |
+|---|---|
+| `keygen` | function |
+
 Set `feature.idempotency.active` to enable it, then override any of the options above.
 
 ### metrics
@@ -509,6 +564,11 @@ Metrics.
 | Option | Default |
 |---|---|
 | `active` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `sink` | function |
 
 Set `feature.metrics.active` to enable it, then override any of the options above.
 
@@ -523,8 +583,14 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
+| `ops` | `['list']` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
+
+| Option | Type |
+|---|---|
+| `limit` | number |
 
 Set `feature.paging.active` to enable it, then override any of the options above.
 
@@ -535,8 +601,13 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
+
+| Option | Type |
+|---|---|
+| `burst` | number |
+| `now` | function |
+| `sleep` | function |
 
 Set `feature.ratelimit.active` to enable it, then override any of the options above.
 
@@ -557,6 +628,11 @@ Retry.
 | `retries` | `2` |
 | `statuses` | `[408, 425, 429, 500, 502, 503, 504]` |
 
+| Option | Type |
+|---|---|
+| `jitter` | boolean |
+| `sleep` | function |
+
 Set `feature.retry.active` to enable it, then override any of the options above.
 
 `retry` wraps the transport, so its position among the other
@@ -571,8 +647,8 @@ Secrets.
 |---|---|
 | `active` | `false` |
 | `cache` | `true` |
-| `exchange` | `{active: false, method: 'POST', path: 'auth/token', redirect: 'refuse', refresh: '', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401]}` |
-| `name` | `'apikey'` |
+| `exchange` | `{active: false, grant: 'refresh_token', method: 'POST', path: 'auth/token', redirect: 'refuse', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401], url: ''}` |
+| `name` | `''` |
 | `providers` | `[]` |
 
 Set `feature.secrets.active` to enable it, then override any of the options above.
@@ -589,6 +665,12 @@ Test transport.
 |---|---|
 | `active` | `false` |
 
+| Option | Type |
+|---|---|
+| `binary` | map |
+| `entity` | map |
+| `net` | any |
+
 Set `feature.test.active` to enable it, then override any of the options above.
 
 ### timeout
@@ -599,6 +681,12 @@ Timeout.
 |---|---|
 | `active` | `false` |
 | `ms` | `30000` |
+
+| Option | Type |
+|---|---|
+| `clearTimer` | function |
+| `now` | function |
+| `setTimer` | function |
 
 Set `feature.timeout.active` to enable it, then override any of the options above.
 
@@ -666,6 +754,38 @@ the shared-mutable hook contract.
 Build inputs from native Elixir maps with `VoxgigSolardemo.Helpers.deep/1`,
 and read fields off a record, which an entity's `data_get/1` returns, with
 `Voxgig.Struct.getprop/2`.
+
+### Memory: struct scopes
+
+Struct nodes are rows in an ETS table, and nothing collects them. Every
+operation, `direct/2`, `prepare/2` and an entity's `stream` therefore runs in a
+struct scope (`Voxgig.Struct.scope/1`): when the call returns, the rows it
+made are freed, except those its result reaches and those it wrote into a
+node that outlives the call, such as the client, an entity or a feature's
+records.
+
+The rows a result reaches stay while the program runs. A long-running
+program wraps each unit of work in `Voxgig.Struct.scope/1` and returns plain
+Elixir data from it, such as a string, a number or the text of
+`Voxgig.Struct.jsonify/1`; the scope then frees every row the work made.
+
+- Build a client inside a scope only when that scope returns the client, or
+  build it outside every scope. A client a scope does not return is freed
+  with the scope.
+- Pass a node through `Voxgig.Struct.keep/1` before you put it anywhere
+  outside the heap: the process dictionary, an Agent, `:persistent_term`,
+  or a message to a process that outlives the scope. `keep/1` makes the
+  node and everything it reaches permanent.
+- What the SDK hands a callback you supply is freed when the call ends:
+  the fetch definition `system.fetch` receives, the arguments of a function in the `utility` option, the context a feature's hooks receive and the counters the `metrics` sink receives. A node stored outside the heap without `keep/1` is gone
+  by the time you read it, and the read raises `ArgumentError` with
+  "3rd argument: not a list" from `Voxgig.Struct.getprop/2`. Keep the
+  node, or copy out plain data, such as the text of
+  `Voxgig.Struct.jsonify/1`. What `debug` hands a sink is also in its records, so it outlives the call.
+- A value replaced in a node that outlives the call stays in the heap,
+  because a caller may still hold it. An entity reused across calls keeps each call's old match and data. The record-keeping feature `debug` adds one or two rows on every call. The `max` option of `debug` bounds the buffer, not the heap, since an evicted entry stays. Where what a client keeps need
+  not outlive the work, build the client inside the scope that does the work,
+  and both are freed together.
 
 ### Module structure
 

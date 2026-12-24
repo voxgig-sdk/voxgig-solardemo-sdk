@@ -5,6 +5,7 @@ import java.util.concurrent.{CompletableFuture, CompletionException, TimeUnit, T
 import java.util.concurrent.atomic.AtomicLong
 import java.util.function.Supplier
 import voxgig.voxgigsolardemosdk.core.{Context, FetcherFn, SdkClient}
+import voxgig.voxgigsolardemosdk.utility.Transfer
 
 // Per-request timeout: races each attempt against a deadline.
 class TimeoutFeature extends BaseFeature("timeout", "0.0.1", true) {
@@ -12,6 +13,7 @@ class TimeoutFeature extends BaseFeature("timeout", "0.0.1", true) {
   private var client: SdkClient = null
   private var options: JMap[String, Object] = null
 
+  private val lock = new Object()
   var count: Int = 0
   var ms: Int = 0
 
@@ -26,6 +28,12 @@ class TimeoutFeature extends BaseFeature("timeout", "0.0.1", true) {
   }
 
   private def withTimeout(ctx: Context, url: String, fetchdef: JMap[String, Object], inner: FetcherFn): Object = {
+    // A file transfer is bounded by its connect and idle limits instead.
+    if (Transfer.transferOf(ctx, fetchdef) != null) {
+      return if ("test" == client.mode) inner(ctx, url, fetchdef)
+        else Transfer.timed(ctx, fetchdef, (d) => inner(ctx, url, d))
+    }
+
     val deadline = FeatureOptions.foptInt(this.options, "ms", 30000)
     if (deadline <= 0) return inner(ctx, url, fetchdef)
 
@@ -44,7 +52,7 @@ class TimeoutFeature extends BaseFeature("timeout", "0.0.1", true) {
 
     try {
       val remaining = Math.max(0L, deadline - (now.getAsLong - start))
-      val out = try fut.get(remaining, TimeUnit.MILLISECONDS)
+      val out = try await(ctx, fut, remaining, FeatureOptions.fsignal(fetchdef))
       catch {
         case e: java.util.concurrent.ExecutionException =>
           if (deadline < arrived.get - start) throw timeout(ctx, deadline)
@@ -59,6 +67,24 @@ class TimeoutFeature extends BaseFeature("timeout", "0.0.1", true) {
         Thread.currentThread().interrupt()
         throw new RuntimeException("interrupted")
     }
+  }
+
+  // The response, or the caller's cancel, whichever comes first.
+  private def await(ctx: Context, fut: CompletableFuture[Object], ms: Long,
+      signal: java.util.concurrent.Future[_]): Object = {
+    if (signal == null) return fut.get(ms, TimeUnit.MILLISECONDS)
+    val end = System.nanoTime() + ms * 1000000L
+    while (true) {
+      if (signal.isDone) {
+        fut.cancel(true)
+        throw ctx.makeError("request_aborted", "request aborted")
+      }
+      val left = (end - System.nanoTime()) / 1000000L
+      if (left <= 0) throw new TimeoutException()
+      try return fut.get(Math.min(left, 10L), TimeUnit.MILLISECONDS)
+      catch { case _: TimeoutException => }
+    }
+    null
   }
 
   private def unwrap(e: java.util.concurrent.ExecutionException): Throwable = {
@@ -76,7 +102,7 @@ class TimeoutFeature extends BaseFeature("timeout", "0.0.1", true) {
     ctx.makeError("timeout", "Request exceeded timeout of " + deadline + "ms")
   }
 
-  private def track(deadline: Int): Unit = {
+  private def track(deadline: Int): Unit = lock.synchronized {
     this.count += 1
     this.ms = deadline
   }

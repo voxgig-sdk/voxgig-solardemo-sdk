@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, envLocalAt, cdTarget, fact, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, isAuthActive, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, envLocalAt, cdTarget, fact, directRoute, stringLiteral, optionPairs, optionPath, credentialIds } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,12 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { crateIdent, rustVarName, rustMethodName } from './utility_rust'
+import { crateIdent, rustOptions, rustVarName, rustMethodName } from './utility_rust'
+
+import { LANG } from './Language_rust'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 // A type-correct rust expression constructing a voxgig struct Value.
@@ -25,7 +30,16 @@ function rustLit(type: any): string {
 const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const { target, ctx$: { model } } = props
   const dx = directRoute(model)
+
   const ENVVAR = fact(model.main[KIT], 'env')
+  // The options a required credential needs, read as the quick start reads them.
+  const required: string[] = fact(model.main[KIT], 'auth').credential
+  const [credId, secretId] = credentialIds(model)
+  const credential: [string, any][] = [[credId, ENVVAR.apikey], [secretId, ENVVAR.secret]]
+    .filter(([id]) => null != id && required.includes(optionPath(model, id) as string))
+    .map(([id, env]) => [id, `Value::str(std::env::var("${env}").unwrap_or_default())`])
+  const baseClient = `${model.const.Name}SDK::new(` +
+    rustOptions(optionPairs(model, [...credential, ['base', 'Value::str("http://localhost:8080")']]), '') + ')'
 
   const rustcrate = crateIdent(model)
   const entity = getModelPath(model, `main.${KIT}.entity`)
@@ -93,9 +107,9 @@ For endpoints not covered by entity methods:
 
 \`\`\`rust
 let result = client.direct(jo(vec![
-    ("path", Value::str("${dx.path}")),
+    ("path", Value::str(${lit(dx.path)})),
     ("method", Value::str("${dx.method}")),
-    ("params", jo(vec![("${dx.param}", Value::str("example"))])),
+    ("params", jo(vec![(${lit(dx.param)}, Value::str("example"))])),
 ])).unwrap();
 
 if getp(&result, "ok") == Value::Bool(true) {
@@ -113,9 +127,9 @@ if getp(&result, "ok") == Value::Bool(true) {
 \`\`\`rust
 // prepare() returns the fetch definition on Ok and Err on failure.
 let fetchdef = client.prepare(jo(vec![
-    ("path", Value::str("${dx.path}")),
+    ("path", Value::str(${lit(dx.path)})),
     ("method", Value::str("${dx.method}")),
-    ("params", jo(vec![("${dx.param}", Value::str("example"))])),
+    ("params", jo(vec![(${lit(dx.param)}, Value::str("example"))])),
 ])).unwrap();
 
 println!("{:?}", getp(&fetchdef, "url"));
@@ -140,9 +154,7 @@ ${testModeExample}
 Override the base URL to reach a local or staging server:
 
 \`\`\`rust
-let client = ${model.const.Name}SDK::new(jo(vec![
-    ("base", Value::str("http://localhost:8080")),
-]))
+let client = ${baseClient}
 .expect("valid client options");
 \`\`\`
 

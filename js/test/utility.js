@@ -106,7 +106,8 @@ function loadTestControl() {
 // redirect the whole suite - credential included - to another host. The
 // reserved fields are stripped once, where the block is read, so every
 // caller gets the same guarantee whether or not it happens to emit them.
-const LIVE_RESERVED = ['base', 'prefix', 'suffix', 'server', 'apikey', 'secret']
+const LIVE_RESERVED = ['base', 'path', 'server', 'apikey', 'token', 'username', 'password', 'key',
+  'prefix', 'suffix', 'secret']
 
 function liveClientOptions() {
   const ctrl = loadTestControl()
@@ -251,7 +252,18 @@ function loadEnvLocal(file) {
     }
 }
 
+// A file flow's content, by apidef's rule; a text line feed stands for k = 95.
+function fileContent(content, size, seed) {
+  const n = 'text' === content ? 96 : 256
+  const ks = Array.from({ length: size }, (_, i) => (seed + 7 * Math.floor(i / 2)) % n)
+  return 'text' === content ?
+    ks.map((k) => 95 === k ? '\n' : String.fromCharCode(32 + k)).join('') :
+    Uint8Array.from(ks)
+}
+
+
 module.exports = {
+  fileContent,
   isControlSkipped,
   maybeSkipControl,
   skipIfMissingIds,

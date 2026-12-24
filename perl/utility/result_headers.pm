@@ -14,6 +14,7 @@ package VoxgigSolardemoUtilities;
 
 our %REGISTRY;
 
+# (VoxgigSolardemoContext $ctx) -> VoxgigSolardemoResult|undef
 $REGISTRY{result_headers} = sub {
   my ($ctx) = @_;
   my $response = $ctx->{response};

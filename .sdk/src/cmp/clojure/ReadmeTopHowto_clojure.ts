@@ -1,5 +1,10 @@
 
-import { cmp, Content, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, directRoute, stringLiteral } from '@voxgig/sdkgen'
+
+import { LANG } from './Language_clojure'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 const ReadmeTopHowto = cmp(function ReadmeTopHowto(props: any) {
@@ -10,9 +15,9 @@ const ReadmeTopHowto = cmp(function ReadmeTopHowto(props: any) {
 \`\`\`clojure
 (def result
   (api/direct client
-    (vs/jm "path" "${dx.path}"
+    (vs/jm "path" ${lit(dx.path)}
            "method" "${dx.method}"
-           "params" (vs/jm "${dx.param}" "example"))))
+           "params" (vs/jm ${lit(dx.param)} "example"))))
 \`\`\`
 
 `)

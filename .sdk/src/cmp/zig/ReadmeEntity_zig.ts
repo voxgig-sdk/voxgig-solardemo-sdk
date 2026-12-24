@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, canonKey, canonScalarKey, entityIdField, entityOps, matchExampleItems, requestExampleItems, fact } from '@voxgig/sdkgen'
+import { cmp, each, Content, canonKey, canonScalarKey, entityIdField, entityOps, matchExampleItems, requestExampleItems, fact, entityListVar, entitySlots, ReadmeEntityFiles } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,6 +7,9 @@ import {
 } from '@voxgig/apidef'
 
 import { zigVarName, zigListMatch } from './utility_zig'
+import { fileLang } from './fileexample_zig'
+
+import { LANG, zigAccessor } from './Language_zig'
 
 
 // Canonical type sentinel -> a zig type name for the field/param tables.
@@ -60,6 +63,9 @@ const ReadmeEntity = cmp(function ReadmeEntity(props: any) {
     return
   }
 
+  // The README shows one entity's files: the first that has a slot.
+  const filer = publishedEntities.find((e: any) => 0 < entitySlots(e).length)
+
   Content(`
 
 ## Entities
@@ -71,7 +77,7 @@ const ReadmeEntity = cmp(function ReadmeEntity(props: any) {
     const fields = Object.values(entity.fields || {})
     const idF = entityIdField(entity)
     const eVar = zigVarName(entity.name)
-    const method = zigVarName(entity.name)
+    const method = zigAccessor(entity.name)
 
     Content(`
 ### ${entity.Name}
@@ -153,8 +159,8 @@ switch (client.${method}(h.vnull()).load(${loadArg}, h.vnull())) {
 
 \`\`\`zig
 switch (client.${method}(h.vnull()).list(${zigListMatch(entity)}, h.vnull())) {
-    .ok => |${eVar}s| {
-        for (${eVar}s) |${eVar}| {
+    .ok => |${entityListVar(eVar, LANG)}| {
+        for (${entityListVar(eVar, LANG)}) |${eVar}| {
             std.debug.print("{s}\\n", .{h.stringify(${eVar}.asEntity().data(null))});
         }
     },
@@ -184,6 +190,10 @@ switch (client.${method}(h.vnull()).create(h.jo(&.{
 \`\`\`
 
 `)
+    }
+
+    if (entity === filer) {
+      ReadmeEntityFiles({ target, entity, lang: fileLang(model, entity, target) })
     }
   })
 })

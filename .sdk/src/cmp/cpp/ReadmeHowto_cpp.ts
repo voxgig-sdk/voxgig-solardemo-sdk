@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, envLocalAt, cdTarget, fact, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, isAuthActive, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, envLocalAt, cdTarget, fact, directRoute, stringLiteral, optionPath } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,6 +7,11 @@ import {
 } from '@voxgig/apidef'
 
 import { cppVarName, cppEscape } from './utility_cpp'
+
+import { LANG } from './Language_cpp'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 // A type-correct C++ literal for a field's canonical type.
@@ -92,9 +97,9 @@ For endpoints not covered by entity methods:
 
 \`\`\`cpp
 Value result = client->direct(vmap({
-    {"path", Value("${dx.path}")},
+    {"path", Value(${lit(dx.path)})},
     {"method", Value("${dx.method}")},
-    {"params", vmap({{"${dx.param}", Value("example")}})},
+    {"params", vmap({{${lit(dx.param)}, Value("example")}})},
 }));
 
 if (getp(result, "ok") == Value(true)) {
@@ -116,9 +121,9 @@ if (getp(result, "ok") == Value(true)) {
 \`\`\`cpp
 // prepare() returns the fetch definition and throws on error.
 Value fetchdef = client->prepare(vmap({
-    {"path", Value("${dx.path}")},
+    {"path", Value(${lit(dx.path)})},
     {"method", Value("${dx.method}")},
-    {"params", vmap({{"${dx.param}", Value("example")}})},
+    {"params", vmap({{${lit(dx.param)}, Value("example")}})},
 }));
 
 std::cout << Struct::stringify(getp(fetchdef, "url")) << std::endl;
@@ -149,7 +154,7 @@ ${ENVVAR.live}=TRUE${apikeyEnvLine}${serverEnvLine}
 \`\`\`
 
 ${liveEnvNote}The SDK has no HTTP transport of its own: a client sends nothing until it
-is given a \`system.fetch\`. The entity tests build their live client from
+is given a \`${optionPath(model, 'system.fetch') ?? 'system.fetch'}\`. The entity tests build their live client from
 these variables without one, so a live run fails at its first request with
 \`fetch_no_transport\`.
 

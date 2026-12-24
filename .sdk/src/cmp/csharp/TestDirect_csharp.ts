@@ -21,14 +21,22 @@ import {
   pointIsGraphql,
   graphqlDirectSkip,
   liveExampleIds,
+  directPoint,
   liveQueryExamples,
   liveEntity,
   liveDirectGetOnly, liveExcludedLines, liveExcludedSummary, LIVE_GETONLY_ENV,
   liveDirectDiscovery,
   fact,
+  optionPath,
+  stringLiteral,
 } from '@voxgig/sdkgen'
 
 import { formatCsValue } from './utility_csharp'
+
+import { LANG } from './Language_csharp'
+
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
 
 
 // Replace raw OpenAPI parameter names in path parts with model parameter
@@ -95,11 +103,13 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const authActive = isAuthActive(model)
   const authSecret = authActive && fact(model.main[KIT], 'auth').secret
   const apikeyEnvEntry = authActive
-    ? `\n            ["${ENVVAR.apikey}"] = "",${authSecret ? `\n            ["${ENVVAR.secret}"] = "",` : ''}`
+    ? `\n            [${lit(ENVVAR.apikey)}] = "",${authSecret ? `\n            [${lit(ENVVAR.secret)}] = "",` : ''}`
     : ''
-  const apikeyLiveField = authActive
-    ? `\n                ["apikey"] = env["${ENVVAR.apikey}"],${authSecret ? `\n                ["secret"] = env["${ENVVAR.secret}"],` : ''}`
-    : ''
+  const apikeyLiveField = authActive ? `
+            foreach (var _kv in TestRunner.Credential(env[${lit(ENVVAR.apikey)}]${authSecret ? `, env[${lit(ENVVAR.secret)}]` : ''}))
+            {
+                liveOpts[_kv.Key] = _kv.Value;
+            }` : ''
 
   // A templated server URL (OpenAPI server variables) makes a LIVE client
   // impossible to construct without values: makeOptions raises rather than
@@ -107,13 +117,13 @@ const TestDirect = cmp(function TestDirect(props: any) {
   // takes them from the environment the same way it takes the apikey.
   const svars = fact(model.main[KIT], 'server')
   const serverEnvEntry = svars
-    .map((v: any) => `\n            ["${ENVVAR.server[v.name]}"] = ${JSON.stringify(v.dflt)},`).join('')
+    .map((v: any) => `\n            [${lit(ENVVAR.server[v.name])}] = ${lit(v.dflt)},`).join('')
   const serverLiveField = 0 === svars.length ? '' : `
-                ["server"] = new Dictionary<string, object?>
-                {${svars
+            TestRunner.Place(liveOpts, ${lit(optionPath(model, 'server.variable') ?? 'server.variable')}, new Dictionary<string, object?>
+            {${svars
       .map((v: any) => `
-                    ["${v.name}"] = env["${ENVVAR.server[v.name]}"],`).join('')}
-                },`
+                [${lit(v.name)}] = env[${lit(ENVVAR.server[v.name])}],`).join('')}
+            });`
 
   const opnames = Object.keys(entity.op || {})
   const hasLoad = opnames.includes('load')
@@ -127,7 +137,7 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const listOp = entity.op?.list
 
   // Get load point info
-  const loadPoint = loadOp?.points?.[0]
+  const loadPoint = directPoint(entity, 'load')
   const loadPath = loadPoint ? normalizePathParams(pointParts(loadPoint), loadPoint?.g?.params || [], loadPoint?.r?.param) + pointSlash(loadPoint) : ''
   const allLoadParams = loadPoint?.g?.params || []
   // Only path params that actually appear in the URL template drive direct
@@ -145,13 +155,13 @@ const TestDirect = cmp(function TestDirect(props: any) {
     _renamedPlaceholders.has(p.n) || _renamedPlaceholders.has(p.or))
 
   // Get list point info
-  const listPoint = listOp?.points?.[0]
+  const listPoint = directPoint(entity, 'list')
   const listPath = listPoint ? normalizePathParams(pointParts(listPoint), listPoint?.g?.params || [], listPoint?.r?.param) + pointSlash(listPoint) : ''
   const listParams = listPoint?.g?.params || []
 
   // Required query params with spec-provided examples - needed in live mode.
   const loadLiveQueryLines = liveQueryExamples(loadPoint)
-    .map(([name, ex]) => `            query["${name}"] = ${formatCsValue(ex)};`)
+    .map(([name, ex]) => `            query[${lit(name)}] = ${formatCsValue(ex)};`)
     .join('\n')
 
   // Path params with spec-provided examples - when ALL load params have
@@ -161,14 +171,14 @@ const TestDirect = cmp(function TestDirect(props: any) {
     loadParams.every((p: any) => undefined !== p.ex && null !== p.ex)
   const loadExampleLines = loadAllHaveExamples
     ? loadParams.map((p: any) =>
-      `            pathParams["${p.n}"] = ${formatCsValue(p.ex)};`).join('\n')
+      `            pathParams[${lit(p.n)}] = ${formatCsValue(p.ex)};`).join('\n')
     : ''
 
   const entidEnvVar = ENVVAR.entid[entity.name]
 
   const exampleIds = liveExampleIds(entity)
   const listLiveQueryLines = liveQueryExamples(listPoint)
-    .map(([name, ex]) => `            query["${name}"] = ${formatCsValue(ex)};\n`).join('')
+    .map(([name, ex]) => `            query[${lit(name)}] = ${formatCsValue(ex)};\n`).join('')
 
   File({ name: entity.Name + 'DirectTest.' + target.ext }, () => {
 
@@ -190,7 +200,7 @@ ${liveStrictNote(liveStrict(model, target.name), '//', '    ')}
 
     // Generate list test first (load needs list results in live mode)
     if (hasList && pointIsGraphql(listPoint)) {
-      Content(`    [Fact(Skip = "${graphqlDirectSkip('list', entity.name)}")]
+      Content(`    [Fact(Skip = ${lit(graphqlDirectSkip('list', entity.name))})]
     public void DirectList()
     {
     }
@@ -213,7 +223,7 @@ ${liveStrictNote(liveStrict(model, target.name), '//', '    ')}
         (listLiveIdKeys.length > 0
         ? `        if (setup.Live)
         {
-            foreach (var _liveKey in new[] { ${listLiveIdKeys.map((k: string) => `"${k}"`).join(', ')} })
+            foreach (var _liveKey in new[] { ${listLiveIdKeys.map((k: string) => `${lit(k)}`).join(', ')} })
             {
                 if (StructUtils.GetProp(setup.Idmap, _liveKey) == null)
                 {
@@ -256,18 +266,18 @@ ${listLiveQueryLines ? '        if (setup.Live)\n        {\n' + listLiveQueryLin
           const placeholder = 'direct0' + (i + 1)
           Content(`        if (setup.Live)
         {
-            pathParams["${lp.name}"] = setup.Idmap["${lp.key}"];
+            pathParams[${lit(lp.name)}] = setup.Idmap[${lit(lp.key)}];
         }
         else
         {
-            pathParams["${lp.name}"] = "${placeholder}";
+            pathParams[${lit(lp.name)}] = ${lit(placeholder)};
         }
 `)
         })
         Content(`
         var result = client.Direct(new Dictionary<string, object?>
         {
-            ["path"] = "${listPath}",
+            ["path"] = ${lit(listPath)},
             ["method"] = "GET",
             ["params"] = pathParams,
             ["query"] = query,
@@ -277,7 +287,7 @@ ${listLiveQueryLines ? '        if (setup.Live)\n        {\n' + listLiveQueryLin
         Content(`
         var result = client.Direct(new Dictionary<string, object?>
         {
-            ["path"] = "${listPath}",
+            ["path"] = ${lit(listPath)},
             ["method"] = "GET",
             ["params"] = new Dictionary<string, object?>(),
         });
@@ -309,6 +319,7 @@ ${listLiveQueryLines ? '        if (setup.Live)\n        {\n' + listLiveQueryLin
             var dataList = result["data"] as List<object?>;
             Assert.True(dataList != null, "expected data to be a list");
             Assert.Equal(2, dataList!.Count);
+            Assert.Equal(setup.Body, result.GetValueOrDefault("text") as string);
 
             Assert.True(setup.Calls.Count == 1,
                 $"expected 1 call, got {setup.Calls.Count}");
@@ -334,7 +345,7 @@ ${listLiveQueryLines ? '        if (setup.Live)\n        {\n' + listLiveQueryLin
 
     // Generate load test - in live mode, first list to get a real entity ID
     if (hasLoad && pointIsGraphql(loadPoint)) {
-      Content(`    [Fact(Skip = "${graphqlDirectSkip('load', entity.name)}")]
+      Content(`    [Fact(Skip = ${lit(graphqlDirectSkip('load', entity.name))})]
     public void DirectLoad()
     {
     }
@@ -348,14 +359,14 @@ ${listLiveQueryLines ? '        if (setup.Live)\n        {\n' + listLiveQueryLin
       const liveKey = (p: any) => p.n === 'id' ? entity.name + '01' : p.n.replace(/_id$/, '') + '01'
       let loadLiveIdKeys: string[] = []
       if (loadParams.length > 0 && !loadAllHaveExamples) {
-        loadLiveIdKeys = [...new Set((discovery ?
+        loadLiveIdKeys = [...new Set<string>((discovery ?
           [...listParams, ...ancestorParams] : loadParams).map(liveKey))]
       }
       const loadSkipBlock = getOnlyKeysBlock(model, entity, 'direct-load-' + entity.name, loadLiveIdKeys) +
         (loadLiveIdKeys.length > 0
         ? `        if (setup.Live)
         {
-            foreach (var _liveKey in new[] { ${loadLiveIdKeys.map(k => `"${k}"`).join(', ')} })
+            foreach (var _liveKey in new[] { ${loadLiveIdKeys.map(k => `${lit(k)}`).join(', ')} })
             {
                 if (StructUtils.GetProp(setup.Idmap, _liveKey) == null)
                 {
@@ -410,7 +421,7 @@ ${loadSkipBlock}        if (setup.Live)
             const key = p.n === 'id'
               ? entity.name + '01'
               : p.n.replace(/_id$/, '') + '01'
-            Content(`            listParams["${p.n}"] = setup.Idmap["${key}"];
+            Content(`            listParams[${lit(p.n)}] = setup.Idmap[${lit(key)}];
 `)
           }
 
@@ -424,7 +435,7 @@ ${loadSkipBlock}        if (setup.Live)
 
           Content(`            var listResult = client.Direct(new Dictionary<string, object?>
             {
-                ["path"] = "${listPath}",
+                ["path"] = ${lit(listPath)},
                 ["method"] = "GET",
                 ["params"] = listParams,${'' === listQueryLines ? '' : `
                 ["query"] = listQuery,`}
@@ -446,20 +457,20 @@ ${loadSkipBlock}        if (setup.Live)
                 return;
             }
             var firstEnt = Helpers.ToMapAny(listData[0]);
-            if (firstEnt == null || !firstEnt.TryGetValue("${discovery.field}", out var firstId) || firstId == null)
+            if (firstEnt == null || !firstEnt.TryGetValue(${lit(discovery.field)}, out var firstId) || firstId == null)
             {
                 TestRunner.LiveMiss(LIVE_STRICT, "Live load blocked: discovery returned no usable identity");
                 return;
             }
-            pathParams["${discovery.param}"] = firstId;
+            pathParams[${lit(discovery.param)}] = firstId;
 `)
           for (const p of ancestorParams) {
-            Content(`            pathParams["${p.n}"] = setup.Idmap["${liveKey(p)}"];
+            Content(`            pathParams[${lit(p.n)}] = setup.Idmap[${lit(liveKey(p))}];
 `)
           }
         } else if (loadParams.length > 0) {
           for (const p of loadParams) {
-            Content(`            pathParams["${p.n}"] = StructUtils.GetProp(setup.Idmap, "${liveKey(p)}");
+            Content(`            pathParams[${lit(p.n)}] = StructUtils.GetProp(setup.Idmap, ${lit(liveKey(p))});
 `)
           }
         }
@@ -470,7 +481,7 @@ ${loadSkipBlock}        if (setup.Live)
         {
 `)
           for (let i = 0; i < loadParams.length; i++) {
-            Content(`            pathParams["${loadParams[i].n}"] = "direct0${i + 1}";
+            Content(`            pathParams[${lit(loadParams[i].n)}] = "direct0${i + 1}";
 `)
           }
         }
@@ -481,7 +492,7 @@ ${loadSkipBlock}        if (setup.Live)
       Content(`
         var result = client.Direct(new Dictionary<string, object?>
         {
-            ["path"] = "${loadPath}",
+            ["path"] = ${lit(loadPath)},
             ["method"] = "GET",
 `)
       if (needsQuery) {
@@ -521,6 +532,7 @@ ${loadSkipBlock}        if (setup.Live)
                 Assert.True(Equals(dataMap["id"], "direct01"),
                     $"expected data.id to be direct01, got {dataMap["id"]}");
             }
+            Assert.Equal(setup.Body, result.GetValueOrDefault("text") as string);
 
             Assert.True(setup.Calls.Count == 1,
                 $"expected 1 call, got {setup.Calls.Count}");
@@ -547,6 +559,7 @@ ${loadSkipBlock}        if (setup.Live)
         public List<Dictionary<string, object?>> Calls = new();
         public bool Live;
         public Dictionary<string, object?> Idmap = new();
+        public string Body = "";
     }
 
     private static ${entity.Name}DirectSetupResult ${entity.Name}DirectSetup(object? mockres)
@@ -557,28 +570,22 @@ ${loadSkipBlock}        if (setup.Live)
 
         var env = TestRunner.EnvOverride(new Dictionary<string, object?>
         {
-            ["${entidEnvVar}"] = new Dictionary<string, object?>(),
-            ["${ENVVAR.live}"] = "FALSE",${apikeyEnvEntry}${serverEnvEntry}
+            [${lit(entidEnvVar)}] = new Dictionary<string, object?>(),
+            [${lit(ENVVAR.live)}] = "FALSE",${apikeyEnvEntry}${serverEnvEntry}
         });
 
-        var live = Equals(env["${ENVVAR.live}"], "TRUE");
+        var live = Equals(env[${lit(ENVVAR.live)}], "TRUE");
 
         if (live)
         {
             // sdk-test-control.json's test.client.options goes UNDER the
             // generated fields: it adds to the live client, it does not
             // redirect it, so the generated entries overwrite it here.
-            var liveOpts = TestRunner.LiveClientOptions();
-            foreach (var _kv in new Dictionary<string, object?>
-            {${apikeyLiveField}${serverLiveField}
-            })
-            {
-                liveOpts[_kv.Key] = _kv.Value;
-            }
-            var liveClient = new ${Name}SDK(liveOpts);
+            var liveOpts = TestRunner.LiveClientOptions();${apikeyLiveField}${serverLiveField}
+            var liveClient = new ${Name}SDK(TestRunner.AtPath(liveOpts));
 
             var idmap = new Dictionary<string, object?>();
-            var entidRaw = env["${entidEnvVar}"];
+            var entidRaw = env[${lit(entidEnvVar)}];
             if (entidRaw is string entidStr && entidStr.StartsWith("{"))
             {
                 try
@@ -597,7 +604,7 @@ ${loadSkipBlock}        if (setup.Live)
             }
 ${0 === exampleIds.length ? '' : `            // A path parameter's example stands in for an id *_ENTID does not give.
             idmap = new Dictionary<string, object?>(idmap);
-${exampleIds.map(([key, ex]) => `            idmap.TryAdd("${key}", ${formatCsValue(ex)});
+${exampleIds.map(([key, ex]) => `            idmap.TryAdd(${lit(key)}, ${formatCsValue(ex)});
 `).join('')}`}
             return new ${entity.Name}DirectSetupResult
             {
@@ -607,6 +614,9 @@ ${exampleIds.map(([key, ex]) => `            idmap.TryAdd("${key}", ${formatCsVa
                 Idmap = idmap,
             };
         }
+
+        var mockdata = mockres ?? new Dictionary<string, object?> { ["id"] = "direct01" };
+        var body = JsonSerializer.Serialize(mockdata);
 
         Func<string, Dictionary<string, object?>, Dictionary<string, object?>> mockFetch =
             (url, init) =>
@@ -621,19 +631,20 @@ ${exampleIds.map(([key, ex]) => `            idmap.TryAdd("${key}", ${formatCsVa
                     ["status"] = 200,
                     ["statusText"] = "OK",
                     ["headers"] = new Dictionary<string, object?>(),
-                    ["json"] = (Func<object?>)(() =>
-                        mockres ?? new Dictionary<string, object?> { ["id"] = "direct01" }),
+                    ["json"] = (Func<object?>)(() => mockdata),
+                    ["body"] = body,
                 };
             };
 
-        var client = new ${Name}SDK(new Dictionary<string, object?>
+        var client = new ${Name}SDK(TestRunner.AtPath(new Dictionary<string, object?>
         {
+            ["auth"] = new Dictionary<string, object?> { ["active"] = false },
             ["base"] = "http://localhost:8080",
             ["system"] = new Dictionary<string, object?>
             {
                 ["fetch"] = mockFetch,
             },
-        });
+        }));
 
         return new ${entity.Name}DirectSetupResult
         {
@@ -641,6 +652,7 @@ ${exampleIds.map(([key, ex]) => `            idmap.TryAdd("${key}", ${formatCsVa
             Calls = calls,
             Live = false,
             Idmap = new Dictionary<string, object?>(),
+            Body = body,
         };
     }
 }

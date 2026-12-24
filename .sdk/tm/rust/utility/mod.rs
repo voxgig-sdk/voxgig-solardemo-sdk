@@ -4,12 +4,15 @@
 
 pub mod voxgigstruct;
 
+pub mod binary;
 pub mod clean;
+pub mod codec;
 pub mod done;
 pub mod feature_add;
 pub mod feature_hook;
 pub mod feature_init;
 pub mod fetcher;
+pub mod transfer;
 pub mod jsonparse;
 pub mod make_context;
 pub mod make_error;
@@ -22,6 +25,8 @@ pub mod make_result;
 pub mod make_spec;
 pub mod make_url;
 pub mod media;
+pub mod op_key;
+pub mod option;
 pub mod param;
 pub mod prepare_auth;
 pub mod prepare_body;

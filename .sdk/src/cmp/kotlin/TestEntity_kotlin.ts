@@ -1,4 +1,5 @@
-import { flowSteps, opReachable, invalidRequest, flowLoadRoute, flowLoadReadsRecord, fact } from '@voxgig/sdkgen'
+import { stringLiteral, flowSteps, opReachable, invalidRequest, flowLoadRoute, flowLoadReadsRecord, fact, fileContentDigest, hasLiveScenarios, entityClassName, entityCollection, routeParams, routeDirectPath } from '@voxgig/sdkgen'
+import { flowOwnIdParams, flowRemoveChecked, optionPath } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -26,7 +27,12 @@ import {
 } from '@voxgig/sdkgen'
 
 
-import { kotlinVarName } from './utility_kotlin'
+import { kotlinVarName, kotlinString } from './utility_kotlin'
+
+import { LANG } from './Language_kotlin'
+
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
 
 
 // Convert snake_case to camelCase for Kotlin variable names.
@@ -54,14 +60,14 @@ function liveFlowGate(entity: any, needs: any, identity: any, entidEnv: string, 
   strict: boolean, hasSteps: boolean): string {
   let out = ''
   for (const [k, ex] of needs.examples || []) {
-    out += `    if (setup.live && (setup.syntheticOnly || setup.idmap?.get(${JSON.stringify(k)}) == null)) {
-      setup.idmap?.put(${JSON.stringify(k)}, ${kotlinIdLit(ex)})
+    out += `    if (setup.live && (setup.syntheticOnly || setup.idmap?.get(${lit(k)}) == null)) {
+      setup.idmap?.put(${lit(k)}, ${kotlinIdLit(ex)})
     }
 `
   }
   if (0 < needs.keys.length) {
     out += `    if (setup.live) {
-      for (liveKey in arrayOf<String>(${needs.keys.map((k: string) => JSON.stringify(k)).join(', ')})) {
+      for (liveKey in arrayOf<String>(${needs.keys.map((k: string) => lit(k)).join(', ')})) {
         if (setup.syntheticOnly || setup.idmap?.get(liveKey) == null) {
           RunnerSupport.liveMiss(LIVE_STRICT, "Live entity test blocked: needs " + liveKey + " via ${entidEnv}")
         }
@@ -71,7 +77,7 @@ function liveFlowGate(entity: any, needs: any, identity: any, entidEnv: string, 
   }
   if (null != needs.blocked) {
     out += `    if (setup.live) {
-      RunnerSupport.liveMiss(LIVE_STRICT, "Live entity test blocked: " + ${JSON.stringify(needs.blocked)})
+      RunnerSupport.liveMiss(LIVE_STRICT, "Live entity test blocked: " + ${lit(needs.blocked)})
     }
 `
   }
@@ -80,10 +86,10 @@ function liveFlowGate(entity: any, needs: any, identity: any, entidEnv: string, 
   }
   out += '    val client = setup.client\n'
   if (null != needs.record) {
-    const id = `setup.idmap?.get(${JSON.stringify(needs.record)})`
+    const id = `setup.idmap?.get(${lit(needs.record)})`
     out += `    if (setup.live) {
-      RunnerSupport.liveExisting(setup.data!!, LIVE_STRICT, ${JSON.stringify(entity.name)},
-        ${JSON.stringify(identity.field)}, ${id}) {
+      RunnerSupport.liveExisting(setup.data!!, LIVE_STRICT, ${lit(entity.name)},
+        ${lit(identity.field)}, ${id}) {
         listOf(linkedMapOf<String, Any?>("id" to ${id}))
       }
     }
@@ -91,17 +97,17 @@ function liveFlowGate(entity: any, needs: any, identity: any, entidEnv: string, 
   }
   if (null != needs.discover) {
     const match = 'linkedMapOf<String, Any?>(' + Object.entries(needs.discover)
-      .map(([k, v]: any) => `${JSON.stringify(k)} to setup.idmap?.get(${JSON.stringify(v)})`)
+      .map(([k, v]: any) => `${lit(k)} to setup.idmap?.get(${lit(v)})`)
       .concat(liveRouteExamples(entity, 'list', Object.keys(needs.discover))
-        .map(([k, ex]) => `${JSON.stringify(k)} to ${kotlinLit(ex)}`)).join(', ') + ')'
+        .map(([k, ex]) => `${lit(k)} to ${kotlinLit(ex)}`)).join(', ') + ')'
     const omit = needs.unrouted || []
-    const given = `if (setup.syntheticOnly) null else setup.idmap?.get(${JSON.stringify(identity.key)})`
+    const given = `if (setup.syntheticOnly) null else setup.idmap?.get(${lit(identity.key)})`
     out += `    if (setup.live) {
       val liveId: Any? = ${undefined === identity.ex ? given : `(${given}) ?: ${kotlinIdLit(identity.ex)}`}
 ${0 === omit.length ? '' : `      val liveMatch = ${match}
 ${liveOmit(omit, 'liveMatch', '      ')}`}      RunnerSupport.livePace()
-      RunnerSupport.liveExisting(setup.data!!, LIVE_STRICT, ${JSON.stringify(entity.name)},
-        ${JSON.stringify(identity.field)}, liveId) {
+      RunnerSupport.liveExisting(setup.data!!, LIVE_STRICT, ${lit(entity.name)},
+        ${lit(identity.field)}, liveId) {
         client.${accessor}(null).list(${0 === omit.length ? match : 'liveMatch'}, null)
       }
     }
@@ -123,10 +129,16 @@ const TestEntity = cmp(function TestEntity(props: any) {
   const kotlinpackage: string = props.kotlinpackage
 
   const basicflow: ModelEntityFlow | undefined =
-    getModelPath(model, `main.${KIT}.flow.Basic${nom(entity, 'Name')}Flow`)
-  if (null == basicflow || true !== basicflow.active) {
+    getModelPath(model, `main.${KIT}.flow.Basic${nom(entity, 'Name')}Flow`, { required: false })
+  const fileflow: any =
+    getModelPath(model, `main.${KIT}.flow.File${nom(entity, 'Name')}Flow`, { required: false })
+  const dobasic = null != basicflow && true === basicflow.active
+  const dofile = null != fileflow && true === fileflow.active && 'file' === fileflow.kind &&
+    (null == (entity as any).session || false === (entity as any).session.active)
+  if (!dobasic && !dofile) {
     return
   }
+  const setupflow: ModelEntityFlow = dobasic ? basicflow as ModelEntityFlow : fileflow
 
   const ENVVAR = fact(model.main[KIT], 'env')
   const PROJUPPER = ENVVAR.prefix
@@ -141,18 +153,21 @@ const TestEntity = cmp(function TestEntity(props: any) {
   const serverEnvEntry = svars.map((v: any) =>
     `      envm[${kotlinLit(ENVVAR.server[v.name])}] = ${kotlinLit(v.dflt)}\n`).join('')
   const serverLiveField = 0 === svars.length ? '' :
-    '        liveOpts["server"] = linkedMapOf<String, Any?>(' + svars.map((v: any) =>
-      kotlinLit(v.name) + ' to env[' + kotlinLit(ENVVAR.server[v.name]) + ']').join(', ') + ')\n'
+    '        RunnerSupport.place(liveOpts, ' +
+      kotlinLit(optionPath(model, 'server.variable') ?? 'server.variable') + ', linkedMapOf<String, Any?>(' +
+      svars.map((v: any) => kotlinLit(v.name) + ' to env[' + kotlinLit(ENVVAR.server[v.name]) + ']')
+        .join(', ') + '))\n'
 
-  const idnames = buildIdNames(entity, basicflow)
+  const idnames = [...new Set([...buildIdNames(entity, setupflow),
+    ...(dofile ? buildIdNames(entity, fileflow) : [])])]
 
-  const allSteps = Object.values(flowSteps(basicflow)) as any[]
+  const allSteps = Object.values(flowSteps(setupflow)) as any[]
   const updateData = Object.entries(Object.assign({}, ...allSteps
     .filter((s: any) => 'update' === s.o || 'patch' === s.o).map((s: any) => s.d || {})))
     .filter(([k]: any) => k !== 'id' && !k.endsWith('$'))
   const aliases = updateData.map(([k, v]: any) => [k, v])
 
-  const genCtx: GenCtx = { model, entity, kotlinpackage, flow: basicflow, PROJUPPER, accessor }
+  const genCtx: GenCtx = { model, entity, kotlinpackage, flow: setupflow, PROJUPPER, accessor }
 
   const strict = liveStrict(model, target.name)
 
@@ -196,13 +211,16 @@ ${liveStrictNote(strict, '//', '  ')}
     val ent = testsdk.${accessor}(null)
     assertNotNull(ent, "expected non-null ${entity.name} entity")
   }
+${dofile ? fileFlowTest(model, entity, fileflow, kotlinpackage, accessor, ENVVAR) : ''}`)
 
+    if (dobasic) {
+    Content(`
   @Test
   fun basic() {
     val setup = ${accessor}BasicSetup(null)
     // Per-op sdk-test-control.json skip.
     val mode = if (setup.live) "live" else "unit"
-    for (op in arrayOf<String>(${stepOps.map(o => `"${o}"`).join(', ')})) {
+    for (op in arrayOf<String>(${stepOps.map(o => `${lit(o)}`).join(', ')})) {
       val reason = RunnerSupport.skipReason("entityOp", "${entity.name}.\$op", mode)
       Assumptions.assumeTrue(
         reason == null,
@@ -244,7 +262,7 @@ ${liveStrictNote(strict, '//', '  ')}
 `)
     }
 
-    for (const { getOnly, plan, runs } of liveGates(entity, basicflow)) {
+    for (const { getOnly, plan, runs } of liveGates(entity, basicflow as ModelEntityFlow)) {
       Content(`    if (setup.live${getOnly ? ` && "TRUE" == System.getenv(${kotlinLit(LIVE_GETONLY_ENV)})` : ''}) {
 ${liveExcludedLines(plan).map((line) => '      println(' + kotlinLit(line) + ')\n').join('')}`)
       if (!runs) {
@@ -263,14 +281,15 @@ ${liveExcludedLines(plan).map((line) => '      println(' + kotlinLit(line) + ')\
       }
     }
 
-    flowBody(basicflow)
+    flowBody(basicflow as ModelEntityFlow)
 
     Content(`  }
 
 `)
+    }
 
     // The stream test lists with no match, so a bare call must reach a route.
-    const flowHasList = allSteps.some((s: any) => s.o === 'list') &&
+    const flowHasList = dobasic && allSteps.some((s: any) => s.o === 'list') &&
       opReachable((entity.op as any)?.list, [])
     if (flowHasList) {
       Content(`  @Test
@@ -280,7 +299,7 @@ ${liveExcludedLines(plan).map((line) => '      println(' + kotlinLit(line) + ')\
         "streaming" to linkedMapOf<String, Any?>("active" to true),
       ),
     )
-    val setup = ${accessor}BasicSetup(streamingActive)
+    val setup = ${accessor}BasicSetup(if (hasFeature("streaming")) streamingActive else null)
     Assumptions.assumeFalse(
       setup.live,
       "stream test streams the seeded fixture data (unit mode only)",
@@ -309,7 +328,11 @@ ${liveExcludedLines(plan).map((line) => '      println(' + kotlinLit(line) + ')\
 `)
     }
 
-    Content(failureTests(SDK, entity, accessor))
+    if (dobasic) {
+      Content(failureTests(SDK, entity, accessor))
+    }
+    Content(routeTest(SDK, entity, accessor))
+    Content(directRouteTest(SDK, model, entity))
 
     // Setup function (companion object).
     Content(`  companion object {
@@ -319,7 +342,7 @@ ${liveExcludedLines(plan).map((line) => '      println(' + kotlinLit(line) + ')\
       val entityData: MutableMap<String, Any?>
       try {
         val entityDataSource = Files.readString(Paths.get(
-            "${ctx$.stdrep.SDKREL}", ".sdk", "test", "entity", "${entity.name}", "${entity.Name}TestData.json"))
+            ${lit(ctx$.stdrep.SDKREL)}, ".sdk", "test", "entity", ${lit(entity.name)}, "${entity.Name}TestData.json"))
         entityData = Helpers.toMapAny(Json.parse(entityDataSource)) ?: linkedMapOf()
       } catch (e: Exception) {
         throw AssertionError("failed to read ${entity.name} test data: " + e.message, e)
@@ -328,14 +351,14 @@ ${fixtureIdentity(entity)}
       val options = linkedMapOf<String, Any?>()
       options["entity"] = entityData["existing"]
 
-      var client = ${SDK}.testSDK(options, extra)
+      var client = ${SDK}.testSDK(options, extra?.let { RunnerSupport.atPath(it) })
 
       // Generate idmap via transform, matching TS pattern.
       val idnames = mutableListOf<Any?>()
 `)
 
     for (const n of idnames) {
-      Content(`      idnames.add("${n}")
+      Content(`      idnames.add(${lit(n)})
 `)
     }
 
@@ -346,16 +369,16 @@ ${fixtureIdentity(entity)}
           "}]}"))
 
       // Whether *_ENTID supplied the idmap, read before envOverride consumes it.
-      val entidEnvRaw = RunnerSupport.getenv("${entidEnvVar}")
+      val entidEnvRaw = RunnerSupport.getenv(${lit(entidEnvVar)})
       val idmapOverridden = entidEnvRaw != null && entidEnvRaw.trim().startsWith("{")
 
       val envm = linkedMapOf<String, Any?>()
-      envm["${entidEnvVar}"] = idmap
-      envm["${ENVVAR.live}"] = "FALSE"
+      envm[${lit(entidEnvVar)}] = idmap
+      envm[${lit(ENVVAR.live)}] = "FALSE"
       envm["${PROJUPPER}_TEST_EXPLAIN"] = "FALSE"
-${authActive ? `      envm["${ENVVAR.apikey}"] = ""\n` : ''}${authSecret ? `      envm["${ENVVAR.secret}"] = ""\n` : ''}${serverEnvEntry}      val env = RunnerSupport.envOverride(envm)
+${authActive ? `      envm[${lit(ENVVAR.apikey)}] = ""\n` : ''}${authSecret ? `      envm[${lit(ENVVAR.secret)}] = ""\n` : ''}${serverEnvEntry}      val env = RunnerSupport.envOverride(envm)
 
-      var idmapResolved = Helpers.toMapAny(env["${entidEnvVar}"])
+      var idmapResolved = Helpers.toMapAny(env[${lit(entidEnvVar)}])
       if (idmapResolved == null) {
         idmapResolved = Helpers.toMapAny(idmap) ?: linkedMapOf()
       }
@@ -363,21 +386,21 @@ ${authActive ? `      envm["${ENVVAR.apikey}"] = ""\n` : ''}${authSecret ? `    
 
     for (const [key, val] of aliases) {
       Content(`      // Add ${key} alias for update test.
-      if (idmapResolved["${key}"] == null) {
-        idmapResolved["${key}"] = idmapResolved["${val}"]
+      if (idmapResolved[${lit(key)}] == null) {
+        idmapResolved[${lit(key)}] = idmapResolved[${lit(val)}]
       }
 `)
     }
 
     Content(`
-      val live = "TRUE" == env["${ENVVAR.live}"]
+      val live = "TRUE" == env[${lit(ENVVAR.live)}]
       if (live) {
         // sdk-test-control.json's test.client.options seeds the live
         // client; the generated fields below overwrite anything they name.
         val liveOpts = RunnerSupport.liveClientOptions()
-${authActive ? `        liveOpts["apikey"] = env["${ENVVAR.apikey}"]\n` : ''}${authSecret ? `        liveOpts["secret"] = env["${ENVVAR.secret}"]\n` : ''}${serverLiveField}        // An empty map, not null: merge answers null when its last entry is null.
+${authActive ? `        liveOpts.putAll(RunnerSupport.credential(env[${lit(ENVVAR.apikey)}]${authSecret ? `, env[${lit(ENVVAR.secret)}]` : ''}))\n` : ''}${serverLiveField}        // An empty map, not null: merge answers null when its last entry is null.
         val mergedOpts = Struct.merge(Struct.jt(liveOpts, extra ?: linkedMapOf<String, Any?>()))
-        client = ${SDK}(Helpers.toMapAny(mergedOpts))
+        client = ${SDK}(Helpers.toMapAny(mergedOpts)?.let { RunnerSupport.atPath(it) })
       }
 
       val setup = RunnerSupport.EntityTestSetup()
@@ -426,12 +449,12 @@ const generateCreate: OpGen = (ctx, step, index) => {
 
   const decl = hasDatvar ? '' : 'var '
   Content(`    ${decl}${datavar}: MutableMap<String, Any?> = (Helpers.toMapAny(Struct.getprop(
-        Struct.getpath(setup.data, "new.${entity.name}"), "${ref}")) ?: linkedMapOf())
+        Struct.getpath(setup.data, "new.${entity.name}"), ${lit(ref)})) ?: linkedMapOf())
 `)
 
   const matchEntries = getMatchEntries(step)
   for (const [key, val] of matchEntries) {
-    Content(`    ${datavar}["${key}"] = setup.idmap!!["${val}"]
+    Content(`    ${datavar}[${lit(key)}] = setup.idmap!![${lit(val)}]
 `)
   }
 
@@ -469,7 +492,7 @@ const generateList: OpGen = (ctx, step, index) => {
   Content(`    val ${matchvar} = linkedMapOf<String, Any?>()
 `)
   for (const [key, val] of matchEntries) {
-    Content(`    ${matchvar}["${key}"] = setup.idmap!!["${val}"]
+    Content(`    ${matchvar}[${lit(key)}] = setup.idmap!![${lit(val)}]
 `)
   }
   Content(liveFill(entity, step, matchvar, flow))
@@ -551,7 +574,7 @@ const generateUpdate: OpGen = (ctx, step, index) => {
   if (step.d) {
     const dataEntries = Object.entries(step.d).filter(([k]: any) => k !== 'id' && !k.endsWith('$'))
     for (const [key] of dataEntries) {
-      Content(`    ${datavar}Up["${key}"] = setup.idmap!!["${key}"]
+      Content(`    ${datavar}Up[${lit(key)}] = setup.idmap!![${lit(key)}]
 `)
     }
   }
@@ -562,7 +585,7 @@ const generateUpdate: OpGen = (ctx, step, index) => {
         const fieldname = step.i.textfield
         const fieldvalue = spec.def?.mark ?? `Mark01-${ref}`
         Content(`
-    val ${markdefvar}Name = "${fieldname}"
+    val ${markdefvar}Name = ${lit(fieldname)}
     val ${markdefvar}Value = "${fieldvalue}_" + setup.now
     ${datavar}Up[${markdefvar}Name] = ${markdefvar}Value
 `)
@@ -667,14 +690,34 @@ const generateRemove: OpGen = (ctx, step, index) => {
   }
   Content(`    val ${matchvar} = linkedMapOf<String, Any?>()
     ${matchvar}["id"] = ${srcdatavar}[${rid(entity)}]
-${parentMatch(step, matchvar)}    ${entvar}.remove(${matchvar}, null)
+${parentMatch(step, matchvar, entity, srcdatavar)}`)
+  const checked = flowRemoveChecked(entity, step)
+  if (checked) {
+    Content(`    if (!setup.live) {
+      assertTrue(RunnerSupport.liveSameId(Helpers.toMapAny((${entvar}.load(${matchvar}, null) as SdkEntity).data())?.get(${rid(entity)}), ${srcdatavar}[${rid(entity)}]), "the record loads before remove")
+    }
 `)
+  }
+  Content(`    ${entvar}.remove(${matchvar}, null)
+`)
+  if (checked) {
+    Content(`    if (!setup.live) {
+      val ${matchvar}Gone = try {
+        ${entvar}.load(${matchvar}, null)
+        false
+      } catch (err: RuntimeException) {
+        err is SdkError && err.notFound
+      }
+      assertTrue(${matchvar}Gone, "the removed record must not load")
+    }
+`)
+  }
 }
 
 
 // The record field the entity's identity is read from, as a Kotlin string.
 function rid(entity: any): string {
-  return JSON.stringify(entityRecordIdField(entity))
+  return lit(entityRecordIdField(entity))
 }
 
 
@@ -687,7 +730,7 @@ const LIVE_PACE = `    if (setup.live) {
 // A result's identity matches the one asked for, live only as the live
 // entity harness compares it.
 function sameId(compares: boolean, result: string, expected: string, message: string): string {
-  const check = `assertTrue(RunnerSupport.liveSameId(${result}, ${expected}), ${JSON.stringify(message)})`
+  const check = `assertTrue(RunnerSupport.liveSameId(${result}, ${expected}), ${lit(message)})`
   return !compares ? `    if (!setup.live) {
       ${check}
     }
@@ -701,11 +744,11 @@ function sameId(compares: boolean, result: string, expected: string, message: st
 function fixtureIdentity(entity: any): string {
   const field = entityRecordIdField(entity)
   return 'id' === field ? '' : `
-      ((entityData["existing"] as? Map<*, *>)?.get(${JSON.stringify(entity.name)}) as? Map<*, *>)?.values?.forEach { fixtureRec ->
+      ((entityData["existing"] as? Map<*, *>)?.get(${lit(entity.name)}) as? Map<*, *>)?.values?.forEach { fixtureRec ->
         @Suppress("UNCHECKED_CAST")
         val fixtureRecMap = fixtureRec as? MutableMap<String, Any?>
         if (fixtureRecMap != null && fixtureRecMap["id"] != null) {
-          fixtureRecMap[${JSON.stringify(field)}] = fixtureRecMap["id"]
+          fixtureRecMap[${lit(field)}] = fixtureRecMap["id"]
         }
       }
 `
@@ -732,24 +775,27 @@ function liveFill(entity: any, step: any, matchvar: string, flow: any): string {
   const fills = liveStepExamples(entity, step, flow)
   const omit = liveUnrouted(entity, step, flow)
   return 0 === fills.length + omit.length ? '' : `    if (setup.live) {
-${fills.map(([k, ex]) => `      ${matchvar}[${JSON.stringify(k)}] = ${kotlinLit(ex)}\n`).join('')}${liveOmit(omit, matchvar, '      ')}    }
+${fills.map(([k, ex]) => `      ${matchvar}[${lit(k)}] = ${kotlinLit(ex)}\n`).join('')}${liveOmit(omit, matchvar, '      ')}    }
 `
 }
 
 
 // A binding the live route does not take is sent only as *_ENTID gives it.
 function liveOmit(omit: [string, string][], matchvar: string, indent: string): string {
-  return omit.map(([name, key]) => `${indent}if (setup.syntheticOnly || setup.idmap?.get(${JSON.stringify(key)}) == null) {
-${indent}  ${matchvar}.remove(${JSON.stringify(name)})
+  return omit.map(([name, key]) => `${indent}if (setup.syntheticOnly || setup.idmap?.get(${lit(key)}) == null) {
+${indent}  ${matchvar}.remove(${lit(name)})
 ${indent}}
 `).join('')
 }
 
 
-function parentMatch(step: any, matchvar: string): string {
+function parentMatch(step: any, matchvar: string, entity?: any, srcdatavar?: string): string {
+  const own = null == srcdatavar ? [] : flowOwnIdParams(entity, step)
   return Object.entries(step.m || {})
     .filter(([k]: any) => k !== 'id' && !k.endsWith('$'))
-    .map(([key, val]: any) => `    ${matchvar}["${key}"] = setup.idmap?.get("${key}") ?: setup.idmap?.get("${val}")
+    .map(([key, val]: any) => own.includes(key) ?
+      `    ${matchvar}[${lit(key)}] = ${srcdatavar}[${lit(key)}] ?: ${srcdatavar}[${rid(entity)}]
+` : `    ${matchvar}[${lit(key)}] = setup.idmap?.get(${lit(key)}) ?: setup.idmap?.get(${lit(val)})
 `).join('')
 }
 
@@ -760,22 +806,22 @@ function parentMatch(step: any, matchvar: string): string {
 function loadMatch(entity: any, step: any, matchvar: string, srcdatavar: string): string {
   const route = flowLoadRoute(entity, step)
   if (null == route) {
-    return parentMatch(step, matchvar)
+    return parentMatch(step, matchvar, entity, null == entity.id ? undefined : srcdatavar)
   }
   if (route.offline) {
     const own = route.args.filter((arg) => null != arg.field)
     return parentMatch(step, matchvar) + (0 === own.length ? '' : `    if (!setup.live) {
-${own.map((arg, i) => `      val own${i} = ${srcdatavar}["${arg.field}"]
+${own.map((arg, i) => `      val own${i} = ${srcdatavar}[${lit(arg.field)}]
       if (own${i} is String || own${i} is Number || own${i} is Boolean) {
-        ${matchvar}["${arg.name}"] = own${i}
+        ${matchvar}[${lit(arg.name)}] = own${i}
       }
 `).join('')}    }
 `)
   }
   return route.args.map((arg) => {
-    const bound = arg.idmap.map((key) => `setup.idmap?.get("${key}")`).join(' ?: ')
-    return `    ${matchvar}["${arg.name}"] = ${null == arg.field ? bound :
-      `${srcdatavar}["${arg.field}"].let { if (it is String || it is Number || it is Boolean) it else ${bound} }`}
+    const bound = arg.idmap.map((key) => `setup.idmap?.get(${lit(key)})`).join(' ?: ')
+    return `    ${matchvar}[${lit(arg.name)}] = ${null == arg.field ? bound :
+      `${srcdatavar}[${lit(arg.field)}].let { if (it is String || it is Number || it is Boolean) it else ${bound} }`}
 `
   }).join('')
 }
@@ -788,6 +834,168 @@ const GENERATE_OP: Record<string, OpGen> = {
   patch: generateUpdate,
   load: generateLoad,
   remove: generateRemove,
+}
+
+
+// The entity's file flow: each step moves content the model describes by
+// size and seed, through the slot's handle, a binary field, or the raw body,
+// and a read compares with what the flow wrote. Steps switched off are left
+// out, as in a basic flow.
+function fileFlowTest(model: any, entity: any, flow: any, pkg: string, accessor: string,
+  ENVVAR: any): string {
+  const cls = pkg + '.entity.' + entityClassName(entity, entityCollection(model))
+  const steps: any[] = (flowSteps(flow) as any[]).filter((step: any) => false !== step.a)
+  const writes = steps.some((step: any) => 'create' === step.o ||
+    (step.f || []).some((file: any) => 'put' === file.dir))
+  const ops = [...new Set(steps.map((step: any) => step.o))]
+  const created = steps.some((step: any) => 'create' === step.o)
+  const idfield = entityRecordIdField(entity)
+  const lit = (v: any) => JSON.stringify(v).replace(/\$/g, '\\$')
+  const content = (file: any) =>
+    `RunnerSupport.fileContent(${lit(file.content)}, ${Number(file.size)}, ${Number(file.seed)})`
+  const source = (file: any) => 'bytes' === file.content ?
+    `client.binary.bytes(${content(file)} as ByteArray)` : `${content(file)} as String`
+  const handle = (file: any) => '' === (file.action ?? '') ? 'binary()' :
+    `binary(${lit(file.action)})`
+  const action = (file: any) => '' === (file.action ?? '') ? '' : `, "\\$action" to ${lit(file.action)}`
+
+  const lines: string[] = []
+  for (const step of steps) {
+    const files: any[] = step.f || []
+    const suffix = kvar('x' + (step.i?.suffix ?? '')).slice(1)
+    const match = 'linkedMapOf<String, Any?>(' + Object.entries(step.m || {})
+      .filter(([k]) => !k.endsWith('$'))
+      .map(([k, v]) => lit(k) + ' to ' + ('id' === k && created ? `record[${lit(idfield)}]` :
+        `(setup.idmap?.get(${lit(v)}) ?: setup.idmap?.get(${lit(k)}))`))
+      .join(', ') + ')'
+    const merged = (extra: string) => `(${match} + linkedMapOf<String, Any?>(${extra})).toMutableMap()`
+
+    lines.push(`
+    // ${step.o.toUpperCase()}${0 < files.length ? ': ' + files.map((f) =>
+      f.via + ' ' + (f.field ?? (f.action || '(own)')) + ' ' + f.dir).join(', ') : ''}`)
+
+    if ('create' === step.o) {
+      const create = 'create' + suffix
+      lines.push(`    val ${create} = LinkedHashMap(Helpers.toMapAny(Struct.getprop(
+      Struct.getpath(setup.data, ${lit('new.' + entity.name)}), ${lit(step.i?.ref ?? entity.name + '_ref01')}))
+      ?: linkedMapOf<String, Any?>())`)
+      for (const [k, v] of Object.entries(step.m || {})) {
+        if (!k.endsWith('$')) lines.push(`    ${create}[${lit(k)}] = setup.idmap?.get(${lit(v)})`)
+      }
+      for (const file of files) {
+        const key = 'field' === file.via ? file.field : '$body'
+        lines.push(`    ${create}[${lit(key)}] = ${source(file)}`)
+        if ('' !== (file.action ?? '')) lines.push(`    ${create}["\\$action"] = ${lit(file.action)}`)
+      }
+      lines.push(`    record.clear()
+    record.putAll(Helpers.toMapAny((client.${accessor}(null).create(${create}, null) as SdkEntity).data())
+      ?: linkedMapOf())
+    assertNotNull(record[${lit(idfield)}], "expected the created record to have its identity")
+    moved += ${files.length}`)
+      continue
+    }
+
+    if ('remove' === step.o) {
+      lines.push(`    at(${match}).remove(${match}, null)`)
+      continue
+    }
+
+    for (const file of files) {
+      const got = 'got' + suffix
+      if ('put' === file.dir && 'slot' === file.via) {
+        lines.push(`    at(${match}).${handle(file)}.put(${source(file)})`)
+      }
+      else if ('put' === file.dir && 'text' === file.content) {
+        lines.push(`    if (setup.live) {
+      at(${match}).${step.o}(${merged(`"\\$body" to ${source(file)}${action(file)}`)}, null)
+    }`)
+      }
+      else if ('put' === file.dir) {
+        const key = 'field' === file.via ? file.field : '$body'
+        lines.push(`    at(${match}).${step.o}(${merged(`${lit(key)} to ${source(file)}${action(file)}`)}, null)`)
+      }
+      else if ('slot' === file.via) {
+        if (null == file.size) {
+          lines.push(`    if (!setup.live) {
+      fileSeed(client, setup.data, ${lit(entity.name)}, ${match}["id"], ${lit(file.action ?? '')})
+    }`)
+        }
+        lines.push(`    val ${got} = at(${match}).${handle(file)}.bytes()`)
+        lines.push(null == file.size ? `    assertTrue(0 < ${got}.size, "the read moved no byte")` :
+          `    org.junit.jupiter.api.Assertions.assertArrayEquals(${content(file)} as ByteArray, ${got})
+    assertEquals(${lit(fileContentDigest(file.content, file.size, file.seed))}, fileSha256(${got}))`)
+      }
+      else {
+        lines.push(`    if (setup.live) {
+      val ${got} = Helpers.toMapAny((at(${match}).load(${merged(action(file).replace(/^, /, ''))}, null) as SdkEntity).data())?.get("\\$body") as String?
+      ${null == file.size ? `assertTrue(!${got}.isNullOrEmpty(), "the read moved no text")` :
+          `assertEquals(${content(file)} as String, ${got})
+      assertEquals(${lit(fileContentDigest(file.content, file.size, file.seed))},
+        fileSha256((${got} ?: "").toByteArray(Charsets.ISO_8859_1)))`}
+    }`)
+      }
+      // The mock keeps no text body: a text step runs live only.
+      lines.push('text' === file.content ? `    if (setup.live) {
+      moved++
+    } else {
+      offline++
+    }` : '    moved++')
+    }
+  }
+
+  return `
+  // The ${flow.name}: each step moves content by the model's rule; a read
+  // compares with what was written and with the model's own digest of it.
+  @Test
+  fun file() {
+    val setup = ${accessor}BasicSetup(null)
+    val fmode = if (setup.live) "live" else "unit"
+    for (op in arrayOf<String>(${ops.map(lit).join(', ')})) {
+      val reason = RunnerSupport.skipReason("entityOp", "${entity.name}.\$op", fmode)
+      Assumptions.assumeTrue(
+        reason == null,
+        if (reason == null || "" == reason) "skipped via sdk-test-control.json" else reason,
+      )
+    }
+${writes ? `    Assumptions.assumeFalse(setup.live && "TRUE" == System.getenv(${lit(LIVE_GETONLY_ENV)}),
+      ${lit('GET-only live run: the ' + flow.name + ' flow writes')})
+` : ''}${hasLiveScenarios(model) ? `    Assumptions.assumeFalse(setup.live, "Covered by live operation scenarios")
+` : ''}    val client = setup.client
+    val record = linkedMapOf<String, Any?>()
+    var moved = 0
+    var offline = 0
+
+    // Each step addresses its record afresh: a read of text replaces an entity's data.
+    fun at(m: MutableMap<String, Any?>): ${cls} {
+      val ent = client.${accessor}(null) as ${cls}
+      ent.data((record + m).toMutableMap())
+      ent.match(m)
+      return ent
+    }
+
+    // The model's digest of what a read must return, independent of fileContent.
+    fun fileSha256(data: ByteArray): String =
+      java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(data))
+${lines.join('\n')}
+
+    println("file: ${flow.name} moved " + moved + " transfer(s), " + offline + " left to a live run")
+  }
+
+  // Offline, a read of content the flow did not write reads what the mock is
+  // seeded with, under the record it names, or with no id the first by key.
+  private fun fileSeed(client: ${pkg}.core.${model.const.Name}SDK, data: Any?, entity: String, id: Any?,
+      slot: String) {
+    val sid = id?.toString() ?: (Struct.keysof(Struct.getpath(data, "existing." + entity)).firstOrNull() ?: "")
+    for (feature in client.features) {
+      if ("test" == feature.name) {
+        feature.javaClass.getMethod("seedSlots", Any::class.java).invoke(feature,
+          linkedMapOf<String, Any?>(entity to linkedMapOf<String, Any?>(sid to
+            linkedMapOf<String, Any?>((if ("" == slot) "\\$body" else slot) to
+              RunnerSupport.fileContent("bytes", 64, 0)))))
+      }
+    }
+  }
+`
 }
 
 
@@ -828,9 +1036,9 @@ function failureTests(SDK: string, entity: ModelEntity, accessor: string): strin
       linkedMapOf<String, Any?>("ctrl" to linkedMapOf<String, Any?>("throw" to false))).toList()
 
     if (hasFeature("rbac")) {
-      val denied = ${SDK}.testSDK(null, linkedMapOf<String, Any?>(
+      val denied = ${SDK}.testSDK(null, RunnerSupport.atPath(linkedMapOf<String, Any?>(
         "feature" to linkedMapOf<String, Any?>(
-          "rbac" to linkedMapOf<String, Any?>("active" to true, "deny" to true))))
+          "rbac" to linkedMapOf<String, Any?>("active" to true, "deny" to true)))))
       val denyerr = assertThrows(SdkError::class.java) {
         denied.${accessor}(null).stream("list", null, null).toList()
       }
@@ -851,7 +1059,7 @@ function failureTests(SDK: string, entity: ModelEntity, accessor: string): strin
   @Test
   fun unexpected() {
     val hook = FailHook()
-    val client = ${SDK}(linkedMapOf<String, Any?>(
+    val client = RunnerSupport.extendedClient(linkedMapOf<String, Any?>(
       "feature" to linkedMapOf<String, Any?>("test" to linkedMapOf<String, Any?>("active" to true)),
       "extend" to mutableListOf<Any?>(hook)))
 
@@ -871,13 +1079,13 @@ function failureTests(SDK: string, entity: ModelEntity, accessor: string): strin
 
   if (null != bad) {
     const args = Object.entries(bad.args)
-      .map(([k, v]) => JSON.stringify(k) + ' to ' + JSON.stringify(v)).join(', ')
+      .map(([k, v]) => lit(k) + ' to ' + JSON.stringify(v)).join(', ')
     out += `  @Test
   fun validate() {
     Assumptions.assumeTrue(hasFeature("validate"), "feature not present in this SDK: validate")
-    val client = ${SDK}.testSDK(null, linkedMapOf<String, Any?>(
+    val client = ${SDK}.testSDK(null, RunnerSupport.atPath(linkedMapOf<String, Any?>(
       "feature" to linkedMapOf<String, Any?>(
-        "validate" to linkedMapOf<String, Any?>("active" to true))))
+        "validate" to linkedMapOf<String, Any?>("active" to true)))))
     val err = assertThrows(SdkError::class.java) {
       client.${accessor}(null).${bad.op}(linkedMapOf<String, Any?>(${args}), null)
     }
@@ -888,6 +1096,57 @@ function failureTests(SDK: string, entity: ModelEntity, accessor: string): strin
   }
 
   return out
+}
+
+
+// A create's path parameters are given on the entity, in the data, or by the
+// client's params option.
+function routeTest(SDK: string, entity: ModelEntity, accessor: string): string {
+  const params = routeParams((entity.op as any)?.create)
+  if (0 === params.length) {
+    return ''
+  }
+  const given = 'linkedMapOf<String, Any?>(' +
+    params.map((p) => lit(p.name) + ' to ' + JSON.stringify(p.value)).join(', ') + ')'
+  return `  @Test
+  fun createRoute() {
+    val client = ${SDK}.testSDK(null, null)
+    val byOption = ${SDK}.testSDK(null, RunnerSupport.atPath(linkedMapOf<String, Any?>("params" to ${given})))
+      .${accessor}(null)
+    for ((ent, data) in listOf(client.${accessor}(${given}) to linkedMapOf<String, Any?>(),
+        client.${accessor}(null) to ${given}, byOption to linkedMapOf<String, Any?>())) {
+      val explain = linkedMapOf<String, Any?>()
+      assertTrue(ent === ent.create(data, linkedMapOf<String, Any?>("explain" to explain)))
+      val url = ((explain["fetchdef"] as Map<*, *>)["url"]).toString()
+      for (v in ${given}.values) assertTrue(url.contains(v.toString()), url)
+    }
+  }
+
+`
+}
+
+
+// A direct() call of the create's route, written as the API names its
+// placeholders, takes them from the params option under the model's names.
+function directRouteTest(SDK: string, model: Model, entity: ModelEntity): string {
+  const path = routeDirectPath(model, (entity.op as any)?.create)
+  if ('' === path) {
+    return ''
+  }
+  const given = 'linkedMapOf<String, Any?>(' + routeParams((entity.op as any)?.create)
+    .map((p) => kotlinString(p.name) + ' to ' + JSON.stringify(p.value)).join(', ') + ')'
+  return `  @Test
+  fun directRoute() {
+    val given = ${given}
+    val fetchdef = ${SDK}.testSDK(null, RunnerSupport.atPath(linkedMapOf<String, Any?>("params" to given)))
+      .prepare(linkedMapOf<String, Any?>("path" to ${kotlinString(path)}, "method" to "GET"))
+    val url = fetchdef["url"].toString()
+    for (v in given.values) {
+      assertTrue(url.contains(v.toString()), url)
+    }
+  }
+
+`
 }
 
 

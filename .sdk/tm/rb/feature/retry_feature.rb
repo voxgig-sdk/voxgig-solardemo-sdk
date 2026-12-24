@@ -8,6 +8,7 @@
 # "Retry-After" header overrides the computed backoff.
 
 require_relative 'base_feature'
+require_relative '../utility/transfer'
 
 class VoxgigSolardemoRetryFeature < VoxgigSolardemoBaseFeature
   def initialize
@@ -18,6 +19,7 @@ class VoxgigSolardemoRetryFeature < VoxgigSolardemoBaseFeature
     @active = false
     @client = nil
     @options = {}
+    @lock = Mutex.new
   end
 
   def init(ctx, options)
@@ -47,17 +49,34 @@ class VoxgigSolardemoRetryFeature < VoxgigSolardemoBaseFeature
       res, err = inner.call(ctx, url, fetchdef)
 
       retryable = _retryable(res, err)
-      if !retryable || attempt >= max
+      if VoxgigSolardemoControl.cancelled?(fetchdef.is_a?(Hash) ? fetchdef["signal"] : nil) ||
+         !retryable || attempt >= max
         # Out of attempts: return the last response/error tuple to preserve
         # pipeline semantics.
         return res, err
       end
 
+      # A stream body is sent again only from its reopen, and only where the
+      # method may be repeated; nothing buffers it to make it so.
+      streamed = VoxgigSolardemoUtilities.stream_body?(fetchdef["body"])
+      return res, err if streamed && !VoxgigSolardemoUtilities.idempotent?(ctx, fetchdef)
+      return nil, _spent(ctx, res, err) if streamed && !fetchdef["reopen"].respond_to?(:call)
+
       wait = _backoff(res, attempt, min_delay, max_delay, factor)
       _track(ctx, attempt + 1, res, err, wait)
-      _sleep(wait)
+      return nil, _aborted(ctx) if _sleep(wait, fetchdef)
       attempt += 1
+      fetchdef = fetchdef.merge("body" => VoxgigSolardemoUtilities.resend_body(fetchdef)["body"]) if streamed
     end
+  end
+
+  def _spent(ctx, res, err)
+    failed = err.nil? ? "status #{res.is_a?(Hash) ? res['status'] : 'none'}" :
+      (err.respond_to?(:message) ? err.message : err.to_s)
+    spent = ctx.make_error("binary_source_spent", "The request failed (#{failed}) and is not " \
+      "retried: its body is a stream, which cannot be sent again.")
+    spent.failure = err.nil? ? res : err
+    spent
   end
 
   def _retryable(res, err)
@@ -70,7 +89,7 @@ class VoxgigSolardemoRetryFeature < VoxgigSolardemoBaseFeature
   end
 
   def _backoff(res, attempt, min_delay, max_delay, factor)
-    # Honour a server-provided Retry-After (seconds) when present.
+    # A server-provided Retry-After wins over the computed backoff.
     ra = _retry_after(res)
     return [max_delay, ra].min unless ra.nil?
     base = min_delay * (factor**attempt)
@@ -85,32 +104,45 @@ class VoxgigSolardemoRetryFeature < VoxgigSolardemoBaseFeature
     v = nil
     headers.each { |k, hv| v = hv if k.to_s.downcase == "retry-after" }
     return nil if v.nil?
-    n = Float(v.to_s, exception: false)
-    n.nil? ? nil : (n * 1000).to_i
+    VoxgigSolardemoRetryFeature.retry_after_ms(v.to_s, (Time.now.to_f * 1000).to_i)
   end
 
-  def _sleep(ms)
-    return if ms.nil? || ms <= 0
-    s = @options["sleep"]
-    if s.is_a?(Proc)
-      s.call(ms)
-    else
-      sleep(ms / 1000.0)
-    end
+  MONTHS = %w[Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec].freeze
+
+  IMF_FIXDATE = /\A(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) ([A-Z][a-z]{2}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT\z/
+
+  # RFC 9110 Retry-After: delay-seconds or an IMF-fixdate, else nil.
+  def self.retry_after_ms(value, now)
+    s = value.gsub(/\A[ \t]+|[ \t]+\z/, "")
+    return s.to_i * 1000 if s.match?(/\A[0-9]+\z/)
+    m = IMF_FIXDATE.match(s)
+    return nil if m.nil? || !MONTHS.include?(m[2])
+    day, year, hour, min, sec = [1, 3, 4, 5, 6].map { |i| m[i].to_i }
+    return nil if day < 1 || day > 31 || hour > 23 || min > 59 || sec > 60
+    at = Time.utc(year, MONTHS.index(m[2]) + 1, day, hour, min, [sec, 59].min).to_i * 1000
+    at += 1000 if sec == 60
+    [0, at - now].max
+  end
+
+  def _sleep(ms, fetchdef = nil)
+    _wait(ms, @options["sleep"], fetchdef)
   end
 
   def _track(ctx, attempt, res, err, wait)
-    track = @client.instance_variable_get(:@_retry)
-    if track.nil?
-      track = { "attempts" => 0, "retries" => [] }
-      @client.instance_variable_set(:@_retry, track)
-    end
-    track["attempts"] += 1
-    track["retries"] << {
+    retried = {
       "attempt" => attempt,
       "status" => res.is_a?(Hash) ? res["status"] : nil,
       "error" => err.nil? ? nil : err.to_s,
       "wait" => wait,
     }
+    @lock.synchronize do
+      track = @client.instance_variable_get(:@_retry)
+      if track.nil?
+        track = { "attempts" => 0, "retries" => [] }
+        @client.instance_variable_set(:@_retry, track)
+      end
+      track["attempts"] += 1
+      track["retries"] << retried
+    end
   end
 end

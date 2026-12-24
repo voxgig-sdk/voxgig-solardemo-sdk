@@ -5,6 +5,10 @@ declare(strict_types=1);
 
 class VoxgigSolardemoResultHeaders
 {
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @return ?VoxgigSolardemoResult
+     */
     public static function call(VoxgigSolardemoContext $ctx): ?VoxgigSolardemoResult
     {
         $response = $ctx->response;

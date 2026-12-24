@@ -17,6 +17,7 @@ const PrepareAuth = cmp(async function PrepareAuth(props: any) {
   const { target } = props
   const { model } = props.ctx$
   const authFact = fact(model.main[KIT], 'auth')
+  const schemes = fact(model.main[KIT], 'schemes')
 
   Folder({ name: 'utility' }, () => {
     File({ name: 'PrepareAuth.' + target.ext }, () => {
@@ -25,7 +26,8 @@ const PrepareAuth = cmp(async function PrepareAuth(props: any) {
         active: !authFact.suppressed,
         where: authFact.in,
         name: authFact.name,
-        basic: authFact.basic,
+        basic: authFact.basic || schemes.some((s: any) => 'basic' === s.kind),
+        signed: schemes.some((s: any) => 'hmac' === s.kind),
         prefix: authFact.prefix,
       }))
     })
@@ -39,6 +41,7 @@ type AuthSpec = {
   where: string,
   name: string,
   basic: boolean,
+  signed: boolean,
   prefix: string,
 }
 
@@ -59,6 +62,10 @@ declare(strict_types=1);
 // calls prepare_auth unconditionally.
 class ${Name}PrepareAuth
 {
+    /**
+     * @param ${Name}Context $ctx
+     * @return array{0: ?${Name}Spec, 1: ?${Name}Error}
+     */
     public static function call(${Name}Context $ctx): array
     {
         $spec = $ctx->spec;
@@ -74,9 +81,15 @@ class ${Name}PrepareAuth
 
   const bag = bagVar(spec.where)
 
-  return head + `${'cookie' === spec.where ? "require_once __DIR__ . '/PrepareHeaders.php';\n\n" : ''}class ${Name}PrepareAuth
+  return head + `require_once __DIR__ . '/Option.php';
+${'cookie' === spec.where ? "require_once __DIR__ . '/PrepareHeaders.php';\n" : ''}${'header' === spec.where ? "require_once __DIR__ . '/Param.php';\n" : ''}
+class ${Name}PrepareAuth
 {
-${constants(spec)}${authName(spec)}${cookieHelper(spec)}
+${constants(spec)}${authName(spec)}${cookieHelper(spec)}${credentialMark(spec)}
+    /**
+     * @param ${Name}Context $ctx
+     * @return array{0: ?${Name}Spec, 1: ?${Name}Error}
+     */
     public static function call(${Name}Context $ctx): array
     {
         $spec = $ctx->spec;
@@ -85,24 +98,70 @@ ${constants(spec)}${authName(spec)}${cookieHelper(spec)}
         }
 
         $${bag} = &$spec->${bag};
-        $options = $ctx->client->options_map();
-
-        // Public APIs that need no auth omit the options.auth block entirely.
-        if (!isset($options['auth']) || $options['auth'] === null) {
-${clear(spec.where, 'self::' + credConst(spec.where))}            return [$spec, null];
+${ownHeader(spec)}
+        // A client with auth switched off sends no credential.
+        if (false === ${Name}Option::option($ctx, ${Name}Option::entry('auth.active'))) {
+${clear(spec.where, 'self::' + credConst(spec.where))}            self::credentialMark($ctx, false);
+            return [$spec, null];
         }
 
-        $name = self::authName($options);
+        $scheme = ${Name}Option::authSchemeOf($ctx);
+${signedBlock(spec)}
+        $name = self::authName($ctx);
 
         // A credential left under the declared name would travel beside the renamed one.
         if ($name !== self::${credConst(spec.where)}) {
 ${clear(spec.where, 'self::' + credConst(spec.where))}        }
 
-        $apikey = \\Voxgig\\Struct\\Struct::getprop($options, self::OPTION_APIKEY, self::NOT_FOUND);
+        $cred = ${Name}Option::slotOption($ctx, $scheme);
 ${basicBlock(spec)}${placeBlock(spec)}
+        self::credentialMark($ctx, $sent);
         return [$spec, null];
     }
 }
+`
+}
+
+
+// A call passing the credential header as an argument its operation
+// declares sends that value, under the declared or the run-time name.
+function ownHeader(spec: AuthSpec): string {
+  if ('header' !== spec.where) {
+    return ''
+  }
+
+  return `
+        $named = [self::HEADER_AUTH, self::authName($ctx)];
+        $own = [];
+        foreach (${spec.Name}Param::callArgs($ctx, 'header') as [$_n, $wire, $val]) {
+            if (null !== $val && in_array(strtolower($wire), $named, true)) {
+                $own[] = $val;
+            }
+        }
+        // A call's own header of that name is the caller's credential too.
+        foreach ($ctx->ctrl->headers ?? [] as $key => $val) {
+            if (null !== $val && in_array(strtolower((string) $key), $named, true)) {
+                $own[] = $val;
+            }
+        }
+        if ([] !== $own) {
+            // A redirect to another origin drops what the registry knows.
+            foreach ($own as $val) {
+                ($ctx->utility->clean_add)($ctx, \\Voxgig\\Struct\\Struct::stringify($val));
+            }
+            self::credentialMark($ctx, true);
+            return [$spec, null];
+        }
+`
+}
+
+
+// The hmac feature writes a signing scheme's credential on each attempt.
+function signedBlock(spec: AuthSpec): string {
+  return !spec.signed ? '' : `
+        if ('hmac' === ($scheme['kind'] ?? null)) {
+${clear(spec.where, 'self::' + credConst(spec.where))}            return [$spec, null];
+        }
 `
 }
 
@@ -125,13 +184,8 @@ function constants(spec: AuthSpec): string {
   const cookieConst = 'cookie' === spec.where ?
     `    private const HEADER_COOKIE = 'cookie';\n` : ''
 
-  const secretConst = basicActive(spec) ?
-    `    private const OPTION_SECRET = 'secret';\n` : ''
-
   return `    private const ${credConst(spec.where)} = ${phpstr(name)};
-${cookieConst}    private const OPTION_APIKEY = 'apikey';
-${secretConst}    private const NOT_FOUND = '__NOTFOUND__';
-`
+${cookieConst}`
 }
 
 
@@ -149,10 +203,61 @@ function authName(spec: AuthSpec): string {
   const name = 'header' === spec.where ? 'strtolower($name)' : '$name'
   return `
     // The client's auth.name option, when set, replaces the name the API declares.
-    private static function authName(array $options): string
+    private static function authName(${spec.Name}Context $ctx): string
     {
-        $name = \\Voxgig\\Struct\\Struct::getpath($options, 'auth.name');
+        $name = ${spec.Name}Option::option($ctx, ${spec.Name}Option::entry('auth.name'));
         return is_string($name) && '' !== $name ? ${name} : self::${credConst(spec.where)};
+    }
+`
+}
+
+
+// Whether a credential went onto this request under the scheme's name, kept on
+// the call's context for the error of a 401 or 403. None where the secrets
+// feature places the credential, later and perhaps on another thread.
+function credentialMark(spec: AuthSpec): string {
+  const header = 'header' === spec.where
+  return (!header ? '' : `
+    // A header the caller set under the scheme's name in another case is not
+    // cleared, and goes out.
+    private static function ownSpelled(${spec.Name}Context $ctx, ?array $headers): bool
+    {
+        $named = [self::HEADER_AUTH, self::authName($ctx)];
+        foreach (array_keys($headers ?? []) as $key) {
+            if (in_array(strtolower((string) $key), $named, true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+`) + `
+    private static function credentialMark(${spec.Name}Context $ctx, bool $sent): void
+    {
+        if (${spec.Name}Option::secretsActive($ctx)) {
+            return;
+        }
+` + (!header ? '' : `        if (!$sent && self::ownSpelled($ctx, $ctx->spec?->headers)) {
+            return;
+        }
+`) + `        if ($sent) {
+            $ctx->out['credential'] = ['sent' => true];
+            return;
+        }
+        $needs = ${spec.Name}Option::authSchemeOf($ctx)['needs'] ?? null;
+        if (!\\Voxgig\\Struct\\Struct::islist($needs)) {
+            $needs = \\Voxgig\\Struct\\Struct::getprop($ctx->config, 'needs');
+        }
+        $needs = \\Voxgig\\Struct\\Struct::islist($needs) ? iterator_to_array($needs, false) : [];
+        $unset = array_values(array_filter($needs, function ($need) use ($ctx) {
+            $val = ${spec.Name}Option::optionAt($ctx, (string) $need);
+            return !is_string($val) || '' === $val;
+        }));
+        $ctx->out['credential'] = [
+            'sent' => false,
+            'off' => false === ${spec.Name}Option::option($ctx, ${spec.Name}Option::entry('auth.active')),
+            'needs' => $needs,
+            'unset' => $unset,
+        ];
     }
 `
 }
@@ -199,22 +304,19 @@ function basicBlock(spec: AuthSpec): string {
   }
 
   return `
-        // True HTTP Basic Auth joins the two credentials, base64-encoded - a
-        // single token in the header (the branch below) can never
-        // authenticate against an API that actually checks
-        // \`Authorization: Basic base64(user:pass)\`. The password may be
-        // empty (RFC 7617): Lob, for one, documents the key as the user with
-        // a blank password (\`curl -u key:\`).
-        if (true === (\\Voxgig\\Struct\\Struct::getpath($options, 'auth.basic') ?? false)) {
-            $secret = \\Voxgig\\Struct\\Struct::getprop($options, self::OPTION_SECRET, self::NOT_FOUND);
-            $apikey_val = is_string($apikey) && $apikey !== self::NOT_FOUND ? $apikey : '';
-            $secret_val = is_string($secret) && $secret !== self::NOT_FOUND ? $secret : '';
+        // HTTP Basic joins the user and the password, base64-encoded. The
+        // password may be empty (RFC 7617): Lob, for one, documents the key as
+        // the user with a blank password (\`curl -u key:\`).
+        if ('basic' === ($scheme['kind'] ?? null)) {
+            $secret = ${spec.Name}Option::slotOption($ctx, $scheme, 'pass');
+            $cred_val = is_string($cred) ? $cred : '';
+            $secret_val = is_string($secret) ? $secret : '';
 
-            if ($apikey_val === '') {
+            if ($cred_val === '') {
                 unset($headers[$name]);
             } else {
-                $auth_prefix = \\Voxgig\\Struct\\Struct::getpath($options, 'auth.prefix') ?? '';
-                $b64 = base64_encode("{$apikey_val}:{$secret_val}");
+                $auth_prefix = ${spec.Name}Option::option($ctx, ${spec.Name}Option::entry('auth.prefix')) ?? '';
+                $b64 = base64_encode("{$cred_val}:{$secret_val}");
                 // The joined, encoded pair is a wire form neither credential's
                 // own registration covers.
                 ($ctx->utility->clean_add)($ctx, $b64);
@@ -222,6 +324,7 @@ function basicBlock(spec: AuthSpec): string {
                     ? $b64 : "{$auth_prefix} {$b64}";
             }
 
+            self::credentialMark($ctx, $cred_val !== '');
             return [$spec, null];
         }
 `
@@ -229,48 +332,47 @@ function basicBlock(spec: AuthSpec): string {
 
 
 function placeBlock(spec: AuthSpec): string {
-  const missing = `(is_string($apikey) && ($apikey === self::NOT_FOUND || $apikey === ''))
-            || $apikey === null`
+  const missing = `null === $cred || '' === $cred`
 
   if ('cookie' === spec.where) {
     return `
-        $missing = ${missing};
+        $sent = !(${missing});
 
-        if ($missing) {
-            self::applyCookie($headers, $name, null);
-        } else {
+        if ($sent) {
             // One \`Cookie:\` header holds every cookie, separated by '; '.
-            self::applyCookie($headers, $name, is_string($apikey) ? $apikey : '');
+            self::applyCookie($headers, $name, is_string($cred) ? $cred : '');
+        } else {
+            self::applyCookie($headers, $name, null);
         }
 `
   }
 
   if ('query' === spec.where) {
     return `
-        if (
-            ${missing}
-        ) {
-            unset($query[$name]);
-        } else {
+        $sent = !(${missing});
+
+        if ($sent) {
             // NO PREFIX IN A QUERY STRING. \`?token=Bearer%20abc\` is not a
             // thing any API reads; the prefix is a header convention and is
             // dropped here deliberately rather than silently concatenated.
-            $query[$name] = is_string($apikey) ? $apikey : '';
+            $query[$name] = is_string($cred) ? $cred : '';
+        } else {
+            unset($query[$name]);
         }
 `
   }
 
   return `
-        if (
-            ${missing}
-        ) {
-            unset($headers[$name]);
-        } else {
-            $auth_prefix = \\Voxgig\\Struct\\Struct::getpath($options, 'auth.prefix') ?? '';
-            $apikey_val = is_string($apikey) ? $apikey : '';
+        $sent = !(${missing});
+
+        if ($sent) {
+            $auth_prefix = ${spec.Name}Option::option($ctx, ${spec.Name}Option::entry('auth.prefix')) ?? '';
+            $cred_val = is_string($cred) ? $cred : '';
             // Empty prefix (raw apiKey credential) must not add a leading space.
             $headers[$name] = $auth_prefix === ''
-                ? $apikey_val : "{$auth_prefix} {$apikey_val}";
+                ? $cred_val : "{$auth_prefix} {$cred_val}";
+        } else {
+            unset($headers[$name]);
         }
 `
 }

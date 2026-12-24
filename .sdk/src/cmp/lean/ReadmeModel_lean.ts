@@ -1,9 +1,9 @@
 import { cmp, Content } from '@voxgig/sdkgen'
 
-import { leanOptionRows } from './utility_lean'
+import { leanCredentialOptions, leanDottedNote, leanOptionRows } from './utility_lean'
 
 const ReadmeModel = cmp(function ReadmeModel(props: any) {
-  const { ctx$: { model } } = props
+  const { target, ctx$: { model } } = props
 
   Content(`Every value crossing the SDK boundary — options, request payloads,
 responses and results — is a vendored voxgig \`Value\` (see \`VoxgigStruct.lean\`):
@@ -13,7 +13,7 @@ a JSON-shaped, heap-backed node. Operations run in struct's \`SIO\` monad
 \`\`\`lean
 let ctx ← mkCtx
 (do
-  let sdk ← Sdk.newSdk (← emptyMap)
+  let sdk ← Sdk.newSdk ${leanCredentialOptions(model)}
   ...
 ).run ctx
 \`\`\`
@@ -27,7 +27,9 @@ and render them with \`stringify\` (debug) or \`jsonify\` (strict JSON).
 
 | Option | Type | Description |
 | --- | --- | --- |
-${leanOptionRows(model)}
+${leanOptionRows(model, target)}${leanDottedNote(model, target)}
+\`Sdk.options client\` returns a copy of the options the client resolved: a
+write to the copy changes nothing.
 `)
 })
 

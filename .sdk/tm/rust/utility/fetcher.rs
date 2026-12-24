@@ -1,41 +1,233 @@
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 
 use crate::core::context::Context;
 use crate::core::error::VoxgigSolardemoError;
-use crate::core::helpers::{call_vfn, get_str, getp, getpath, ja, jo, json_thunk, setp};
+use crate::core::helpers::{call_vfn, get_str, getp, ja, jo, json_thunk, setp};
+use crate::core::response::header_value;
+use crate::utility::option::{entry, feature_option, option, path};
+use crate::utility::transfer::{next_hop, redirect_refused, Hop, HopAsk};
 use crate::utility::voxgigstruct::Value;
 
-// One agent per `proxy` annotation (set by the proxy feature): ureq pools
-// keep-alive connections per agent, and cloning shares the pool. None
-// follows a redirect: ureq offers no hook on a hop, so the hops are made in
-// default_http_fetch.
-fn agent_for(fetchdef: &Value) -> ureq::Agent {
+// One agent per `proxy` annotation (set by the proxy feature), TLS trust
+// and a transfer's limits: ureq pools keep-alive connections per agent, and
+// cloning shares the pool. None follows a redirect: ureq offers no hook on a
+// hop, so the hops are made in default_http_fetch.
+fn agent_for(
+    fetchdef: &Value,
+    trust: &Option<TlsTrust>,
+    limits: Option<(u64, u64)>,
+) -> Result<ureq::Agent, VoxgigSolardemoError> {
     let proxy = get_str(fetchdef, "proxy").filter(|p| !p.is_empty());
 
-    static AGENTS: OnceLock<Mutex<HashMap<Option<String>, ureq::Agent>>> = OnceLock::new();
+    type Key = (Option<String>, Option<(Option<Vec<u8>>, String)>, Option<(u64, u64)>);
+    static AGENTS: OnceLock<Mutex<HashMap<Key, ureq::Agent>>> = OnceLock::new();
     let mut agents = AGENTS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    agents
-        .entry(proxy.clone())
-        .or_insert_with(|| {
-            let mut builder = ureq::AgentBuilder::new().redirects(0);
-            if let Some(p) = proxy.as_deref().and_then(|p| ureq::Proxy::new(p).ok()) {
-                builder = builder.proxy(p);
+    let key = (proxy.clone(), trust.as_ref().map(|t| (t.pin.clone(), t.ca.clone())), limits);
+    if let Some(agent) = agents.get(&key) {
+        return Ok(agent.clone());
+    }
+    let mut builder = ureq::AgentBuilder::new().redirects(0);
+    if let Some(p) = proxy.as_deref().and_then(|p| ureq::Proxy::new(p).ok()) {
+        builder = builder.proxy(p);
+    }
+    if let Some(trust) = trust {
+        builder = builder.tls_config(tls_config(trust)?);
+    }
+    // ureq sees the connection, so connect is the real connect phase and
+    // idle bounds each read and write from there on.
+    if let Some((connect, idle)) = limits {
+        if 0 < connect {
+            builder = builder.timeout_connect(std::time::Duration::from_millis(connect));
+        }
+        if 0 < idle {
+            builder = builder
+                .timeout_read(std::time::Duration::from_millis(idle))
+                .timeout_write(std::time::Duration::from_millis(idle));
+        }
+    }
+    let agent = builder.build();
+    agents.insert(key, agent.clone());
+    Ok(agent)
+}
+
+// The tls option: a SHA-256 pin, bare or colon-paired, and a PEM trusted as
+// the authority. Empty is unset; None for neither.
+struct TlsTrust {
+    pin: Option<Vec<u8>>,
+    ca: String,
+}
+
+fn tls_trust(ctx: &Context) -> Result<Option<TlsTrust>, VoxgigSolardemoError> {
+    let text = |id: &str| match option(ctx, entry(id)) {
+        Value::Str(s) => s.trim().to_string(),
+        _ => String::new(),
+    };
+    let fingerprint = text("tls.fingerprint");
+    let ca = text("tls.ca");
+    if fingerprint.is_empty() && ca.is_empty() {
+        return Ok(None);
+    }
+    let lower = fingerprint.to_lowercase();
+    let hex: String = lower.strip_prefix("sha256:").unwrap_or(&lower).replace(':', "");
+    let pin = if fingerprint.is_empty() {
+        None
+    } else if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some((0..32).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap_or(0)).collect())
+    } else {
+        return Err(VoxgigSolardemoError::new(
+            "fetch_tls",
+            &format!("{} is not a SHA-256 fingerprint of 64 hex digits", path("tls.fingerprint")),
+        ));
+    };
+    Ok(Some(TlsTrust { pin, ca }))
+}
+
+// Verification is replaced, never dropped: a pinned certificate stands
+// in place of the trust store, and its name is still checked; webpki
+// anchors no chain at a leaf, so its dates are not. A ca is the only
+// authority; webpki refuses one that is the server's own self-signed
+// certificate, which is then trusted as itself, as under a pin.
+#[derive(Debug)]
+struct PinnedVerifier {
+    pin: Option<Vec<u8>>,
+    authority: Option<Arc<rustls::client::WebPkiServerVerifier>>,
+    anchors: Vec<Vec<u8>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+fn sha256(data: &[u8]) -> Vec<u8> {
+    rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .map(|suite| suite.common.hash_provider.hash(data).as_ref().to_vec())
+        .unwrap_or_default()
+}
+
+impl ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let mut named = false;
+        if let Some(authority) = &self.authority {
+            let verified = authority.verify_server_cert(end_entity, intermediates, server_name, ocsp, now);
+            named = verified.is_ok();
+            if !named && !self.anchors.iter().any(|a| a.as_slice() == end_entity.as_ref()) {
+                verified?;
             }
-            builder.build()
-        })
-        .clone()
+        }
+        if let Some(pin) = &self.pin {
+            if sha256(end_entity.as_ref()) != *pin {
+                return Err(rustls::Error::General(format!(
+                    "the server's certificate is not the one {} names",
+                    path("tls.fingerprint")
+                )));
+            }
+        }
+        if !named {
+            let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
+            rustls::client::verify_server_name(&parsed, server_name)?;
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn tls_config(trust: &TlsTrust) -> Result<Arc<rustls::ClientConfig>, VoxgigSolardemoError> {
+    let fail = |e: String| VoxgigSolardemoError::new("fetch_tls", &format!("tls: {}", e));
+    // ring is the provider ureq uses; the one rustls prefers to it needs a C compiler.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut anchors = Vec::new();
+    let authority = if trust.ca.is_empty() {
+        None
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(trust.ca.as_bytes()) {
+            let cert = cert.map_err(|e| fail(format!("{:?}", e)))?;
+            anchors.push(cert.as_ref().to_vec());
+            roots.add(cert).map_err(|e| fail(e.to_string()))?;
+        }
+        Some(
+            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .map_err(|e| fail(e.to_string()))?,
+        )
+    };
+    let verifier = PinnedVerifier { pin: trust.pin.clone(), authority, anchors, provider: provider.clone() };
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| fail(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+// A send that lapsed: the connect phase, or a read or write within idle.
+fn lapse_of(ctx: &Context, err: &ureq::Error, limits: Option<(u64, u64)>) -> Option<VoxgigSolardemoError> {
+    let (connect, idle) = limits?;
+    let transport = match err {
+        ureq::Error::Transport(t) => t,
+        _ => return None,
+    };
+    let mut source = std::error::Error::source(transport);
+    let mut timed = false;
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            timed = timed || crate::utility::transfer::lapsed(io);
+        }
+        source = e.source();
+    }
+    if !timed {
+        return None;
+    }
+    Some(if ureq::ErrorKind::ConnectionFailed == transport.kind() {
+        crate::utility::transfer::timeout_error(ctx, "connect", connect)
+    } else {
+        crate::utility::transfer::timeout_error(ctx, "idle", idle)
+    })
 }
 
 const GETONLY_ENV: &str = "VOXGIG_GETONLY_GUARD";
 
 // A GET-only live run refuses any other method before it is sent. The error
 // names the path alone: the query can carry a credential.
-fn getonly_refusal(fullurl: &str, method: &str) -> Option<VoxgigSolardemoError> {
+pub(crate) fn getonly_refusal(fullurl: &str, method: &str) -> Option<VoxgigSolardemoError> {
     let method = method.to_uppercase();
     if std::env::var(GETONLY_ENV).ok().as_deref() != Some("TRUE") || method == "GET" {
         return None;
@@ -87,6 +279,42 @@ fn redirect_target(agent: &ureq::Agent, url: &str, location: &str) -> Option<(St
     Some((to.to_string(), cross))
 }
 
+// The hop as a fetch definition, signed by the client's signer where a
+// signing feature installed one, and the headers it is then sent with.
+fn sign_hop(
+    ctx: &Rc<Context>,
+    fetchdef: &Value,
+    with_body: bool,
+    next: &str,
+    method: &str,
+    headers: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>, VoxgigSolardemoError> {
+    let signer = ctx.client().and_then(|c| c.signer.borrow().clone());
+    let Some(signer) = signer else {
+        return Ok(headers);
+    };
+    let nextdef = Value::empty_map();
+    if let Value::Map(m) = fetchdef {
+        for (k, v) in m.borrow().iter().filter(|(k, _)| with_body || "body" != k.as_str()) {
+            setp(&nextdef, k, v.clone());
+        }
+    }
+    let sent = Value::empty_map();
+    for (name, value) in &headers {
+        setp(&sent, name, Value::str(value));
+    }
+    setp(&nextdef, "method", Value::str(method));
+    setp(&nextdef, "headers", sent);
+    Ok(match getp(&signer(ctx, next, &nextdef)?, "headers") {
+        Value::Map(m) => m.borrow().iter().filter_map(|(k, v)| match v {
+            Value::Str(s) => Some((k.clone(), s.clone())),
+            _ => None,
+        }).collect(),
+        _ => headers,
+    })
+}
+
+
 // Default live transport: ureq (blocking, minimal). A redirect is followed
 // here: another origin is sent no credential, no hop carries the body, each
 // hop passes the GET-only guard, and past REDIRECT_MAX hops the 3xx is the
@@ -103,8 +331,12 @@ fn default_http_fetch(
         return Err(refused);
     }
 
-    let agent = agent_for(fetchdef);
+    let trust = tls_trust(ctx)?;
+    let transfer = ctx.transfer();
+    let limits = transfer.as_ref().map(|_| crate::utility::transfer::transfer_limits(ctx));
+    let agent = agent_for(fetchdef, &trust, limits)?;
     let manual = get_str(fetchdef, "redirect").as_deref() == Some("manual");
+    let governed = crate::utility::transfer::governed(ctx);
 
     let mut headers: Vec<(String, String)> = Vec::new();
     let sent_headers = getp(fetchdef, "headers");
@@ -127,18 +359,32 @@ fn default_http_fetch(
     }
 
     let mut url = fullurl.to_string();
-    let mut body =
-        crate::utility::media::body_bytes(&getp(fetchdef, "body")).filter(|b| !b.is_empty());
+    // A streamed body is read as it is sent; a hop never carries a body, so
+    // it is sent at most once.
+    let mut plan = ctx.plan.borrow().clone();
+    let mut body = if plan.is_some() {
+        None
+    } else {
+        crate::utility::media::body_bytes(&getp(fetchdef, "body")).filter(|b| !b.is_empty())
+    };
     let mut hops = 0;
+    let mut left = false;
 
     let resp = loop {
         let mut req = agent.request(&method, &url);
+        // A bound in milliseconds, for a caller beneath the timeout feature.
+        if let Value::Num(ms) = getp(fetchdef, "timeout") {
+            if 0.0 < ms {
+                req = req.timeout(std::time::Duration::from_millis(ms as u64));
+            }
+        }
         for (name, value) in &headers {
             req = req.set(name, value);
         }
-        let sent = match &body {
-            Some(bytes) => req.send_bytes(bytes),
-            None => req.call(),
+        let sent = match (&body, plan.take()) {
+            (_, Some(plan)) => req.send(plan.open(ctx)),
+            (Some(bytes), None) => req.send_bytes(bytes),
+            (None, None) => req.call(),
         };
 
         // ureq reports non-2xx as Err(Status) — unwrap those back into normal
@@ -147,9 +393,61 @@ fn default_http_fetch(
             Ok(r) => r,
             Err(ureq::Error::Status(_code, r)) => r,
             Err(e) => {
+                if let Some(lapse) = lapse_of(ctx, &e, limits) {
+                    return Err(lapse);
+                }
                 return Err(VoxgigSolardemoError::new("fetch_transport", &format!("{}", e)));
             }
         };
+
+        // A file transfer, or a request that carries a file, decides each
+        // hop by the rule every transport shares.
+        if governed && !manual {
+            let status = resp.status();
+            let location = resp.header("location").map(|l| l.to_string());
+            let streamed = ctx.plan.borrow().clone();
+            let ask = HopAsk {
+                url: &url,
+                method: &method,
+                status,
+                location: location.as_deref(),
+                hops,
+                body: body.is_some() || streamed.is_some(),
+                replayable: streamed.as_ref().map_or(true, |p| p.replayable()),
+                redirected: false,
+                final_url: None,
+            };
+            match next_hop(ctx, &ask) {
+                Hop::Answer => break resp,
+                Hop::Refuse(why) => return Err(redirect_refused(ctx, status, why)),
+                Hop::Follow { next, method: next_method, toget, cross } => {
+                    if toget {
+                        headers.retain(|(name, _)| !name.to_ascii_lowercase().starts_with("content-"));
+                        body = None;
+                    } else {
+                        // A replayable plan opens afresh for the hop; bytes go again as they are.
+                        plan = streamed;
+                    }
+                    if cross {
+                        headers.retain(|(name, value)| !is_credential(ctx, name, value));
+                    }
+                    if let Some(refused) = getonly_refusal(&next, &next_method) {
+                        return Err(refused);
+                    }
+                    left = left || cross;
+                    if !left {
+                        headers = sign_hop(ctx, fetchdef, !toget, &next, &next_method, headers)?;
+                    }
+                    url = next;
+                    method = next_method;
+                    hops += 1;
+                    continue;
+                }
+            }
+        }
+        if governed {
+            break resp;
+        }
 
         let hop = if manual || REDIRECT_MAX <= hops {
             None
@@ -166,7 +464,7 @@ fn default_http_fetch(
         };
 
         // No hop carries a body, so the headers that describe one go too.
-        if body.is_some() || !next_method.eq_ignore_ascii_case(&method) {
+        if body.is_some() || ctx.plan.borrow().is_some() || !next_method.eq_ignore_ascii_case(&method) {
             headers.retain(|(name, _)| !name.to_ascii_lowercase().starts_with("content-"));
         }
         if cross {
@@ -174,6 +472,13 @@ fn default_http_fetch(
         }
         if let Some(refused) = getonly_refusal(&next, &next_method) {
             return Err(refused);
+        }
+
+        // A signature covers one request, so a hop is signed afresh while the
+        // chain is on its first origin; once it has left, no hop is signed.
+        left = left || cross;
+        if !left {
+            headers = sign_hop(ctx, fetchdef, false, &next, &next_method, headers)?;
         }
 
         url = next;
@@ -192,17 +497,39 @@ fn default_http_fetch(
         }
     }
 
-    // ureq decodes gzip and no deflate, which a server may send whatever the
-    // request asked for.
-    let deflate = resp
-        .header("content-encoding")
-        .map(|v| v.trim().eq_ignore_ascii_case("deflate"))
-        .unwrap_or(false);
-    let body_txt = if deflate {
-        read_deflate(resp.into_reader())?
-    } else {
-        resp.into_string()
-            .map_err(|e| VoxgigSolardemoError::new("fetch_body", &format!("{}", e)))?
+    // A file the binary feature reads is handed over unread, encoding and
+    // all, with its headers: the transport contract's response stream.
+    let streamed = ctx
+        .transfer()
+        .map_or(false, |t| t.borrow().receive.is_some() && "read" == t.borrow().direction);
+    if streamed {
+        let reader = resp.into_reader();
+        let reader: Box<dyn std::io::Read> = match limits {
+            Some((_, idle)) if 0 < idle => Box::new(crate::utility::transfer::IdleReader::new(ctx, reader, idle)),
+            _ => reader,
+        };
+        *ctx.stream_in.borrow_mut() = Some(reader);
+        return Ok(jo(vec![
+            ("status", Value::Num(status as f64)),
+            ("statusText", Value::str(status_text)),
+            ("headers", headers),
+        ]));
+    }
+
+    if crate::utility::media::is_raw_response(&ctx.point.borrow()) {
+        return raw_response(ctx, resp, status, status_text, headers, limits);
+    }
+
+    // ureq decodes nothing here (its gzip feature is off, so the binary
+    // feature sees a file's own encoding): gzip and deflate are read below,
+    // whatever the request asked for.
+    let encoding = resp.header("content-encoding").map(|v| v.trim().to_ascii_lowercase());
+    let body_txt = match encoding.as_deref() {
+        Some("deflate") => read_deflate(resp.into_reader())?,
+        Some("gzip") | Some("x-gzip") => read_gzip(resp.into_reader())?,
+        _ => resp
+            .into_string()
+            .map_err(|e| VoxgigSolardemoError::new("fetch_body", &format!("{}", e)))?,
     };
 
     let parsed = if body_txt.trim().is_empty() {
@@ -221,6 +548,81 @@ fn default_http_fetch(
         ("body", Value::str(body_txt)),
         ("unreadable", Value::Bool(unreadable)),
     ]))
+}
+
+// A raw body as its bytes, read no further than one byte past limit.buffer, and
+// not at all when its declared length is already past it: the raw reader
+// refuses either. Text stays a string; other bytes are a list of byte values.
+fn raw_response(
+    ctx: &Rc<Context>,
+    resp: ureq::Response,
+    status: i64,
+    status_text: String,
+    headers: Value,
+    limits: Option<(u64, u64)>,
+) -> Result<Value, VoxgigSolardemoError> {
+    use std::io::Read;
+    let max = crate::utility::binary::max_buffer(ctx);
+    let declared = resp.header("content-length").and_then(|v| v.trim().parse::<usize>().ok());
+    let gzip = resp
+        .header("content-encoding")
+        .map_or(false, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "gzip" | "x-gzip"));
+    let mut bytes: Vec<u8> = Vec::new();
+    if declared.map_or(true, |n| n <= max) {
+        let reader: Box<dyn Read> = match limits {
+            Some((_, idle)) if 0 < idle => {
+                Box::new(crate::utility::transfer::IdleReader::new(ctx, resp.into_reader(), idle))
+            }
+            _ => resp.into_reader(),
+        };
+        let reader: Box<dyn Read> = if gzip { Box::new(flate2::read::GzDecoder::new(reader)) } else { reader };
+        let file = ctx.transfer().is_some()
+            && getp(&getp(&ctx.point.borrow(), "response"), "binary") == Value::Bool(true);
+        if let Err(e) = reader.take(max as u64 + 1).read_to_end(&mut bytes) {
+            let declared = declared.map(|n| n as u64);
+            return Err(match crate::utility::binary::sdk_error(&e) {
+                Some(found) => found,
+                None if file => crate::utility::transfer::body_failure(e, bytes.len() as u64, declared),
+                None => VoxgigSolardemoError::new("fetch_body", &format!("{}", e)),
+            });
+        }
+    }
+    // A failure is read as any other: as JSON, else as unreadable.
+    let (body, parsed) = match String::from_utf8(bytes) {
+        Ok(text) => {
+            let parsed = if text.trim().is_empty() {
+                Ok(Value::Noval)
+            } else {
+                crate::utility::jsonparse::json_parse(&text)
+            };
+            (Value::str(text), parsed)
+        }
+        Err(e) => (crate::utility::media::bytes_value(e.as_bytes()), Ok(Value::Noval)),
+    };
+    let unreadable = parsed.is_err();
+    Ok(jo(vec![
+        ("status", Value::Num(status as f64)),
+        ("statusText", Value::str(status_text)),
+        ("headers", headers),
+        ("json", json_thunk(parsed.unwrap_or(Value::Noval))),
+        ("body", body),
+        ("unreadable", Value::Bool(unreadable)),
+    ]))
+}
+
+// A gzip body as text, bounded as ureq's into_string bounds one.
+fn read_gzip(reader: impl std::io::Read) -> Result<String, VoxgigSolardemoError> {
+    use std::io::Read;
+    const LIMIT: usize = 10 * 1_024 * 1_024;
+    let mut out: Vec<u8> = Vec::new();
+    flate2::read::GzDecoder::new(reader)
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| VoxgigSolardemoError::new("fetch_body", &format!("response body is not valid gzip data: {}", e)))?;
+    if out.len() > LIMIT {
+        return Err(VoxgigSolardemoError::new("fetch_body", "response too big for into_string"));
+    }
+    Ok(String::from_utf8_lossy(&out).to_string())
 }
 
 // A deflate body as text, bounded as ureq's into_string bounds one. Deflate is
@@ -259,11 +661,7 @@ pub fn fetcher_util(
     fullurl: &str,
     fetchdef: &Value,
 ) -> Result<Value, VoxgigSolardemoError> {
-    let client = ctx
-        .client
-        .borrow()
-        .clone()
-        .ok_or_else(|| ctx.make_error("fetch_no_client", "Expected context client."))?;
+    let client = ctx.live_client(fullurl)?;
 
     let mode = client.mode.borrow().clone();
     if mode != "live" {
@@ -276,8 +674,7 @@ pub fn fetcher_util(
         ));
     }
 
-    let options = client.options_map();
-    if getpath(&["feature", "test", "active"], &options) == Value::Bool(true) {
+    if feature_option(ctx, "test", "active") == Value::Bool(true) {
         return Err(ctx.make_error(
             "fetch_test_block",
             &format!(
@@ -287,7 +684,7 @@ pub fn fetcher_util(
         ));
     }
 
-    let sys_fetch = getpath(&["system", "fetch"], &options);
+    let sys_fetch = option(ctx, entry("system.fetch"));
 
     if sys_fetch.is_noval() || sys_fetch.is_null() {
         return default_http_fetch(ctx, fullurl, fetchdef);
@@ -296,15 +693,130 @@ pub fn fetcher_util(
     if let Value::Func(_) = sys_fetch {
         // Caller-supplied transport: called with [url, fetchdef]; returns a
         // transport-shaped response map (an "__err__" entry signals failure).
-        let out = call_vfn(
-            &sys_fetch,
-            &ja(vec![Value::str(fullurl), fetchdef.clone()]),
-        );
+        // It is a function of values, which hold no reader: a body that
+        // streams reaches it read whole, within limit.buffer, as a Phase 1 body.
+        let plan = ctx.plan.borrow().clone();
+        if let Some(plan) = plan {
+            use std::io::Read;
+            let max = crate::utility::binary::max_buffer(ctx);
+            let mut bytes = Vec::new();
+            plan.open(ctx)
+                .take(max as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| crate::utility::binary::sdk_error(&e)
+                    .unwrap_or_else(|| ctx.make_error("fetch_body", &e.to_string())))?;
+            if max < bytes.len() {
+                return Err(ctx.make_error(
+                    "binary_too_large",
+                    &format!("request: body is longer than {} ({} bytes)", path("limit.buffer"), max),
+                ));
+            }
+            let body = match String::from_utf8(bytes) {
+                Ok(text) => Value::str(text),
+                Err(e) => crate::utility::media::bytes_value(e.as_bytes()),
+            };
+            setp(fetchdef, "body", body);
+        }
+        if !crate::utility::transfer::governed(ctx) {
+            let out = call_vfn(&sys_fetch, &ja(vec![Value::str(fullurl), fetchdef.clone()]));
+            if let Some(msg) = get_str(&out, "__err__") {
+                return Err(ctx.make_error("fetch_system", &msg));
+            }
+            return Ok(out);
+        }
+        return supplied_hops(ctx, &sys_fetch, fullurl, fetchdef);
+    }
+
+    Err(ctx.make_error("fetch_invalid", &format!("{} is not a valid function", path("system.fetch"))))
+}
+
+fn copy_map(map: &Value) -> Value {
+    let out = Value::empty_map();
+    if let Value::Map(m) = map {
+        for (k, v) in m.borrow().iter() {
+            setp(&out, k, v.clone());
+        }
+    }
+    out
+}
+
+// A supplied fetch is asked not to follow, and the hop rule runs around it:
+// a 3xx it returns is decided here, and an answer that shows it followed a
+// redirect itself is refused. Values hold no body to release.
+fn supplied_hops(
+    ctx: &Rc<Context>,
+    fetch: &Value,
+    fullurl: &str,
+    fetchdef: &Value,
+) -> Result<Value, VoxgigSolardemoError> {
+    let mut url = fullurl.to_string();
+    let mut def = copy_map(fetchdef);
+    setp(&def, "redirect", Value::str("manual"));
+    let plan = ctx.plan.borrow().clone();
+    let mut hops = 0;
+    let mut left = false;
+    loop {
+        let out = call_vfn(fetch, &ja(vec![Value::str(url.clone()), def.clone()]));
         if let Some(msg) = get_str(&out, "__err__") {
             return Err(ctx.make_error("fetch_system", &msg));
         }
-        return Ok(out);
+        let status = match getp(&out, "status") {
+            Value::Num(n) if (0.0..=999.0).contains(&n) => n as u16,
+            _ => 0,
+        };
+        let location = header_value(&getp(&out, "headers"), "location");
+        let method = get_str(&def, "method").unwrap_or_else(|| "GET".to_string());
+        let final_url = get_str(&out, "url");
+        let ask = HopAsk {
+            url: &url,
+            method: &method,
+            status,
+            location: Some(location.as_str()),
+            hops,
+            body: !getp(&def, "body").is_nullish(),
+            replayable: plan.as_ref().map_or(true, |p| p.replayable()),
+            redirected: getp(&out, "redirected") == Value::Bool(true),
+            final_url: final_url.as_deref(),
+        };
+        match next_hop(ctx, &ask) {
+            Hop::Answer => return Ok(out),
+            Hop::Refuse(why) => return Err(redirect_refused(ctx, status, why)),
+            Hop::Follow { next, method: next_method, toget, cross } => {
+                let headers = Value::empty_map();
+                if let Value::Map(m) = getp(&def, "headers") {
+                    for (name, value) in m.borrow().iter() {
+                        let text = value.as_str().unwrap_or_default().to_string();
+                        let dropped = (toget && name.to_ascii_lowercase().starts_with("content-"))
+                            || (cross && is_credential(ctx, name, &text));
+                        if !dropped {
+                            setp(&headers, name, value.clone());
+                        }
+                    }
+                }
+                let nextdef = copy_map(&def);
+                setp(&nextdef, "method", Value::str(next_method.clone()));
+                setp(&nextdef, "headers", headers);
+                if toget {
+                    if let Value::Map(m) = &nextdef {
+                        m.borrow_mut().shift_remove("body");
+                        m.borrow_mut().shift_remove("reopen");
+                    }
+                }
+                if let Some(refused) = getonly_refusal(&next, &next_method) {
+                    return Err(refused);
+                }
+                // A signature covers one request, so a hop is signed afresh while the
+                // chain is on its first origin; once it has left, no hop is signed.
+                left = left || cross;
+                let signer = ctx.client().and_then(|c| c.signer.borrow().clone());
+                let nextdef = match (left, signer) {
+                    (false, Some(signer)) => signer(ctx, &next, &nextdef)?,
+                    _ => nextdef,
+                };
+                url = next;
+                def = nextdef;
+                hops += 1;
+            }
+        }
     }
-
-    Err(ctx.make_error("fetch_invalid", "system.fetch is not a valid function"))
 }

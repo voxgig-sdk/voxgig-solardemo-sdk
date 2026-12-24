@@ -1,6 +1,6 @@
 
-import { cmp, each, Content, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, entityClassName, entityCollection, featureDocs, fact, clientOptions, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, codecTier, canonToType, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, entityClassName, entityCollection, featureDocs, fact, optionDocs, requiredItems } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefFiles, ReadmeRefOptions, ReadmeRefServers } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,6 +8,9 @@ import {
 } from '@voxgig/apidef'
 
 import { cppVarName, cppListMatch, cppEscape } from './utility_cpp'
+import { fileLang } from './fileexample_cpp'
+
+import { LANG } from './Language_cpp'
 
 
 // Type names come from the shared canonToType 'cpp' column (single source of truth).
@@ -82,10 +85,8 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 `)
 
-    // A closed value union holds no feature instance, so there is no `extend`.
-    const OPTION_KIND: Record<string, string> = { string: 'std::string', map: 'Value', list: '' }
-    const optionRows = clientOptions(model).filter((o: any) => 'extend' !== o.name)
-      .map((o: any) => '| `options["' + o.name + '"]` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const listed = 0 === optionDocs(model, ['extend', 'utility'], target).length ? '' :
+      ', listed under [Client options](#client-options)'
 
     Content(`\`\`\`cpp
 #include "core/sdk.hpp"
@@ -101,9 +102,10 @@ Create a new SDK client instance. \`options\` is an \`sdk::Value\` map.
 
 | Name | Type | Description |
 | --- | --- | --- |
-| \`options\` | \`Value\` | SDK configuration options (a map). |
-${optionRows}
+| \`options\` | \`Value\` | SDK configuration options (a map)${listed}. |
 `)
+
+    ReadmeRefServers({ target })
 
 
     Content(`
@@ -135,12 +137,14 @@ auto client = ${model.const.Name}SDK::testSDK();
       Content(`#### \`${acc}(entopts = Value::undef()) -> std::shared_ptr<${entityClassName(ent, entityCollection(model))}>\`
 
 Create a new \`${entityClassName(ent, entityCollection(model))}\` instance bound to this client.
+Its \`active\` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 `)
     })
 
 
-    Content(`#### \`optionsMap() -> Value\`
+    Content(`#### \`options() -> Value\`
 
 Return a deep copy of the current SDK options.
 
@@ -150,7 +154,7 @@ Return a copy of the SDK utility object.
 
 #### \`direct(fetchargs) -> Value\`
 
-Make a direct HTTP request to any API endpoint. Returns a result \`Value\` with \`ok\`, \`status\`, \`headers\`, and \`data\` (or \`err\` on failure). This escape hatch never throws — branch on \`getp(result, "ok")\`.
+Make a direct HTTP request to any API endpoint. Returns a result \`Value\` with \`ok\`, \`status\`, \`headers\`, \`data\`, and \`text\` (or \`err\` on failure). This escape hatch never throws — branch on \`getp(result, "ok")\`.
 
 **Parameters:**
 
@@ -210,7 +214,7 @@ auto ${acc} = client->${acc}();
         each(fields, (field: any) => {
           const req = field.r ? 'Yes' : 'No'
           const desc = fact(model.main[KIT], 'field')[ent.name]?.[field.n]?.desc.cell ?? ''
-          Content(`| \`${field.n}\` | \`${canonToType(field.t, 'cpp').replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
+          Content(`| \`${field.n}\` | \`${canonToType(field.t, LANG).replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
 `)
         })
 
@@ -298,7 +302,7 @@ for (const auto& ${acc} : results) {
 SdkEntityPtr result = client->${acc}()->create(vmap({
 `)
             createItems.map((it: any) => {
-              Content(`    {"${cppEscape(it.name)}", ${cppLit(it.type, 'example_' + it.name)}},  // ${canonToType(it.type, 'cpp')}
+              Content(`    {"${cppEscape(it.name)}", ${cppLit(it.type, 'example_' + it.name)}},  // ${canonToType(it.type, LANG)}
 `)
             })
             Content(`}), Value::undef());
@@ -326,13 +330,19 @@ ${updateLines}    // ${'patch' === opname ? 'Only the fields to change' : 'Field
 
           if ('create' === opname || 'update' === opname || 'patch' === opname) {
             const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
               values: 'a `std::string` holding the bytes',
+              source: 'a source made by `binary::bytes(data, name, type)` beside the data, ' +
+                'through `' + opname + 'With(data, sources, ctrl)`',
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
             })
             if ('' !== note) Content(note)
           }
         })
       }
 
+
+      ReadmeRefFiles({ target, entity: ent, lang: fileLang(model, ent, target) })
 
       // Common methods
       Content(`### Common Methods
@@ -355,6 +365,11 @@ Return the entity name.
 
 `)
     })
+
+
+    // A closed value union holds no feature instance or function, so `extend`
+    // and `utility` change nothing here.
+    ReadmeRefOptions({ target, omit: ['extend', 'utility'] })
 
 
     // Features section

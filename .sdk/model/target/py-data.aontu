@@ -8,8 +8,13 @@ main: kit: target: 'py-data': {
   base: 'node_modules/@voxgig/sdkgen/project/.sdk'
   package: '@voxgig/sdkgen'
   surface: 'data'
+  term: { word: 'data', noun: 'data package' }
   consumes: 'py'
   srcfeature: false
+
+  # It sets each option of the clients it builds where the py SDK's table
+  # puts it, so a project's move reaches it as it reaches the SDK.
+  provides: { option: 5 }
 
   phase: {
     entity:     { active: false }
@@ -27,7 +32,7 @@ main: kit: target: 'py-data': {
   # package's entire reason to exist, and an import guard reading "please
   # install pandas" is worse than declaring it. The sibling py SDK dep is
   # emitted by Main from the model name, so it is not declared here.
-  # The base `py` package keeps its single-dependency (requests) footprint.
+  # The base `py` package has no runtime dependency of its own.
   deps: {
     'pandas': { active: true, version: '2.0' }
   }
@@ -46,3 +51,6 @@ main: kit: target: 'py-data': publish: {
     vault: { recipe: 'pypi', alias: 'pypi' }
   }
 }
+
+
+main: kit: target: 'py-data': make: unix: ['clean', 'notebook', 'publish']

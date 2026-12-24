@@ -21,14 +21,21 @@ import {
   pointIsGraphql,
   graphqlDirectSkip,
   liveExampleIds,
+  directPoint,
   liveQueryExamples,
   liveEntity,
   liveDirectGetOnly, liveExcludedLines, liveExcludedSummary, LIVE_GETONLY_ENV,
   liveDirectDiscovery,
   fact,
+  stringLiteral,
 } from '@voxgig/sdkgen'
 
 import { perlStringLiteral } from './utility_perl'
+
+import { LANG } from './Language_perl'
+
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
 
 
 // Blocked without the ids its request needs, rather than sent with undef.
@@ -48,9 +55,9 @@ function getOnlyKeysBlock(model: any, entity: any, label: string, block: string,
 function liveKeysBlock(N: string, label: string, block: string, keys: string[],
   entidEnvVar: string): string {
   return 0 === keys.length ? '' : `  if ($setup->{live}) {
-    my @missing = grep { !defined $setup->{idmap}{$_} } (${keys.map((k) => `'${k}'`).join(', ')});
+    my @missing = grep { !defined $setup->{idmap}{$_} } (${keys.map((k) => `${lit(k)}`).join(', ')});
     if (@missing) {
-      ${N}TestRunner::live_miss(LIVE_STRICT, '${label}', 'Live test blocked: needs ' . join(', ', @missing) . ' via ${entidEnvVar}');
+      ${N}TestRunner::live_miss(LIVE_STRICT, ${lit(label)}, 'Live test blocked: needs ' . join(', ', @missing) . ' via ${entidEnvVar}');
       last ${block};
     }
   }
@@ -119,24 +126,24 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const authActive = isAuthActive(model)
   const authSecret = authActive && fact(model.main[KIT], 'auth').secret
   const apikeyEnvEntry = authActive
-    ? `\n    '${ENVVAR.apikey}' => '',${authSecret ? `\n    '${ENVVAR.secret}' => '',` : ''}`
+    ? `\n    ${lit(ENVVAR.apikey)} => '',${authSecret ? `\n    ${lit(ENVVAR.secret)} => '',` : ''}`
     : ''
   const apikeyLiveField = authActive
-    ? `\n      'apikey' => $env->{'${ENVVAR.apikey}'},${authSecret ? `\n      'secret' => $env->{'${ENVVAR.secret}'},` : ''}`
+    ? `\n      %{ ${N}TestRunner::credential($env->{${lit(ENVVAR.apikey)}}${authSecret ? `, $env->{${lit(ENVVAR.secret)}}` : ''}) },`
     : ''
 
   // A templated server URL (OpenAPI server variables) makes a LIVE client
   // impossible to construct without values: makeOptions raises rather than
   // request a URL with a literal `{account_id}` in it. So the live suite
-  // takes them from the environment the same way it takes the apikey.
+  // takes them from the environment the same way it takes the credential.
   const svars = fact(model.main[KIT], 'server')
   const serverEnvEntry = svars
-    .map((v: any) => `\n    '${ENVVAR.server[v.name]}' => ${perlStringLiteral(v.dflt)},`).join('')
+    .map((v: any) => `\n    ${lit(ENVVAR.server[v.name])} => ${perlStringLiteral(v.dflt)},`).join('')
   const serverLiveField = 0 === svars.length ? '' : `
-      'server' => {${svars
+      'server' => { 'variable' => {${svars
       .map((v: any) => `
-        '${v.name}' => $env->{'${ENVVAR.server[v.name]}'},`).join('')}
-      },`
+        ${lit(v.name)} => $env->{${lit(ENVVAR.server[v.name])}},`).join('')}
+      } },`
 
   const opnames = Object.keys(entity.op || {})
   const hasLoad = opnames.includes('load')
@@ -149,7 +156,7 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const loadOp = entity.op?.load
   const listOp = entity.op?.list
 
-  const loadPoint = loadOp?.points?.[0]
+  const loadPoint = directPoint(entity, 'load')
   const loadPath = loadPoint ? normalizePathParams(pointParts(loadPoint), loadPoint?.g?.params || [], loadPoint?.r?.param) + pointSlash(loadPoint) : ''
   const allLoadParams = loadPoint?.g?.params || []
   // Only path params that actually appear in the URL template drive direct-
@@ -166,27 +173,27 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const loadParams = allLoadParams.filter((p: any) =>
     _renamedPlaceholders.has(p.n) || _renamedPlaceholders.has(p.or))
 
-  const listPoint = listOp?.points?.[0]
+  const listPoint = directPoint(entity, 'list')
   const listPath = listPoint ? normalizePathParams(pointParts(listPoint), listPoint?.g?.params || [], listPoint?.r?.param) + pointSlash(listPoint) : ''
   const listParams = listPoint?.g?.params || []
 
   // Required query params with spec-provided examples - needed in live mode.
   const loadLiveQueryLines = liveQueryExamples(loadPoint)
-    .map(([name, ex]) => `    $query->{'${name}'} = ${perlScalar(ex)};`)
+    .map(([name, ex]) => `    $query->{${lit(name)}} = ${perlScalar(ex)};`)
     .join('\n')
 
   const loadAllHaveExamples =
     loadParams.length > 0 &&
     loadParams.every((p: any) => undefined !== p.ex && null !== p.ex)
   const loadExampleLines = loadAllHaveExamples
-    ? loadParams.map((p: any) => `    $params->{'${p.n}'} = ${perlScalar(p.ex)};`).join('\n')
+    ? loadParams.map((p: any) => `    $params->{${lit(p.n)}} = ${perlScalar(p.ex)};`).join('\n')
     : ''
 
   const entidEnvVar = ENVVAR.entid[entity.name]
 
   const exampleIds = liveExampleIds(entity)
   const listLiveQueryLines = liveQueryExamples(listPoint)
-    .map(([name, ex]) => `    $query->{'${name}'} = ${perlScalar(ex)};\n`).join('')
+    .map(([name, ex]) => `    $query->{${lit(name)}} = ${perlScalar(ex)};\n`).join('')
 
   // The *_ENTID key a live test reads a parameter's value from.
   const liveKey = (param: any): string =>
@@ -203,6 +210,7 @@ use Test::More;
 use FindBin;
 use lib "$FindBin::Bin/../lib";
 use Cwd ();
+use JSON::PP ();
 
 use ${N}SDK;
 require(Cwd::abs_path("$FindBin::Bin/runner.pm"));
@@ -220,7 +228,7 @@ sub live_ok {
 
     if (hasList && pointIsGraphql(listPoint)) {
       Content(`SKIP: {
-  skip('${graphqlDirectSkip('list', entity.name)}', 1);
+  skip(${lit(graphqlDirectSkip('list', entity.name))}, 1);
 }
 
 `)
@@ -233,7 +241,7 @@ sub live_ok {
     { 'id' => 'direct02' },
   ]);
   my ($_should_skip, $_reason) = ${N}TestRunner::is_control_skipped(
-    'direct', '${label}', $setup->{live} ? 'live' : 'unit');
+    'direct', ${lit(label)}, $setup->{live} ? 'live' : 'unit');
   if ($_should_skip) {
     note($_reason || 'skipped via sdk-test-control.json');
     pass('${label}: skipped via sdk-test-control.json');
@@ -246,23 +254,23 @@ ${getOnlyKeysBlock(model, entity, label, 'DIRECT_LIST', listParams.map(liveKey))
   my $query = {};
 ${listLiveQueryLines ? '  if ($setup->{live}) {\n' + listLiveQueryLines + '  }\n' : ''}`)
       listParams.forEach((lp: any, i: number) => {
-        Content(`  $params->{'${lp.n}'} = $setup->{live} ? $setup->{idmap}{'${liveKey(lp)}'} : 'direct0${i + 1}';
+        Content(`  $params->{${lit(lp.n)}} = $setup->{live} ? $setup->{idmap}{${lit(liveKey(lp))}} : 'direct0${i + 1}';
 `)
       })
       Content(`
   my $result = $client->direct({
-    'path' => '${listPath}',
+    'path' => ${lit(listPath)},
     'method' => 'GET',
     'params' => $params,
     'query' => $query,
   });
   if ($setup->{live}) {
     if (!live_ok($result)) {
-      ${N}TestRunner::live_miss(LIVE_STRICT, '${label}', 'Live list failed: ' . ${N}TestRunner::live_describe($result));
+      ${N}TestRunner::live_miss(LIVE_STRICT, ${lit(label)}, 'Live list failed: ' . ${N}TestRunner::live_describe($result));
       last DIRECT_LIST;
     }
     if (!defined ${N}TestRunner::live_list($result->{data})) {
-      ${N}TestRunner::live_miss(LIVE_STRICT, '${label}', 'Live list returned no list: ' . ${N}TestRunner::live_describe($result));
+      ${N}TestRunner::live_miss(LIVE_STRICT, ${lit(label)}, 'Live list returned no list: ' . ${N}TestRunner::live_describe($result));
       last DIRECT_LIST;
     }
     pass('${label}: live ok');
@@ -273,6 +281,7 @@ ${listLiveQueryLines ? '  if ($setup->{live}) {\n' + listLiveQueryLines + '  }\n
     is(${N}Helpers::to_int($result->{status}), 200, '${label}: status');
     ok(Voxgig::Struct::islist($result->{data}), '${label}: data is array');
     is(scalar @{ $result->{data} }, 2, '${label}: data length');
+    is($result->{text}, $setup->{body}, '${label}: text is the body sent');
     is(scalar @{ $setup->{calls} }, 1, '${label}: 1 call');
   }
 }
@@ -282,7 +291,7 @@ ${listLiveQueryLines ? '  if ($setup->{live}) {\n' + listLiveQueryLines + '  }\n
 
     if (hasLoad && pointIsGraphql(loadPoint)) {
       Content(`SKIP: {
-  skip('${graphqlDirectSkip('load', entity.name)}', 1);
+  skip(${lit(graphqlDirectSkip('load', entity.name))}, 1);
 }
 
 `)
@@ -299,7 +308,7 @@ ${listLiveQueryLines ? '  if ($setup->{live}) {\n' + listLiveQueryLines + '  }\n
       Content(`DIRECT_LOAD: {
   my $setup = ${entity.name}_direct_setup({ 'id' => 'direct01' });
   my ($_should_skip, $_reason) = ${N}TestRunner::is_control_skipped(
-    'direct', '${label}', $setup->{live} ? 'live' : 'unit');
+    'direct', ${lit(label)}, $setup->{live} ? 'live' : 'unit');
   if ($_should_skip) {
     note($_reason || 'skipped via sdk-test-control.json');
     pass('${label}: skipped via sdk-test-control.json');
@@ -320,40 +329,40 @@ ${loadLiveQueryLines ? loadLiveQueryLines + '\n' : ''}`)
         const listQuery = liveQueryExamples(listPoint)
           .map(([name, ex]) => `${perlScalar(name)} => ${perlScalar(ex)}`).join(', ')
         Content(`    my $list_result = $client->direct({
-      'path' => '${listPath}',
+      'path' => ${lit(listPath)},
       'method' => 'GET',
-      'params' => {${listParams.map((p: any) => `'${p.n}' => $setup->{idmap}{'${liveKey(p)}'}`).join(', ')}},${'' === listQuery ? '' : `
+      'params' => {${listParams.map((p: any) => `${lit(p.n)} => $setup->{idmap}{${lit(liveKey(p))}}`).join(', ')}},${'' === listQuery ? '' : `
       'query' => {${listQuery}},`}
     });
     if (!live_ok($list_result)) {
-      ${N}TestRunner::live_miss(LIVE_STRICT, '${label}', 'Live list discovery failed: ' . ${N}TestRunner::live_describe($list_result));
+      ${N}TestRunner::live_miss(LIVE_STRICT, ${lit(label)}, 'Live list discovery failed: ' . ${N}TestRunner::live_describe($list_result));
       last DIRECT_LOAD;
     }
     my $records = ${N}TestRunner::live_list($list_result->{data});
     if (!defined $records) {
-      ${N}TestRunner::live_miss(LIVE_STRICT, '${label}', 'Live list discovery returned no list: ' . ${N}TestRunner::live_describe($list_result));
+      ${N}TestRunner::live_miss(LIVE_STRICT, ${lit(label)}, 'Live list discovery returned no list: ' . ${N}TestRunner::live_describe($list_result));
       last DIRECT_LOAD;
     }
     if (!@$records) {
-      ${N}TestRunner::live_empty('${label}', 'The account has no ${entity.name} record to load');
+      ${N}TestRunner::live_empty(${lit(label)}, 'The account has no ${entity.name} record to load');
       last DIRECT_LOAD;
     }
     my $first = ref $records->[0] eq 'HASH' ? $records->[0] : {};
-    my $found = $first->{'${idField}'};
+    my $found = $first->{${lit(idField)}};
     if (!defined $found) {
-      ${N}TestRunner::live_miss(LIVE_STRICT, '${label}', 'Live load blocked: discovery returned no usable identity');
+      ${N}TestRunner::live_miss(LIVE_STRICT, ${lit(label)}, 'Live load blocked: discovery returned no usable identity');
       last DIRECT_LOAD;
     }
-    $params->{'${idParam}'} = $found;
+    $params->{${lit(idParam)}} = $found;
 `)
         for (const p of loadParams.filter((p: any) => idParam !== p.n)) {
-          Content(`    $params->{'${p.n}'} = $setup->{idmap}{'${liveKey(p)}'};
+          Content(`    $params->{${lit(p.n)}} = $setup->{idmap}{${lit(liveKey(p))}};
 `)
         }
       }
       else {
         for (const p of loadParams) {
-          Content(`    $params->{'${p.n}'} = $setup->{idmap}{'${liveKey(p)}'};
+          Content(`    $params->{${lit(p.n)}} = $setup->{idmap}{${lit(liveKey(p))}};
 `)
         }
       }
@@ -361,24 +370,24 @@ ${loadLiveQueryLines ? loadLiveQueryLines + '\n' : ''}`)
   else {
 `)
       for (let i = 0; i < loadParams.length; i++) {
-        Content(`    $params->{'${loadParams[i].n}'} = 'direct0${i + 1}';
+        Content(`    $params->{${lit(loadParams[i].n)}} = 'direct0${i + 1}';
 `)
       }
       Content(`  }
 
   my $result = $client->direct({
-    'path' => '${loadPath}',
+    'path' => ${lit(loadPath)},
     'method' => 'GET',
     'params' => $params,
     'query' => $query,
   });
   if ($setup->{live}) {
     if (!live_ok($result)) {
-      ${N}TestRunner::live_miss(LIVE_STRICT, '${label}', 'Live load failed: ' . ${N}TestRunner::live_describe($result));
+      ${N}TestRunner::live_miss(LIVE_STRICT, ${lit(label)}, 'Live load failed: ' . ${N}TestRunner::live_describe($result));
       last DIRECT_LOAD;
     }
     if (!defined $result->{data}) {
-      ${N}TestRunner::live_miss(LIVE_STRICT, '${label}', 'Live load returned no data: ' . ${N}TestRunner::live_describe($result));
+      ${N}TestRunner::live_miss(LIVE_STRICT, ${lit(label)}, 'Live load returned no data: ' . ${N}TestRunner::live_describe($result));
       last DIRECT_LOAD;
     }
     pass('${label}: live ok');
@@ -391,6 +400,7 @@ ${loadLiveQueryLines ? loadLiveQueryLines + '\n' : ''}`)
     if (Voxgig::Struct::ismap($result->{data})) {
       is($result->{data}{id}, 'direct01', '${label}: id');
     }
+    is($result->{text}, $setup->{body}, '${label}: text is the body sent');
     is(scalar @{ $setup->{calls} }, 1, '${label}: 1 call');
   }
 }
@@ -406,22 +416,22 @@ sub ${entity.name}_direct_setup {
   my $calls = [];
 
   my $env = ${N}TestRunner::env_override({
-    '${entidEnvVar}' => {},
-    '${ENVVAR.live}' => 'FALSE',${apikeyEnvEntry}${serverEnvEntry}
+    ${lit(entidEnvVar)} => {},
+    ${lit(ENVVAR.live)} => 'FALSE',${apikeyEnvEntry}${serverEnvEntry}
   });
 
-  my $live = ((($env->{'${ENVVAR.live}'}) || '') eq 'TRUE') ? 1 : 0;
+  my $live = ((($env->{${lit(ENVVAR.live)}}) || '') eq 'TRUE') ? 1 : 0;
 
   if ($live) {
     # live_client_options() FIRST so the generated fields below win:
     # sdk-test-control.json's test.client.options adds to the live client,
     # it does not redirect it (a later key wins in a Perl hash literal).
-    my $client = ${N}SDK->new({
+    my $client = ${N}SDK->new(${N}TestRunner::at_path({
       %{ ${N}TestRunner::live_client_options() },${apikeyLiveField}${serverLiveField}
-    });
-    my $idmap = $env->{'${entidEnvVar}'};
+    }));
+    my $idmap = $env->{${lit(entidEnvVar)}};
 ${0 === exampleIds.length ? '' : `    # A path parameter's example stands in for an id *_ENTID does not give.
-    $idmap = { ${exampleIds.map(([key, ex]) => `'${key}' => ${perlScalar(ex)}`).join(', ')},
+    $idmap = { ${exampleIds.map(([key, ex]) => `${lit(key)} => ${perlScalar(ex)}`).join(', ')},
       %{ ref $idmap eq 'HASH' ? $idmap : {} } };
 `}    return {
       'client' => $client,
@@ -431,6 +441,9 @@ ${0 === exampleIds.length ? '' : `    # A path parameter's example stands in for
     };
   }
 
+  $mockres = { 'id' => 'direct01' } unless defined $mockres;
+  my $body = JSON::PP->new->canonical->encode($mockres);
+
   my $mock_fetch = sub {
     my ($url, $init) = @_;
     push @$calls, { 'url' => $url, 'init' => $init };
@@ -438,25 +451,25 @@ ${0 === exampleIds.length ? '' : `    # A path parameter's example stands in for
       'status' => 200,
       'statusText' => 'OK',
       'headers' => {},
-      'json' => sub {
-        return defined $mockres ? $mockres : { 'id' => 'direct01' };
-      },
-      'body' => 'mock',
+      'json' => sub { return $mockres; },
+      'body' => $body,
     }, undef);
   };
 
-  my $client = ${N}SDK->new({
+  my $client = ${N}SDK->new(${N}TestRunner::at_path({
+    'auth' => { 'active' => 0 },
     'base' => 'http://localhost:8080',
     'system' => {
       'fetch' => $mock_fetch,
     },
-  });
+  }));
 
   return {
     'client' => $client,
     'calls' => $calls,
     'live' => 0,
     'idmap' => {},
+    'body' => $body,
   };
 }
 

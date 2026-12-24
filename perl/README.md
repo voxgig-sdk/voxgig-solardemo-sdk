@@ -30,6 +30,28 @@ use VoxgigSolardemoSDK;
 ```
 
 
+### On Windows
+
+The Makefile's `clean` and `publish` recipes run Unix shell commands: on Windows, run
+them from Git Bash or WSL. Its other recipes call the toolchain
+directly and run from any shell, and each one names the command it runs.
+
+## Set up with a coding agent
+
+To add this SDK to a project with a coding agent, paste this prompt into
+the agent in that project:
+
+```text
+Add the Solar System API SDK for Perl to this project.
+Install it from the release tag at https://github.com/voxgig-sdk/voxgig-solardemo-sdk/tags. Its test client is `VoxgigSolardemoSDK->test()`.
+Write one test that builds the test client, which answers from an
+in-memory mock with no network or credentials, calls one entity
+operation and checks the result. Entity operations return the entity,
+not plain data. Run the test until it passes.
+Then show me how to build the live client.
+```
+
+
 ## Tutorial: your first API call
 
 This tutorial walks through creating a client, listing entities, and loading a specific record.
@@ -49,12 +71,12 @@ my $client = VoxgigSolardemoSDK->new;
 error; `data_get` reads each record.
 
 ```perl
-my $moons = eval { $client->Moon->list({ 'planet_id' => 'example' }) };
+my $moon_list = eval { $client->Moon->list({ 'planet_id' => 'example' }) };
 if (my $err = $@) {
     print "list failed: $err\n";
 }
 else {
-    for my $moon (@$moons) {
+    for my $moon (@$moon_list) {
         print $moon->data_get->{id}, "\n";
     }
 }
@@ -94,7 +116,7 @@ $client->Moon->remove({ 'id' => $created->data_get->{id}, 'planet_id' => 'exampl
 Entity operations die on failure, so wrap them in `eval` and check `$@`:
 
 ```perl
-my $planets = eval { $client->Planet->list() };
+my $planet_list = eval { $client->Planet->list() };
 if (my $err = $@) {
     warn "list failed: $err";
 }
@@ -224,13 +246,33 @@ Creates a new SDK client.
 
 | Option | Type | Description |
 | --- | --- | --- |
-| `base` | `string` | Base URL of the API server. |
-| `prefix` | `string` | URL path prefix prepended to all requests. |
-| `suffix` | `string` | URL path suffix appended to all requests. |
-| `headers` | `hashref` | Headers sent with every request. |
-| `feature` | `hashref` | Feature activation flags. |
-| `extend` | `arrayref` | Additional feature instances to load. |
-| `system` | `hashref` | System overrides, such as a custom fetch function. |
+| `client.id` | string | The client id an OAuth2 token exchange sends. |
+| `client.scope` | string | The scope an OAuth2 token exchange asks for. |
+| `client.secret` | string | The client secret an OAuth2 token exchange sends. |
+| `refresh` | string | The refresh token an OAuth2 token exchange sends. |
+| `base` | string | The base URL every request path is joined to. |
+| `path.prefix` | string | A path added before every request path. |
+| `path.suffix` | string | A path added after every request path. |
+| `server.name` | string \| nil | The name of a declared server. A non-empty base URL option wins. |
+| `server.variable` | map | Values for the variables in the base URL, keyed by variable name. |
+| `headers` | map | Headers sent with every request, keyed by header name. |
+| `params` | map | Default values for path and query parameters, keyed by parameter name. A value given on the call or the entity wins, and an operation never receives a parameter it does not declare. |
+| `limit.buffer` | number \| nil | The most bytes a response body read into memory may hold. Unset, the client allows 16 MiB. |
+| `system.fetch` | any | A transport function the client sends every request through, in place of its own. |
+| `test.active` | boolean | Whether the client is in test mode, answered by the test feature's mock transport. |
+| `tls.ca` | string | A PEM certificate authority, trusted in place of the system's. |
+| `tls.fingerprint` | string | The SHA-256 fingerprint of the one server certificate to trust. |
+| `allow.method` | list | The HTTP methods the client may send. |
+| `allow.op` | list | The operations the client may call, each an operation key such as `load` or `<entity>.<op>`. |
+| `clean.active` | boolean | Whether the client masks credentials in everything it emits. |
+| `clean.hint` | integer | How many trailing characters of a masked value stay visible. |
+| `clean.keys` | list | Field names whose values are masked, matched by containment ignoring case, `-` and `_`. |
+| `clean.mask` | string | The text that replaces a masked value. |
+| `clean.min` | integer | The length of the shortest value the client registers for masking. |
+| `clean.values` | list | Further values to mask wherever they appear. |
+| `extend` | list \| nil | Feature instances to add to the client, beside those its options switch on. |
+| `feature` | map | Settings per feature, keyed by feature name. Each feature lists its own options. |
+| `utility` | map | Utilities to use in place of the client's own, keyed by utility name. |
 
 ### test
 
@@ -244,7 +286,7 @@ Creates a test-mode client with mock transport. Both arguments may be `undef`.
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| `options_map` | `() -> hashref` | Deep copy of current SDK options. |
+| `options` | `() -> hashref` | Deep copy of current SDK options. |
 | `get_utility` | `() -> utility` | Copy of the SDK utility object. |
 | `prepare` | `($fetchargs) -> hashref` | Build an HTTP request definition without sending. Dies on error. |
 | `direct` | `($fetchargs) -> hashref` | Build and send an HTTP request. Returns a result hashref (branch on `ok`). |
@@ -285,7 +327,10 @@ you branch on via `$result->{ok}`:
 | `status` | `integer` | HTTP status code. |
 | `headers` | `hashref` | Response headers. |
 | `data` | `any` | Parsed JSON response body. |
+| `text` | `string` | Response body as received, before parsing. |
 
+`text` is empty when the response has no body, and absent when the body is
+bytes rather than text or the client is in test mode.
 On error, `ok` is false and `err` contains the error value.
 
 ### Entities
@@ -359,8 +404,8 @@ my $moon = $client->Moon->load({ 'id' => 'moon_id', 'planet_id' => 'planet_id' }
 
 ```perl
 # an arrayref of entities, one per record; data_get reads each record
-my $moons = $client->Moon->list({ 'planet_id' => 'example' });
-print $_->data_get->{id}, "\n" for @$moons;
+my $moon_list = $client->Moon->list({ 'planet_id' => 'example' });
+print $_->data_get->{id}, "\n" for @$moon_list;
 ```
 
 #### Example: Create
@@ -412,8 +457,8 @@ my $planet = $client->Planet->load({ 'id' => 'planet_id' });
 
 ```perl
 # an arrayref of entities, one per record; data_get reads each record
-my $planets = $client->Planet->list;
-print $_->data_get->{id}, "\n" for @$planets;
+my $planet_list = $client->Planet->list;
+print $_->data_get->{id}, "\n" for @$planet_list;
 ```
 
 #### Example: Create
@@ -461,6 +506,12 @@ Debug capture.
 | `active` | `false` |
 | `max` | `100` |
 | `redact` | `['authorization', 'cookie', 'set-cookie', 'api-key', 'apikey', 'x-api-key', 'idempotency-key']` |
+| `trace` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `onEntry` | function |
 
 Set `feature.debug.active` to enable it, then override any of the options above.
 
@@ -475,6 +526,10 @@ Idempotency.
 | `methods` | `['POST', 'PUT', 'PATCH', 'DELETE']` |
 | `ops` | `['create', 'update', 'remove']` |
 
+| Option | Type |
+|---|---|
+| `keygen` | function |
+
 Set `feature.idempotency.active` to enable it, then override any of the options above.
 
 ### metrics
@@ -484,6 +539,11 @@ Metrics.
 | Option | Default |
 |---|---|
 | `active` | `false` |
+
+| Option | Type |
+|---|---|
+| `now` | function |
+| `sink` | function |
 
 Set `feature.metrics.active` to enable it, then override any of the options above.
 
@@ -498,8 +558,14 @@ Paging.
 | `cursorParam` | `'cursor'` |
 | `firstVar` | `'first'` |
 | `limitParam` | `'limit'` |
+| `next` | `'auto'` |
+| `ops` | `['list']` |
 | `pageParam` | `'page'` |
 | `startPage` | `1` |
+
+| Option | Type |
+|---|---|
+| `limit` | number |
 
 Set `feature.paging.active` to enable it, then override any of the options above.
 
@@ -510,8 +576,13 @@ Rate limiting.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `burst` | `5` |
 | `rate` | `5` |
+
+| Option | Type |
+|---|---|
+| `burst` | number |
+| `now` | function |
+| `sleep` | function |
 
 Set `feature.ratelimit.active` to enable it, then override any of the options above.
 
@@ -532,6 +603,11 @@ Retry.
 | `retries` | `2` |
 | `statuses` | `[408, 425, 429, 500, 502, 503, 504]` |
 
+| Option | Type |
+|---|---|
+| `jitter` | boolean |
+| `sleep` | function |
+
 Set `feature.retry.active` to enable it, then override any of the options above.
 
 `retry` wraps the transport, so its position among the other
@@ -546,8 +622,8 @@ Secrets.
 |---|---|
 | `active` | `false` |
 | `cache` | `true` |
-| `exchange` | `{active: false, method: 'POST', path: 'auth/token', redirect: 'refuse', refresh: '', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401]}` |
-| `name` | `'apikey'` |
+| `exchange` | `{active: false, grant: 'refresh_token', method: 'POST', path: 'auth/token', redirect: 'refuse', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401], url: ''}` |
+| `name` | `''` |
 | `providers` | `[]` |
 
 Set `feature.secrets.active` to enable it, then override any of the options above.
@@ -564,6 +640,12 @@ Test transport.
 |---|---|
 | `active` | `false` |
 
+| Option | Type |
+|---|---|
+| `binary` | map |
+| `entity` | map |
+| `net` | any |
+
 Set `feature.test.active` to enable it, then override any of the options above.
 
 ### timeout
@@ -574,6 +656,12 @@ Timeout.
 |---|---|
 | `active` | `false` |
 | `ms` | `30000` |
+
+| Option | Type |
+|---|---|
+| `clearTimer` | function |
+| `now` | function |
+| `setTimer` | function |
 
 Set `feature.timeout.active` to enable it, then override any of the options above.
 

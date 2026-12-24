@@ -50,7 +50,7 @@ listed here: customise that and regenerate.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | `.sdk/tm/dart/lib/feature/debug/` | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | `.sdk/tm/dart/lib/feature/debug/` | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | `.sdk/tm/dart/lib/feature/idempotency/` | `PreRequest` |
 | **metrics** — Metrics | `.sdk/tm/dart/lib/feature/metrics/` | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | `.sdk/tm/dart/lib/feature/paging/` | `PreRequest`, `PreResult` |

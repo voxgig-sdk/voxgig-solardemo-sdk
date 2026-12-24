@@ -4,21 +4,24 @@
 // carries captures into a sink, a real operation runs through every outcome,
 // and every string that leaves the SDK is searched for the canaries and their
 // encoded forms. The second test switches clean off and requires the canary
-// to show, so a sweep that cannot see a leak fails rather than passing.
+// to show, so a sweep that cannot see a leak fails rather than passing. A
+// body of bytes and a response of bytes are swept the same way.
 
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'harness.dart';
 import 'feature/harness.dart' show hasFeature;
+import 'utility.dart'
+    show credential, extendedClient, homeOf, live, schemeOf, slotIds;
 
 import '../lib/VoxgigSolardemoSDK.dart';
 import '../lib/VoxgigSolardemoError.dart';
 import '../lib/feature/base/BaseFeature.dart';
 import '../lib/utility/ErrUtility.dart' show errmsg;
+import '../lib/utility/voxgig_struct.dart' as vs;
 
 // Generated: the credential's wire placement is fixed when the SDK is built.
-// The dart runtime always carries the credential in the Authorization
-// header (its prepareAuth is header-only), so that is the slot asserted.
 const AUTH = <String, dynamic>{"suppressed":true,"where":"header","name":"authorization","basic":false};
 
 const CANARY = <String, String>{
@@ -29,6 +32,20 @@ const CANARY = <String, String>{
 };
 
 const MASK = '[redacted]';
+
+// The options the client's scheme binds, its credential's first.
+final List<String> KEYS = slotIds(schemeOf());
+
+// The values a sweep's client registers. Where the client takes no
+// credential, nothing else registers the credential canary the scenarios quote.
+final List<String> VALUES = [
+  CANARY['value']!,
+  if (KEYS.isEmpty) CANARY['apikey']!,
+];
+
+// A signing scheme places no credential in the request: its signature is
+// written on the transport's own copy, which no diagnostic reads.
+final bool SIGNS = 'hmac' == vs.getprop(schemeOf(), 'kind');
 
 // Every form a canary can travel in.
 final List<String> FORMS = _forms();
@@ -64,6 +81,76 @@ dynamic header(dynamic map, String name) {
 }
 
 List<String> leaks(String text) => FORMS.where((f) => text.contains(f)).toList();
+
+// The marker a body of bytes carries.
+const CONTENT = 'CANARY-CONTENT-b7n3v9x1c5';
+final List<int> CONTENT_BYTES = utf8.encode(CONTENT);
+
+// The marker a response of bytes carries, as a transport that read the
+// body into text hands it on.
+const RESPONSE = 'CANARY-RESPONSE-k2m8q4w6z0';
+
+// Every value this SDK accepts as a raw body.
+final CARRIERS = <String, dynamic Function()>{
+  'Uint8List': () => Uint8List.fromList(CONTENT_BYTES),
+  'List<int>': () => List<int>.of(CONTENT_BYTES),
+  'ByteBuffer': () => Uint8List.fromList(CONTENT_BYTES).buffer,
+  'Stream': () => Stream<List<int>>.fromIterable([CONTENT_BYTES]),
+  'String': () => CONTENT,
+};
+
+// The forms bytes travel in once copied: text, a list of byte values (also
+// keyed by index), hex, base64.
+List<String> contentLeaks(String text, [String marker = CONTENT]) {
+  final flat = text.replaceAll(RegExp(r'\s+'), '');
+  final values = flat.replaceAll(RegExp(r'["\x27]\d+["\x27]:'), '');
+  final bytes = utf8.encode(marker);
+  final found = <String>[];
+  if (text.contains(marker)) {
+    found.add('text');
+  }
+  if (values.contains(bytes.join(','))) {
+    found.add('byte values');
+  }
+  if (flat.contains(bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join())) {
+    found.add('hex');
+  }
+  if (flat.contains(base64Encode(bytes))) {
+    found.add('base64');
+  }
+  return found;
+}
+
+// The bytes the transport was handed. A list of bytes is handed on as its
+// JSON text.
+Future<List<int>?> sentBytes(dynamic body) async {
+  if (body is String) {
+    try {
+      final values = jsonDecode(body);
+      if (values is List && values.every((v) => v is int)) {
+        return values.cast<int>();
+      }
+    } catch (_e) {}
+    return utf8.encode(body);
+  }
+  if (body is TypedData) {
+    return body.buffer.asUint8List(body.offsetInBytes, body.lengthInBytes);
+  }
+  if (body is ByteBuffer) {
+    return body.asUint8List();
+  }
+  if (body is List<int>) {
+    return body;
+  }
+  if (body is Stream) {
+    final out = <int>[];
+    await for (final chunk in body) {
+      out.addAll(chunk as List<int>);
+    }
+    return out;
+  }
+  return null;
+}
 
 String? jsonText(dynamic val) {
   try {
@@ -149,6 +236,17 @@ Map<String, dynamic> response(int status, dynamic data,
   };
 }
 
+// A response of bytes under the type it declares, as the transport hands on
+// a body it could not read as JSON.
+Map<String, dynamic> bytesResponse(int status, String type) => {
+      'status': status,
+      'statusText': status < 400 ? 'OK' : 'ERR',
+      'headers': <String, dynamic>{'content-type': type},
+      'body': RESPONSE,
+      'json': () => null,
+      'unreadable': true,
+    };
+
 final SCENARIOS = <Scenario>[
   Scenario('ok', (url, fd) => response(200, {'id': 'i1', 'name': 'n1'},
       {'x-session-token': 'RESP-TOKEN-a1b2c3d4e5'})),
@@ -181,7 +279,7 @@ VoxgigSolardemoSDK makeSdk(Scenario scenario, List<Sink> sinks,
     feature['log'] = {'active': true, 'logger': capture('log')};
   }
   if (hasFeature('debug')) {
-    feature['debug'] = {'active': true, 'onEntry': capture('debug')};
+    feature['debug'] = {'active': true, 'sink': capture('debug')};
   }
   if (hasFeature('audit')) {
     feature['audit'] = {'active': true, 'sink': capture('audit')};
@@ -199,12 +297,11 @@ VoxgigSolardemoSDK makeSdk(Scenario scenario, List<Sink> sinks,
     feature['clienttrack'] = {'active': true};
   }
 
-  final clean = <String, dynamic>{'values': CANARY['value']};
+  final clean = <String, dynamic>{'values': VALUES};
   cleanopts?.forEach((k, v) => clean[k] = v);
 
-  return VoxgigSolardemoSDK(<String, dynamic>{
-    'apikey': CANARY['apikey'],
-    'secret': CANARY['secret'],
+  return extendedClient(<String, dynamic>{
+    ...credential(CANARY['apikey'], CANARY['secret']),
     'headers': {'X-Custom-Token': CANARY['header']},
     if (!bare) 'clean': clean,
     'feature': feature,
@@ -280,19 +377,60 @@ Future<_Target?> usableOp() async {
   for (final c in CANDIDATES) {
     final filled = <String, dynamic>{for (final p in c.params) p: 'p1'};
     for (final match in [<String, dynamic>{}, filled]) {
-      final plain = VoxgigSolardemoSDK(<String, dynamic>{
-        'apikey': CANARY['apikey'],
+      final plain = VoxgigSolardemoSDK(live(<String, dynamic>{
+        for (final name in config.credential)
+          homeOf('$name'): CANARY[homeOf('$name')] ?? CANARY['apikey'],
+        ...credential(CANARY['apikey'], CANARY['secret']),
         'utility': {
           'fetcher': (dynamic ctx, dynamic url, dynamic fd) async =>
               response(200, {'id': 'i1'}),
         },
-      });
+      }));
       try {
         await c.run(plain, Map<String, dynamic>.of(match), <String, dynamic>{});
         return _Target(c, match);
       } catch (_e) {
         continue;
       }
+    }
+  }
+  return null;
+}
+
+class _BinaryTarget {
+  final _Target target;
+  final String? media;
+  const _BinaryTarget(this.target, this.media);
+}
+
+// The first operation with a point that sends a raw body the model marks
+// binary, with every path parameter of that point filled in.
+_BinaryTarget? binaryOp() {
+  for (final c in CANDIDATES) {
+    final at = c.name.indexOf('.');
+    final ent = config.entity[c.name.substring(0, at)];
+    final opdef = ent is Map && ent['op'] is Map ? ent['op'][c.name.substring(at + 1)] : null;
+    final points = opdef is Map ? opdef['points'] : null;
+    for (final point in points is List ? points : const []) {
+      final body = point is Map ? point['body'] : null;
+      if (body is! Map || 'raw' != body['kind'] || true != body['binary']) {
+        continue;
+      }
+      final match = <String, dynamic>{};
+      final args = point['args'];
+      final params = args is Map ? args['params'] : null;
+      for (final p in params is List ? params : const []) {
+        if (p is Map && p['name'] is String) {
+          match[p['name']] = 'p1';
+        }
+      }
+      final select = point['select'];
+      final action = select is Map ? select[r'$action'] : null;
+      if (null != action) {
+        match[r'$action'] = action;
+      }
+      final media = body['media'];
+      return _BinaryTarget(_Target(c, match), media is String ? media : null);
     }
   }
   return null;
@@ -380,13 +518,14 @@ class StreamOkFeature extends BaseFeature {
 }
 
 Future<dynamic> drive(dynamic sdk, _Target target, Map<String, dynamic> ctrl,
-    List<Sink> sinks) async {
+    List<Sink> sinks, [Map<String, dynamic>? data]) async {
   // A caller may keep the record it passed rather than read ctrl['explain'].
   final held = ctrl['explain'];
   dynamic out;
   dynamic err;
   try {
-    out = await target.op.run(sdk, Map<String, dynamic>.of(target.match), ctrl);
+    out = await target.op.run(
+        sdk, <String, dynamic>{...target.match, ...(data ?? {})}, ctrl);
   } catch (e) {
     err = e;
   }
@@ -449,18 +588,22 @@ void tests() {
 
       // A credential mistyped as a map is rejected by validation, whose
       // message quotes the value it rejected; with and without a clean block.
-      for (final cleanblock in [
-        <String, dynamic>{
-          'clean': {'values': CANARY['value']}
-        },
-        <String, dynamic>{},
-      ]) {
+      for (final cleanblock in KEYS.isEmpty
+          ? <Map<String, dynamic>>[]
+          : [
+              <String, dynamic>{
+                'clean': {
+                  'values': [CANARY['value']]
+                }
+              },
+              <String, dynamic>{},
+            ]) {
         dynamic rejected;
         try {
-          VoxgigSolardemoSDK(<String, dynamic>{
-            'apikey': {'value': CANARY['apikey']},
+          VoxgigSolardemoSDK(live(<String, dynamic>{
+            ...credential({'value': CANARY['apikey']}),
             ...cleanblock,
-          });
+          }));
         } catch (e) {
           rejected = e;
         }
@@ -544,10 +687,18 @@ void tests() {
       final notfound = errors['notfound/throw'];
       ok(null != notfound, 'the 404 scenario must throw');
       equal(404, notfound.status);
-      if (true != AUTH['suppressed']) {
+      if (true != AUTH['suppressed'] && !SIGNS) {
         final spec = notfound.spec ?? {};
-        final authval = header(spec['headers'], 'authorization');
-        ok(authval.toString().endsWith(MASK), 'authorization: ' + authval.toString());
+        final String name = AUTH['name'];
+        if ('query' == AUTH['where']) {
+          equal(MASK, header(spec['query'], name));
+        } else if ('cookie' == AUTH['where']) {
+          final cookie = header(spec['headers'], 'cookie');
+          ok(cookie.toString().contains(MASK), 'cookie: ' + cookie.toString());
+        } else {
+          final authval = header(spec['headers'], name);
+          ok(authval.toString().endsWith(MASK), name + ': ' + authval.toString());
+        }
       }
       equal(MASK, header(notfound.spec['headers'], 'x-custom-token'));
 
@@ -577,7 +728,7 @@ void tests() {
       final leaked = sinks.where((s) => leaks(s.text).isNotEmpty).toList();
       ok(leaked.isNotEmpty, 'with clean off, nothing showed the canary: the sweep is blind');
 
-      if (true != AUTH['suppressed']) {
+      if (true != AUTH['suppressed'] && !SIGNS) {
         final text = jsonText(err.spec) ?? '';
         ok(
             text.contains(CANARY['apikey']!) ||
@@ -585,6 +736,188 @@ void tests() {
                     utf8.encode(CANARY['apikey']! + ':' + CANARY['secret']!))),
             'the raw spec should carry the credential when clean is off');
       }
+    });
+
+    // A clean setting is never a secret, wherever the model places it.
+    test('a clean setting registers nothing where the model places it',
+        (t) async {
+      final utility = VoxgigSolardemoSDK.test().utility();
+      final ctx = utility.makeContext(<String, dynamic>{
+        'utility': utility,
+        'config': <String, dynamic>{'options': <String, dynamic>{}},
+        'options': live(<String, dynamic>{
+          'clean': {
+            'keys': ['key', 'pass']
+          }
+        }),
+      });
+      ctx.options = utility.makeOptions(ctx);
+      equal('a key,pass b', utility.clean(ctx, 'a key,pass b'));
+      deepEqual({'pass': MASK}, utility.clean(ctx, <String, dynamic>{'pass': 'v'}));
+    });
+
+    test('no body of bytes leaves the SDK in any form', (t) async {
+      final binary = binaryOp();
+      if (null == binary) {
+        t.skip('no operation of this SDK sends a binary body; nothing to sweep');
+        return;
+      }
+      final target = binary.target;
+
+      final sinks = <Sink>[];
+      final sent = <String, dynamic>{};
+      final errors = <String, dynamic>{};
+      final explains = <String, dynamic>{};
+
+      for (final carrier in CARRIERS.keys) {
+        for (final scenario in SCENARIOS.take(4)) {
+          for (final variant in VARIANTS) {
+            final key = carrier + '/' + scenario.name + '/' + variant.name;
+            // The transport is where the bytes are meant to arrive, whole.
+            final seen = Scenario(scenario.name, (url, fetchdef) {
+              sent[key] = fetchdef['body'];
+              return scenario.respond(url, fetchdef);
+            });
+            final sdk = makeSdk(seen, sinks);
+            final ctrl = variant.ctrl();
+            final err = await drive(sdk, target, ctrl, sinks,
+                <String, dynamic>{r'$body': CARRIERS[carrier]!()});
+            if (null != err) {
+              errors[key] = err;
+            }
+            if (null != ctrl['explain']) {
+              explains[key] = ctrl['explain'];
+            }
+            sinks.addAll(forms('sdk', sdk));
+          }
+        }
+      }
+
+      final leaked = <String>[];
+      for (final s in sinks) {
+        final found = contentLeaks(s.text);
+        if (found.isNotEmpty) {
+          leaked.add(s.name + ' [' + found.join(', ') + ']');
+        }
+      }
+
+      print('clean: content swept ' +
+          sinks.length.toString() +
+          ' surface(s), ' +
+          leaked.length.toString() +
+          ' leak(s)');
+
+      equal(0, leaked.length, 'a body of bytes leaked through: ' + leaked.join('; '));
+
+      // The request itself is untouched: what the transport was handed is the body.
+      for (final carrier in CARRIERS.keys) {
+        final body = sent[carrier + '/notfound/throw'];
+        ok(null != body, carrier + ': the transport was not handed a body');
+        deepEqual(CONTENT_BYTES, await sentBytes(body),
+            carrier + ': the transport was handed something else');
+      }
+
+      // The positive half: where the body was, what describes it now is.
+      final desc = <String, dynamic>{
+        r'binary$': 'bytes',
+        'size': CONTENT_BYTES.length,
+        'type': binary.media,
+      };
+      for (final carrier in ['Uint8List', 'List<int>', 'ByteBuffer', 'String']) {
+        final failed = errors[carrier + '/notfound/throw'];
+        ok(null != failed, carrier + ': the 404 scenario must throw');
+        deepEqual(desc, failed.spec['body'], carrier + ': the thrown spec');
+        final explained = explains[carrier + '/ok/explain'];
+        deepEqual(desc, explained is Map && explained['spec'] is Map ? explained['spec']['body'] : null,
+            carrier + ': the explain record');
+      }
+      deepEqual(<String, dynamic>{r'binary$': 'stream', 'type': binary.media},
+          errors['Stream/notfound/throw']?.spec['body'], 'Stream: the thrown spec');
+    });
+
+    test('the sweep can see a body: clean switched off shows the bytes',
+        (t) async {
+      final binary = binaryOp();
+      if (null == binary) {
+        t.skip('no operation of this SDK sends a binary body; nothing to sweep');
+        return;
+      }
+
+      // No serialiser shows a buffer or a stream, with clean or without.
+      for (final carrier in ['Uint8List', 'List<int>', 'String']) {
+        final sinks = <Sink>[];
+        final sdk = makeSdk(SCENARIOS[1], sinks, {'active': false});
+        final err = await drive(sdk, binary.target, <String, dynamic>{}, sinks,
+            <String, dynamic>{r'$body': CARRIERS[carrier]!()});
+        ok(null != err, carrier + ': the 404 scenario must throw');
+        final leaked = sinks.where((s) => contentLeaks(s.text).isNotEmpty).toList();
+        ok(leaked.isNotEmpty,
+            carrier + ': with clean off, nothing showed the bytes: the sweep is blind');
+      }
+    });
+
+    test('no response of bytes leaves the SDK in any form', (t) async {
+      final target = await usableOp();
+      if (null == target) {
+        t.skip('no operation of this SDK completes against a plain 200; nothing to sweep');
+        return;
+      }
+
+      final sinks = <Sink>[];
+      final errors = <String, dynamic>{};
+
+      for (final status in [200, 404, 500]) {
+        for (final variant in VARIANTS) {
+          final scenario = Scenario('bytes', (url, fd) => bytesResponse(status, 'audio/wav'));
+          final sdk = makeSdk(scenario, sinks);
+          final err = await drive(sdk, target, variant.ctrl(), sinks);
+          if (null != err) {
+            errors[status.toString() + '/' + variant.name] = err;
+          }
+          sinks.addAll(forms('sdk', sdk));
+        }
+      }
+
+      final leaked = <String>[];
+      for (final s in sinks) {
+        final found = contentLeaks(s.text, RESPONSE);
+        if (found.isNotEmpty) {
+          leaked.add(s.name + ' [' + found.join(', ') + ']');
+        }
+      }
+
+      print('clean: response swept ' +
+          sinks.length.toString() +
+          ' surface(s), ' +
+          leaked.length.toString() +
+          ' leak(s)');
+
+      equal(0, leaked.length, 'a response of bytes leaked through: ' + leaked.join('; '));
+
+      // The failure still names what it could not read.
+      final failed = errors['200/throw'];
+      ok(null != failed, 'a response of bytes must fail the operation');
+      equal('response_content_type', failed.code);
+      ok(failed.message.toString().contains('audio/wav'),
+          'the error does not name the type: ' + failed.message.toString());
+    });
+
+    test('the sweep can see a response: clean switched off shows the bytes',
+        (t) async {
+      final target = await usableOp();
+      if (null == target) {
+        t.skip('no operation of this SDK completes against a plain 200; nothing to sweep');
+        return;
+      }
+
+      final sinks = <Sink>[];
+      final scenario = Scenario('bytes', (url, fd) => bytesResponse(200, 'audio/wav'));
+      final err = await drive(makeSdk(scenario, sinks, {'active': false}), target,
+          <String, dynamic>{}, sinks);
+      ok(null != err, 'a response of bytes must fail the operation');
+      final leaked = sinks.where((s) => contentLeaks(s.text, RESPONSE).isNotEmpty).toList();
+      ok(leaked.isNotEmpty,
+          'with clean off, nothing showed the response: the sweep is blind');
     });
   });
 }

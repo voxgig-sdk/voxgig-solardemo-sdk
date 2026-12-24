@@ -9,12 +9,16 @@ import KOTLINPACKAGE.utility.struct.Struct
 /** EntityName entity client for the ProjectName SDK. */
 @Suppress("UNCHECKED_CAST", "UNUSED_PARAMETER", "UNUSED_VARIABLE")
 class EntyClass(clientIn: SdkClient, entoptsIn: MutableMap<String, Any?>?) :
-  EntityBase("entityname", clientIn, entoptsIn) {
+  EntityBase("entityname", clientIn, entoptsIn)SessionImplements {
 
   override fun make(): Entity {
     val opts = LinkedHashMap(this.entopts)
     return EntyClass(this.client, opts)
   }
+
+// #BinarySlot
+
+// #SessionDriver
 
 // #LoadOp
 

@@ -1,0 +1,526 @@
+/- VoxgigSolardemo SDK test utility: options a test writes where the generator
+   sets them, moved to where this SDK's model sets them, and back. -/
+
+import VoxgigStruct
+import SdkJson
+import SdkTypes
+import SdkOption
+import SdkUtility
+import SdkFeature
+import SdkRuntime
+import SdkConfig
+import SdkClient
+
+open VoxgigStruct
+open SdkTypes
+
+namespace TestUtility
+
+def depth (path : String) : Nat := (path.splitOn ".").length
+
+def keysOf (path : String) : Array String := (path.splitOn ".").toArray
+
+/-- Each option the model sets elsewhere than the generator, deepest first:
+    from the generator's path to the model's, or back. -/
+def moves (toPath : Bool) : Array (String × String) :=
+  (SdkOption.entries.filterMap fun e => e.home.map fun home =>
+    if toPath then (home, e.path) else (e.path, home)).qsort (fun a b => depth a.1 > depth b.1)
+
+def toPathMoves : Array (String × String) := moves true
+
+def toHomeMoves : Array (String × String) := moves false
+
+def renamed (path : String) (ms : Array (String × String)) : String :=
+  let hits := ms.filter fun m => path == m.1 || path.startsWith (m.1 ++ ".")
+  let longest := hits.foldl (fun best m => match best with
+    | some b => if m.1.length > b.1.length then some m else best
+    | none => some m) none
+  match longest with
+  | some (src, dst) => dst ++ (path.drop src.length).toString
+  | none => path
+
+/-- Each option's id, and each path an active option was set at. -/
+def allNames : Array String :=
+  SdkOption.entries.map (·.id) ++ (SdkOption.entries.filter (·.active)).flatMap (·.was)
+
+/-- An option by its id, else the active option set at that path before. A
+    former path several options list names the one `bound` holds, else the
+    first by slot. -/
+def byName (name : String) (bound : Array String := #[]) : Option OptionEntry :=
+  let own := SdkOption.entries.find? (·.id == name)
+  if own.any (·.active) then own else
+    let rank (e : OptionEntry) : Nat := if bound.contains e.id then 0 else 1
+    let claimants := (SdkOption.entries.filter fun e => e.active && e.was.contains name).qsort
+      fun a b => rank a < rank b || (rank a == rank b && a.slot < b.slot)
+    match claimants[0]? with
+    | some e => some e
+    | none => own
+
+/-- Where this SDK sets an option a test names by its id or by a path it was
+    set at. A name no option has, beneath one that has, follows it. -/
+def pathOfWith (bound : Array String) (name : String) : String :=
+  let heads := allNames.filter fun n => name == n || name.startsWith (n ++ ".")
+  let head := heads.foldl (fun best n => match best with
+    | some b => if n.length > b.length then some n else best
+    | none => some n) none
+  match head.bind (byName · bound) with
+  | some e => e.path ++ (name.drop head.get!.length).toString
+  | none => renamed name toPathMoves
+
+def pathOf (name : String) : String := pathOfWith #[] name
+
+/-- Where the generator sets what this SDK's model sets at a path. -/
+def homeOf (path : String) : String := renamed path toHomeMoves
+
+/-- The value at a path, taken out of its map; a map the taking empties goes too. -/
+def take (node : Value) (keys : Array String) : SIO Value := do
+  let mut chain := #[node]
+  for k in keys.pop do
+    match (← getpropRaw chain.back! k) with
+    | m@(.map _) => chain := chain.push m
+    | _ => return .noval
+  let holder := chain.back!
+  let some last := keys.back? | return .noval
+  if !((← mapEntriesOf holder).any (·.1 == last)) then return .noval
+  let v ← getpropRaw holder last
+  let _ ← delprop holder (.str last)
+  for j in [0:chain.size - 1] do
+    let i := chain.size - 1 - j
+    if !(← mapEntriesOf chain[i]!).isEmpty then break
+    let _ ← delprop chain[i - 1]! (.str keys[i - 1]!)
+  pure v
+
+/-- A value placed at a path, making maps on the way. A map meets a map
+    already there, whose own keys win. -/
+def put (node : Value) (keys : Array String) (v : Value) : SIO Unit := do
+  let mut cur := node
+  for k in keys.pop do
+    match (← getpropRaw cur k) with
+    | m@(.map _) => cur := m
+    | _ =>
+      let m ← emptyMap
+      let _ ← setprop cur (.str k) m
+      cur := m
+  let some last := keys.back? | return
+  match (← getpropRaw cur last), v with
+  | old@(.map _), .map _ =>
+    let merged ← newMap (← mapEntriesOf v)
+    for (k, x) in (← mapEntriesOf old) do
+      let _ ← setprop merged (.str k) x
+    let _ ← setprop cur (.str last) merged
+  | _, _ =>
+    let _ ← setprop cur (.str last) v
+
+def nameOf (item : Value) : SIO (Option String) := do
+  match item with
+  | .map _ =>
+    match (← getpropRaw item "name") with
+    | .str n => pure (some n)
+    | _ => pure none
+  | _ => pure none
+
+/-- Deepest first, each value leaves the maps it emptied and merges into a
+    map already at its new path. A feature list is moved as the map it names. -/
+def moved (opts : Value) (ms : Array (String × String)) : SIO Value := do
+  if ms.isEmpty then return opts
+  let .map _ := opts | return opts
+  let out ← clone opts
+  let list ← match (← getpropRaw out "feature") with
+    | l@(.list _) => pure (some (← listItemsOf l))
+    | _ => pure none
+  if let some items := list then
+    let fmap ← emptyMap
+    for item in items do
+      if let some n := (← nameOf item) then
+        let _ ← setprop fmap (.str n) (← newMap ((← mapEntriesOf item).filter (·.1 != "name")))
+    let _ ← setprop out (.str "feature") fmap
+  for (src, dst) in ms do
+    let v ← take out (keysOf src)
+    if !(isNoval v) then put out (keysOf dst) v
+  if let some items := list then
+    let fmap ← getpropRaw out "feature"
+    let mut back : Array Value := #[]
+    let mut seen : Array String := #[]
+    for item in items do
+      match (← nameOf item) with
+      | some n =>
+        seen := seen.push n
+        back := back.push (← newMap (#[("name", .str n)] ++ (← mapEntriesOf (← getpropRaw fmap n))))
+      | none => back := back.push item
+    for (n, x) in (← mapEntriesOf fmap) do
+      if !seen.contains n then
+        back := back.push (← newMap (#[("name", .str n)] ++ (← mapEntriesOf x)))
+    let _ ← setprop out (.str "feature") (← newList back)
+  pure out
+
+/-- Options a test writes at the generator's paths, at this SDK's model paths. -/
+def atPath (opts : Value) : SIO Value := moved opts toPathMoves
+
+/-- Options this SDK holds, where the generator sets them. -/
+def atHome (opts : Value) : SIO Value := moved opts toHomeMoves
+
+/-- Options from pairs, each value at the dotted path its pair names. -/
+def nested (pairs : Array (String × Value)) : SIO Value := do
+  let out ← emptyMap
+  for (path, v) in pairs do SdkOption.place out (keysOf path) v
+  pure out
+
+/-- A value at a dotted path, merged over a map already there unless it replaces it. -/
+def placeAt (node : Value) (path : String) (v : Value) (replace : Bool := false) : SIO Unit := do
+  let keys := keysOf path
+  let mut cur := node
+  for k in keys.pop do
+    match (← getpropRaw cur k) with
+    | m@(.map _) => cur := m
+    | _ =>
+      let m ← emptyMap
+      let _ ← setprop cur (.str k) m
+      cur := m
+  let some last := keys.back? | return
+  match (← getpropRaw cur last), v with
+  | here@(.map _), .map _ =>
+    if replace then let _ ← setprop cur (.str last) v
+    else
+      let merged ← newMap (← mapEntriesOf here)
+      for (k, x) in (← mapEntriesOf v) do
+        let _ ← setprop merged (.str k) x
+      let _ ← setprop cur (.str last) merged
+  | _, _ => let _ ← setprop cur (.str last) v
+
+-- ---- the features this SDK was generated with ----
+
+/-- Whether this SDK was generated with the named feature: the constructor
+    refuses an active feature its config's `feature` map does not hold. -/
+def generates (name : String) : SIO Bool := do
+  let feature ← getpropRaw (← SdkJson.jsonRead SdkConfig.configJson) "feature"
+  let .map _ := feature | return false
+  let .map _ := (← getpropRaw feature name) | return false
+  return true
+
+/-- The catalog's features this SDK was generated with, in catalog order. -/
+def generatedNames : SIO (Array String) := SdkFeatures.featureNames.filterM generates
+
+/-- True where this SDK was generated without one of the named features,
+    once it has said that the cases `subject` names skip. -/
+def without (names : Array String) (subject : String) : SIO Bool := do
+  for n in names do
+    unless (← generates n) do
+      IO.println s!"skip - {subject}: this SDK was generated without the {n} feature"
+      return true
+  return false
+
+/-- Runs `cases` where this SDK was generated with every named feature. -/
+def whenGenerated (names : Array String) (subject : String) (cases : SIO Unit) : SIO Unit := do
+  unless (← without names subject) do cases
+
+-- ---- the schemes of this SDK, and the options each binds ----
+
+/-- The slots a scheme binds, a key or user before a secret. -/
+def slotOrder : Array String := #["key", "token", "user", "id", "pass", "secret"]
+
+/-- A scheme's options by slot, the credential's slot first. -/
+def slotIds (scheme : Value) : SIO (Array String) := do
+  let slot ← match scheme with
+    | .map _ => getpropRaw scheme "slot"
+    | _ => pure .noval
+  let .map _ := slot | return #[]
+  let rank (k : String) : Nat := (slotOrder.findIdx? (· == k)).getD slotOrder.size
+  let mut out : Array String := #[]
+  for k in (← keysof slot).qsort (fun a b => rank a < rank b) do
+    if let .str id := (← getpropRaw slot k) then out := out.push id
+  pure out
+
+def configSchemes : SIO (Array Value) := do
+  match (← getpropRaw (← SdkJson.jsonRead SdkConfig.configJson) "schemes") with
+  | l@(.list _) => listItemsOf l
+  | _ => pure #[]
+
+/-- The first scheme of this SDK, which places every credential. -/
+def firstScheme : SIO Value := do pure (((← configSchemes)[0]?).getD .noval)
+
+/-- The options the first scheme binds. -/
+def boundIds : SIO (Array String) := do slotIds (← firstScheme)
+
+/-- Pairs giving a scheme (the first by default) `value` and `second` by
+    slot, each at its option's id, where the generator sets it. -/
+def credentialPairs (scheme : Option Value) (value second : Value) :
+    SIO (Array (String × Value)) := do
+  let ids ← match scheme with
+    | some s => slotIds s
+    | none => boundIds
+  let mut out : Array (String × Value) := #[]
+  for i in [0:ids.size] do
+    let v := if i == 0 then value else if i == 1 then second else .noval
+    if !(isNoval v) then out := out.push (ids[i]!, v)
+  pure out
+
+/-- The pair switching auth off, where the generator sets it. -/
+def authOff : String × Value := ("auth.active", .bool false)
+
+/-- The options given, plus each option the config's credential list names
+    that they leave out, set to `value`; where the generator sets them. -/
+def withCredential (value : String) (opts : Array (String × Value)) :
+    SIO (Array (String × Value)) := do
+  let mut all := opts
+  match (← getpropRaw (← SdkJson.jsonRead SdkConfig.configJson) "credential") with
+  | l@(.list _) =>
+    for n in (← listItemsOf l) do
+      if let .str at' := n then
+        let home := homeOf at'
+        if !(all.any (·.1 == home)) then all := all.push (home, .str value)
+  | _ => pure ()
+  pure all
+
+/-- The scheme a client of these options, at this SDK's paths, uses. -/
+def schemeOf (opts : Value) : SIO Value := do
+  let scope ← emptyMap
+  for id in #["auth.active", "auth.scheme", "server.name", "base"] do
+    let keys := keysOf (pathOf id)
+    let v ← SdkOption.walkKeys opts keys
+    if !(isNoval v) then SdkOption.place scope keys v
+  let held ← Sdk.options (← Sdk.testSdk (← emptyMap) scope)
+  let name ← SdkOption.walkKeys held (keysOf (pathOf "auth.scheme"))
+  for s in (← configSchemes) do
+    if name != .noval && (← getpropRaw s "name") == name then return s
+  pure .noval
+
+/-- The kinds of scheme that place a credential. -/
+def placingKinds : Array String := #["apikey", "bearer", "basic"]
+
+/-- A scheme's placement: a header, the query or a cookie. -/
+def whereOf (scheme : Value) : SIO String := SdkOption.schemeIn scheme
+
+/-- A test of where the credential goes needs a scheme of one of `kinds`:
+    options (at this SDK's paths) whose client would use another are pinned to
+    the first such scheme placing it where the primary does, each credential
+    at the option of its slot; none where none. -/
+def keyed (opts : Value) (kinds : Array String := placingKinds) : SIO (Option Value) := do
+  let chosen ← schemeOf opts
+  if isNoval chosen || kinds.contains (← SdkUtility.gpS chosen "kind") then return some (← clone opts)
+  let schemes ← configSchemes
+  let primary ← match schemes[0]? with
+    | some s => whereOf s
+    | none => pure "header"
+  let mut target : Value := .noval
+  for s in schemes do
+    if isNoval target && kinds.contains (← SdkUtility.gpS s "kind") && (← whereOf s) == primary then
+      target := s
+  if isNoval target then return none
+  let out ← clone opts
+  let source ← slotIds chosen
+  let dest ← slotIds target
+  let values ← source.mapM fun id => take out (SdkOption.entry id).keys
+  SdkOption.place out (keysOf (pathOf "auth.scheme")) (← getpropRaw target "name")
+  for i in [0:values.size] do
+    if !(isNoval values[i]!) && i < dest.size then
+      SdkOption.place out (SdkOption.entry dest[i]!).keys values[i]!
+  pure (some out)
+
+/-- Why a test of where the credential goes skips. -/
+def unkeyedReason : String :=
+  "a client of these options signs, and this SDK declares no scheme placing a credential where its primary does"
+
+/-- Each option the model requires, where these options leave it unset, set
+    to a value its spec takes: the suite's live clients are not what the
+    refusal is about, and the construction test pins it. Where the options
+    switch off the map that holds it, the client is put in test mode instead. -/
+def withRequired (opts : Value) : SIO Value := do
+  let out ← match opts with
+    | .map _ => clone opts
+    | _ => emptyMap
+  let spec ← SdkUtility.optSpec
+  for e in SdkOption.entries do
+    if e.required then
+      let v ← SdkOption.walkKeys out e.keys
+      if isNullish v || v == .str "" then
+        let mut off := false
+        for n in [1:e.keys.size] do
+          if (← SdkOption.walkKeys out (e.keys.extract 0 n)) == .null then off := true
+        if off then SdkOption.place out (SdkOption.entry "test.active").keys (.bool true)
+        else
+          let typed ← SdkOption.walkKeys spec e.keys
+          SdkOption.place out e.keys (match typed with
+            | .num _ => .num 1.0
+            | .bool _ => .bool true
+            | .str t => if t == "`$NUMBER`" || t == "`$INTEGER`" then .num 1.0
+              else if t == "`$BOOLEAN`" then .bool true else .str "required"
+            | _ => .str "required")
+  pure out
+
+-- ---- a corpus case's options, in today's names and forms ----
+
+/-- A feature's option by the key its source reads, where no id or former
+    path names it. -/
+def byKey (name : String) : Option String :=
+  if (byName name).isSome then none else
+    (SdkOption.entries.find? fun e => e.active &&
+      match e.feature, e.key with
+      | some f, some k => "feature." ++ f ++ "." ++ k == name
+      | _, _ => false).map (·.id)
+
+/-- A corpus value in a former form, given to `into` in today's; true where it
+    was one. A map holding keys no option has replaced a scalar: a number
+    sets each leaf; a string sets a list of its comma-separated parts, or a
+    number; null switches it off. -/
+def former (name : String) (value : Value) (into : String → Value → SIO Unit) : SIO Bool := do
+  let kind := SdkOption.kindOf value
+  let map ← if kind != "map" then pure true else do
+    pure ((← keysof value).any fun key => !(allNames.any fun n =>
+      n == name ++ "." ++ key || n.startsWith (name ++ "." ++ key ++ ".")))
+  let at' := #[name, pathOf name]
+  let found := SdkOption.entries.find? fun e => match e.earlier with
+    | some ea => at'.contains ea.path && kind == ea.kind && map
+    | none => false
+  let some e := found | return false
+  let some ea := e.earlier | return false
+  if ea.code == "option_moved" then into e.id value
+  else if kind == "null" then into (name ++ ".active") (.bool false)
+  else if e.id != name then
+    for o in SdkOption.entries do
+      if o.active && o.id.startsWith (name ++ ".") then into o.id value
+  else if (e.dflt.getD "").startsWith "[" then
+    let parts := ((SdkUtility.vs value).splitOn ",").map (·.trimAscii.toString) |>.filter (· != "")
+    into e.id (← newList (parts.toArray.map Value.str))
+  else
+    into e.id (match (SdkUtility.vs value).trimAscii.toString.toNat? with
+      | some n => .num n.toFloat
+      | none => .num (0.0 / 0.0))
+  pure true
+
+partial def visitOptions (node : Value) (pfx : String) (into : String → Value → SIO Unit) : SIO Unit := do
+  for (key, value) in (← mapEntriesOf node) do
+    let name := if pfx == "" then key else pfx ++ "." ++ key
+    if isNoval value then continue
+    if (← former name value into) then continue
+    if SdkUtility.isMapV value && !(← keysof value).isEmpty &&
+        allNames.any (·.startsWith (name ++ ".")) then
+      visitOptions value name into
+    else if (byName name).all (·.active) then into name value
+
+/-- The options a corpus case writes, where this SDK sets them: by id or
+    former path, in today's form, less any it does not take, a retired one
+    among them. A feature's options in the list form of `feature` stay in its
+    entry. -/
+def translated (opts : Value) : SIO Value := do
+  let out ← emptyMap
+  let at' (name : String) : String := pathOf ((byKey name).getD name)
+  let .map _ := opts | return out
+  let feature ← getpropRaw opts "feature"
+  let given ← match feature with
+    | .list _ => newMap ((← mapEntriesOf opts).filter (·.1 != "feature"))
+    | _ => pure opts
+  visitOptions given "" fun name v => placeAt out (at' name) v
+  if let .list _ := feature then
+    let block := pathOf "feature" ++ "."
+    let mut items : Array Value := #[]
+    for item in (← listItemsOf feature) do
+      match item with
+      | .map _ =>
+        match (← getpropRaw item "name") with
+        | .str fname =>
+          let entry ← newMap #[("name", .str fname)]
+          let own := block ++ fname ++ "."
+          let rest ← newMap ((← mapEntriesOf item).filter (·.1 != "name"))
+          visitOptions rest ("feature." ++ fname) fun key v => do
+            let path := at' key
+            if path.startsWith own then placeAt entry (path.drop own.length).toString v
+            else placeAt out path v
+          items := items.push entry
+        | _ => items := items.push item
+      | _ => items := items.push item
+    placeAt out (pathOf "feature") (← newList items) (replace := true)
+  pure out
+
+/-- The former names a message can quote: camel-cased or dotted, never a
+    word, the longest first. -/
+def quotedNames : Array String :=
+  (allNames.filter fun n => (byName n).any (·.id != n) && n.any (fun c => c.isUpper || c == '.'))
+    |>.qsort (fun a b => a.length > b.length)
+
+/-- A message naming an option by a former name, renamed as this SDK sets it. -/
+def renamedText (text : String) : String := Id.run do
+  let word (c : Char) : Bool := c.isAlphanum || c == '_' || c == '$'
+  let mut out := text
+  for name in quotedNames do
+    let some e := byName name | continue
+    let cs := out.toList
+    let ns := name.toList
+    let mut acc : List Char := []
+    let mut i := 0
+    let mut prev : Option Char := none
+    while i < cs.length do
+      let rest := cs.drop i
+      let after := rest.drop ns.length
+      if rest.take ns.length == ns && prev.all (fun p => !(word p || p == '.')) &&
+          after.head?.all (fun c => !(word c)) then
+        acc := acc ++ e.path.toList
+        prev := ns.getLast?
+        i := i + ns.length
+      else
+        acc := acc ++ [cs[i]!]
+        prev := some cs[i]!
+        i := i + 1
+    out := String.ofList acc
+  return out
+
+/-- A config a test writes itself sets its options where the generator does;
+    the SDK's own config sets them where its model does. -/
+def configAtPath (configJson : String) : SIO String := do
+  if configJson == SdkConfig.configJson || toPathMoves.isEmpty then return configJson
+  let config ← SdkJson.jsonRead configJson
+  let options ← getpropRaw config "options"
+  if isNoval options then return configJson
+  let _ ← setprop config (.str "options") (← atPath options)
+  jsonEncode config
+
+/-- A config value a test builds itself, its options moved as `configAtPath` moves them. -/
+def configValueAtPath (config : Value) : SIO Value := do
+  let options ← getpropRaw config "options"
+  if toPathMoves.isEmpty || isNoval options then return config
+  let out ← newMap (← mapEntriesOf config)
+  let _ ← setprop out (.str "options") (← atPath options)
+  pure out
+
+def mkClientWith (opts : Value) (configJson : String) (base : SdkFeature.Fetcher) : SIO Value := do
+  SdkRuntime.mkClientWith (← atPath opts) (← configAtPath configJson) base
+
+def mkClientV (opts : Value) (configJson : String) : SIO Value := do
+  SdkRuntime.mkClientV (← atPath opts) (← configAtPath configJson)
+
+def mkTestClientV (opts : Value) (configJson : String) (seed : Value) : SIO Value := do
+  SdkRuntime.mkTestClientV (← atPath opts) (← configAtPath configJson) seed
+
+def testSdk (seed opts : Value) : SIO Value := do Sdk.testSdk seed (← atPath opts)
+
+/-- Options resolved from a test's own, read back where the generator sets them. -/
+def makeOptions (config opts : Value) : SIO Value := do
+  atHome (← SdkUtility.makeOptions (← configValueAtPath config) (← atPath opts))
+
+def makeOptionsCfg (config opts : Value) : SIO (Value × Value) := do
+  let (out, cfg) ← SdkUtility.makeOptionsCfg (← configValueAtPath config) (← atPath opts)
+  pure (← atHome out, cfg)
+
+/-- Features of a test's own, each joining a built client after its own
+    features, active, as the constructor would have added it. -/
+def extendClient (client : Value) (features : Array SdkFeature.Feature) : SIO Value := do
+  for f in features do
+    let id ← SdkFeature.registerFeature f
+    match (← getpropRaw client "features") with
+    | .list lid => setListItems lid ((← listItems lid).push (.num id.toFloat))
+    | _ => let _ ← setprop client (.str "features") (← newList #[.num id.toFloat])
+    let fo ← match (← getpropRaw client "featureopts") with
+      | m@(.map _) => pure m
+      | _ => do
+        let m ← emptyMap
+        let _ ← setprop client (.str "featureopts") m
+        pure m
+    let _ ← setprop fo (.str f.name) (← newMap #[("active", .bool true)])
+  pure client
+
+/-- A live client over a transport of the test's own, with features of its
+    own after the client's. -/
+def extendedClient (opts : Value) (configJson : String) (base : SdkFeature.Fetcher)
+    (features : Array SdkFeature.Feature) : SIO Value := do
+  extendClient (← mkClientWith opts configJson base) features
+
+end TestUtility

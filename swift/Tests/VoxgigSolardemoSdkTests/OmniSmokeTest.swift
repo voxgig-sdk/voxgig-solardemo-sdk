@@ -55,7 +55,7 @@ final class OmniSmokeTest: XCTestCase {
   }
 
   private func smokeRun() throws -> OmniResolver.Run {
-    let client = VoxgigSolardemoSDK.testSDK(nil, nil)
+    let client = try VoxgigSolardemoSDK.testSDK(nil, nil)
     let run = try OmniResolver.makeRunner(smokeSpec(), client)("smoke")
     XCTAssertTrue(run.spec.isMap, "smoke spec did not resolve")
     return run

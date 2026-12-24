@@ -56,6 +56,18 @@ class Config {
   // threshold.
   final Map<String, dynamic> options = 'OPTIONSMAP';
 
+  // The options a client is refused without.
+  final List<dynamic> credential = 'CREDENTIALLIST';
+
+  // The options that set the credential.
+  final List<dynamic> needs = 'NEEDSLIST';
+
+  // The servers a caller names, each with its URL and variables.
+  final List<dynamic> servers = 'SERVERSLIST';
+
+  // The security schemes a client can choose, the primary first.
+  final List<dynamic> schemes = 'SCHEMESLIST';
+
   final Map<String, dynamic> entity = 'ENTITYMAP';
 
   // The pipeline context carries the config as a plain map.
@@ -63,6 +75,10 @@ class Config {
         'main': main,
         'feature': feature,
         'options': options,
+        'credential': credential,
+        'needs': needs,
+        'servers': servers,
+        'schemes': schemes,
         'entity': entity,
       };
 }

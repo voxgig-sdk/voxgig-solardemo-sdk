@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, canonToType, canonKey, canonScalarKey, entityIdField, entityOps, matchExampleItems, requestExampleItems, fact } from '@voxgig/sdkgen'
+import { cmp, each, Content, canonToType, canonKey, canonScalarKey, entityIdField, entityOps, matchExampleItems, requestExampleItems, fact, entityListVar, entitySlots, ReadmeEntityFiles } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,6 +7,9 @@ import {
 } from '@voxgig/apidef'
 
 import { cppVarName, cppListMatch, cppEscape } from './utility_cpp'
+import { fileLang } from './fileexample_cpp'
+
+import { LANG } from './Language_cpp'
 
 
 // Type names come from the shared canonToType 'cpp' column (single source of truth).
@@ -47,6 +50,8 @@ const ReadmeEntity = cmp(function ReadmeEntity(props: any) {
   if (0 === publishedEntities.length) {
     return
   }
+
+  const filer = publishedEntities.find((e: any) => 0 < entitySlots(e).length)
 
   Content(`
 
@@ -105,7 +110,7 @@ const ReadmeEntity = cmp(function ReadmeEntity(props: any) {
 
       each(fields, (field: any) => {
         const desc = fact(model.main[KIT], 'field')[entity.name]?.[field.n]?.desc.cell ?? ''
-        Content(`| \`${field.n}\` | \`${canonToType(field.t, 'cpp').replace(/\|/g, '\\|')}\` | ${desc} |
+        Content(`| \`${field.n}\` | \`${canonToType(field.t, LANG).replace(/\|/g, '\\|')}\` | ${desc} |
 `)
       })
 
@@ -138,8 +143,8 @@ std::cout << Struct::jsonify(${eVar}->data()) << std::endl;
       Content(`#### Example: List
 
 \`\`\`cpp
-std::vector<SdkEntityPtr> ${eVar}s = client->${acc}()->list(${cppListMatch(entity)}, Value::undef());
-for (const auto& ${eVar} : ${eVar}s) {
+std::vector<SdkEntityPtr> ${entityListVar(eVar, LANG)} = client->${acc}()->list(${cppListMatch(entity)}, Value::undef());
+for (const auto& ${eVar} : ${entityListVar(eVar, LANG)}) {
   std::cout << Struct::jsonify(${eVar}->data()) << std::endl;
 }
 \`\`\`
@@ -158,13 +163,17 @@ for (const auto& ${eVar} : ${eVar}s) {
 SdkEntityPtr ${eVar} = client->${acc}()->create(vmap({
 `)
       createItems.map((it: any) => {
-        Content(`    {"${cppEscape(it.name)}", ${cppLit(it.type, 'example_' + it.name)}},  // ${canonToType(it.type, 'cpp')}
+        Content(`    {"${cppEscape(it.name)}", ${cppLit(it.type, 'example_' + it.name)}},  // ${canonToType(it.type, LANG)}
 `)
       })
       Content(`}), Value::undef());
 \`\`\`
 
 `)
+    }
+
+    if (entity === filer) {
+      ReadmeEntityFiles({ target, entity, lang: fileLang(model, entity, target) })
     }
   })
 })

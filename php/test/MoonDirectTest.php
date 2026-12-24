@@ -69,6 +69,7 @@ class MoonDirectTest extends TestCase
             $this->assertEquals(200, Helpers::to_int($result["status"]));
             $this->assertIsArray($result["data"]);
             $this->assertCount(2, $result["data"]);
+            $this->assertSame($setup["body"], $result["text"]);
             $this->assertCount(1, $setup["calls"]);
         }
     }
@@ -145,6 +146,7 @@ class MoonDirectTest extends TestCase
             if (is_array($result["data"]) && isset($result["data"]["id"])) {
                 $this->assertEquals("direct01", $result["data"]["id"]);
             }
+            $this->assertSame($setup["body"], $result["text"]);
             $this->assertCount(1, $setup["calls"]);
         }
     }
@@ -170,7 +172,7 @@ function moon_direct_setup($mockres)
         // test.client.options adds to the live client, it does not redirect it.
         $merged_opts = array_merge(Runner::live_client_options(), [
         ]);
-        $client = new VoxgigSolardemoSDK($merged_opts);
+        $client = new VoxgigSolardemoSDK(Runner::atPath($merged_opts));
         $idmap = $env["VOXGIG_SOLARDEMO_TEST_MOON_ENTID"] ?? [];
         return [
             "client" => $client,
@@ -180,7 +182,10 @@ function moon_direct_setup($mockres)
         ];
     }
 
-    $mock_fetch = function ($url, $init) use ($calls, $mockres) {
+    $mockres = $mockres ?? ["id" => "direct01"];
+    $body = json_encode($mockres);
+
+    $mock_fetch = function ($url, $init) use ($calls, $mockres, $body) {
         $calls[] = ["url" => $url, "init" => $init];
         return [
             [
@@ -188,28 +193,27 @@ function moon_direct_setup($mockres)
                 "statusText" => "OK",
                 "headers" => [],
                 "json" => function () use ($mockres) {
-                    if ($mockres !== null) {
-                        return $mockres;
-                    }
-                    return ["id" => "direct01"];
+                    return $mockres;
                 },
-                "body" => "mock",
+                "body" => $body,
             ],
             null,
         ];
     };
 
-    $client = new VoxgigSolardemoSDK([
+    $client = new VoxgigSolardemoSDK(Runner::atPath([
+        "auth" => ["active" => false],
         "base" => "http://localhost:8080",
         "system" => [
             "fetch" => $mock_fetch,
         ],
-    ]);
+    ]));
 
     return [
         "client" => $client,
         "calls" => $calls,
         "live" => false,
         "idmap" => [],
+        "body" => $body,
     ];
 }

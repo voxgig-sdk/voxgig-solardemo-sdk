@@ -10,8 +10,17 @@ defmodule VoxgigSolardemo.EntityBase do
   alias VoxgigSolardemo.Helpers, as: H
   alias VoxgigSolardemo.{Context, Utility, Pipeline}
 
-  def construct(module, client, name, entopts \\ nil) do
-    entopts = if S.ismap(entopts), do: entopts, else: S.jm([])
+  # `active` is the one entity option; any other member of the accessor's
+  # argument starts the match, so `S.jm(["planet_id", ...])` names the parent.
+  def construct(module, client, name, entarg \\ nil) do
+    entopts = S.jm([])
+    start = S.jm([])
+
+    if S.ismap(entarg) do
+      Enum.each(H.entries(entarg), fn {k, v} ->
+        S.setprop(if("active" == k, do: entopts, else: start), k, v)
+      end)
+    end
 
     if S.getprop(entopts, "active") == false do
       :ok
@@ -26,7 +35,7 @@ defmodule VoxgigSolardemo.EntityBase do
     S.setprop(ent, "_utility", VoxgigSolardemo.get_utility(client))
     S.setprop(ent, "_entopts", entopts)
     S.setprop(ent, "_data", S.jm([]))
-    S.setprop(ent, "_match", S.jm([]))
+    S.setprop(ent, "_match", H.or_(H.to_map(S.clone(start)), S.jm([])))
 
     entctx =
       Context.new(S.jm(["entity", ent, "entopts", entopts]), VoxgigSolardemo.get_root_ctx(client))
@@ -73,7 +82,16 @@ defmodule VoxgigSolardemo.EntityBase do
     apply(module, :new, [client, opts])
   end
 
+  # A record never holds a binary source: refused, and the record kept.
   def data_set(ent, args) do
+    stray = VoxgigSolardemo.Binary.source_in(args)
+
+    if stray != nil do
+      raise VoxgigSolardemo.Context.make_error(S.getprop(ent, "_entctx"), "binary_source_refused",
+        "A binary source was passed to data_set() in \"" <> stray <> "\": a record never holds one. " <>
+          "Send it with the operation that declares the field, or with binary(entity, slot) |> put().")
+    end
+
     if args != nil do
       S.setprop(ent, "_data", S.clone(args))
       Utility.feature_hook(S.getprop(ent, "_entctx"), "SetData")
@@ -111,7 +129,10 @@ defmodule VoxgigSolardemo.EntityBase do
   # `callopts` parameterises the call:
   #   - ctrl:   per-call pipeline control (threaded onto the op ctx);
   #   - signal: an optional 0-arity fn; when it returns true iteration stops.
-  def stream(ent, action, args \\ nil, callopts \\ nil) do
+  def stream(ent, action, args \\ nil, callopts \\ nil),
+    do: Pipeline.scoped(fn -> stream_(ent, action, args, callopts) end)
+
+  defp stream_(ent, action, args, callopts) do
     callopts = if S.ismap(callopts), do: callopts, else: S.jm([])
     # A copy: the caller's ctrl gains no key, and explain stays its own record.
     ctrl = S.jm([])
@@ -147,7 +168,7 @@ defmodule VoxgigSolardemo.EntityBase do
         rd = if result != nil, do: S.getprop(result, "resdata"), else: nil
 
         cond do
-          S.islist(rd) -> Enum.map(0..(S.size(rd) - 1), fn i -> S.getelem(rd, i) end)
+          S.islist(rd) -> Enum.map(0..(S.size(rd) - 1)//1, fn i -> S.getelem(rd, i) end)
           rd == nil -> []
           true -> [rd]
         end

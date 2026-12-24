@@ -119,7 +119,7 @@ Replace the `console.log(info)` line with:
 
 ```js
   const planets = await seneca
-    .entity('provider/voxgig-solardemo/planet')
+    .entity('provider', 'voxgig-solardemo', 'planet')
     .list$()
 
   console.log('Found ' + planets.length + ' planet record(s):')
@@ -142,7 +142,7 @@ Add:
 
 ```js
   const one = await seneca
-    .entity('provider/voxgig-solardemo/planet')
+    .entity('provider', 'voxgig-solardemo', 'planet')
     .load$(planets[0].id)
 
   console.log('loaded', one.id, one.diameter)
@@ -153,7 +153,7 @@ something that is not there:
 
 ```js
   const missing = await seneca
-    .entity('provider/voxgig-solardemo/planet')
+    .entity('provider', 'voxgig-solardemo', 'planet')
     .load$('nosuchplanet')
 
   console.log('missing =', missing)   // null
@@ -171,7 +171,7 @@ so add:
 ```js
   // Create: make$ builds an entity, save$ persists it.
   let planet = await seneca
-    .entity('provider/voxgig-solardemo/planet')
+    .entity('provider', 'voxgig-solardemo', 'planet')
     .make$({ diameter: 1234, kind: 'tutorial-kind', name: 'tutorial-name' })
     .save$()
 
@@ -197,7 +197,7 @@ And remove it, leaving the server as you found it:
 
 ```js
   await seneca
-    .entity('provider/voxgig-solardemo/planet')
+    .entity('provider', 'voxgig-solardemo', 'planet')
     .remove$(planet.id)
 ```
 
@@ -207,7 +207,7 @@ Load it once more and, as before, you get `null`:
   console.log(
     'after remove:',
     await seneca
-      .entity('provider/voxgig-solardemo/planet')
+      .entity('provider', 'voxgig-solardemo', 'planet')
       .load$(planet.id)
   )   // null
 ```
@@ -230,7 +230,7 @@ call needs a `planet_id` in its query:
 
 ```js
   const moons = await seneca
-    .entity('provider/voxgig-solardemo/moon')
+    .entity('provider', 'voxgig-solardemo', 'moon')
     .list$({ planet_id: planets[0].id })
 
   console.log('found ' + moons.length + ' moon record(s)')
@@ -243,7 +243,7 @@ needed, rather than letting a half-built URL come back as a puzzling
 ```js
   // throws: @seneca/voxgig-solardemo-provider: moon list: planet_id is required
   await seneca
-    .entity('provider/voxgig-solardemo/moon')
+    .entity('provider', 'voxgig-solardemo', 'moon')
     .list$()
 ```
 

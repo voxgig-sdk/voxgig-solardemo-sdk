@@ -7,12 +7,13 @@
 -- shares: a top-level feature/ container, synchronous hooks that cannot
 -- fail an operation, and a transport that both raw paths cross.
 --
--- The SDK's `apikey` option keeps exactly its old meaning: an explicit
--- credential given in code. This feature makes it ONE SOURCE among several
--- rather than the only one: when active, the apikey is resolved through a
--- sekreto chain in which the explicit option (when set) is the FIRST
--- provider - a `memory` store named `options` - so an explicit value always
--- wins, by sekreto's own first-hit rule rather than by special-case logic.
+-- The credential option the client's scheme binds keeps its meaning: an
+-- explicit credential given in code. This feature makes it ONE SOURCE among
+-- several rather than the only one: when active, the credential is resolved
+-- through a sekreto chain in which the explicit option (when set) is the
+-- FIRST provider - a `memory` store named `options` - so an explicit value
+-- always wins, by sekreto's own first-hit rule rather than by special-case
+-- logic.
 --
 -- WHY THE TRANSPORT, NOT A HOOK. Every entity op runs feature_hook("PreSpec")
 -- before make_spec builds the auth header, so a hook COULD resolve in time -
@@ -22,7 +23,7 @@
 -- is the one seam every wire path crosses: entity ops (make_request), the
 -- raw paths (_raw_request) and the exchange retries all come through it. It
 -- resolves there, rewrites the credential header prepare_auth built from
--- the options apikey, and - this is the point - REFUSES TO SEND while the
+-- the credential option, and - this is the point - REFUSES TO SEND while the
 -- chain is broken.
 --
 -- MISS vs ERROR (sekreto's invariant): a provider MISS falls through - the
@@ -63,8 +64,13 @@ local json = require("dkjson")
 local helpers = require("core.helpers")
 local BaseFeature = require("feature.base_feature")
 local sekreto = require("feature.secrets.sekreto")
-local tls = require("utility.tls")
 local base64 = require("utility.clean").base64
+local fetcher_util = require("utility.fetcher")
+local getonly_refusal = require("utility.getonly")
+local optionmod = require("utility.option")
+
+local option = optionmod.option
+local OPTION = optionmod.OPTION
 
 
 local SecretsFeature = {}
@@ -84,6 +90,33 @@ local NOTAPROVIDER = "sekreto: not a provider or a provider spec: "
 
 
 local REDIRECT_MAX = 5
+
+local GRANT_CLIENT = "client_credentials"
+
+-- An env store holds these as CLIENT_ID and CLIENT_SECRET.
+local CLIENT_ID = "client.id"
+local CLIENT_SECRET = "client.secret"
+
+
+-- Renewed a minute early, as sekreto renews its own tokens, and never within
+-- a second of the purchase. A response without expires_in sets no expiry.
+local function expiry(expires)
+  local seconds = tonumber(expires)
+  if seconds == nil or seconds <= 0 then
+    return nil
+  end
+  return os.time() + math.max(seconds - 60, 1)
+end
+
+
+-- The form codec ships only with a model whose points send a form body, and
+-- the grant is chosen at run time, so its serialisation is repeated here.
+local function form_part(value)
+  local out = string.gsub(value, "[^A-Za-z0-9%*%-%._ ]", function(c)
+    return string.format("%%%02X", string.byte(c))
+  end)
+  return (string.gsub(out, " ", "+"))
+end
 
 
 local function origin(u)
@@ -129,6 +162,42 @@ local function optnum(map, key, dflt)
 end
 
 
+-- The URL with the credential's pair in its query, as make_url writes one,
+-- holding the token in place of the one the API refused; with no token the
+-- pair is taken out.
+local function requery(url, name, token)
+  local key = vs.escurl(name)
+  local at = string.find(url, "?", 1, true)
+  local kept, first = {}, nil
+  if at ~= nil then
+    for pair in string.gmatch(string.sub(url, at + 1) .. "&", "([^&]*)&") do
+      if string.match(pair, "^[^=]*") == key then
+        first = first or #kept + 1
+      else
+        kept[#kept + 1] = pair
+      end
+    end
+  end
+  if token ~= nil then
+    table.insert(kept, first or #kept + 1, key .. "=" .. vs.escurl(token))
+  end
+  local base = at ~= nil and string.sub(url, 1, at - 1) or url
+  return #kept == 0 and base or base .. "?" .. table.concat(kept, "&")
+end
+
+
+-- The cookie header as prepare_auth's cookie_set writes it: the caller's
+-- other cookies kept, the credential's replaced, or taken out with no token.
+local function recookie(headers, name, token)
+  local existing = headers["cookie"]
+  local kept = type(existing) == "string" and helpers.cookie_keep(existing, { [name] = true }) or {}
+  if token ~= nil then
+    kept[#kept + 1] = name .. "=" .. token
+  end
+  headers["cookie"] = #kept > 0 and table.concat(kept, "; ") or nil
+end
+
+
 -- The plugin DEFINITIONS the model selected for this feature, emitted by
 -- Config_lua into config_plugins.lua from the catalogue's active
 -- `plugin.def` entries. Upstream sekreto's contract since the registry
@@ -164,23 +233,26 @@ function SecretsFeature.new()
   self.client = nil
   self.options = nil
 
-  -- The LIVE options table (the root context's, which is client.options):
-  -- read for `apikey` and for the `auth` suppression, never written.
-  self._liveopts = nil
-
   -- What prepare_auth was generated from: the config declares auth only
-  -- where it places a credential, and Basic only where it composes one.
+  -- where it places a credential, and composes Basic where the primary or a
+  -- scheme the caller may choose is Basic.
   self._declared = false
   self._basic = false
+  self._where = "header"
+  self._credname = "Authorization"
 
-  self._secretname = "apikey"
+  self._secretname = ""
   self._cache = true
   self._sek = nil
 
-  -- Exchange state: nil config when off; the refresh credential the chain
-  -- resolved.
+  -- Exchange state: nil config when off; the refresh credential, or the
+  -- client's own id and secret, the chain resolved; and when the token
+  -- bought is to be renewed.
   self._exchange = nil
   self._refresh = nil
+  self._clientid = nil
+  self._clientsecret = nil
+  self._renewat = nil
 
   -- The RESOLVED credential (nil when none), the resolved flag the cache
   -- keeps, and the construction failure the transport gate refuses on.
@@ -188,7 +260,8 @@ function SecretsFeature.new()
   self._resolved = false
   self._initerr = nil
 
-  -- The context this feature was initialised against: where clean_add is.
+  -- The context this feature was initialised against: where clean_add is,
+  -- and the table the client's options are read from.
   self._rootctx = nil
 
   return self
@@ -210,19 +283,26 @@ end
 function SecretsFeature:init(ctx, options)
   self.client = ctx.client
   self.options = options or {}
-  self._liveopts = ctx.options or {}
   self._rootctx = ctx
   self.active = (self.options["active"] == true)
 
-  local declared = vs.getpath(ctx.config, "options.auth")
-  self._declared = type(declared) == "table"
-  self._basic = self._declared and declared["basic"] == true
+  -- What prepare_auth places: the config declares auth only where it places
+  -- a credential, and the client's scheme gives its kind and placement.
+  local scheme = optionmod.auth_scheme(ctx)
+  local auth = type(scheme) == "table" and scheme.auth or nil
+  self._declared = optionmod.config_option(ctx, OPTION.auth) ~= nil
+  self._basic = type(scheme) == "table" and scheme.kind == "basic"
+  local where = type(auth) == "table" and auth["in"] or nil
+  self._where = (where == "query" or where == "cookie") and where or "header"
+  local credname = optionmod.config_option(ctx, OPTION["auth.name"])
+  self._credname = (type(credname) == "string" and credname ~= "") and credname or "Authorization"
 
   if not self.active then
     return
   end
 
-  self._secretname = optstr(self.options, "name", "apikey")
+  -- The provider chain is asked for the credential by its option's id.
+  self._secretname = optstr(self.options, "name", optionmod.slot_id(scheme) or "")
   self._cache = (self.options["cache"] ~= false)
 
   -- Exchange config, normalised once. Nil when off, so every later
@@ -239,10 +319,13 @@ function SecretsFeature:init(ctx, options)
       statuses = { 401 }
     end
     self._exchange = {
+      grant = xopts["grant"] == GRANT_CLIENT and GRANT_CLIENT or "refresh_token",
       path = optstr(xopts, "path", "auth/token"),
+      url = optstr(xopts, "url", ""),
       method = optstr(xopts, "method", "POST"),
       request = optstr(xopts, "request", "refresh_token"),
       response = optstr(xopts, "response", "access_token"),
+      scope = optstr(xopts, "scope", ""),
       statuses = statuses,
       retries = optnum(xopts, "retries", 1),
       redirect = xopts["redirect"] == "same-origin" and "same-origin" or "refuse",
@@ -266,34 +349,42 @@ function SecretsFeature:init(ctx, options)
   -- The explicit credential, when set, is the first store in the chain.
   --
   -- WHICH option that is depends on the exchange. Without one, the secret
-  -- being resolved IS the credential the transport sends, so `apikey` is
-  -- it. With one, the secret is a REFRESH token and `apikey` means the
+  -- being resolved IS the credential the transport sends, so the scheme's
+  -- credential option is it. With one, the secret is a REFRESH token, or
+  -- the client's own id and secret, and the credential option means the
   -- opposite thing - an access token the caller already holds - so the
-  -- explicit seat belongs to `exchange.refresh`, and apikey is left alone
-  -- to serve as the starting access token (see _resolve_once).
-  local explicit = nil
+  -- explicit seats belong to `refresh` and `client`, and the credential
+  -- option is left alone to serve as the starting access token (see _hold).
+  local seats = {}
   if self._exchange == nil then
-    explicit = self._liveopts["apikey"]
-  elseif xopts ~= nil then
-    explicit = xopts["refresh"]
+    seats = { { self._secretname, optionmod.slot_option(ctx, scheme) } }
+  elseif self._exchange.grant == GRANT_CLIENT then
+    seats = { { CLIENT_ID, xopts["clientid"] }, { CLIENT_SECRET, xopts["clientsecret"] } }
+  else
+    seats = { { self._secretname, xopts["refresh"] } }
   end
 
   local specs = {}
+  local seated = nil
 
-  if type(explicit) == "string" and explicit ~= "" then
-    self:_register(explicit)
-    local ok, key = pcall(sekreto.envkey, self._secretname, "")
-    if ok then
-      specs[#specs + 1] = {
-        kind = "memory",
-        name = "options",
-        values = { [key] = explicit },
-      }
-    else
-      -- An invalid secret `name` is a misconfiguration, and sekreto's own
-      -- message says which. Refused at the gate rather than skipped.
-      self._initerr = key
+  for _, seat in ipairs(seats) do
+    local explicit = seat[2]
+    if type(explicit) == "string" and explicit ~= "" then
+      self:_register(explicit)
+      local ok, key = pcall(sekreto.envkey, seat[1], "")
+      if ok then
+        seated = seated or {}
+        seated[key] = explicit
+      else
+        -- An invalid secret `name` is a misconfiguration, and sekreto's own
+        -- message says which. Refused at the gate rather than skipped.
+        self._initerr = self._initerr or key
+      end
     end
+  end
+
+  if seated ~= nil then
+    specs[#specs + 1] = { kind = "memory", name = "options", values = seated }
   end
 
   -- The chain, entry by entry. A table is handed to sekreto verbatim - a
@@ -342,6 +433,8 @@ function SecretsFeature:init(ctx, options)
     providers = specs,
     plugins = plugs or {},
     cache = self._cache,
+    -- A vault provider's own requests meet the GET-only guard too.
+    refuse = function(method, url) return getonly_refusal(url, method) end,
   })
   if not ok then
     self._initerr = self._initerr or sek
@@ -402,16 +495,27 @@ function SecretsFeature:_resolve()
 end
 
 
--- prepare_auth's decision: auth the config declares, not suppressed by
--- clearing `options.auth`.
+-- prepare_auth's decision: auth the config declares, not switched off by the caller.
 function SecretsFeature:_authon()
-  return self._declared and type(self._liveopts["auth"]) == "table"
+  return self._declared and option(self._rootctx, OPTION["auth.active"]) ~= false
 end
 
 
 function SecretsFeature:_resolve_once()
   if self._sek == nil or not self:_authon() then
     return nil
+  end
+
+  if self._exchange ~= nil and self._exchange.grant == GRANT_CLIENT then
+    for _, held in ipairs({ { "_clientid", CLIENT_ID }, { "_clientsecret", CLIENT_SECRET } }) do
+      local ok, found = pcall(self._sek.tryget, self._sek, held[2])
+      if not ok then
+        return found
+      end
+      self:_register(found)
+      self[held[1]] = found
+    end
+    return self:_hold()
   end
 
   -- Miss-vs-error: `tryget` answers nil for "no store has it" and RAISES
@@ -426,7 +530,7 @@ function SecretsFeature:_resolve_once()
     -- A hit is the credential. An UNCACHED miss after an earlier hit is a
     -- revocation: the chain now says no provider has the secret, so the
     -- resolved value must not keep going out on the wire - nil RETRACTS
-    -- it. (An explicit apikey OPTION is never lost here: it seats FIRST
+    -- it. (An explicit credential option is never lost here: it seats FIRST
     -- in the chain as a memory provider, so the chain HITS while one is
     -- set and the miss branch is unreachable.)
     self._cred = found
@@ -434,21 +538,26 @@ function SecretsFeature:_resolve_once()
   end
 
   -- Exchanging: what the chain resolved is the REFRESH token, kept for
-  -- every later purchase. A miss is not fatal here - an explicit `apikey`
-  -- may already hold a usable access token, and the API is what gets to
+  -- every later purchase. A miss is not fatal here - an explicit credential
+  -- option may already hold a usable access token, and the API is what gets to
   -- say whether it does.
   self._refresh = found
 
-  local apikey = self._cred
-  if type(apikey) ~= "string" or apikey == "" then
-    -- A starting access token supplied as the OPTION, read from the live
-    -- options (no feature ever writes it).
-    apikey = self._liveopts["apikey"]
-    if type(apikey) == "string" and apikey ~= "" then
-      self._cred = apikey
+  return self:_hold()
+end
+
+
+function SecretsFeature:_hold()
+  local given = self._cred
+  if type(given) ~= "string" or given == "" then
+    -- A starting access token supplied as the credential option.
+    local rootctx = self._rootctx
+    given = optionmod.slot_option(rootctx, optionmod.auth_scheme(rootctx))
+    if type(given) == "string" and given ~= "" then
+      self._cred = given
     end
   end
-  if type(apikey) == "string" and apikey ~= "" then
+  if type(given) == "string" and given ~= "" then
     -- A starting access token was supplied. Spend it: if it is stale the
     -- API answers with an expiry status and the transport wrapper buys
     -- another, which is the same path expiry takes anyway.
@@ -469,18 +578,22 @@ function SecretsFeature:_transport(ctx, fullurl, fetchdef, inner)
   -- settled success is free, and with `cache = false` the chain is asked
   -- once per REQUEST, which is that option's meaning.
   local refused = self:_resolve()
+  if type(refused) == "table" and refused.is_sdk_error then
+    return nil, refused
+  end
   if refused ~= nil then
     return nil, ctx:make_error("secrets_refused", sekreto.errmessage(refused))
   end
+  self:_renew()
 
-  -- Inject the resolved credential into THIS request's header. The header
-  -- was built by prepare_auth from the options apikey; the chain-resolved
-  -- value lives in feature state instead (see _cred), so the wrapper
-  -- writes it here - same construction, same suppression rule - and the
-  -- shared options map stays untouched.
+  -- Inject the resolved credential into THIS request, where prepare_auth
+  -- placed the credential option; the chain-resolved value lives in feature
+  -- state instead (see _cred), so the wrapper writes it here - same
+  -- construction, same suppression rule - and the shared options map stays
+  -- untouched.
   local cred = self._cred
   if type(cred) == "string" and cred ~= "" then
-    self:_reauth(fetchdef, cred)
+    fullurl = self:_reauth(fullurl, fetchdef, cred)
   end
 
   if self._exchange == nil then
@@ -491,10 +604,20 @@ function SecretsFeature:_transport(ctx, fullurl, fetchdef, inner)
 end
 
 
+-- Replaces a token past the life its purchase stated. A failed purchase
+-- leaves the token held for the API to judge, as a failed purchase on a
+-- refusal does.
+function SecretsFeature:_renew()
+  if self._renewat ~= nil and os.time() >= self._renewat then
+    self:_buy()
+  end
+end
+
+
 -- Buy a token and try the request again when the API says the current one
--- is spent. The retry rewrites the credential header IN PLACE on the
--- fetchdef, because the header was built before this request left and it
--- carries the token that just failed.
+-- is spent. The retry places the credential again, because prepare_auth
+-- placed it before this request left and it carries the token that just
+-- failed.
 function SecretsFeature:_with_refresh(ctx, fullurl, fetchdef, inner)
   -- A refusal of an unauthenticated request is not an expired token, and
   -- retrying would transmit the credential that auth off withholds.
@@ -537,7 +660,7 @@ function SecretsFeature:_with_refresh(ctx, fullurl, fetchdef, inner)
       token = bought
     end
 
-    self:_reauth(fetchdef, token)
+    fullurl = self:_reauth(fullurl, fetchdef, token)
 
     attempt = attempt + 1
   end
@@ -558,37 +681,53 @@ function SecretsFeature:_spent(res)
 end
 
 
--- Write the credential into the request the way prepare_auth writes it.
-function SecretsFeature:_reauth(fetchdef, token)
+-- Write the credential into the request where prepare_auth places it and
+-- the way it writes it: a header, the query of the URL it returns, or the
+-- cookie. With auth off it is taken away instead.
+function SecretsFeature:_reauth(url, fetchdef, token)
   local headers = helpers.to_map(type(fetchdef) == "table" and fetchdef["headers"] or nil)
+
+  if self._where ~= "header" then
+    local name = option(self._rootctx, OPTION["auth.name"])
+    if type(name) ~= "string" or name == "" then
+      name = self._credname
+    end
+    if not self:_authon() then
+      token = nil
+    end
+    if self._where == "query" then
+      return requery(url, name, token)
+    end
+    if headers ~= nil then
+      recookie(headers, name, token)
+    end
+    return url
+  end
+
   if headers == nil then
-    return
+    return url
   end
 
   -- Suppressed auth means NO header, the same answer prepare_auth gives.
-  -- Lua cannot spell `auth: null` in the options a caller passes (a table
-  -- stores no nil, and validate then fills the default), so the only
-  -- expressible suppression is clearing `client.options.auth` after
-  -- construction; this is the live table, so it is honoured here too.
   if not self:_authon() then
     headers["authorization"] = nil
-    return
+    return url
   end
-  local auth = self._liveopts["auth"]
+  local rootctx = self._rootctx
 
   -- The header prepare_auth writes: auth.name, lower-cased.
-  local name = auth["name"]
+  local name = option(rootctx, OPTION["auth.name"])
   if type(name) ~= "string" or name == "" then
     name = "authorization"
   end
   name = string.lower(name)
 
   local value = token
-  if self._basic and auth["basic"] == true then
+  if self._basic then
     value = self:_pair(token)
   end
 
-  local prefix = auth["prefix"]
+  local prefix = option(rootctx, OPTION["auth.prefix"])
   if type(prefix) ~= "string" then
     prefix = ""
   end
@@ -598,16 +737,18 @@ function SecretsFeature:_reauth(fetchdef, token)
   else
     headers[name] = prefix .. " " .. value
   end
+  return url
 end
 
 
--- Under Basic the token is the key half, as apikey is: prepare_auth's pair.
+-- Under Basic the token is the user half: prepare_auth's pair.
 function SecretsFeature:_pair(token)
-  local secret = self._liveopts["secret"]
-  if type(secret) ~= "string" then
-    secret = ""
+  local rootctx = self._rootctx
+  local pass = optionmod.slot_option(rootctx, optionmod.auth_scheme(rootctx), "pass")
+  if pass == nil then
+    pass = ""
   end
-  local pair = base64(token .. ":" .. secret)
+  local pair = base64(token .. ":" .. tostring(pass))
   self:_register(pair)
   return pair
 end
@@ -637,105 +778,47 @@ function SecretsFeature:_buy()
 end
 
 
--- The token-exchange transport of last resort: LuaSocket's http, answering
--- the same shape the system.fetch seam promises (status + json). It exists
--- so an exchange works with ordinary SDK options - requiring a custom
--- transport for the COMMON case would reject every live token purchase
--- before a request was made. Mirrors utility/fetcher.lua's own default
--- (which is a local there, not exported); like it, this is HTTP through
--- socket.http, and an https token endpoint needs luasec on the package path,
--- which the rockspec does not require, and is verified as utility/tls says.
-local function raw_exchange_fetch(fullurl, fetchdef)
-  local http_ok, http = pcall(require, "socket.http")
-  local ltn12_ok, ltn12 = pcall(require, "ltn12")
-  if not http_ok or not ltn12_ok then
-    return nil, "HTTP library not available (install luasocket)"
-  end
-
-  local headers = {}
-  for k, v in pairs(fetchdef["headers"] or {}) do
-    if type(v) == "string" then
-      headers[k] = v
-    end
-  end
-
-  local body = fetchdef["body"]
-  if type(body) ~= "string" then
-    body = nil
-  end
-  if body ~= nil then
-    headers["content-length"] = tostring(#body)
-  end
-
-  local create, refused = tls.create(fullurl)
-  if refused ~= nil then
-    return nil, refused
-  end
-
-  local chunks = {}
-  local res, code, rawheaders = http.request({
-    url = fullurl,
-    method = fetchdef["method"] or "POST",
-    headers = headers,
-    source = body and ltn12.source.string(body) or nil,
-    sink = ltn12.sink.table(chunks),
-    create = create,
-    redirect = false,
-  })
-
-  if not res then
-    return nil, code
-  end
-
-  local raw = table.concat(chunks)
-  local resheaders = {}
-  for k, v in pairs(type(rawheaders) == "table" and rawheaders or {}) do
-    resheaders[string.lower(k)] = v
-  end
-
-  return {
-    status = code,
-    headers = resheaders,
-    json = function()
-      if #raw == 0 then
-        return nil
-      end
-      local decoded = json.decode(raw)
-      return decoded
-    end,
-    body = raw,
-  }, nil
-end
-
-
 function SecretsFeature:_buy_once()
   local x = self._exchange
+  local client = x.grant == GRANT_CLIENT
 
-  if type(self._refresh) ~= "string" or self._refresh == "" then
+  if client then
+    for _, held in ipairs({
+      { self._clientid, CLIENT_ID, "clientid" },
+      { self._clientsecret, CLIENT_SECRET, "clientsecret" },
+    }) do
+      if type(held[1]) ~= "string" or held[1] == "" then
+        return nil, sekreto.SekretoError(
+          "secrets: no client credentials: the provider chain has no '" ..
+          held[2] .. "', and " .. optionmod.feature_path("secrets", "exchange." .. held[3]) ..
+          " is unset")
+      end
+    end
+  elseif type(self._refresh) ~= "string" or self._refresh == "" then
     return nil, sekreto.SekretoError(
       "secrets: no refresh token: the provider chain has no '" ..
-      self._secretname .. "', and feature.secrets.exchange.refresh is unset")
+      self._secretname .. "', and " .. optionmod.feature_path("secrets", "exchange.refresh") ..
+      " is unset")
   end
 
-  local options = self.client:options_map()
-
-  -- The token endpoint is RELATIVE to the base, which already carries
-  -- whatever account or tenant segment the server URL declares.
-  local base = vs.getprop(options, "base")
+  -- Without exchange.url the token endpoint is RELATIVE to the base, which
+  -- already carries whatever account or tenant segment the server URL declares.
+  local base = option(self._rootctx, OPTION.base)
   if type(base) ~= "string" then
     base = ""
   end
   base = base:gsub("/+$", "")
   local url = base .. "/" .. (x.path:gsub("^/+", ""))
+  if x.url ~= "" then
+    url = x.url
+  end
 
-  -- Deliberately NOT the SDK transport. The transport is what this feature
-  -- wraps, and sending the token request back through it would recurse on
-  -- the first expiry - and would route the exchange through the test mock,
-  -- which knows nothing about it. system.fetch, when the caller supplied
-  -- one, is the raw seam beneath the transport and is honoured.
-  local fetch = vs.getpath(options, "system.fetch")
-  if type(fetch) ~= "function" then
-    fetch = raw_exchange_fetch
+  -- The SDK's own transport, beneath every feature's wrapper: it holds the
+  -- test feature's block and the GET-only guard, and the wrapped one would
+  -- recurse on the first expiry.
+  local rootctx = self._rootctx
+  local fetch = function(at, fd)
+    return fetcher_util(rootctx, at, fd)
   end
 
   -- The body is ENCODED, never concatenated: a refresh token (or a
@@ -743,10 +826,15 @@ function SecretsFeature:_buy_once()
   -- must arrive as that literal value, not as malformed JSON.
   local fetchdef = {
     method = x.method,
-    headers = { ["content-type"] = "application/json" },
-    body = json.encode({ [x.request] = self._refresh }),
+    headers = client and {
+      ["content-type"] = "application/x-www-form-urlencoded",
+      authorization = "Basic " .. self:_clientpair(),
+    } or { ["content-type"] = "application/json" },
+    body = client and self:_grantbody() or json.encode({ [x.request] = self._refresh }),
     -- Never followed by the client: a redirect would carry the refresh token on.
     redirect = "manual",
+    -- Its own bound, in milliseconds: the timeout feature's wrapper is above it.
+    timeout = 30000,
   }
   local res, err = fetch(url, fetchdef)
 
@@ -761,6 +849,9 @@ function SecretsFeature:_buy_once()
     res, err = fetch(at, fetchdef)
   end
 
+  if type(err) == "table" and err.is_sdk_error then
+    return nil, err
+  end
   if err ~= nil then
     return nil, sekreto.SekretoError(
       "secrets: token exchange failed: " .. tostring(err) .. " from " .. url)
@@ -794,8 +885,23 @@ function SecretsFeature:_buy_once()
   end
 
   self:_register(token)
+  self._renewat = expiry(body["expires_in"])
 
   return token, nil
+end
+
+
+-- RFC 6749 §2.3.1: each half form-encoded before the pair is joined.
+function SecretsFeature:_clientpair()
+  local pair = base64(form_part(self._clientid) .. ":" .. form_part(self._clientsecret))
+  self:_register(pair)
+  return pair
+end
+
+
+function SecretsFeature:_grantbody()
+  local scope = self._exchange.scope
+  return "grant_type=" .. GRANT_CLIENT .. (scope == "" and "" or "&scope=" .. form_part(scope))
 end
 
 

@@ -27,7 +27,7 @@ import {
 
 import {
   projectPath,
-  dartValue, dartStringLiteral} from './utility_dart'
+  dartString, dartValue, dartStringLiteral} from './utility_dart'
 
 
 const TestDirect = cmp(function TestDirect(props: any) {
@@ -49,8 +49,7 @@ const TestDirect = cmp(function TestDirect(props: any) {
     : ''
   const apikeyLiveField = authActive
     ? `
-      'apikey': env['${PROJECTNAME}_APIKEY'],${secret ? `
-      'secret': env['${PROJECTNAME}_SECRET'],` : ''}`
+      ...credential(env['${PROJECTNAME}_APIKEY']${secret ? `, env['${PROJECTNAME}_SECRET']` : ''}),`
     : ''
 
   // A templated server URL (OpenAPI server variables) makes a LIVE client
@@ -61,9 +60,11 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const serverEnvEntry = svars
     .map((v: any) => `\n    '${serverVarEnv(PROJECTNAME, v.name)}': ${dartStringLiteral(v.dflt)},`).join('')
   const serverLiveField = 0 === svars.length ? '' : `
-      'server': <String, dynamic>{${svars
+      'server': <String, dynamic>{
+        'variable': <String, dynamic>{${svars
       .map((v: any) => `
-        '${v.name}': env['${serverVarEnv(PROJECTNAME, v.name)}'],`).join('')}
+          ${dartString(v.name)}: env['${serverVarEnv(PROJECTNAME, v.name)}'],`).join('')}
+        },
       },`
 
   const opnames = Object.keys(entity.op || {})
@@ -100,22 +101,25 @@ Map<String, dynamic> directSetup([dynamic mockres]) {
     '${PROJECTNAME}_TEST_LIVE': 'FALSE',${apikeyEnvEntry}${serverEnvEntry}
   });
 
-  final live = 'TRUE' == env['${PROJECTNAME}_TEST_LIVE'];
+  final liveMode = 'TRUE' == env['${PROJECTNAME}_TEST_LIVE'];
 
-  if (live) {
+  if (liveMode) {
     // Spread FIRST, so the generated fields below win: sdk-test-control.json's
     // test.client.options adds to the live client, it does not redirect it.
-    final client = ${nom(model.const, 'Name')}SDK(<String, dynamic>{
+    final client = ${nom(model.const, 'Name')}SDK(atPath(<String, dynamic>{
       ...liveClientOptions(),${apikeyLiveField}${serverLiveField}
-    });
+    }));
 
     dynamic idmap = env['${entidEnvVar}'];
     if (idmap is String && idmap.startsWith('{')) {
       idmap = jsonDecode(idmap);
     }
 
-    return {'client': client, 'calls': calls, 'live': live, 'idmap': idmap};
+    return {'client': client, 'calls': calls, 'live': liveMode, 'idmap': idmap};
   }
+
+  final sent = mockres ?? {'id': 'direct01'};
+  final body = jsonEncode(sent);
 
   mockFetch(dynamic url, dynamic init) async {
     calls.add({'url': url, 'init': init});
@@ -123,20 +127,23 @@ Map<String, dynamic> directSetup([dynamic mockres]) {
       'status': 200,
       'statusText': 'OK',
       'headers': <String, dynamic>{},
-      'json': () => mockres ?? {'id': 'direct01'},
+      'json': () => sent,
+      'body': body,
     };
   }
 
-  final client = ${nom(model.const, 'Name')}SDK({
+  final client = ${nom(model.const, 'Name')}SDK(live({
+    'auth': {'active': false},
     'base': 'http://localhost:8080',
     'system': {'fetch': mockFetch},
-  });
+  }));
 
   return {
     'client': client,
     'calls': calls,
-    'live': live,
+    'live': liveMode,
     'idmap': <String, dynamic>{},
+    'body': body,
   };
 }
 
@@ -215,7 +222,7 @@ function generateDirectLoad(model: Model, entity: ModelEntity) {
     .filter((q: any) => q.r && undefined !== q.ex && null !== q.ex)
   const hasLiveQuery = liveQueryEntries.length > 0
   const liveQueryLines = liveQueryEntries
-    .map((q: any) => `        query['${q.n}'] = ${dartValue(q.ex)};`)
+    .map((q: any) => `        query[${dartString(q.n)}] = ${dartValue(q.ex)};`)
     .join('\n')
 
   // Get list info for live mode bootstrapping
@@ -258,12 +265,12 @@ function generateDirectLoad(model: Model, entity: ModelEntity) {
   let liveIdKeys: string[] = []
 
   const mockParamLines = loadParams.map((p: any, i: number) =>
-    `        params['${p.n}'] = 'direct0${i + 1}';`).join('\n')
+    `        params[${dartString(p.n)}] = 'direct0${i + 1}';`).join('\n')
 
   let liveParamsBlock = ''
   if (allLoadParamsHaveExamples) {
     const exampleLines = loadParams.map(
-      (p: any) => `        params['${p.n}'] = ${dartValue(p.ex)};`
+      (p: any) => `        params[${dartString(p.n)}] = ${dartValue(p.ex)};`
     ).join('\n')
     liveParamsBlock = `      if (true == setup['live']) {
 ${liveQueryPrefix}${exampleLines}
@@ -275,16 +282,16 @@ ${mockParamLines}
     // List-bootstrap pattern picks the load id from a list call's response.
     liveIdKeys = liveAncestorParams.map((lp: any) => lp.key)
     const listParamLines = liveListParams.map((lp: any) =>
-      `            '${lp.name}': setup['idmap']['${lp.key}'],`).join('\n')
+      `            ${dartString(lp.name)}: setup['idmap'][${dartString(lp.key)}],`).join('\n')
     const ancestorParamLines = liveAncestorParams.map((lp: any) =>
-      `        params['${lp.name}'] = setup['idmap']['${lp.key}'];`).join('\n')
+      `        params[${dartString(lp.name)}] = setup['idmap'][${dartString(lp.key)}];`).join('\n')
     const idParamName = loadParams.find((p: any) => p.n === 'id')
       ? 'id'
       : (loadParams[0]?.n ?? 'id')
 
     liveParamsBlock = `      if (true == setup['live']) {
 ${liveQueryPrefix}        final listResult = await client.direct({
-          'path': '${listPath}',
+          'path': ${dartString(listPath)},
           'method': 'GET',
           'params': {
 ${listParamLines}
@@ -298,12 +305,12 @@ ${listParamLines}
           return; // skip: no entities to load in live mode
         }
         final candidateId =
-            (listArr[0] is Map ? listArr[0]['${idParamName}'] : null) ??
+            (listArr[0] is Map ? listArr[0][${dartString(idParamName)}] : null) ??
                 (listArr[0] is Map ? listArr[0]['id'] : null);
         if (null == candidateId) {
           return; // skip: list response shape does not expose load identifier
         }
-        params['${idParamName}'] = candidateId;
+        params[${dartString(idParamName)}] = candidateId;
 ${ancestorParamLines}
       } else {
 ${mockParamLines}
@@ -323,16 +330,16 @@ ${mockParamLines}
   }
 
   const skipMissingLine = liveIdKeys.length > 0
-    ? `      if (skipIfMissingIds(t, setup, ${JSON.stringify(liveIdKeys)})) {
+    ? `      if (skipIfMissingIds(t, setup, [${liveIdKeys.map(dartString).join(', ')}])) {
         return;
       }\n`
     : ''
 
   Content(`
-    test('direct-load-${entity.name}', (t) async {
+    test(${dartString('direct-load-' + entity.name)}, (t) async {
       final setup = directSetup({'id': 'direct01'});
       if (maybeSkipControl(
-          t, 'direct', 'direct-load-${entity.name}', true == setup['live'])) {
+          t, 'direct', ${dartString('direct-load-' + entity.name)}, true == setup['live'])) {
         return;
       }
 ${skipMissingLine}      final client = setup['client'];
@@ -343,7 +350,7 @@ ${skipMissingLine}      final client = setup['client'];
 ${liveParamsBlock}
 
       final result = await client.direct({
-        'path': '${loadPath}',
+        'path': ${dartString(loadPath)},
         'method': 'GET',
         'params': params,
         'query': query,
@@ -362,6 +369,7 @@ ${liveParamsBlock}
         ok(200 == result['status']);
         ok(null != result['data']);
         ok('direct01' == result['data']['id']);
+        ok(setup['body'] == result['text']);
         ok(1 == calls.length);
         ok('GET' == calls[0]['init']['method']);
 ${paramAsserts}      }
@@ -384,7 +392,7 @@ function generateDirectList(model: Model, entity: ModelEntity) {
   const listQuery = listPoint.g?.query || []
   const liveQueryLines = listQuery
     .filter((q: any) => q.r && undefined !== q.ex && null !== q.ex)
-    .map((q: any) => `        query['${q.n}'] = ${dartValue(q.ex)};`)
+    .map((q: any) => `        query[${dartString(q.n)}] = ${dartValue(q.ex)};`)
     .join('\n')
 
   const liveParams = listParams.map((p: any) => {
@@ -402,10 +410,10 @@ function generateDirectList(model: Model, entity: ModelEntity) {
     const liveLines = [
       liveQueryLines,
       liveParams.map((lp: any) =>
-        `        params['${lp.name}'] = setup['idmap']['${lp.key}'];`).join('\n'),
+        `        params[${dartString(lp.name)}] = setup['idmap'][${dartString(lp.key)}];`).join('\n'),
     ].filter(Boolean).join('\n')
     const mockLines = listParams.map((p: any, i: number) =>
-      `        params['${p.n}'] = 'direct0${i + 1}';`).join('\n')
+      `        params[${dartString(p.n)}] = 'direct0${i + 1}';`).join('\n')
 
     paramsBlock = `      if (true == setup['live']) {
 ${liveLines}
@@ -421,19 +429,19 @@ ${mockLines}
     ? liveParams.map((lp: any) => lp.key)
     : []
   const skipMissingLine = liveIdKeys.length > 0
-    ? `      if (skipIfMissingIds(t, setup, ${JSON.stringify(liveIdKeys)})) {
+    ? `      if (skipIfMissingIds(t, setup, [${liveIdKeys.map(dartString).join(', ')}])) {
         return;
       }\n`
     : ''
 
   Content(`
-    test('direct-list-${entity.name}', (t) async {
+    test(${dartString('direct-list-' + entity.name)}, (t) async {
       final setup = directSetup([
         {'id': 'direct01'},
         {'id': 'direct02'}
       ]);
       if (maybeSkipControl(
-          t, 'direct', 'direct-list-${entity.name}', true == setup['live'])) {
+          t, 'direct', ${dartString('direct-list-' + entity.name)}, true == setup['live'])) {
         return;
       }
 ${skipMissingLine}      final client = setup['client'];
@@ -443,7 +451,7 @@ ${skipMissingLine}      final client = setup['client'];
       final query = <String, dynamic>{};
 ${paramsBlock}
       final result = await client.direct({
-        'path': '${listPath}',
+        'path': ${dartString(listPath)},
         'method': 'GET',
         'params': params,
         'query': query,
@@ -469,6 +477,7 @@ ${paramsBlock}
         final listArr = unwrapListData(result['data']);
         ok(listArr is List);
         ok(2 == listArr.length);
+        ok(setup['body'] == result['text']);
         ok(1 == calls.length);
         ok('GET' == calls[0]['init']['method']);
 ${paramAsserts}      }

@@ -14,6 +14,9 @@ require(Cwd::abs_path("$__dir/../core/helpers.pm"));
 require(Cwd::abs_path("$__dir/../core/error.pm"));
 require(Cwd::abs_path("$__dir/prepare_method.pm"));
 require(Cwd::abs_path("$__dir/param.pm"));
+require(Cwd::abs_path("$__dir/op_key.pm"));
+require(Cwd::abs_path("$__dir/binary.pm"));
+require(Cwd::abs_path("$__dir/option.pm"));
 
 package VoxgigSolardemoUtilities;
 
@@ -70,7 +73,50 @@ sub _unfilled {
   return @missing;
 }
 
+sub _point_params {
+  my ($point) = @_;
+  my $params = VoxgigSolardemoHelpers::gpath($point, 'args.params');
+  return grep { defined $_ && !ref $_ }
+    map { VoxgigSolardemoHelpers::gp($_, 'name') } (ref $params eq 'ARRAY' ? @$params : ());
+}
+
+# Whether the call or its entity holds a select.exist key of a point: one of
+# the point's path parameters wherever param() would find it, any other key
+# in the call's argument or the entity's selector.
+sub _point_has {
+  my ($ctx, $reqselector, $selector, $point, $key) = @_;
+  if (grep { $_ eq $key } _point_params($point)) {
+    return defined param_value($ctx, $point, $key) ? 1 : 0;
+  }
+  return (defined VoxgigSolardemoHelpers::gp($reqselector, $key)
+    || defined VoxgigSolardemoHelpers::gp($selector, $key)) ? 1 : 0;
+}
+
+# How many of a point's path parameters the call's own argument names, under
+# the parameter's name or the point's alias for it.
+sub _point_named {
+  my ($reqselector, $point) = @_;
+  my $count = 0;
+  for my $name (_point_params($point)) {
+    my $akey = _param_alias($point, $name);
+    $count++ if defined VoxgigSolardemoHelpers::gp($reqselector, $name)
+      || (defined $akey && '' ne $akey && defined VoxgigSolardemoHelpers::gp($reqselector, $akey));
+  }
+  return $count;
+}
+
+# Once the point is known, a body of bytes it answers is refused and the
+# sources its binary fields carry are lifted out of the data.
+# (VoxgigSolardemoContext $ctx) -> (HashRef|undef, VoxgigSolardemoError|undef)
 $REGISTRY{make_point} = sub {
+  my ($ctx) = @_;
+  my ($point, $err) = _select_point($ctx);
+  return (undef, $err) if $err;
+  $err = bytes_refused($ctx) // lift_sources($ctx);
+  return $err ? (undef, $err) : ($point, undef);
+};
+
+sub _select_point {
   my ($ctx) = @_;
 
   if ($ctx->{out}{point}) {
@@ -85,14 +131,18 @@ $REGISTRY{make_point} = sub {
   }
 
   my $op = $ctx->{op};
-  my $options = $ctx->{options};
 
-  my $allow_op = VoxgigSolardemoHelpers::gpath($options, 'allow.op');
-  my $allow_ok = VoxgigSolardemoUtilities::allowed($allow_op, $op->{name});
-  $allow_op = '' unless defined $allow_op && !ref $allow_op;
+  my $allowop = VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::DERIVED{allowop});
+  my $allow_ok = grep { VoxgigSolardemoOption::allows($allowop, $_) }
+    VoxgigSolardemoUtilities::op_keys($ctx);
   unless ($allow_ok) {
-    return (undef, $ctx->make_error('point_op_allow',
-      "Operation \"$op->{name}\" not allowed by SDK option allow.op value: \"$allow_op\""));
+    my $allow_op = VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::OPTION{'allow.op'});
+    $allow_op = Voxgig::Struct::islist($allow_op)
+      ? join(',', map { defined $_ && !ref $_ ? $_ : '' } @$allow_op) : '';
+    my $action = VoxgigSolardemoUtilities::op_action($ctx);
+    my $named = defined $action ? "$op->{name}:$action" : $op->{name};
+    return (undef, $ctx->make_error('point_op_allow', "Operation \"$named\" not allowed by SDK option "
+      . $VoxgigSolardemoOption::OPTION{'allow.op'}{path} . " value: \"$allow_op\""));
   }
 
   if (!@{ $op->{points} }) {
@@ -111,8 +161,10 @@ $REGISTRY{make_point} = sub {
     $ctx->{point} = $op->{points}[0];
   }
   else {
+    # Of the points the call satisfies, the one whose path it names most
+    # closely; the first of equals.
     my $point;
-    my $matched = 0;
+    my $best = -1;
     for my $p (@{ $op->{points} }) {
       my $select_def = VoxgigSolardemoHelpers::to_map(VoxgigSolardemoHelpers::gp($p, 'select'));
       my $found = 1;
@@ -121,9 +173,7 @@ $REGISTRY{make_point} = sub {
         my $exist = VoxgigSolardemoHelpers::gp($select_def, 'exist');
         if (Voxgig::Struct::islist($exist)) {
           for my $ek (@$exist) {
-            my $rv = VoxgigSolardemoHelpers::gp($reqselector, "$ek");
-            my $sv = VoxgigSolardemoHelpers::gp($selector, "$ek");
-            if (!defined $rv && !defined $sv) {
+            if (!_point_has($ctx, $reqselector, $selector, $p, "$ek")) {
               $found = 0;
               last;
             }
@@ -138,11 +188,14 @@ $REGISTRY{make_point} = sub {
       }
 
       if ($found) {
-        $point = $p;
-        $matched = 1;
-        last;
+        my $score = _point_named($reqselector, $p);
+        if ($best < $score) {
+          $point = $p;
+          $best = $score;
+        }
       }
     }
+    my $matched = -1 < $best;
 
     # select.exist can list more than the params needed to pick a point, so
     # nothing matches — fall back to the entity's own route rather than
@@ -155,6 +208,25 @@ $REGISTRY{make_point} = sub {
       # whenever the fallback lands on the action point itself.
       my $unmatched_action = $reqselector
         ? VoxgigSolardemoHelpers::gp($reqselector, '$action') : undef;
+      my @acting = defined $unmatched_action ? grep {
+        VoxgigSolardemoHelpers::eqv($unmatched_action,
+          VoxgigSolardemoHelpers::gp(VoxgigSolardemoHelpers::gp($_, 'select'), '$action'))
+      } @{ $op->{points} } : ();
+      if (@acting) {
+        my @missing;
+        for my $cand (@acting) {
+          my $exist = VoxgigSolardemoHelpers::gp(VoxgigSolardemoHelpers::gp($cand, 'select'), 'exist');
+          for my $key (map { "$_" } (ref $exist eq 'ARRAY' ? @$exist : ())) {
+            next if _point_has($ctx, $reqselector, $selector, $cand, $key);
+            push @missing, $key unless grep { $_ eq $key } @missing;
+          }
+        }
+        return (undef, $ctx->make_error('point_no_match',
+          'Operation "' . $op->{name} . '" action "' .
+          Voxgig::Struct::stringify($unmatched_action) .
+          '" has no endpoint whose required fields are all given (missing: ' .
+          join(', ', @missing) . ').'));
+      }
       if (defined $unmatched_action) {
         return (undef, $ctx->make_error('point_action_invalid',
           'Operation "' . $op->{name} . '" action "' .
@@ -202,6 +274,6 @@ $REGISTRY{make_point} = sub {
   }
 
   return ($ctx->{point}, undef);
-};
+}
 
 1;

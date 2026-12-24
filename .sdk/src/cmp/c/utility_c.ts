@@ -4,7 +4,13 @@ import {
   walk,
 } from '@voxgig/struct'
 
-import { sdkName, canonScalarKey, requiredItems } from '@voxgig/sdkgen'
+import {
+  sdkName, canonScalarKey, requiredItems, envName, fact, optionPairs, serverVariableOption, credentialIds,
+} from '@voxgig/sdkgen'
+
+import type { OptionPairs } from '@voxgig/sdkgen'
+
+import { KIT } from '@voxgig/apidef'
 
 
 // C reserved keywords illegal as identifiers.
@@ -146,6 +152,18 @@ function cStringLiteral(json: string, chunkSize: number = 2000): string {
     .join('\n')
 }
 
+// A type-correct C expression constructing a voxgig struct Value.
+function cLit(type: any, placeholder: string = 'example'): string {
+  const k = canonScalarKey(type)
+  if ('NULL' === k) return 'v_null()'
+  if ('INTEGER' === k || 'NUMBER' === k) return 'v_num(1)'
+  if ('BOOLEAN' === k) return 'v_bool(true)'
+  if ('ARRAY' === k) return 'v_list()'
+  if ('OBJECT' === k) return 'v_map()'
+  return `v_str(${cString(placeholder)})`
+}
+
+
 // A list's required route and query parameters, as the match it is called with.
 function cListMatch(entity: any): string {
   const lit = (type: any): string =>
@@ -157,8 +175,34 @@ function cListMatch(entity: any): string {
 }
 
 
+// Option pairs as a cmap: one pair a line at the top, a nested map inline.
+function cOptions(pairs: OptionPairs, nested: boolean = false): string {
+  const items = pairs.map(([k, v]) => cString(k) + ', ' + (Array.isArray(v) ? cOptions(v, true) : v))
+  return 'cmap(' + pairs.length + ',' +
+    (nested ? ' ' + items.join(', ') : items.map((i) => '\n    ' + i).join(',')) + ')'
+}
+
+
+// The quick start's client: the constructor refuses a templated URL it has
+// no value for.
+function quickClient(model: any, ident: string, showKey: boolean, showSecret: boolean): string {
+  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
+  const [credId, secretId] = credentialIds(model)
+  const pairs = optionPairs(model, [
+    ...(showKey && null != credId ? [[credId, `v_str(getenv("${envName(model)}_APIKEY"))`] as [string, any]] : []),
+    ...(showSecret && null != secretId ? [[secretId, `v_str(getenv("${envName(model)}_SECRET"))`] as [string, any]] : []),
+    ...(0 === svars.length ? [] : [[serverVariableOption(model),
+      svars.map((v: any) => [v.name, `v_str(${cString('<' + v.name + '>')})`])] as [string, any]]),
+  ])
+  return `${ident}_sdk_new(` + (0 === pairs.length ? 'NULL' : cOptions(pairs)) + ', &err)'
+}
+
+
 export {
   cListMatch,
+  cLit,
+  cOptions,
+  quickClient,
   cString,
   cStringLiteral,
   clean,

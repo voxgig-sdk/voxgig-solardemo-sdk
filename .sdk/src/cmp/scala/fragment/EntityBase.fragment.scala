@@ -18,15 +18,27 @@ abstract class EntityBase(name0: String, client0: SdkClient, entopts0: JMap[Stri
   protected var matchState: JMap[String, Object] = new LinkedHashMap[String, Object]()
   protected var entctx: Context = null
 
+  // `active` is the one entity option; any other member of the accessor's
+  // argument starts the match, so `client.Moon(map("planet_id" -> ...))` names the parent.
   locally {
-    var eo = entopts0
-    if (eo == null) eo = new LinkedHashMap[String, Object]()
+    val eo = new LinkedHashMap[String, Object]()
+    val start = new LinkedHashMap[String, Object]()
+    if (entopts0 != null) {
+      val it = entopts0.entrySet().iterator()
+      while (it.hasNext) {
+        val e = it.next()
+        if ("active" == e.getKey) eo.put(e.getKey, e.getValue) else start.put(e.getKey, e.getValue)
+      }
+    }
+    val cloned = Helpers.toMapAny(Struct.clone(start))
+    this.matchState = if (cloned == null) start else cloned
     if (!eo.containsKey("active")) eo.put("active", java.lang.Boolean.TRUE)
     else if (java.lang.Boolean.FALSE == eo.get("active")) { /* keep false */ }
     else eo.put("active", java.lang.Boolean.TRUE)
 
     this.entopts = eo
-    this.utility = client0.getUtility()
+    // The client's own utility, as every context of the client holds it.
+    this.utility = client0.getRootCtx().utility
 
     val ctxmap = new LinkedHashMap[String, Object]()
     ctxmap.put("entity", this)
@@ -40,6 +52,13 @@ abstract class EntityBase(name0: String, client0: SdkClient, entopts0: JMap[Stri
 
   override def data(args: Object*): Object = {
     if (args.length > 0 && args(0) != null) {
+      // A record never holds bytes or a source: they move with an operation.
+      val stray = SCALAPACKAGE.utility.Binary.sourceIn(args(0))
+      if (stray != null) {
+        throw this.entctx.makeError("binary_source_refused", "A binary source was passed to " +
+          "data() in \"" + stray + "\": a record never holds one. Send it with the operation " +
+          "that declares the field, or with entity.binary(slot).put().")
+      }
       val cloned = Struct.clone(args(0))
       val d = Helpers.toMapAny(cloned)
       this.dataState = if (d == null) cloned else d
@@ -74,6 +93,7 @@ abstract class EntityBase(name0: String, client0: SdkClient, entopts0: JMap[Stri
 
   protected def runOp(ctx: Context, postDone: () => Unit): Object = {
     val utility = this.utility
+    var predone = false
 
     try {
 // #PrePoint-Hook
@@ -101,6 +121,7 @@ abstract class EntityBase(name0: String, client0: SdkClient, entopts0: JMap[Stri
       val result = utility.makeResult(ctx)
       ctx.out.put("result", result)
 
+      predone = true
 // #PreDone-Hook
 
       postDone()
@@ -124,8 +145,20 @@ abstract class EntityBase(name0: String, client0: SdkClient, entopts0: JMap[Stri
       else out
     } catch {
       case NonFatal(err) => unexpected(ctx, err)
+    } finally {
+      // A refusal, a failed step or a throw left before PreDone.
+      if (!predone) lateDone(ctx)
     }
   }
+
+  // PreDone on an exit that left before it. What the hook throws leaves
+  // cleaned, in place of the error already on its way out.
+  private def lateDone(ctx: Context): Unit =
+    try this.utility.featureHook(ctx, "PreDone")
+    catch {
+      case NonFatal(err) if !(java.lang.Boolean.FALSE == ctx.ctrl.throwing) => throw cleanError(ctx, err)
+      case NonFatal(_) => ()
+    }
 
   // The catch path. makeError fires PreUnexpected; an error a hook throws
   // there escapes it, even under throw false, so it is cleaned here.

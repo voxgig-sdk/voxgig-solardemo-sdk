@@ -22,6 +22,7 @@ require(Cwd::abs_path("$DIR/../core/error.pm"));
 
 # Load utility registration
 require(Cwd::abs_path("$DIR/../utility/register.pm"));
+require(Cwd::abs_path("$DIR/../utility/option.pm"));
 
 # Load config and features
 require(Cwd::abs_path("$DIR/../config.pm"));
@@ -53,45 +54,79 @@ sub new {
     'shared' => {},
   }, undef);
 
-  $self->{options} = $utility->{make_options}->($self->{_rootctx});
+  $self->{_options} = $utility->{make_options}->($self->{_rootctx});
 
-  if (VoxgigSolardemoHelpers::is_true(
-    VoxgigSolardemoHelpers::gpath($self->{options}, 'feature.test.active'))) {
+  # The caller's copy, which takes no new map. The client reads _options, so
+  # a write inside it changes no request and nothing options returns. It
+  # is not locked, since a locked hash dies on a read of an absent key.
+  $self->{options} = Voxgig::Struct::clone($self->{_options});
+  Internals::SvREADONLY($self->{options}, 1);
+
+  my $rootctx = $self->{_rootctx};
+
+  if (VoxgigSolardemoHelpers::is_true(VoxgigSolardemoOption::feature_option($rootctx, 'test', 'active'))) {
     $self->{mode} = 'test';
   }
 
-  $self->{_rootctx}{options} = $self->{options};
+  # The root context holds a copy of its own and takes no other map, so no
+  # write into its options reaches the maps the option table reads.
+  $self->{_rootctx}{options} = Voxgig::Struct::clone($self->{_options});
+  $self->{_rootctx}->fix_options;
 
   # Add features in the resolved order (make_options records an explicit
   # array order, else defaults to test-first). Ordering matters: the `test`
   # feature installs the base mock transport and the features whose model
   # declares `transport: 'wrap'` wrap whatever is current, so `test`
   # must be added before them to sit at the base of the wrapper chain.
-  my $feature_opts = VoxgigSolardemoHelpers::to_map(
-    VoxgigSolardemoHelpers::gp($self->{options}, 'feature')) || {};
-  my $featureorder = VoxgigSolardemoHelpers::gpath(
-    $self->{options}, '__derived__.featureorder');
+  my $featureorder = VoxgigSolardemoOption::option($rootctx, $VoxgigSolardemoOption::DERIVED{featureorder});
   $featureorder = [] unless Voxgig::Struct::islist($featureorder);
+  my $extend = VoxgigSolardemoOption::option($rootctx, $VoxgigSolardemoOption::OPTION{extend});
+  my @extend = grep { Scalar::Util::blessed($_) && $_->can('get_name') }
+    (Voxgig::Struct::islist($extend) ? @$extend : ());
+  my $active = sub {
+    return VoxgigSolardemoHelpers::is_true(VoxgigSolardemoOption::feature_option($rootctx, $_[0], 'active'));
+  };
+  my %placed;
   for my $fname (@$featureorder) {
-    my $fopts = VoxgigSolardemoHelpers::to_map($feature_opts->{$fname});
-    if ($fopts && VoxgigSolardemoHelpers::is_true($fopts->{active})) {
-      $utility->{feature_add}->($self->{_rootctx},
-        VoxgigSolardemoFeatures::make_feature($fname));
+    next unless $active->($fname);
+    my $gen = VoxgigSolardemoFeatures::make_feature($fname);
+    # An active name with no generated class is legal when an
+    # extend-supplied instance carries that name (station's adopt path):
+    # the instance takes the slot the order gives its name.
+    my ($carried) = $gen->get_name eq $fname ? () :
+      grep { $_->get_name eq $fname } @extend;
+    if ($carried) {
+      $placed{ Scalar::Util::refaddr($carried) } = 1;
+      $utility->{feature_add}->($self->{_rootctx}, $carried);
+      next;
     }
+    $utility->{feature_add}->($self->{_rootctx}, $gen);
   }
 
-  # Add extension features.
-  my $extend = VoxgigSolardemoHelpers::gp($self->{options}, 'extend');
-  if (Voxgig::Struct::islist($extend)) {
-    for my $f (@$extend) {
-      if (Scalar::Util::blessed($f) && $f->can('get_name')) {
-        $utility->{feature_add}->($self->{_rootctx}, $f);
-      }
-    }
+  # An extend feature is active by its option, else by its own flag.
+  my $ext_active = sub {
+    my ($f) = @_;
+    my $fa = VoxgigSolardemoOption::feature_option($rootctx, $f->get_name, 'active');
+    return VoxgigSolardemoHelpers::is_true($fa) if defined $fa;
+    return $f->can('get_active') && VoxgigSolardemoHelpers::is_true($f->get_active);
+  };
+  for my $f (@extend) {
+    next if $placed{ Scalar::Util::refaddr($f) } || !$ext_active->($f);
+    $utility->{feature_add}->($self->{_rootctx}, $f);
   }
 
-  # Initialize features.
-  for my $f (@{ $self->{features} }) {
+  # A signer wraps the base transport wherever it sits in the order: it
+  # inits after the last base feature and before every wrapping one.
+  my $role = sub {
+    my ($f) = @_;
+    return '' unless Scalar::Util::blessed($f) && $f->can('get_name');
+    VoxgigSolardemoHelpers::gpath($config, 'feature.' . $f->get_name . '.transport') // '';
+  };
+  my @rest = grep { 'sign' ne $role->($_) } @{ $self->{features} };
+  my ($last) = reverse grep { 'base' eq $role->($rest[$_]) } 0 .. $#rest;
+  splice @rest, (defined $last ? $last + 1 : 0), 0,
+    grep { 'sign' eq $role->($_) } @{ $self->{features} };
+  for my $f (@rest) {
     $utility->{feature_init}->($self->{_rootctx}, $f);
   }
 
@@ -100,9 +135,9 @@ sub new {
   return $self;
 }
 
-sub options_map {
+sub options {
   my ($self) = @_;
-  my $out = Voxgig::Struct::clone($self->{options});
+  my $out = Voxgig::Struct::clone($self->{_options});
   return Voxgig::Struct::ismap($out) ? $out : {};
 }
 
@@ -116,8 +151,17 @@ sub get_root_ctx {
   return $self->{_rootctx};
 }
 
+# Builds the file sources a binary field or a raw body takes, per client:
+# `$client->binary->bytes($data, { name => ..., type => ... })`; `stream`
+# and `path` belong to the binary feature's plugins.
+sub binary {
+  my ($self) = @_;
+  return ref $self ? ($self->{_binary_sources} //= VoxgigSolardemoBinary->for_client($self))
+    : 'VoxgigSolardemoBinary';
+}
+
 # The options and the root context both hold the credential, so the
-# client's printed form is its name alone; `options_map` is the documented
+# client's printed form is its name alone; `options` is the documented
 # way to read them back.
 sub TO_JSON {
   return { 'name' => 'VoxgigSolardemo' };
@@ -154,29 +198,29 @@ sub prepare {
     'ctrl' => $ctrl,
   }, $self->{_rootctx});
 
-  my $opts = $self->{options};
   my $path = VoxgigSolardemoHelpers::gp($fetchargs, 'path');
   $path = '' unless defined $path && !ref $path;
   my $method_val = VoxgigSolardemoHelpers::gp($fetchargs, 'method');
   $method_val = 'GET' unless defined $method_val && !ref $method_val && '' ne $method_val;
   $method_val = uc $method_val;
-  my $allow_method = VoxgigSolardemoHelpers::gpath($opts, 'allow.method');
-  unless (VoxgigSolardemoUtilities::allowed($allow_method, $method_val)) {
+  unless (VoxgigSolardemoOption::allows(
+    VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::DERIVED{allowmethod}), $method_val)) {
+    my $allow_method = VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::OPTION{'allow.method'});
     $allow_method = '' unless defined $allow_method && !ref $allow_method;
-    die $ctx->make_error('spec_method_allow',
-      "Method \"$method_val\" not allowed by SDK option allow.method value: \"$allow_method\"");
+    die $ctx->make_error('spec_method_allow', "Method \"$method_val\" not allowed by SDK option "
+      . $VoxgigSolardemoOption::OPTION{'allow.method'}{path} . " value: \"$allow_method\"");
   }
-  my $params = VoxgigSolardemoHelpers::to_map(
-    VoxgigSolardemoHelpers::gp($fetchargs, 'params')) || {};
+  my $params = VoxgigSolardemoUtilities::direct_params($ctx, $path,
+    VoxgigSolardemoHelpers::to_map(VoxgigSolardemoHelpers::gp($fetchargs, 'params')));
   my $query = VoxgigSolardemoHelpers::to_map(
     VoxgigSolardemoHelpers::gp($fetchargs, 'query')) || {};
   my $headers = $utility->{prepare_headers}->($ctx);
 
-  my $base = VoxgigSolardemoHelpers::gp($opts, 'base');
+  my $base = VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::OPTION{base});
   $base = '' unless defined $base && !ref $base;
-  my $prefix = VoxgigSolardemoHelpers::gp($opts, 'prefix');
+  my $prefix = VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::OPTION{'path.prefix'});
   $prefix = '' unless defined $prefix && !ref $prefix;
-  my $suffix = VoxgigSolardemoHelpers::gp($opts, 'suffix');
+  my $suffix = VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::OPTION{'path.suffix'});
   $suffix = '' unless defined $suffix && !ref $suffix;
 
   $ctx->{spec} = VoxgigSolardemoSpec->new({
@@ -226,18 +270,18 @@ sub direct {
 # Is this raw-access op permitted by the SDK's allow.op option?
 sub _op_allowed {
   my ($self, $op) = @_;
-  return VoxgigSolardemoUtilities::allowed(
-    VoxgigSolardemoHelpers::gpath($self->{options}, 'allow.op'), $op);
+  return VoxgigSolardemoOption::allows(
+    VoxgigSolardemoOption::option($self->{_rootctx}, $VoxgigSolardemoOption::DERIVED{allowop}), $op);
 }
 
 sub _op_denied {
   my ($self, $op) = @_;
-  my $allow = VoxgigSolardemoHelpers::gpath($self->{options}, 'allow.op');
+  my $allow = VoxgigSolardemoOption::option($self->{_rootctx}, $VoxgigSolardemoOption::OPTION{'allow.op'});
   $allow = '' unless defined $allow && !ref $allow;
   return {
     'ok' => 0,
     'err' => "VoxgigSolardemoSDK: $op: operation not allowed by" .
-      " SDK option allow.op value: \"$allow\"",
+      ' SDK option ' . $VoxgigSolardemoOption::OPTION{'allow.op'}{path} . " value: \"$allow\"",
   };
 }
 
@@ -319,6 +363,11 @@ sub _raw_request {
       'headers' => $headers,
       'data' => $json_data,
     };
+    # Bytes are not text: decoding them would invent characters.
+    my $text = $no_body ? '' : VoxgigSolardemoHelpers::gp($fetched, 'body');
+    $out->{text} = $text
+      if defined $text && !ref $text && !VoxgigSolardemoUtilities::is_binary_response(undef,
+        VoxgigSolardemoUtilities::header_value($headers, 'content-type'));
     $out->{err} = $utility->{clean}->($ctx, $body_err) if defined $body_err;
     return $out;
   }
@@ -405,7 +454,10 @@ sub test {
   $testopts = {} unless Voxgig::Struct::ismap($testopts);
   $testopts->{active} = Voxgig::Struct::JTRUE();
 
-  Voxgig::Struct::setpath($sdkopts, 'feature.test', $testopts);
+  # Each test option goes where the model puts it.
+  Voxgig::Struct::setpath($sdkopts, $VoxgigSolardemoOption::OPTION{feature}{path} . '.test', {});
+  Voxgig::Struct::setpath($sdkopts, VoxgigSolardemoOption::feature_path('test', $_), $testopts->{$_})
+    for sort keys %$testopts;
 
   my $sdk = $class->new($sdkopts);
   $sdk->{mode} = 'test';

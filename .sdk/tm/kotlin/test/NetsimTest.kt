@@ -24,8 +24,8 @@ class NetsimTest {
   }
 
   @Test
-  fun failstatusSimulationSurfacesStatus() {
-    val client = VoxgigSolardemoSDK.testSDK(fhMap("net", fhMap("failTimes", 1, "failStatus", 503)), null)
+  fun aSimulatedFailureSurfacesItsStatus() {
+    val client = VoxgigSolardemoSDK.testSDK(fhMap("net", fhMap("fail", fhMap("times", 1, "status", 503))), null)
     val res = client.direct(fhMap("path", "/ping"))
     assertEquals(false, res["ok"], "expected failed call: $res")
     assertEquals(503, res["status"], "expected simulated 503")
@@ -34,7 +34,7 @@ class NetsimTest {
   @Test
   fun latencySimulationDelaysRequest() {
     val delay = 60
-    val client = VoxgigSolardemoSDK.testSDK(fhMap("net", fhMap("latency", delay)), null)
+    val client = VoxgigSolardemoSDK.testSDK(fhMap("net", fhMap("latency", fhMap("min", delay, "max", delay))), null)
     val start = System.currentTimeMillis()
     client.direct(fhMap("path", "/ping"))
     val elapsed = System.currentTimeMillis() - start
@@ -46,5 +46,17 @@ class NetsimTest {
   fun plainTestSdkWorksWithoutNet() {
     val client = VoxgigSolardemoSDK.testSDK()
     assertNotNull(client, "expected a client")
+  }
+
+  @Test
+  fun mockOffersNoText() {
+    val clients = listOf(
+      VoxgigSolardemoSDK.testSDK(),
+      VoxgigSolardemoSDK.testSDK(fhMap("net", fhMap("fail", fhMap("times", 1, "status", 503))), null),
+    )
+    for (client in clients) {
+      val res = client.direct(fhMap("path", "/ping"))
+      assertTrue(!res.containsKey("text"), "a test-mode result has no text: $res")
+    }
   }
 }

@@ -30,6 +30,15 @@ pub const Context = context.Context;
 pub const CtxSpec = context.CtxSpec;
 pub const VoxgigSolardemoError = errmod.VoxgigSolardemoError;
 
+// A file's bytes beside the request data, and what an operation's with-form takes.
+pub const binary = @import("core/binary.zig");
+pub const BinarySource = binary.BinarySource;
+pub const SourceEntry = binary.SourceEntry;
+pub const OpWith = binary.OpWith;
+pub const Transfer = @import("core/control.zig").Transfer;
+pub const control = @import("core/control.zig");
+pub const codec = @import("utility/codec/index.zig");
+
 // Internals exposed for the template test suite.
 pub const types_mod = types;
 pub const BaseFeature = @import("feature/base.zig").BaseFeature;
@@ -38,13 +47,18 @@ pub const BaseFeature = @import("feature/base.zig").BaseFeature;
 // behavioural test harness (test/fh.zig) can build a miniature op pipeline.
 pub const Utility = @import("core/utility.zig").Utility;
 pub const utilmod = @import("core/utility.zig");
+pub const option = @import("utility/option.zig");
+pub const make_options = @import("utility/make_options.zig");
 pub const Spec = @import("core/spec.zig").Spec;
 pub const Response = @import("core/response.zig").Response;
 pub const SdkResult = @import("core/result.zig").SdkResult;
 pub const Operation = @import("core/operation.zig").Operation;
 pub const Control = @import("core/control.zig").Control;
+pub const cancel_signal = @import("core/control.zig").cancel_signal;
+pub const signal_cancelled = @import("core/control.zig").signal_cancelled;
 pub const Fetcher = types.Fetcher;
 pub const Entity = types.Entity;
+pub const ParamDef = types.ParamDef;
 pub const make_config = @import("core/config.zig").make_config;
 
 // Feature types, exposed so per-feature behaviour tests can construct and
@@ -64,6 +78,8 @@ pub const DebugFeature = @import("feature/debug.zig").DebugFeature;
 pub const AuditFeature = @import("feature/audit.zig").AuditFeature;
 pub const ClienttrackFeature = @import("feature/clienttrack.zig").ClienttrackFeature;
 pub const RbacFeature = @import("feature/rbac.zig").RbacFeature;
+pub const CostFeature = @import("feature/cost.zig").CostFeature;
+pub const transfer = @import("core/transfer.zig");
 // GATED features (model/feature/<name>.aontu `needs:`), exported ONLY when the
 // model activates them: their source reaches a named build module (the
 // vendored sekreto for `secrets`) that build.zig declares under the same

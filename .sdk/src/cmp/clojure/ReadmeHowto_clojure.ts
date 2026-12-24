@@ -1,12 +1,17 @@
 
-import { cmp, Content, canonKey, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, cdTarget, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, cdTarget, directRoute, entityListVar, fact, stringLiteral, credentialIds, optionPairs, optionPath } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
-import { cljString } from './utility_clojure'
+import { cljOptions, cljString } from './utility_clojure'
+
+import { LANG } from './Language_clojure'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 // A type-correct Clojure literal for a field's canonical type.
@@ -24,6 +29,16 @@ function cljLit(type: any): string {
 const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const { target, ctx$: { model } } = props
   const dx = directRoute(model)
+
+  // The options a required credential needs, read as the quick start reads them.
+  const ENVVAR = fact(model.main[KIT], 'env')
+  const required: string[] = fact(model.main[KIT], 'auth').credential
+  const [credId, secretId] = credentialIds(model)
+  const credential: [string, any][] = [[credId, ENVVAR.apikey], [secretId, ENVVAR.secret]]
+    .filter(([id]) => null != id && required.includes(optionPath(model, id) as string))
+    .map(([id, env]) => [id, `(System/getenv "${env}")`])
+  const fetchOptions = cljOptions(optionPairs(model, [['base', '"http://localhost:8080"'], ...credential,
+    ['system.fetch', 'mock-fetch']]), '           ')
 
   const entity = getModelPath(model, `main.${KIT}.entity`)
   // Pick an entity with a real op (prefer a read op). primaryOp is null only
@@ -54,8 +69,8 @@ const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   // The op-driven test-mode line, shown only when the SDK has an entity op.
   const testModeExample = 'list' === primaryOp
     ? `;; list returns a vector of entities, one per mock record; it raises on error.
-(def ${eLow}s (e-${eLow}/list (api/${eLow} client nil) ${testArg} nil))
-(doseq [item ${eLow}s]
+(def ${entityListVar(eLow, LANG)} (e-${eLow}/list (api/${eLow} client nil) ${testArg} nil))
+(doseq [item ${entityListVar(eLow, LANG)}]
   (println ((:data-get item))))`
     : primaryOp
     ? `;; Entity ops return the entity; they raise on error.
@@ -76,9 +91,9 @@ For endpoints not covered by entity operations:
 \`\`\`clojure
 (def result
   (api/direct client
-    (vs/jm "path" "${dx.path}"
+    (vs/jm "path" ${lit(dx.path)}
            "method" "${dx.method}"
-           "params" (vs/jm "${dx.param}" "example"))))
+           "params" (vs/jm ${lit(dx.param)} "example"))))
 
 (if (vs/getprop result "ok")
   (do
@@ -95,9 +110,9 @@ For endpoints not covered by entity operations:
 ;; prepare returns the fetch definition and raises on error.
 (def fetchdef
   (api/prepare client
-    (vs/jm "path" "${dx.path}"
+    (vs/jm "path" ${lit(dx.path)}
            "method" "${dx.method}"
-           "params" (vs/jm "${dx.param}" "example"))))
+           "params" (vs/jm ${lit(dx.param)} "example"))))
 
 (println (vs/getprop fetchdef "url"))
 (println (vs/getprop fetchdef "method"))
@@ -133,8 +148,7 @@ is a struct map carrying \`status\`, \`headers\`, and a \`json\` thunk:
 
 (def client
   (api/make-sdk
-    (vs/jm "base" "http://localhost:8080"
-           "system" (vs/jm "fetch" mock-fetch))))
+    ${fetchOptions}))
 \`\`\`
 
 ### Run the test suite

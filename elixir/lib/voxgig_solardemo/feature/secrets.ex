@@ -5,9 +5,9 @@
 # tm/ts/src/feature/secrets/SecretsFeature.ts - same contract, elixir idiom,
 # and the same structural choices go made (see tm/go/feature/secrets_feature.go).
 #
-# The SDK's `apikey` option keeps exactly its old meaning: an explicit
+# The credential option the scheme binds keeps its old meaning: an explicit
 # credential given in code. This feature makes it ONE SOURCE among several
-# rather than the only one: when active, the apikey is resolved through a
+# rather than the only one: when active, the credential is resolved through a
 # sekreto chain in which the explicit option (when set) is the FIRST
 # provider - a `memory` store named `options` - so an explicit value always
 # wins, by sekreto's own first-hit rule rather than by special-case logic.
@@ -15,15 +15,11 @@
 # are asked in order, and moving a credential from code to a vault becomes
 # a configuration change.
 #
-# WHERE THE CREDENTIAL LIVES: in FEATURE STATE, never in the shared options
-# map. This is go's structural deviation from the ts reference (which writes
-# options.apikey), and elixir needs it for two reasons of its own. The
-# options node is the client's single live struct node, read raw by every
-# concurrent operation, so a feature that mutated it would race them; and
-# `prepare_auth` reads a CLONE of it (`opts_map/1`), so the write would in
-# any case have to land before the clone was taken, which the async chain
-# cannot promise. The header the wire sees is identical, because the
-# transport wrapper below rebuilds it exactly as prepare_auth does.
+# WHERE THE CREDENTIAL LIVES: in FEATURE STATE, never in the options, as in
+# every port. A request reads the options from the table make_options built
+# when the client was made, so a write there would reach no request. The
+# credential the wire sees is identical, because the transport wrapper below
+# places it exactly as prepare_auth does.
 #
 # WHERE RESOLUTION HAPPENS: at the TRANSPORT SEAM, for the same reason go
 # resolves there. `direct/2` and `graphql/4` run NO feature hooks at all -
@@ -55,14 +51,13 @@
 # buys another and retries the same request once. Test mode buys nothing
 # and answers with a deterministic fake token.
 #
-# CONCURRENCY is weaker than go's, deliberately. There is no mutex idiom
-# here, and the obvious substitute - an Agent for single-flight resolution -
-# would reintroduce exactly the lifetime hazard documented below. The
-# resolved credential is held on the feature's own ETS-backed struct node,
-# so individual reads and writes are atomic and a lost update is benign
-# (both values are valid credentials); two concurrent FIRST resolutions may
-# each ask the chain, and sekreto's own read cache absorbs that from the
-# second hit onwards. Stated rather than discovered later.
+# CONCURRENCY. A struct write rewrites the whole node, so each write of this
+# feature's state takes the feature's lock, for that write alone. A purchase
+# is a flight, as go's is: a request that needs a token while one is being
+# bought, or that found it needed one before a purchase ended, takes that
+# purchase's token or its error, and a request after it buys again. The chain
+# is asked outside every lock, so two concurrent FIRST resolutions may each
+# ask it; sekreto's own read cache absorbs that from the second hit onwards.
 #
 # THE DEAD CELL. `Sekreto.Cell.new/1` is `Agent.start_link`, so the chain's
 # state process is LINKED to whichever process built the client. A client
@@ -79,6 +74,7 @@ defmodule VoxgigSolardemo.Feature.Secrets do
   alias Voxgig.Struct, as: S
   alias VoxgigSolardemo.Helpers, as: H
   alias VoxgigSolardemo.Feature, as: F
+  alias VoxgigSolardemo.Option, as: O
 
   # The elixir sekreto port has no `SpecOf` (go and py both do), so a spec
   # given as SDK option data is built here. The field lists come from the
@@ -89,6 +85,12 @@ defmodule VoxgigSolardemo.Feature.Secrets do
   @authfields Map.keys(Map.from_struct(%Sekreto.AuthSpec{}))
 
   @redirect_max 5
+
+  @grant_client "client_credentials"
+
+  # An env store holds these as CLIENT_ID and CLIENT_SECRET.
+  @client_id "client.id"
+  @client_secret "client.secret"
 
   def new do
     f = F.base("secrets", "0.1.0")
@@ -101,25 +103,32 @@ defmodule VoxgigSolardemo.Feature.Secrets do
     active = F.init_common(f, ctx, options)
 
     if active do
-      client = S.getprop(ctx, "client")
+      # The client's root context: whether auth is on and the starting
+      # credential are read through it on every request.
+      S.setprop(f, "_rootctx", ctx)
 
-      # The LIVE options node, not a clone: `auth` suppression and the
-      # starting `apikey` are read from it on every request, and this
-      # feature never writes to it.
-      S.setprop(f, "_liveopts", S.getprop(client, "options"))
-
-      # What prepare_auth was generated from: the config declares auth only
-      # where it places a credential, and Basic only where it composes one.
-      declared = S.getpath(S.getprop(ctx, "config"), "options.auth")
+      # What prepare_auth places: the config declares auth only where it
+      # places a credential, and the client's scheme gives its kind and
+      # placement.
+      scheme = O.scheme(ctx)
+      declared = O.config_option(ctx, O.entry("auth"))
       S.setprop(f, "_declared", S.ismap(declared))
-      S.setprop(f, "_basic", S.ismap(declared) and S.getprop(declared, "basic") == true)
+      S.setprop(f, "_basic", "basic" == S.getprop(scheme, "kind"))
 
-      name = H.str_or(S.getprop(options, "name"), "apikey")
+      where = O.walk(scheme, "auth.in")
+      S.setprop(f, "_where", if(where in ["query", "cookie"], do: where, else: "header"))
+      S.setprop(f, "_credname", H.str_or(O.config_option(ctx, O.entry("auth.name")), "Authorization"))
+
+      # The provider chain is asked for the credential by its option's id.
+      name = H.str_or(S.getprop(options, "name"), O.slot_id(scheme) || "")
       S.setprop(f, "_secretname", name)
       S.setprop(f, "_cache", S.getprop(options, "cache") != false)
       S.setprop(f, "_cred", "")
       S.setprop(f, "_refresh", "")
+      S.setprop(f, "_clientid", "")
+      S.setprop(f, "_clientsecret", "")
       S.setprop(f, "_resolved", false)
+      S.setprop(f, "_bought", 0)
 
       # Exchange config, normalised once. nil when off, so every later
       # decision is a nil check rather than a repeated active test.
@@ -128,10 +137,14 @@ defmodule VoxgigSolardemo.Feature.Secrets do
       exchange =
         if xopts != nil and S.getprop(xopts, "active") == true do
           %{
+            grant:
+              if(S.getprop(xopts, "grant") == @grant_client, do: @grant_client, else: "refresh_token"),
             path: H.str_or(S.getprop(xopts, "path"), "auth/token"),
+            url: H.str_or(S.getprop(xopts, "url"), ""),
             method: H.str_or(S.getprop(xopts, "method"), "POST"),
             request: H.str_or(S.getprop(xopts, "request"), "refresh_token"),
             response: H.str_or(S.getprop(xopts, "response"), "access_token"),
+            scope: H.str_or(S.getprop(xopts, "scope"), ""),
             statuses: statuses(S.getprop(xopts, "statuses")),
             retries: intor(S.getprop(xopts, "retries"), 1),
             redirect:
@@ -154,7 +167,7 @@ defmodule VoxgigSolardemo.Feature.Secrets do
         # SAME chain again without re-reading the options node.
         S.setprop(f, "_specs", specs)
         S.setprop(f, "_plugins", plugs)
-        S.setprop(f, "_sekreto", build(specs, plugs, S.getprop(f, "_cache")))
+        S.setprop(f, "_sekreto", build(f, specs, plugs, S.getprop(f, "_cache")))
       rescue
         err -> S.setprop(f, "_initerr", fail(err))
       catch
@@ -222,32 +235,38 @@ defmodule VoxgigSolardemo.Feature.Secrets do
   # ---- the chain -----------------------------------------------------------
 
   defp chain(f, options, xopts, exchange, name) do
-    liveopts = S.getprop(f, "_liveopts")
-
     # The explicit credential, when set, is the first store in the chain.
     #
     # WHICH option that is depends on the exchange. Without one, the secret
-    # being resolved IS the credential the transport sends, so `apikey` is
-    # it. With one, the secret is a REFRESH token and `apikey` means the
-    # opposite thing - an access token the caller already holds - so the
-    # explicit seat belongs to `exchange.refresh`, and apikey is left alone
-    # to serve as the starting access token (see settle/2).
-    explicit =
-      if exchange == nil do
-        S.getprop(liveopts, "apikey")
-      else
-        if xopts == nil, do: nil, else: S.getprop(xopts, "refresh")
+    # being resolved IS the credential the transport sends, so the option the
+    # scheme binds is it. With one, the secret is a REFRESH token, or the
+    # client's own id and secret, and that option means the opposite thing -
+    # an access token the caller already holds - so the explicit seats belong
+    # to the exchange's options, and it is left alone to serve as the starting
+    # access token (see hold/1).
+    given =
+      cond do
+        exchange == nil ->
+          rootctx = S.getprop(f, "_rootctx")
+          [{name, O.slot_option(rootctx, O.scheme(rootctx))}]
+
+        exchange.grant == @grant_client ->
+          [{@client_id, S.getprop(xopts, "clientid")},
+           {@client_secret, S.getprop(xopts, "clientsecret")}]
+
+        true ->
+          [{name, S.getprop(xopts, "refresh")}]
       end
 
-    register(f, explicit)
+    seated =
+      for {key, value} <- given, is_binary(value) and value != "" do
+        register(f, value)
+        {Sekreto.envkey(key), value}
+      end
 
     first =
-      if is_binary(explicit) and explicit != "" do
-        [%Sekreto.ProviderSpec{
-           kind: "memory",
-           name: "options",
-           values: [{Sekreto.envkey(name), explicit}]
-         }]
+      if seated != [] do
+        [%Sekreto.ProviderSpec{kind: "memory", name: "options", values: seated}]
       else
         []
       end
@@ -362,13 +381,31 @@ defmodule VoxgigSolardemo.Feature.Secrets do
   # Upstream sekreto's contract since the registry was retired: a kind not
   # passed in `plugins` is unknown to this Sekreto, so the model's choice of
   # plugin groups IS the SDK's provider vocabulary.
+  # Config defines feature_plugins/1 only when a plugin group is declared, so
+  # the call is by name: a direct one would not compile without it.
   defp plugins do
-    defs = VoxgigSolardemo.Config.feature_plugins("secrets")
+    config = VoxgigSolardemo.Config
+    defs =
+      if Code.ensure_loaded?(config) and function_exported?(config, :feature_plugins, 1),
+        do: apply(config, :feature_plugins, ["secrets"]),
+        else: []
     if is_list(defs), do: defs, else: []
   end
 
-  defp build(specs, plugs, cache) do
-    Sekreto.new(specs, plugins: plugs, cache: cache)
+  # A vault provider's own requests meet the GET-only guard too.
+  # The specs may carry option nodes into the chain's Agent, outside the heap.
+  defp build(f, specs, plugs, cache) do
+    Sekreto.new(S.keep(specs),
+      plugins: plugs,
+      cache: cache,
+      refuse: fn method, url -> refusal(f, method, url) end
+    )
+  end
+
+  defp refusal(f, method, url) do
+    client = S.getprop(f, "client")
+    ctx = if client != nil, do: S.getprop(client, "_rootctx"), else: nil
+    VoxgigSolardemo.Utility.getonly_error(ctx, method, url)
   end
 
   # ---- resolution ----------------------------------------------------------
@@ -397,14 +434,31 @@ defmodule VoxgigSolardemo.Feature.Secrets do
 
   defp resolve_once(f) do
     sek = S.getprop(f, "_sekreto")
+    x = S.getprop(f, "_exchange")
 
-    if sek == nil do
-      :ok
-    else
-      case tryget(f, sek, S.getprop(f, "_secretname")) do
-        {:error, err} -> {:error, err}
-        {:ok, found} -> settle(f, found)
-      end
+    cond do
+      sek == nil ->
+        :ok
+
+      x != nil and x.grant == @grant_client ->
+        with {:ok, id} <- tryget(f, sek, @client_id),
+             {:ok, secret} <- tryget(f, S.getprop(f, "_sekreto"), @client_secret) do
+          register(f, id)
+          register(f, secret)
+
+          F.locked(f, fn ->
+            S.setprop(f, "_clientid", tostr(id))
+            S.setprop(f, "_clientsecret", tostr(secret))
+          end)
+
+          hold(f, x)
+        end
+
+      true ->
+        case tryget(f, sek, S.getprop(f, "_secretname")) do
+          {:error, err} -> {:error, err}
+          {:ok, found} -> settle(f, found)
+        end
     end
   end
 
@@ -416,7 +470,7 @@ defmodule VoxgigSolardemo.Feature.Secrets do
     try do
       {:ok, Sekreto.tryget(sek, name)}
     rescue
-      err -> {:error, fail(err)}
+      err -> {:error, chainerr(err)}
     catch
       :exit, {:noproc, _} = reason -> revive(f, name, reason)
       :exit, {:normal, _} = reason -> revive(f, name, reason)
@@ -426,13 +480,13 @@ defmodule VoxgigSolardemo.Feature.Secrets do
 
   defp revive(f, name, reason) do
     try do
-      sek = build(S.getprop(f, "_specs"), S.getprop(f, "_plugins"), S.getprop(f, "_cache"))
-      S.setprop(f, "_sekreto", sek)
+      sek = build(f, S.getprop(f, "_specs"), S.getprop(f, "_plugins"), S.getprop(f, "_cache"))
+      F.locked(f, fn -> S.setprop(f, "_sekreto", sek) end)
 
       try do
         {:ok, Sekreto.tryget(sek, name)}
       rescue
-        err -> {:error, fail(err)}
+        err -> {:error, chainerr(err)}
       catch
         :exit, _ -> {:error, exitfail(reason)}
       end
@@ -460,65 +514,83 @@ defmodule VoxgigSolardemo.Feature.Secrets do
     if x == nil do
       # An UNCACHED miss after an earlier hit is a revocation: the chain now
       # says no provider has the secret, so the resolved value must not keep
-      # going out on the wire. (An explicit apikey OPTION is never lost here
-      # - it seats FIRST in the chain as a memory provider, so the chain
+      # going out on the wire. (An explicit credential OPTION is never lost
+      # here - it seats FIRST in the chain as a memory provider, so the chain
       # HITS while one is set and the miss branch is unreachable.)
-      S.setprop(f, "_cred", tostr(found))
+      F.locked(f, fn -> S.setprop(f, "_cred", tostr(found)) end)
       # Only a HIT is kept: see resolve/1.
       if found != nil, do: keep(f)
       :ok
     else
       # Exchanging: what the chain resolved is the REFRESH token, kept for
-      # every later purchase. A miss is not fatal here - an explicit
-      # `apikey` may already hold a usable access token, and the API is what
+      # every later purchase. A miss is not fatal here - the credential the
+      # caller set may already be a usable access token, and the API is what
       # gets to say whether it does.
-      S.setprop(f, "_refresh", tostr(found))
+      F.locked(f, fn -> S.setprop(f, "_refresh", tostr(found)) end)
+      hold(f, x)
+    end
+  end
 
-      cred = held(f)
+  defp hold(f, x) do
+    {cred, seen} = held(f)
 
-      if cred != "" do
-        # A starting access token was supplied. Spend it: if it is stale the
-        # API answers with an expiry status and the wrapper buys another,
-        # which is the same path expiry takes anyway.
-        keep(f)
-        :ok
-      else
-        # No suppression check here: transport/5 returns before resolve/1
-        # when auth is off, so a suppressed request never reaches this
-        # purchase at all.
-        case buy(f, x) do
-          {:ok, _token} ->
-            keep(f)
-            :ok
+    if cred != "" do
+      # A starting access token was supplied. Spend it: if it is stale the
+      # API answers with an expiry status and the wrapper buys another,
+      # which is the same path expiry takes anyway.
+      keep(f)
+      :ok
+    else
+      # No suppression check here: transport/5 returns before resolve/1
+      # when auth is off, so a suppressed request never reaches this
+      # purchase at all.
+      case buy(f, x, seen) do
+        {:ok, _token} ->
+          keep(f)
+          :ok
 
-          {:error, err} ->
-            {:error, err}
-        end
+        {:error, err} ->
+          {:error, err}
       end
     end
   end
 
   # The access token this client already holds: the resolved one, else the
-  # starting `apikey` OPTION (read from the frozen options node - no feature
-  # ever writes it).
+  # credential option the scheme binds; and the purchases ended when it looked.
   defp held(f) do
-    cred = getcred(f)
+    F.locked(f, fn ->
+      cred = getcred(f)
 
-    if cred != "" do
-      cred
-    else
-      k = tostr(S.getprop(S.getprop(f, "_liveopts"), "apikey"))
-      S.setprop(f, "_cred", k)
-      k
-    end
+      if cred != "" do
+        {cred, S.getprop(f, "_bought")}
+      else
+        rootctx = S.getprop(f, "_rootctx")
+        k = tostr(O.slot_option(rootctx, O.scheme(rootctx)))
+        S.setprop(f, "_cred", k)
+        {k, S.getprop(f, "_bought")}
+      end
+    end)
   end
 
   defp keep(f) do
-    if S.getprop(f, "_cache") == true, do: S.setprop(f, "_resolved", true)
+    if S.getprop(f, "_cache") == true, do: F.locked(f, fn -> S.setprop(f, "_resolved", true) end)
     nil
   end
 
   defp getcred(f), do: tostr(S.getprop(f, "_cred"))
+
+  defp expired?(f) do
+    at = S.getprop(f, "_renewat")
+    is_integer(at) and System.monotonic_time(:millisecond) >= at
+  end
+
+  # A failed renewal leaves the token held for the API to judge, as a failed
+  # purchase on a refusal does.
+  defp renew(f, x) do
+    seen = S.getprop(f, "_bought")
+    if x != nil and expired?(f), do: buy(f, x, seen)
+    nil
+  end
 
   # ---- the transport seam --------------------------------------------------
 
@@ -535,7 +607,7 @@ defmodule VoxgigSolardemo.Feature.Secrets do
       # Auth off sends NO credential, as prepare_auth places none. There is
       # then nothing to resolve and nothing to buy: asking the chain could
       # only fail a request that was never going to carry a credential.
-      reauth(f, fetchdef, "")
+      url = reauth(f, url, fetchdef, "")
       inner.(ctx, url, fetchdef)
     else
       case resolve(f) do
@@ -543,13 +615,15 @@ defmodule VoxgigSolardemo.Feature.Secrets do
           {nil, err}
 
         :ok ->
-          # Inject the resolved credential into THIS request's header. The
-          # header was built by prepare_auth from the options apikey; the
-          # chain-resolved value lives in feature state instead, so the
-          # wrapper writes it here - same construction, same suppression
-          # rules - and the shared options node stays untouched.
+          renew(f, x)
+
+          # Inject the resolved credential into THIS request, where
+          # prepare_auth placed the option's; the chain-resolved value
+          # lives in feature state instead, so the wrapper places it here -
+          # same construction, same suppression rules - and the shared
+          # options node stays untouched.
           token = getcred(f)
-          if token != "", do: reauth(f, fetchdef, token)
+          url = if token != "", do: reauth(f, url, fetchdef, token), else: url
 
           if x == nil do
             inner.(ctx, url, fetchdef)
@@ -561,18 +635,17 @@ defmodule VoxgigSolardemo.Feature.Secrets do
   end
 
   # prepare_auth's decision: suppressed where the config declares no auth,
-  # and where `auth` is nil.
+  # and where the caller switched auth off.
   defp suppressed?(f),
-    do: S.getprop(f, "_declared") != true or S.getprop(S.getprop(f, "_liveopts"), "auth") == nil
+    do: S.getprop(f, "_declared") != true or opt(f, "auth.active") == false
 
   # Buy a token and try the request again when the API says the current one
   # is spent.
   #
-  # The retry rewrites the credential header IN PLACE on the fetchdef,
-  # because the header was built by the synchronous prepare_auth before this
-  # request left and it carries the token that just failed. Rebuilt the way
-  # prepare_auth builds it, from the same options auth.prefix, so the two
-  # cannot drift.
+  # The retry places the credential again, because the synchronous
+  # prepare_auth placed it before this request left and it carries the token
+  # that just failed. Placed the way prepare_auth places it, from the same
+  # options auth, so the two cannot drift.
   defp exchange_loop(f, ctx, url, fetchdef, inner, x, attempt) do
     # The credential THIS attempt goes out with, captured before it leaves:
     # it is what tells a stale refusal apart from a fresh one.
@@ -588,18 +661,13 @@ defmodule VoxgigSolardemo.Feature.Secrets do
       # token that is already fresh is wasted, and on a provider that
       # invalidates the previous credential on issuance it breaks the first
       # request's own retry.
+      seen = S.getprop(f, "_bought")
       current = getcred(f)
-
-      bought =
-        if current != "" and current != used do
-          {:ok, current}
-        else
-          buy(f, x)
-        end
+      bought = if current != "" and current != used, do: {:ok, current}, else: buy(f, x, seen)
 
       case bought do
         {:ok, token} ->
-          reauth(f, fetchdef, token)
+          url = reauth(f, url, fetchdef, token)
           exchange_loop(f, ctx, url, fetchdef, inner, x, attempt + 1)
 
         {:error, _err} ->
@@ -620,48 +688,103 @@ defmodule VoxgigSolardemo.Feature.Secrets do
     end
   end
 
-  # The credential, written the way prepare_auth writes it.
-  defp reauth(f, fetchdef, token) do
+  # The credential, written where prepare_auth places it and the way it
+  # writes it: a header, the query of the URL it returns, or the cookie.
+  defp reauth(f, url, fetchdef, token) do
     headers = if S.ismap(fetchdef), do: S.getprop(fetchdef, "headers"), else: nil
+    where = S.getprop(f, "_where")
 
-    if S.ismap(headers) do
-      # Suppressed auth means NO header, the same answer prepare_auth gives.
-      # Reached defensively - the transport does not resolve at all when
-      # auth is suppressed - but this is the function that writes the
-      # credential, so it is where the rule has to hold.
-      # The header prepare_auth writes: auth.name, lower-cased.
-      name = S.getpath(S.getprop(f, "_liveopts"), "auth.name")
-      name = if is_binary(name) and name != "", do: String.downcase(name), else: "authorization"
+    if where == "query" or where == "cookie" do
+      name = H.str_or(opt(f, "auth.name"), S.getprop(f, "_credname"))
+      # Taken out wherever the header path deletes the header.
+      token = if suppressed?(f), do: "", else: token
 
-      if suppressed?(f) or token == "" do
-        S.delprop(headers, name)
-      else
-        value =
-          if S.getprop(f, "_basic") == true and
-               S.getpath(S.getprop(f, "_liveopts"), "auth.basic") == true,
-             do: pair(f, token),
-             else: token
+      cond do
+        where == "query" ->
+          requery(url, name, token)
 
-        prefix = S.getpath(S.getprop(f, "_liveopts"), "auth.prefix")
-        prefix = if is_binary(prefix), do: prefix, else: ""
-        S.setprop(headers, name, if(prefix != "", do: prefix <> " " <> value, else: value))
+        S.ismap(headers) ->
+          recookie(headers, name, token)
+          url
+
+        true ->
+          url
       end
-    end
+    else
+      if S.ismap(headers) do
+        # Suppressed auth means NO header, the same answer prepare_auth gives.
+        # Reached defensively - the transport does not resolve at all when
+        # auth is suppressed - but this is the function that writes the
+        # credential, so it is where the rule has to hold.
+        # The header prepare_auth writes: auth.name, lower-cased.
+        name = opt(f, "auth.name")
+        name = if is_binary(name) and name != "", do: String.downcase(name), else: "authorization"
 
-    nil
+        if suppressed?(f) or token == "" do
+          S.delprop(headers, name)
+        else
+          value = if S.getprop(f, "_basic") == true, do: pair(f, token), else: token
+
+          prefix = opt(f, "auth.prefix")
+          prefix = if is_binary(prefix), do: prefix, else: ""
+          S.setprop(headers, name, if(prefix != "", do: prefix <> " " <> value, else: value))
+        end
+      end
+
+      url
+    end
   end
 
-  # Under Basic the token is the key half, as apikey is: prepare_auth's pair.
+  # The URL with the credential's pair in its query, as make_url writes one,
+  # holding the token in place of the one the API refused; with no token the
+  # pair is taken out.
+  defp requery(url, name, token) do
+    key = S.escurl(name)
+    [base | query] = String.split(url, "?", parts: 2)
+    pairs = if query == [], do: [], else: String.split(hd(query), "&")
+    ours? = &(hd(String.split(&1, "=", parts: 2)) == key)
+    kept = Enum.reject(pairs, ours?)
+
+    kept =
+      if token == "",
+        do: kept,
+        else: List.insert_at(kept, Enum.find_index(pairs, ours?) || length(kept), key <> "=" <> S.escurl(token))
+
+    if kept == [], do: base, else: base <> "?" <> Enum.join(kept, "&")
+  end
+
+  # The cookie header as prepare_auth's apply_cookie writes it: the caller's
+  # other cookies kept, the credential's replaced, or taken out with no token.
+  defp recookie(headers, name, token) do
+    existing = S.getprop(headers, "cookie")
+
+    kept =
+      if is_binary(existing) and existing != "",
+        do: VoxgigSolardemo.Utility.cookie_keep(existing, [name]),
+        else: []
+
+    kept = if token == "", do: kept, else: kept ++ [name <> "=" <> token]
+
+    if kept == [],
+      do: S.delprop(headers, "cookie"),
+      else: S.setprop(headers, "cookie", Enum.join(kept, "; "))
+  end
+
+  # Under Basic the token is the user half: prepare_auth's pair.
   defp pair(f, token) do
-    joined = Base.encode64(token <> ":" <> tostr(S.getprop(S.getprop(f, "_liveopts"), "secret")))
+    rootctx = S.getprop(f, "_rootctx")
+    pass = O.slot_option(rootctx, O.scheme(rootctx), "pass")
+    joined = Base.encode64(token <> ":" <> tostr(pass))
     register(f, joined)
     joined
   end
 
   # ---- the exchange --------------------------------------------------------
 
-  # Buy an access token with the refresh token.
-  defp buy(f, x) do
+  # Buy an access token with the refresh token, one purchase at a time. `seen`
+  # counts the purchases that had ended when the request found it needed one:
+  # the result of any that ended since is its result too.
+  defp buy(f, x, seen) do
     client = S.getprop(f, "client")
 
     # TEST MODE BUYS NOTHING. The test feature replaces the transport so no
@@ -672,38 +795,47 @@ defmodule VoxgigSolardemo.Feature.Secrets do
     # required server variable, for the same reason.
     if S.getprop(client, "mode") != "live" do
       token = "test-" <> x.response
-      S.setprop(f, "_cred", token)
       register(f, token)
+      F.locked(f, fn -> S.setprop(f, "_cred", token) end)
       {:ok, token}
     else
-      case buy_once(f, x) do
-        {:ok, token} ->
-          S.setprop(f, "_cred", token)
-          register(f, token)
-          {:ok, token}
+      {ended, result} =
+        F.flight(f, fn ->
+          ended = S.getprop(f, "_bought")
 
-        other ->
-          other
-      end
+          if ended != seen do
+            {ended, S.getprop(f, "_last")}
+          else
+            result = buy_once(f, x)
+
+            with {:ok, token} <- result, do: register(f, token)
+
+            F.locked(f, fn ->
+              with {:ok, token} <- result, do: S.setprop(f, "_cred", token)
+              S.setprop(f, "_last", result)
+              S.setprop(f, "_bought", ended + 1)
+            end)
+
+            {ended + 1, result}
+          end
+        end)
+
+      if ended > seen, do: result, else: buy(f, x, seen)
     end
   end
 
   defp buy_once(f, x) do
     refresh = tostr(S.getprop(f, "_refresh"))
+    clientgrant = x.grant == @grant_client
+    lacking = lacking(f, clientgrant, refresh)
 
-    if refresh == "" do
-      {:error,
-       err("secrets_no_refresh",
-         "secrets: no refresh token: the provider chain has no '" <>
-           tostr(S.getprop(f, "_secretname")) <>
-           "', and feature.secrets.exchange.refresh is unset")}
+    if lacking != nil do
+      {:error, lacking}
     else
-      options = VoxgigSolardemo.options_map(S.getprop(f, "client"))
-
-      # The token endpoint is RELATIVE to the base, which already carries
-      # whatever account or tenant segment the server URL declares.
-      base = String.replace(tostr(S.getprop(options, "base")), ~r{/+$}, "")
-      url = base <> "/" <> String.replace(x.path, ~r{^/+}, "")
+      # Without exchange.url the token endpoint is RELATIVE to the base, which
+      # already carries whatever account or tenant segment the server URL declares.
+      base = String.replace(tostr(opt(f, "base")), ~r{/+$}, "")
+      url = if x.url == "", do: base <> "/" <> String.replace(x.path, ~r{^/+}, ""), else: x.url
 
       # The body is MARSHALLED, never concatenated: a refresh token (or a
       # configured request-field name) carrying a quote, backslash or
@@ -711,24 +843,32 @@ defmodule VoxgigSolardemo.Feature.Secrets do
       fetchdef =
         S.jm([
           "method", x.method,
-          "headers", S.jm(["content-type", "application/json"]),
-          "body", S.jsonify(S.jm([x.request, refresh]), S.jm(["indent", 0])),
+          "headers",
+          if(clientgrant,
+            do: S.jm([
+              "content-type", "application/x-www-form-urlencoded",
+              "authorization", "Basic " <> clientpair(f)
+            ]),
+            else: S.jm(["content-type", "application/json"])),
+          "body",
+          if(clientgrant,
+            do: grantbody(x),
+            else: S.jsonify(S.jm([x.request, refresh]), S.jm(["indent", 0]))),
           # Never followed by the client: a redirect would carry the refresh token on.
-          "redirect", "manual"
+          "redirect", "manual",
+          # Its own bound, in milliseconds: the timeout feature's wrapper is above it.
+          "timeout", 30000
         ])
 
-      sysfetch = S.getpath(options, "system.fetch")
+      # The SDK's own transport, beneath every feature's wrapper: it holds
+      # the test feature's block and the GET-only guard, and the wrapped one
+      # would recurse on the first expiry.
+      client = S.getprop(f, "client")
+      rootctx = if client != nil, do: S.getprop(client, "_rootctx"), else: nil
 
-      # Deliberately NOT the SDK transport. The transport is what this
-      # feature wraps, and sending the token request back through it would
-      # recurse on the first expiry - and would route the exchange through
-      # the test mock, which knows nothing about it. `options.system.fetch`
-      # is preferred when set, so a test can intercept the purchase.
       ask = fn at ->
         try do
-          if S.isfunc(sysfetch),
-            do: sysfetch.(at, fetchdef),
-            else: raw_exchange_fetch(at, fetchdef)
+          VoxgigSolardemo.Utility.fetcher_impl(rootctx, at, fetchdef)
         rescue
           e -> {nil, fail(e)}
         end
@@ -762,11 +902,80 @@ defmodule VoxgigSolardemo.Feature.Secrets do
                err("secrets_exchange_failed",
                  "secrets: token exchange returned no '" <> x.response <> "' field from " <> url)}
             else
+              renewat = expiry(bodyfield(res, "expires_in"))
+              F.locked(f, fn -> S.setprop(f, "_renewat", renewat) end)
               {:ok, token}
             end
           end
       end
     end
+  end
+
+  # The error naming what a purchase lacks, or nil.
+  defp lacking(f, true, _refresh) do
+    Enum.find_value(
+      [{"_clientid", @client_id, "exchange.clientid"},
+       {"_clientsecret", @client_secret, "exchange.clientsecret"}],
+      fn {held, name, key} ->
+        if tostr(S.getprop(f, held)) == "",
+          do: err("secrets_no_client",
+                "secrets: no client credentials: the provider chain has no '" <> name <>
+                  "', and " <> O.feature_path("secrets", key) <> " is unset")
+      end
+    )
+  end
+
+  defp lacking(f, false, "") do
+    err("secrets_no_refresh",
+      "secrets: no refresh token: the provider chain has no '" <>
+        tostr(S.getprop(f, "_secretname")) <>
+        "', and " <> O.feature_path("secrets", "exchange.refresh") <> " is unset")
+  end
+
+  defp lacking(_f, false, _refresh), do: nil
+
+  # RFC 6749 §2.3.1: each half form-encoded before the pair is joined.
+  defp clientpair(f) do
+    pair =
+      Base.encode64(
+        form_part(tostr(S.getprop(f, "_clientid"))) <> ":" <>
+          form_part(tostr(S.getprop(f, "_clientsecret"))))
+
+    register(f, pair)
+    pair
+  end
+
+  defp grantbody(x) do
+    "grant_type=" <> @grant_client <> if(x.scope == "", do: "", else: "&scope=" <> form_part(x.scope))
+  end
+
+  # Renewed a minute early, as sekreto renews its own tokens, and never within
+  # a second of the purchase. A response without expires_in sets no expiry.
+  defp expiry(expires) do
+    seconds =
+      cond do
+        is_number(expires) ->
+          expires
+
+        is_binary(expires) ->
+          case Float.parse(String.trim(expires)) do
+            {parsed, ""} -> parsed
+            _ -> 0
+          end
+
+        true ->
+          0
+      end
+
+    if seconds > 0, do: System.monotonic_time(:millisecond) + trunc(max(seconds - 60, 1) * 1000)
+  end
+
+  # The form codec ships only with a model whose points send a form body, and
+  # the grant is chosen at run time, so its serialisation is repeated here.
+  defp form_part(value) do
+    value
+    |> URI.encode(&(&1 in ?0..?9 or &1 in ?A..?Z or &1 in ?a..?z or &1 in ~c"*-._"))
+    |> String.replace("%20", "+")
   end
 
   defp follow(url, at, {res, nil} = got, ask, hops) when hops > 0 do
@@ -813,52 +1022,6 @@ defmodule VoxgigSolardemo.Feature.Secrets do
     if S.ismap(body), do: S.getprop(body, name), else: nil
   end
 
-  # The token-exchange transport of last resort: plain :httpc, same result
-  # shape the system.fetch seam promises. It exists so an exchange works
-  # with ordinary SDK options - requiring a custom transport for the COMMON
-  # case would reject every live token purchase before a request was made.
-  defp raw_exchange_fetch(url, fetchdef) do
-    Application.ensure_all_started(:inets)
-    Application.ensure_all_started(:ssl)
-
-    method =
-      H.or_(S.getprop(fetchdef, "method"), "POST") |> to_string() |> String.downcase() |> String.to_atom()
-
-    body = tostr(S.getprop(fetchdef, "body"))
-
-    hlist =
-      Enum.map(H.entries(H.or_(S.getprop(fetchdef, "headers"), S.jm([]))), fn {k, v} ->
-        {String.to_charlist(to_string(k)), String.to_charlist(to_string(v))}
-      end)
-
-    request =
-      if method in [:post, :put, :patch, :delete] do
-        {String.to_charlist(url), hlist, ~c"application/json", body}
-      else
-        {String.to_charlist(url), hlist}
-      end
-
-    case :httpc.request(method, request, [autoredirect: false], body_format: :binary) do
-      {:ok, {{_v, status, _reason}, rh, resbody}} ->
-        text = if is_binary(resbody), do: resbody, else: to_string(resbody)
-
-        parsed =
-          try do
-            VoxgigSolardemo.Json.parse(text)
-          rescue
-            _ -> nil
-          end
-
-        headers =
-          S.jm(Enum.flat_map(rh, fn {k, v} -> [String.downcase(to_string(k)), to_string(v)] end))
-
-        {S.jm(["status", status, "headers", headers, "json", fn -> parsed end, "body", text]), nil}
-
-      {:error, reason} ->
-        {nil, err("secrets_exchange_failed", "secrets: token exchange transport: " <> inspect(reason))}
-    end
-  end
-
   # ---- small helpers -------------------------------------------------------
 
   defp statuses(v) do
@@ -881,12 +1044,20 @@ defmodule VoxgigSolardemo.Feature.Secrets do
 
   defp tostr(v), do: if(is_binary(v), do: v, else: "")
 
+  # The client's options as make_options left them; this feature never writes them.
+  defp opt(f, id), do: O.option(S.getprop(f, "_rootctx"), O.entry(id))
+
   defp err(code, msg), do: VoxgigSolardemo.Error.new(code, msg, nil)
 
   # A sekreto raise, as the SDK error the transport seam returns. The
   # PROVIDER'S OWN message is carried through verbatim: a fail-closed
   # refusal has to say which store broke, or it is indistinguishable from
   # any other failure.
+  # The guard's refusal is raised by sekreto as it was returned, and is the
+  # operation's error as it is; any other raise is a provider error.
+  defp chainerr(%VoxgigSolardemo.Error{code: "fetch_getonly_block"} = err), do: err
+  defp chainerr(err), do: fail(err)
+
   defp fail(e) do
     msg =
       cond do
@@ -908,6 +1079,7 @@ defmodule VoxgigSolardemo.Feature.Secrets do
   # an exception, or a plain string from the default HTTP path.
   defp aserr(e, code) do
     cond do
+      match?(%VoxgigSolardemo.Error{}, e) -> e
       is_exception(e) -> fail(e)
       is_binary(e) -> err(code, e)
       true -> err(code, inspect(e))

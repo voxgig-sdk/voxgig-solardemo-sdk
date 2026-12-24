@@ -14,6 +14,7 @@ require(Cwd::abs_path("$__dir/../lib/Voxgig/Struct.pm"));
 require(Cwd::abs_path("$__dir/../core/helpers.pm"));
 require(Cwd::abs_path("$__dir/../schema.pm"));
 require(Cwd::abs_path("$__dir/media.pm"));
+require(Cwd::abs_path("$__dir/binary.pm"));
 
 # Everything that leaves the pipeline passes through clean: the error, the
 # explain record, the serialised context, and whatever a feature emits.
@@ -44,52 +45,56 @@ sub normkey {
   return $k;
 }
 
-sub splitkeys {
+# The names a list of keys gives, each as a key is compared.
+sub clean_keys {
   my ($keys) = @_;
-  return [] unless defined $keys && !ref $keys;
-  return [ grep { '' ne $_ } map { normkey($_) } split /\s*,\s*/, "$keys" ];
+  return [ grep { '' ne $_ } map { normkey($_) } @{ clean_values($keys) } ];
 }
 
-# The comma-separated literal values a caller registers; a list is taken
-# as-is for a caller that has one.
-sub splitvalues {
+sub clean_values {
   my ($values) = @_;
-  if (Voxgig::Struct::islist($values)) {
-    return [ grep { defined $_ && !ref $_ } @$values ];
-  }
-  return [] unless defined $values && !ref $values;
-  return [ grep { '' ne $_ } split /\s*,\s*/, "$values" ];
+  return [] unless Voxgig::Struct::islist($values);
+  return [ grep { defined $_ && !ref $_ } @$values ];
 }
 
-# The spec carries numbers as strings, so every target reads it alike.
 sub count {
   my ($val, $dflt) = @_;
-  return $dflt unless defined $val && !ref $val && Scalar::Util::looks_like_number($val);
-  my $n = int($val);
-  return $n < 0 ? $dflt : $n;
+  return $dflt unless defined $val && !ref $val
+    && (Voxgig::Struct::typify($val) & Voxgig::Struct::T_integer()) && 0 <= $val;
+  return int($val);
 }
 
-# The derived block make_options builds; a context without options
-# (make_error is reached with a bare one) falls back to the schema
-# defaults, so nothing leaves raw for want of a constructor. A plain hash
-# stands in for a context before one exists (make_options).
+# Each clean setting's default: the table's where the spec holds a type, else the spec's.
+# () -> HashRef
+sub clean_defaults {
+  my ($option, $optspec) = (VoxgigSolardemoSchema::option(), VoxgigSolardemoSchema::optspec());
+  return { map {
+    my $entry = $option->{"clean.$_"};
+    ($_ => defined $entry && defined $entry->{default} ? $entry->{default}
+      : VoxgigSolardemoHelpers::gpath($optspec, defined $entry ? $entry->{path} : "clean.$_"))
+  } qw(active keys values mask hint min) };
+}
+
+# The registry make_options builds; a context without one (make_error is
+# reached with a bare one) still masks by the defaults. A plain hash stands
+# in for a context before one exists (make_options).
+# (VoxgigSolardemoContext|undef $ctx) -> HashRef
 sub config {
   my ($ctx) = @_;
-  my $opts = (defined $ctx && ref $ctx && (Scalar::Util::reftype($ctx) // '') eq 'HASH')
-    ? $ctx->{options} : undef;
-  my $derived = Voxgig::Struct::ismap($opts) ? $opts->{__derived__} : undef;
-  my $cfg = Voxgig::Struct::ismap($derived) ? $derived->{clean} : undef;
+  my $cfg = (defined $ctx && ref $ctx && (Scalar::Util::reftype($ctx) // '') eq 'HASH')
+    ? $ctx->{cleancfg} : undef;
   return $cfg if Voxgig::Struct::ismap($cfg) && Voxgig::Struct::islist($cfg->{values});
-  return make_config(VoxgigSolardemoSchema::optspec()->{clean});
+  return make_config(clean_defaults());
 }
 
+# (HashRef|undef $cleanopts) -> HashRef
 sub make_config {
   my ($cleanopts) = @_;
   my $o = Voxgig::Struct::ismap($cleanopts) ? $cleanopts : {};
   my $min = count($o->{min}, 4);
   return {
     'active' => VoxgigSolardemoHelpers::is_false($o->{active}) ? 0 : 1,
-    'keys' => splitkeys($o->{keys}),
+    'keys' => clean_keys($o->{keys}),
     'values' => [],
     'mask' => (defined $o->{mask} && !ref $o->{mask}) ? "$o->{mask}" : '[redacted]',
     'hint' => count($o->{hint}, 0),
@@ -138,6 +143,7 @@ sub forms {
 
 # Register a secret value. Idempotent; shorter than `min` is not a secret
 # the SDK can mask without blanking ordinary text.
+# (VoxgigSolardemoContext|undef $ctx, Any $value) -> undef
 sub add {
   my ($ctx, $value) = @_;
   my $cfg = config($ctx);
@@ -203,10 +209,26 @@ sub binary_bodies {
   if (defined $kind && 'raw' eq $kind
     && VoxgigSolardemoHelpers::is_true(VoxgigSolardemoHelpers::gp($body, 'binary'))) {
     my $media = VoxgigSolardemoHelpers::gp($body, 'media');
+    my $raw = VoxgigSolardemoHelpers::gp($ctx->{sources}, $VoxgigSolardemoUtilities::RAW_BODY)
+      // VoxgigSolardemoHelpers::gp($ctx->{reqdata}, $VoxgigSolardemoUtilities::RAW_BODY);
     push @bodies, {
-      'live' => $known->(VoxgigSolardemoHelpers::gp($ctx->{spec}, 'body'),
-        VoxgigSolardemoHelpers::gp($ctx->{reqdata}, $VoxgigSolardemoUtilities::RAW_BODY)),
+      'live' => $known->(VoxgigSolardemoHelpers::gp($ctx->{spec}, 'body'), $raw,
+        (VoxgigSolardemoUtilities::in_memory($raw) ? $raw->data : undef)),
       'type' => (defined $media && !ref $media ? $media : undef),
+      'sized' => 1,
+    };
+  }
+
+  # An encoded multipart body, and a form body that carries a file.
+  my $fields = VoxgigSolardemoHelpers::gp($body, 'fields');
+  my $files = Voxgig::Struct::islist($fields)
+    && grep { VoxgigSolardemoHelpers::is_true(VoxgigSolardemoHelpers::gp($_, 'binary')) } @$fields;
+  if (defined $kind && ('multipart' eq $kind || ('form' eq $kind && $files))) {
+    my $type = VoxgigSolardemoUtilities::header_value(
+      VoxgigSolardemoHelpers::gp($ctx->{spec}, 'headers'), 'content-type');
+    push @bodies, {
+      'live' => $known->(VoxgigSolardemoHelpers::gp($ctx->{spec}, 'body')),
+      'type' => (length $type ? $type : undef),
       'sized' => 1,
     };
   }
@@ -215,7 +237,8 @@ sub binary_bodies {
   if (Voxgig::Struct::ismap($response)) {
     my $type = VoxgigSolardemoUtilities::header_value($response->{headers}, 'content-type');
     if (VoxgigSolardemoUtilities::is_binary_response($ctx->{point}, $type)) {
-      push @bodies, { 'live' => $known->($response->{body}),
+      my $text = ref $ctx->{result} ? $ctx->{result}{text} : undef;
+      push @bodies, { 'live' => $known->($response->{body}, $text),
         'type' => (length $type ? $type : undef), 'sized' => 0 };
     }
   }
@@ -353,6 +376,7 @@ sub clean_name {
 # Clean a value on its way out. A string is redacted; an SDK error is
 # redacted IN PLACE (it is about to be thrown, and its identity matters to
 # the caller); anything else comes back as a masked plain-data copy.
+# (VoxgigSolardemoContext|undef $ctx, Any $val) -> Any
 sub clean {
   my ($ctx, $val) = @_;
   my $cfg = config($ctx);
@@ -388,6 +412,7 @@ sub clean {
 # Every scalar under a sensitive name, at any depth and of any shape: a
 # credential mistyped as a map or a number is still a credential, and the
 # validation error that rejects it quotes it.
+# (VoxgigSolardemoContext|undef $ctx, Any $val, Str|undef $under, Int|undef $depth, HashRef|undef $seen) -> undef
 sub add_sensitive {
   my ($ctx, $val, $under, $depth, $seen) = @_;
   $depth //= 0;
@@ -410,15 +435,14 @@ sub add_sensitive {
 }
 
 # A feature's name is not a field name: only the sensitive names inside its
-# settings count, so `secrets` does not make every setting a secret. Entity
-# blocks (per-entity settings, seeded records) hold no credential, and nor do
-# rbac's rules, keyed by entity and operation names.
+# settings count, so `secrets` does not make every setting a secret. The test
+# feature's entity data holds no credential, and nor do rbac's rules, keyed by
+# entity and operation names.
+# (VoxgigSolardemoContext|undef $ctx, HashRef $opts) -> undef
 sub add_options {
   my ($ctx, $opts) = @_;
   my %scan = %$opts;
   my $feature = delete $scan{feature};
-  delete $scan{entity};
-  $scan{test} = plain_settings($scan{test}) if exists $scan{test};
   add_sensitive($ctx, \%scan);
   my @blocks = Voxgig::Struct::ismap($feature)
     ? map { [$_, $feature->{$_}] } sort keys %$feature
@@ -439,6 +463,7 @@ sub plain_settings {
 }
 
 # Is this key name sensitive under the context's clean configuration?
+# (VoxgigSolardemoContext|undef $ctx, Any $key) -> Bool
 sub key {
   my ($ctx, $key) = @_;
   return sensitive_key(config($ctx), $key);
@@ -446,6 +471,7 @@ sub key {
 
 # Whether a named value is a secret: by its name, or by a registered value
 # it holds. Answered with clean off too: a redirect asks, not a diagnostic.
+# (VoxgigSolardemoContext|undef $ctx, Any $key, Any $value) -> Bool
 sub secret {
   my ($ctx, $key, $value) = @_;
   my $cfg = config($ctx);
@@ -461,16 +487,19 @@ package VoxgigSolardemoUtilities;
 
 our %REGISTRY;
 
+# (VoxgigSolardemoContext|undef $ctx, Any $val) -> Any
 $REGISTRY{clean} = sub {
   my ($ctx, $val) = @_;
   return VoxgigSolardemoCleanSupport::clean($ctx, $val);
 };
 
+# (VoxgigSolardemoContext|undef $ctx, Any $value) -> undef
 $REGISTRY{clean_add} = sub {
   my ($ctx, $value) = @_;
   return VoxgigSolardemoCleanSupport::add($ctx, $value);
 };
 
+# (VoxgigSolardemoContext|undef $ctx, Any $key, Any $value) -> Bool
 $REGISTRY{clean_secret} = sub {
   my ($ctx, $key, $value) = @_;
   return VoxgigSolardemoCleanSupport::secret($ctx, $key, $value);

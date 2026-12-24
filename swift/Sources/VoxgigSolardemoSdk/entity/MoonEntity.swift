@@ -11,6 +11,8 @@ public final class MoonEntity: VoxgigSolardemoEntityBase {
     return MoonEntity(client, cloneOpts())
   }
 
+
+
   public override func load(_ reqmatch: VMap?, _ ctrl: VMap?) throws -> Value {
     var ctxmap: [String: Any?] = ["opname": "load", "match": match, "data": data.asMap ?? VMap()]
     if let ctrl = ctrl { ctxmap["ctrl"] = ctrl }

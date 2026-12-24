@@ -3,18 +3,20 @@ use std::rc::Rc;
 
 use crate::core::context::Context;
 use crate::core::error::VoxgigSolardemoError;
-use crate::core::helpers::{getp, getpath, jo, setp};
+use crate::core::helpers::{getp, jo, setp};
 use crate::core::response::{header_value, is_binary_response, Response};
 use crate::core::spec::Spec;
+use crate::utility::binary::Lifted;
 use crate::utility::media::{is_raw_request, RAW_BODY};
+use crate::utility::option::{entry, path, walk};
 use crate::utility::voxgigstruct as vs;
 use crate::utility::voxgigstruct::Value;
 
 // Every registered secret VALUE (and its encoded forms) is replaced wherever
 // it appears in a string, and every value under a sensitive KEY name is
 // masked whatever it holds. The registry is the Rc-shared `values` list of
-// `options.__derived__.clean`, so a feature registering a value later
-// reaches the list every context reads.
+// the context's `cleancfg`, held beside the options rather than in them, so a
+// feature registering a value later reaches the list every context reads.
 
 const MAXDEPTH: usize = 32;
 const CIRCULAR: &str = "[circular]";
@@ -36,6 +38,7 @@ struct CleanConfig {
 struct BinaryBody {
     spec: Option<Rc<RefCell<Spec>>>,
     reqdata: Value,
+    lifted: Value,
     media: Option<String>,
     response: Option<Rc<RefCell<Response>>>,
     ctype: Option<String>,
@@ -48,8 +51,18 @@ fn normkey(key: &str) -> String {
         .collect()
 }
 
-fn strs(val: &Value) -> Vec<String> {
-    match val {
+// The names a list of keys gives, each as a key is compared.
+fn clean_keys(keys: &Value) -> Vec<String> {
+    clean_values(keys)
+        .iter()
+        .map(|k| normkey(k))
+        .filter(|k| !k.is_empty())
+        .collect()
+}
+
+/// The strings a list holds; anything else holds none.
+pub fn clean_values(values: &Value) -> Vec<String> {
+    match values {
         Value::List(l) => l
             .borrow()
             .iter()
@@ -58,45 +71,36 @@ fn strs(val: &Value) -> Vec<String> {
                 _ => None,
             })
             .collect(),
-        Value::Str(s) => s
-            .split(',')
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect(),
         _ => Vec::new(),
     }
 }
 
-fn splitkeys(keys: &Value) -> Vec<String> {
-    strs(keys)
-        .iter()
-        .map(|k| normkey(k))
-        .filter(|k| !k.is_empty())
-        .collect()
-}
-
-/// The comma-separated literal values a caller registers; a list is taken
-/// as-is for a caller that has one.
-pub fn splitvalues(values: &Value) -> Vec<String> {
-    strs(values)
-}
-
-// The spec carries numbers as strings, so every target reads it alike.
 fn count(val: &Value, dflt: usize) -> usize {
-    let n = match val {
-        Value::Num(n) => *n,
-        Value::Str(s) => s.trim().parse::<f64>().unwrap_or(f64::NAN),
-        _ => f64::NAN,
-    };
-    if n.is_finite() && 0.0 <= n {
-        n.floor() as usize
-    } else {
-        dflt
+    match val {
+        Value::Num(n) if n.is_finite() && 0.0 <= *n && 0.0 == n.fract() => *n as usize,
+        _ => dflt,
     }
 }
 
-/// The derived clean block from a clean option block: what make_options
-/// stores under `__derived__.clean`.
+const CLEAN: [&str; 6] = ["active", "keys", "values", "mask", "hint", "min"];
+
+/// Each clean setting's default: the table's where the spec holds a type, else the spec's.
+pub fn clean_defaults() -> Value {
+    let spec = crate::core::schema::optspec();
+    let out = Value::empty_map();
+    for key in CLEAN {
+        let id = format!("clean.{}", key);
+        let val = match entry(&id) {
+            Some(found) if found.default.is_some() => found.default_value(),
+            _ => walk(&spec, &path(&id)),
+        };
+        setp(&out, key, val);
+    }
+    out
+}
+
+/// The clean registry from a clean option block: what make_options stores
+/// on the context as `cleancfg`.
 pub fn make_clean_config(cleanopts: &Value) -> Value {
     let active = !matches!(getp(cleanopts, "active"), Value::Bool(false));
     let mask = match getp(cleanopts, "mask") {
@@ -107,7 +111,7 @@ pub fn make_clean_config(cleanopts: &Value) -> Value {
         ("active", Value::Bool(active)),
         (
             "keys",
-            Value::list(splitkeys(&getp(cleanopts, "keys")).into_iter().map(Value::str).collect()),
+            Value::list(clean_keys(&getp(cleanopts, "keys")).into_iter().map(Value::str).collect()),
         ),
         ("values", Value::empty_list()),
         ("mask", Value::str(mask)),
@@ -116,27 +120,21 @@ pub fn make_clean_config(cleanopts: &Value) -> Value {
     ])
 }
 
-fn derived_block(options: &Value) -> Value {
-    getpath(&["__derived__", "clean"], options)
-}
-
-// A context without options (make_error is reached with a bare one) falls
-// back to the schema defaults, so nothing leaves raw for want of a
-// constructor.
+// A context without a registry (make_error is reached with a bare one) still
+// masks by the defaults.
 fn config_block(ctx: &Context) -> Value {
-    let options = ctx.options.borrow().clone();
-    let derived = derived_block(&options);
-    if let Value::Map(_) = derived {
-        return derived;
+    let cfg = ctx.cleancfg.borrow().clone();
+    if let Value::Map(_) = cfg {
+        return cfg;
     }
-    make_clean_config(&getp(&crate::core::schema::optspec(), "clean"))
+    make_clean_config(&clean_defaults())
 }
 
 fn read_config(block: &Value) -> CleanConfig {
     CleanConfig {
         active: !matches!(getp(block, "active"), Value::Bool(false)),
-        keys: strs(&getp(block, "keys")),
-        values: strs(&getp(block, "values")),
+        keys: clean_values(&getp(block, "keys")),
+        values: clean_values(&getp(block, "values")),
         mask: match getp(block, "mask") {
             Value::Str(s) => s,
             _ => DEFAULT_MASK.to_string(),
@@ -192,23 +190,22 @@ fn forms(value: &str) -> Vec<String> {
     out
 }
 
-/// Register a secret value against an options map. Idempotent; shorter
-/// than `min` is not a secret the SDK can mask without blanking ordinary
-/// text. A map with no derived block registers nothing.
-pub fn clean_add_opts(options: &Value, value: &str) {
-    let block = derived_block(options);
+/// Register a secret value in a clean registry. Idempotent; shorter than
+/// `min` is not a secret the SDK can mask without blanking ordinary text.
+/// Anything but a registry map registers nothing.
+pub fn clean_add_cfg(block: &Value, value: &str) {
     if !matches!(block, Value::Map(_)) {
         return;
     }
-    let min = count(&getp(&block, "min"), 4).max(1);
+    let min = count(&getp(block, "min"), 4).max(1);
     if value.chars().count() < min {
         return;
     }
-    let list = match getp(&block, "values") {
+    let list = match getp(block, "values") {
         Value::List(l) => l,
         _ => {
             let l = Value::empty_list();
-            setp(&block, "values", l.clone());
+            setp(block, "values", l.clone());
             match l {
                 Value::List(l) => l,
                 _ => return,
@@ -236,10 +233,10 @@ pub fn clean_add_opts(options: &Value, value: &str) {
     }
 }
 
-/// Register a secret value the context's options will mask from now on.
+/// Register a secret value the context's registry will mask from now on.
 pub fn clean_add(ctx: &Rc<Context>, value: &str) {
-    let options = ctx.options.borrow().clone();
-    clean_add_opts(&options, value);
+    let cfg = ctx.cleancfg.borrow().clone();
+    clean_add_cfg(&cfg, value);
 }
 
 fn mask_value(cfg: &CleanConfig, value: &str) -> String {
@@ -284,7 +281,16 @@ fn node_ptr(val: &Value) -> Option<usize> {
 fn binary_body(ctx: &Context) -> Option<BinaryBody> {
     let point = ctx.point.borrow();
     let body = getp(&point, "body");
-    let sent = is_raw_request(&point) && getp(&body, "binary") == Value::Bool(true);
+    let raw = is_raw_request(&point) && getp(&body, "binary") == Value::Bool(true);
+    // An encoded multipart body, and a form body that carries a file, are a
+    // string or a list of byte values here: described by the point's kind.
+    let files = match getp(&body, "fields") {
+        Value::List(l) => l.borrow().iter().any(|f| getp(f, "binary") == Value::Bool(true)),
+        _ => false,
+    };
+    let kind = getp(&body, "kind");
+    let encoded = kind == Value::str("multipart") || (kind == Value::str("form") && files);
+    let sent = raw || encoded;
     let response = ctx.response.borrow().clone();
     let ctype = response.as_ref().map(|r| header_value(&r.borrow().headers, "content-type"));
     let answered = ctype.as_deref().map_or(false, |t| is_binary_response(&point, t));
@@ -299,21 +305,37 @@ fn binary_body(ctx: &Context) -> Option<BinaryBody> {
     };
     let spec = ctx.spec.borrow().clone().filter(|spec| sent && long(&spec.borrow().body));
     let reqdata = match &*ctx.reqdata.borrow() {
-        Value::Map(data) if sent && data.borrow().get(RAW_BODY).map_or(false, &long) => {
+        Value::Map(data) if raw && data.borrow().get(RAW_BODY).map_or(false, &long) => {
             Value::Map(data.clone())
         }
         _ => Value::Noval,
     };
+    let lifted = ctx
+        .sources
+        .borrow()
+        .iter()
+        .flatten()
+        .find_map(|(name, v)| match v {
+            Lifted::Data(d) if raw && RAW_BODY == name && long(d) => Some(d.clone()),
+            _ => None,
+        })
+        .unwrap_or(Value::Noval);
     let response = response.filter(|r| answered && long(&r.borrow().body));
-    if spec.is_none() && reqdata.is_noval() && response.is_none() {
+    if spec.is_none() && reqdata.is_noval() && lifted.is_noval() && response.is_none() {
         return None;
     }
-    let media = match getp(&body, "media") {
-        Value::Str(s) => Some(s),
-        _ => None,
+    let media = if encoded {
+        spec.as_ref()
+            .map(|s| header_value(&s.borrow().headers, "content-type"))
+            .filter(|t| !t.is_empty())
+    } else {
+        match getp(&body, "media") {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
     };
     let ctype = ctype.filter(|t| !t.is_empty());
-    Some(BinaryBody { spec, reqdata, media, response, ctype })
+    Some(BinaryBody { spec, reqdata, lifted, media, response, ctype })
 }
 
 fn is_request_body(bin: &BinaryBody, val: &Value) -> bool {
@@ -321,6 +343,9 @@ fn is_request_body(bin: &BinaryBody, val: &Value) -> bool {
         if spec.borrow().body == *val {
             return true;
         }
+    }
+    if !bin.lifted.is_noval() && bin.lifted == *val {
+        return true;
     }
     match &bin.reqdata {
         Value::Map(data) => data.borrow().get(RAW_BODY).map_or(false, |body| body == val),
@@ -478,14 +503,13 @@ pub fn clean_str(ctx: &Rc<Context>, val: &str) -> String {
     clean_string(&cfg, val)
 }
 
-/// Clean a value against an options map rather than a context, for a
-/// feature that holds the options but no context.
-pub fn clean_opts(options: &Value, val: &Value) -> Value {
-    let block = derived_block(options);
+/// Clean a value against a registry rather than a context, for a feature
+/// that holds the registry but no context.
+pub fn clean_cfg(block: &Value, val: &Value) -> Value {
     if !matches!(block, Value::Map(_)) {
         return val.clone();
     }
-    clean_with(&read_config(&block), None, val)
+    clean_with(&read_config(block), None, val)
 }
 
 /// Is this key name sensitive under the context's clean configuration?
@@ -508,25 +532,33 @@ pub fn clean_error(ctx: &Rc<Context>, mut err: VoxgigSolardemoError) -> VoxgigSo
 }
 
 /// Every scalar under a sensitive name, at any depth and of any shape, is
-/// registered against `options`: a credential mistyped as a map or a number
-/// is still a credential.
-pub fn clean_add_sensitive_opts(options: &Value, val: &Value) {
-    let block = derived_block(options);
+/// registered in `block`: a credential mistyped as a map or a number is
+/// still a credential.
+pub fn clean_add_sensitive_cfg(block: &Value, val: &Value) {
     if !matches!(block, Value::Map(_)) {
         return;
     }
-    let cfg = read_config(&block);
-    add_sensitive(&cfg, options, val, false, 0, &mut Vec::new());
+    let cfg = read_config(block);
+    add_sensitive(&cfg, block, val, false, 0, &mut Vec::new());
+}
+
+/// Every scalar of a value that is itself a secret, whatever its names.
+pub fn clean_add_secret_cfg(block: &Value, val: &Value) {
+    if !matches!(block, Value::Map(_)) {
+        return;
+    }
+    let cfg = read_config(block);
+    add_sensitive(&cfg, block, val, true, 0, &mut Vec::new());
 }
 
 pub fn clean_add_sensitive(ctx: &Rc<Context>, val: &Value) {
-    let options = ctx.options.borrow().clone();
-    clean_add_sensitive_opts(&options, val);
+    let cfg = ctx.cleancfg.borrow().clone();
+    clean_add_sensitive_cfg(&cfg, val);
 }
 
 fn add_sensitive(
     cfg: &CleanConfig,
-    options: &Value,
+    block: &Value,
     val: &Value,
     under: bool,
     depth: usize,
@@ -536,8 +568,8 @@ fn add_sensitive(
         return;
     }
     match val {
-        Value::Str(s) if under => clean_add_opts(options, s),
-        Value::Num(n) if under => clean_add_opts(options, &vs::value::num_to_string(*n)),
+        Value::Str(s) if under => clean_add_cfg(block, s),
+        Value::Num(n) if under => clean_add_cfg(block, &vs::value::num_to_string(*n)),
         Value::List(_) | Value::Map(_) => {
             let ptr = node_ptr(val).unwrap_or(0);
             if seen.contains(&ptr) {
@@ -547,13 +579,13 @@ fn add_sensitive(
             match val {
                 Value::List(l) => {
                     for v in l.borrow().iter() {
-                        add_sensitive(cfg, options, v, under, depth + 1, seen);
+                        add_sensitive(cfg, block, v, under, depth + 1, seen);
                     }
                 }
                 Value::Map(m) => {
                     for (k, v) in m.borrow().iter() {
                         let sub = under || sensitive_key(cfg, Some(k));
-                        add_sensitive(cfg, options, v, sub, depth + 1, seen);
+                        add_sensitive(cfg, block, v, sub, depth + 1, seen);
                     }
                 }
                 _ => {}

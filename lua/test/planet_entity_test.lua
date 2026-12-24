@@ -72,7 +72,7 @@ describe("PlanetEntity", function()
     -- Inbound: streaming active -> yields each item from the feature.
     local config = require("config_shared")()
     if type(config.feature) == "table" and config.feature.streaming ~= nil then
-      local streamsdk = sdk.test(seed, { feature = { streaming = { active = true } } })
+      local streamsdk = sdk.test(seed, runner.at_path({ feature = { streaming = { active = true } } }))
       local got = {}
       for item in streamsdk:Planet(nil):stream("list", nil, nil) do
         if vs.islist(item) then
@@ -99,7 +99,7 @@ describe("PlanetEntity", function()
 
     local config = require("config_shared")()
     if type(config.feature) == "table" and config.feature.rbac ~= nil then
-      local denied = sdk.test(nil, { feature = { rbac = { active = true, deny = true } } })
+      local denied = sdk.test(nil, runner.at_path({ feature = { rbac = { active = true, deny = true } } }))
       local dok, derr = pcall(function()
         for _ in denied:Planet(nil):stream("list", nil, nil) do end
       end)
@@ -119,7 +119,7 @@ describe("PlanetEntity", function()
 
   it("should fire PreUnexpected", function()
     local hook = FailHook.new()
-    local client = sdk.new({ feature = { test = { active = true } }, extend = { hook } })
+    local client = runner.extended_client({ feature = { test = { active = true } }, extend = { hook } })
 
     local out, err = client:Planet(nil):list(nil, nil)
     assert.is_nil(out)
@@ -138,7 +138,7 @@ describe("PlanetEntity", function()
       pending("feature not present in this SDK: validate")
       return
     end
-    local client = sdk.test(nil, { feature = { validate = { active = true } } })
+    local client = sdk.test(nil, runner.at_path({ feature = { validate = { active = true } } }))
     local _, err = client:Planet(nil):list({ ["diameter"] = "x" }, nil)
     assert.are.equal("validate_failed", type(err) == "table" and err.code or nil)
   end)
@@ -276,8 +276,17 @@ describe("PlanetEntity", function()
     local planet_ref01_match_rm0 = {
       id = planet_ref01_data["id"],
     }
+    if not setup.live then
+      local planet_ref01_match_rm0_found, planet_ref01_match_rm0_err = planet_ref01_ent:load(planet_ref01_match_rm0, nil)
+      assert.is_nil(planet_ref01_match_rm0_err)
+      assert.are.equal(planet_ref01_data["id"], helpers.to_map(planet_ref01_match_rm0_found:data_get())["id"])
+    end
     local _, err = planet_ref01_ent:remove(planet_ref01_match_rm0, nil)
     assert.is_nil(err)
+    if not setup.live then
+      local _, planet_ref01_match_rm0_gone = planet_ref01_ent:load(planet_ref01_match_rm0, nil)
+      assert.is_true(type(planet_ref01_match_rm0_gone) == 'table' and nil ~= planet_ref01_match_rm0_gone.not_found and planet_ref01_match_rm0_gone:not_found(), "the removed record must not load")
+    end
 
     if setup.live then
       runner.live_pace()
@@ -313,7 +322,7 @@ function planet_basic_setup(extra)
   local options = {}
   options["entity"] = entity_data["existing"]
 
-  local client = sdk.test(options, extra)
+  local client = sdk.test(options, runner.at_path(extra))
 
   -- Generate idmap via transform.
   local idmap = vs.transform(
@@ -352,7 +361,7 @@ function planet_basic_setup(extra)
       },
       extra or {},
     })
-    client = sdk.new(helpers.to_map(merged_opts))
+    client = sdk.new(runner.at_path(helpers.to_map(merged_opts)))
   end
 
   local live = env["VOXGIG_SOLARDEMO_TEST_LIVE"] == "TRUE"

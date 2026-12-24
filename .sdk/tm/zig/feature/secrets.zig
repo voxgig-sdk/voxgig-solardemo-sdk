@@ -3,9 +3,9 @@
 // tm/ts/src/feature/secrets/SecretsFeature.ts, following the GO port's
 // structure (feature/secrets_feature.go) - same contract, zig idiom.
 //
-// The SDK's `apikey` option keeps exactly its old meaning: an explicit
+// The credential option the scheme binds keeps its old meaning: an explicit
 // credential given in code. This feature makes it ONE SOURCE among several
-// rather than the only one: when active, the apikey is resolved through a
+// rather than the only one: when active, the credential is resolved through a
 // sekreto chain in which the explicit option (when set) is the FIRST
 // provider - a `memory` store named `options` - so an explicit value always
 // wins, by sekreto's own first-hit rule rather than by special-case logic.
@@ -32,15 +32,14 @@
 // chain is built, so a construction failure of any kind still leaves the
 // gate in place.
 //
-// WHERE THE CREDENTIAL LIVES, and why it is not the options map. The ts
-// reference writes `options.apikey`; this port does NOT. `options_map()`
-// deep-clones on every prepare_auth call and the root options Value is
-// shared by every context, so a feature that mutated it would be visible
-// everywhere at once and would defeat the `auth: null` suppression pin. The
-// resolved credential is held in FEATURE STATE and written into each
-// request's header at the transport, the same construction prepare_auth
-// uses (options.auth.prefix), so the wire is identical and the options map
-// stays frozen after construction.
+// WHERE THE CREDENTIAL LIVES, and why it is not the options. As in every
+// port, this feature never writes the credential option. The option table on
+// the root context is what every request reads, so a feature that wrote into
+// it would be visible everywhere at once and would defeat the `auth: null`
+// suppression pin. The resolved credential is held in FEATURE STATE and
+// placed on each request at the transport, where and as prepare_auth places
+// it, so the wire is identical and the table stays frozen after
+// construction.
 //
 // EXCHANGE: some APIs will not take a long-lived credential at all. What
 // the chain resolves is then a REFRESH token, which buys a short-lived
@@ -82,7 +81,9 @@ const h = @import("../core/helpers.zig");
 const mem = @import("../core/mem.zig");
 const err = @import("../core/error.zig");
 const types = @import("../core/types.zig");
+const utility = @import("../core/utility.zig");
 const sup = @import("support.zig");
+const option = @import("../utility/option.zig");
 
 // NAMED BUILD MODULES, not paths: the vendored trees under feature/secrets/
 // are the roots of the `sekreto` and `sekretoplugins` modules build.zig
@@ -106,13 +107,22 @@ const Environ = std.process.Environ;
 const ERRCODE = "secrets";
 const HEADER_AUTH = "authorization";
 
+const GRANT_CLIENT = "client_credentials";
+
+// An env store holds these as CLIENT_ID and CLIENT_SECRET.
+const CLIENT_ID = "client.id";
+const CLIENT_SECRET = "client.secret";
+
 /// The access-token exchange, normalised once at init. Null when off, so
 /// every later decision is one optional check.
 const Exchange = struct {
+    client: bool,
     path: []const u8,
+    url: []const u8,
     method: []const u8,
     request: []const u8,
     response: []const u8,
+    scope: []const u8,
     statuses: []const i64,
     retries: i64,
     sameorigin: bool,
@@ -122,17 +132,23 @@ const Exchange = struct {
 /// so the wrapper's closure context and the feature share it.
 pub const State = struct {
     /// The root context this feature was initialised against: its `client`
-    /// carries the mode (test mode buys nothing) and its `options` are the
-    /// resolved live options, READ-ONLY here - see the header note.
+    /// carries the mode (test mode buys nothing) and its option table holds
+    /// the resolved options, READ-ONLY here - see the header note.
     rootctx: ?*Context = null,
-    liveopts: Value = .{ .null = {} },
 
     /// What prepare_auth was generated from: the config declares auth only
-    /// where it places a credential, and Basic only where it composes one.
+    /// where it places a credential, and the scheme the client sends decides
+    /// whether a credential is composed as Basic, and where it goes.
     declared: bool = false,
     basic: bool = false,
+    credin: []const u8 = "header",
+    credname: []const u8 = "Authorization",
 
-    secretname: []const u8 = "apikey",
+    /// The options the scheme's slots bind: the credential, and Basic's password.
+    credid: []const u8 = "",
+    passid: []const u8 = "",
+
+    secretname: []const u8 = "",
     cache: bool = true,
     exchange: ?Exchange = null,
 
@@ -148,6 +164,11 @@ pub const State = struct {
     cred: []const u8 = "",
     /// The refresh token the chain resolved, when exchanging.
     refresh: []const u8 = "",
+    /// The client's own id and secret, under the client-credentials grant.
+    clientid: []const u8 = "",
+    clientsecret: []const u8 = "",
+    /// When the token bought is to be renewed, in milliseconds.
+    renewat: ?i64 = null,
 
     /// A settled SUCCESSFUL resolution. Kept only while caching is on
     /// (`cache: false` means every request asks the chain again), and never
@@ -159,6 +180,10 @@ pub const State = struct {
     /// while this stands, which keeps a misconfigured chain fail-closed
     /// rather than silently unauthenticated.
     initerr: ?[]const u8 = null,
+
+    /// The GET-only guard's refusal of a provider's request: sekreto carries
+    /// only the message, so the gate reads the refusal from here.
+    guarded: ?[]const u8 = null,
 };
 
 pub const SecretsFeature = struct {
@@ -252,19 +277,22 @@ pub const SecretsFeature = struct {
 
         const st = self.state;
         st.rootctx = ctx;
-        st.liveopts = ctx.options;
 
-        const declared = h.getpath(&.{ "options", "auth" }, ctx.config);
-        st.declared = declared == .object;
-        st.basic = st.declared and switch (h.getp(declared, "basic")) {
-            .bool => |b| b,
-            else => false,
-        };
+        st.declared = option.config_option(ctx, option.entry("auth")) == .object;
+        const scheme = option.scheme(ctx);
+        st.basic = std.mem.eql(u8, h.get_str(scheme, "kind") orelse "", "basic");
+        st.credid = option.slot_id(scheme, null) orelse st.credid;
+        if (st.basic) st.passid = option.slot_id(scheme, "pass") orelse st.passid;
+        const credin = h.get_str(h.getp(scheme, "auth"), "in") orelse "";
+        if (std.mem.eql(u8, credin, "query") or std.mem.eql(u8, credin, "cookie")) st.credin = credin;
+        const credname = str_of(option.config_option(ctx, option.entry("auth.name")));
+        if (0 != credname.len) st.credname = credname;
 
         // Wrap the transport FIRST. The fail-closed gate needs the seam
         // whenever the feature is active - hooks cannot fail an operation
         // and the raw paths run none - and the exchange additionally needs
-        // to SEE responses, since expiry is only ever discovered from one.
+        // to SEE responses, since a spent token is only ever discovered from
+        // one.
         // Installed before the chain is built so that nothing below can
         // leave an active feature with an unguarded transport.
         const util = ctx.util();
@@ -272,7 +300,8 @@ pub const SecretsFeature = struct {
         w.* = .{ .inner = util.fetcher, .state = st };
         util.fetcher = .{ .ctx = @ptrCast(w), .call = wrapCall };
 
-        st.secretname = sup.fopt_str(options, "name", "apikey");
+        const named = sup.fopt_str(options, "name", "");
+        st.secretname = if (0 < named.len) named else st.credid;
         st.cache = sup.fopt_bool(options, "cache", true);
 
         const xopts = sup.fopt_map(options, "exchange");
@@ -284,10 +313,13 @@ pub const SecretsFeature = struct {
             }
             if (0 == statuses.items.len) statuses.append(h.A(), 401) catch {};
             st.exchange = .{
+                .client = std.mem.eql(u8, sup.fopt_str(xopts, "grant", "refresh_token"), GRANT_CLIENT),
                 .path = sup.fopt_str(xopts, "path", "auth/token"),
+                .url = sup.fopt_str(xopts, "url", ""),
                 .method = sup.fopt_str(xopts, "method", "POST"),
                 .request = sup.fopt_str(xopts, "request", "refresh_token"),
                 .response = sup.fopt_str(xopts, "response", "access_token"),
+                .scope = sup.fopt_str(xopts, "scope", ""),
                 .statuses = statuses.items,
                 .retries = sup.fopt_int(xopts, "retries", 1),
                 .sameorigin = std.mem.eql(u8, sup.fopt_str(xopts, "redirect", "refuse"), "same-origin"),
@@ -301,33 +333,47 @@ pub const SecretsFeature = struct {
         //
         // WHICH option that is depends on the exchange. Without one, the
         // secret being resolved IS the credential the transport sends, so
-        // `apikey` is it. With one, the secret is a REFRESH token and
-        // `apikey` means the opposite thing - an access token the caller
-        // already holds - so the explicit seat belongs to
-        // `exchange.refresh`, and apikey is left alone to serve as the
-        // starting access token (see resolve_once).
-        const explicit: []const u8 = if (st.exchange == null)
-            (h.get_str(st.liveopts, "apikey") orelse "")
-        else
-            sup.fopt_str(xopts, "refresh", "");
+        // the option the scheme binds is it. With one, the secret is a
+        // REFRESH token, or the client's own id and secret, and that option
+        // means the opposite thing - an access token the caller already
+        // holds - so the explicit seats belong to the exchange's options,
+        // and it is left alone to serve as the starting access token (see
+        // hold).
+        var seats: [2]sekreto.KeyValue = undefined;
+        var nseats: usize = 1;
+        if (st.exchange) |x| {
+            if (x.client) {
+                seats[0] = .{ .key = CLIENT_ID, .value = sup.fopt_str(xopts, "clientid", "") };
+                seats[1] = .{ .key = CLIENT_SECRET, .value = sup.fopt_str(xopts, "clientsecret", "") };
+                nseats = 2;
+            } else {
+                seats[0] = .{ .key = st.secretname, .value = sup.fopt_str(xopts, "refresh", "") };
+            }
+        } else {
+            seats[0] = .{ .key = st.secretname, .value = str_of(client_option(st, st.credid)) };
+        }
 
         var specs: std.ArrayList(sekreto.ProviderSpec) = .empty;
+        var seated: std.ArrayList(sekreto.KeyValue) = .empty;
 
-        if (0 != explicit.len) {
+        for (seats[0..nseats]) |seat| {
+            if (0 == seat.value.len) continue;
             // Every value this feature resolves or buys is a secret the SDK
             // handles, and none arrives under an option key the intake
             // registration saw.
-            util.clean_add(ctx, explicit);
-            const keyed = sekreto.envkey(alloc, st.secretname, "") catch
+            util.clean_add(ctx, seat.value);
+            const keyed = sekreto.envkey(alloc, seat.key, "") catch
                 sekreto.Answer([]const u8){ .err = "secrets: out of memory" };
             switch (keyed) {
-                .ok => |key| {
-                    const values = alloc.alloc(sekreto.KeyValue, 1) catch unreachable;
-                    values[0] = .{ .key = key, .value = explicit };
-                    specs.append(alloc, .{ .kind = "memory", .name = "options", .values = values }) catch {};
+                .ok => |key| seated.append(alloc, .{ .key = key, .value = seat.value }) catch {},
+                .err => |message| {
+                    if (st.initerr == null) st.initerr = message;
                 },
-                .err => |message| st.initerr = message,
             }
+        }
+
+        if (0 != seated.items.len) {
+            specs.append(alloc, .{ .kind = "memory", .name = "options", .values = seated.items }) catch {};
         }
 
         const providers = sup.fopt_list(options, "providers");
@@ -385,6 +431,8 @@ pub const SecretsFeature = struct {
             .providers = specs.items,
             .plugins = defs.items,
             .cache = st.cache,
+            // A vault provider's own requests meet the GET-only guard too.
+            .refuse = .{ .ctx = st, .ask = refuse },
         }) catch sekreto.Answer(*sekreto.Sekreto){ .err = "secrets: out of memory" };
 
         switch (built) {
@@ -548,18 +596,28 @@ fn transport(st: *State, ctx: *Context, url: []const u8, fetchdef: Value, inner:
     if (st.initerr) |message| return ctx.fail(ERRCODE, message);
 
     try resolve(st, ctx);
+    renew(st, ctx);
 
-    // Inject the resolved credential into THIS request's header. The
-    // header was built by prepare_auth from the options apikey; the
-    // chain-resolved value lives in feature state instead, so the wrapper
-    // writes it here - same construction, same suppression rules - and the
-    // shared options map stays untouched. A MISS leaves whatever
-    // prepare_auth built, which is nothing.
-    if (0 != st.cred.len) reauth(st, fetchdef, st.cred);
+    // Place the resolved credential on THIS request. What prepare_auth
+    // placed came from the credential option; the chain-resolved value lives in
+    // feature state instead, so the wrapper places it here - same
+    // construction, same suppression rules - and the shared options map
+    // stays untouched. A MISS leaves whatever prepare_auth built, which is
+    // nothing.
+    const sent = if (0 != st.cred.len) reauth(st, url, fetchdef, st.cred) else url;
 
-    if (st.exchange == null) return inner.invoke(ctx, url, fetchdef);
+    if (st.exchange == null) return inner.invoke(ctx, sent, fetchdef);
 
-    return with_refresh(st, ctx, url, fetchdef, inner);
+    return with_refresh(st, ctx, sent, fetchdef, inner);
+}
+
+// sekreto's Refuse: the guard's message for a provider's request, kept on
+// the state for the gate as well.
+fn refuse(p: ?*anyopaque, alloc: Allocator, method: []const u8, url: []const u8) Allocator.Error!?[]const u8 {
+    const st: *State = @ptrCast(@alignCast(p orelse return null));
+    const msg = utility.getonly_refusal(url, h.jo(&.{.{ "method", h.vstr(method) }})) orelse return null;
+    st.guarded = msg;
+    return try alloc.dupe(u8, msg);
 }
 
 // One resolution, shared by every request. A settled SUCCESS is kept only
@@ -581,22 +639,20 @@ fn resolve_once(st: *State, ctx: *Context) E!void {
     const s = st.sek orelse return;
     if (!auth_on(st)) return;
 
-    const found = s.trysecret(st.secretname) catch
-        return ctx.fail(ERRCODE, "secrets: out of memory");
+    if (st.exchange) |x| {
+        if (x.client) {
+            st.clientid = (try lookup(st, ctx, s, CLIENT_ID)) orelse "";
+            st.clientsecret = (try lookup(st, ctx, s, CLIENT_SECRET)) orelse "";
+            return hold(st, ctx);
+        }
+    }
 
-    const value: ?[]const u8 = switch (found) {
-        // A provider ERROR fails the op (via the transport gate); only a
-        // MISS falls through. The message is copied out: sekreto owns and
-        // replaces it on the next failure.
-        .err => |message| return ctx.fail(ERRCODE, h.A().dupe(u8, message) catch message),
-        .ok => |v| v,
-    };
-    if (value) |v| ctx.util().clean_add(ctx, v);
+    const value = try lookup(st, ctx, s, st.secretname);
 
     if (st.exchange == null) {
         // An UNCACHED miss after an earlier hit is a revocation: the chain
         // now says no provider has the secret, so the resolved value must
-        // not keep going out on the wire. (An explicit apikey OPTION is
+        // not keep going out on the wire. (An explicit credential OPTION is
         // never lost here - it seats FIRST in the chain as a memory
         // provider, so the chain HITS while one is set and the miss branch
         // is unreachable.)
@@ -605,15 +661,42 @@ fn resolve_once(st: *State, ctx: *Context) E!void {
     }
 
     // Exchanging: what the chain resolved is the REFRESH token, kept for
-    // every later purchase. A miss is not fatal here - an explicit `apikey`
+    // every later purchase. A miss is not fatal here - an explicit credential
     // may already hold a usable access token, and the API is what gets to
     // say whether it does.
     st.refresh = value orelse "";
 
+    return hold(st, ctx);
+}
+
+fn lookup(st: *State, ctx: *Context, s: *sekreto.Sekreto, name: []const u8) E!?[]const u8 {
+    st.guarded = null;
+    const found = s.trysecret(name) catch
+        return ctx.fail(ERRCODE, "secrets: out of memory");
+
+    const value: ?[]const u8 = switch (found) {
+        // A provider ERROR fails the op (via the transport gate); only a
+        // MISS falls through. The message is copied out: sekreto owns and
+        // replaces it on the next failure. The guard's refusal is the SDK's
+        // own error.
+        .err => |message| {
+            if (st.guarded) |msg| {
+                st.guarded = null;
+                return ctx.fail("fetch_getonly_block", msg);
+            }
+            return ctx.fail(ERRCODE, h.A().dupe(u8, message) catch message);
+        },
+        .ok => |v| v,
+    };
+    if (value) |v| ctx.util().clean_add(ctx, v);
+    return value;
+}
+
+fn hold(st: *State, ctx: *Context) E!void {
     if (0 == st.cred.len) {
         // A starting access token supplied as the OPTION: read from the
-        // frozen options map (no feature ever writes it).
-        st.cred = h.get_str(st.liveopts, "apikey") orelse "";
+        // frozen option table (no feature ever writes it).
+        st.cred = str_of(client_option(st, st.credid));
     }
     if (0 != st.cred.len) {
         // A starting access token was supplied. Spend it: if it is stale
@@ -625,12 +708,23 @@ fn resolve_once(st: *State, ctx: *Context) E!void {
     _ = try buy(st, ctx);
 }
 
+// Replaces a token past the life its purchase stated. A failed purchase
+// leaves the token held for the API to judge, as a failed purchase on a
+// refusal does.
+fn renew(st: *State, ctx: *Context) void {
+    const at = st.renewat orelse return;
+    if (h.now_ms() < at) return;
+    if (buy(st, ctx)) |_| {} else |_| {
+        _ = ctx.take_err();
+    }
+}
+
 // Buy a token and try the request again when the API says the current one
 // is spent.
 //
-// The retry rewrites the credential header IN PLACE on the fetchdef,
-// because the header was built by the synchronous prepare_auth before this
-// request left and carries the token that just failed. Rebuilt the way
+// The retry re-places the credential, in the fetchdef's headers or the URL
+// sent again, because the synchronous prepare_auth placed it before this
+// request left and it carries the token that just failed. Rebuilt the way
 // prepare_auth builds it, from the same options.auth name and prefix, so
 // the two cannot drift.
 fn with_refresh(st: *State, ctx: *Context, url: []const u8, fetchdef: Value, inner: Fetcher) E!Value {
@@ -640,13 +734,14 @@ fn with_refresh(st: *State, ctx: *Context, url: []const u8, fetchdef: Value, inn
 
     const max = if (st.exchange) |x| x.retries else 0;
     var attempt: i64 = 0;
+    var sent = url;
 
     while (true) {
         // The credential THIS attempt goes out with, captured before it
         // leaves: it is what tells a stale refusal apart from a fresh one.
         const used = st.cred;
 
-        const res = try inner.invoke(ctx, url, fetchdef);
+        const res = try inner.invoke(ctx, sent, fetchdef);
 
         if (attempt >= max or !spent(st, res)) return res;
 
@@ -669,7 +764,7 @@ fn with_refresh(st: *State, ctx: *Context, url: []const u8, fetchdef: Value, inn
                 return res;
             };
 
-        reauth(st, fetchdef, token);
+        sent = reauth(st, sent, fetchdef, token);
         attempt += 1;
     }
 }
@@ -683,29 +778,24 @@ fn spent(st: *State, res: Value) bool {
     return false;
 }
 
-// Is auth ACTIVE? Read the raw map rather than through getp, which applies
-// the Group A rule and reads a stored null as "no value" - so it cannot tell
-// an absent auth from a suppressed one, and only the latter is a
-// suppression. Same reading make_options uses to preserve `auth: null`.
-fn auth_active(options: Value) bool {
-    return switch (options) {
-        .object => |m| if (m.get("auth")) |a| a == .object else false,
-        else => false,
-    };
+// An option of the client, as its table holds it.
+fn client_option(st: *State, id: []const u8) Value {
+    const ctx = st.rootctx orelse return h.vnull();
+    return option.held(ctx, option.entry(id));
 }
 
-// prepare_auth's decision: auth the config declares, not suppressed by
-// `auth: null`.
+fn str_of(v: Value) []const u8 {
+    return if (v == .string) v.string else "";
+}
+
+// prepare_auth's decision: auth the config declares, not switched off.
 fn auth_on(st: *State) bool {
-    return st.declared and auth_active(st.liveopts);
+    return st.declared and !h.veq(client_option(st, "auth.active"), h.vbool(false));
 }
 
-// Under Basic the token is the key half, as apikey is: prepare_auth's pair.
+// Under Basic the token is the user half: prepare_auth's pair.
 fn pair(st: *State, token: []const u8) []const u8 {
-    const secret: []const u8 = switch (h.getp(st.liveopts, "secret")) {
-        .string => |s| s,
-        else => "",
-    };
+    const secret = str_of(client_option(st, st.passid));
     const text = std.fmt.allocPrint(h.A(), "{s}:{s}", .{ token, secret }) catch return token;
     const enc = std.base64.standard.Encoder;
     const buf = h.A().alloc(u8, enc.calcSize(text.len)) catch return token;
@@ -714,12 +804,78 @@ fn pair(st: *State, token: []const u8) []const u8 {
     return out;
 }
 
-fn reauth(st: *State, fetchdef: Value, token: []const u8) void {
+// Place the credential where prepare_auth places it for the declared scheme:
+// a header, the query of the URL sent, or the cookie. Answers the URL to send.
+fn reauth(st: *State, url: []const u8, fetchdef: Value, token: []const u8) []const u8 {
+    if (std.mem.eql(u8, st.credin, "header")) {
+        reheader(st, fetchdef, token);
+        return url;
+    }
+
+    const name: []const u8 = switch (client_option(st, "auth.name")) {
+        .string => |s| if (0 == s.len) st.credname else s,
+        else => st.credname,
+    };
+
+    // Suppressed auth removes it, as it removes a header.
+    const value: ?[]const u8 = if (auth_on(st)) token else null;
+
+    if (std.mem.eql(u8, st.credin, "query")) return requery(url, name, value);
+
+    const headers = h.getp(fetchdef, "headers");
+    if (headers == .object) recookie(headers, name, value);
+    return url;
+}
+
+// The URL with the credential's pair in its query, as make_url writes one:
+// the token in place of the first pair of that name, any repeat dropped, and
+// appended when absent. No token leaves no pair of that name, and no `?`
+// before nothing.
+fn requery(url: []const u8, name: []const u8, token: ?[]const u8) []const u8 {
+    const key = h.esc_url(name);
+    const at = std.mem.indexOfScalar(u8, url, '?');
+    const base = url[0 .. at orelse url.len];
+    var fresh: ?[]const u8 = null;
+    if (token) |t| fresh = std.fmt.allocPrint(h.A(), "{s}={s}", .{ key, h.esc_url(t) }) catch return url;
+    var kept: std.ArrayList([]const u8) = .empty;
+    if (at) |i| {
+        var pairs = std.mem.splitScalar(u8, url[i + 1 ..], '&');
+        while (pairs.next()) |piece| {
+            const eq = std.mem.indexOfScalar(u8, piece, '=') orelse piece.len;
+            if (!std.mem.eql(u8, piece[0..eq], key)) {
+                kept.append(h.A(), piece) catch return url;
+            } else if (fresh) |f| {
+                kept.append(h.A(), f) catch return url;
+                fresh = null;
+            }
+        }
+    }
+    if (fresh) |f| kept.append(h.A(), f) catch return url;
+    if (0 == kept.items.len) return base;
+    const query = std.mem.join(h.A(), "&", kept.items) catch return url;
+    return std.fmt.allocPrint(h.A(), "{s}?{s}", .{ base, query }) catch url;
+}
+
+// The cookie header with the credential's cookie holding the token, every
+// other cookie kept. No token leaves no cookie of that name, and no header
+// when no cookie is left.
+fn recookie(headers: Value, name: []const u8, token: ?[]const u8) void {
+    var kept: std.ArrayList([]const u8) = .empty;
+    kept.appendSlice(h.A(), h.cookie_keep(h.get_str(headers, "cookie") orelse "", &[_][]const u8{name})) catch return;
+    if (token) |t| kept.append(h.A(), std.fmt.allocPrint(h.A(), "{s}={s}", .{ name, t }) catch return) catch return;
+    if (0 == kept.items.len) {
+        h.del_prop(headers, h.vstr("cookie"));
+        return;
+    }
+    h.setp(headers, "cookie", h.vstr(std.mem.join(h.A(), "; ", kept.items) catch return));
+}
+
+fn reheader(st: *State, fetchdef: Value, token: []const u8) void {
     const headers = h.getp(fetchdef, "headers");
     if (headers != .object) return;
 
     // The header prepare_auth writes: auth.name, lower-cased.
-    const name: []const u8 = switch (h.getpath(&.{ "auth", "name" }, st.liveopts)) {
+    const name: []const u8 = switch (client_option(st, "auth.name")) {
         .string => |s| if (s.len == 0) HEADER_AUTH else std.ascii.allocLowerString(h.A(), s) catch HEADER_AUTH,
         else => HEADER_AUTH,
     };
@@ -730,16 +886,9 @@ fn reauth(st: *State, fetchdef: Value, token: []const u8) void {
         return;
     }
 
-    const basic = st.basic and switch (h.getpath(&.{ "auth", "basic" }, st.liveopts)) {
-        .bool => |b| b,
-        else => false,
-    };
-    const value = if (basic) pair(st, token) else token;
+    const value = if (st.basic) pair(st, token) else token;
 
-    const prefix: []const u8 = switch (h.getpath(&.{ "auth", "prefix" }, st.liveopts)) {
-        .string => |s| s,
-        else => "",
-    };
+    const prefix = str_of(client_option(st, "auth.prefix"));
 
     // Empty prefix (a raw apiKey credential) must not add a leading space.
     if (0 == prefix.len) {
@@ -775,37 +924,56 @@ fn buy(st: *State, ctx: *Context) E![]const u8 {
         return token;
     }
 
-    if (0 == st.refresh.len) {
+    if (x.client) {
+        const held = [_][3][]const u8{
+            .{ st.clientid, CLIENT_ID, "exchange.clientid" },
+            .{ st.clientsecret, CLIENT_SECRET, "exchange.clientsecret" },
+        };
+        for (held) |one| {
+            if (0 == one[0].len) {
+                return ctx.fail(ERRCODE, std.fmt.allocPrint(
+                    h.A(),
+                    "secrets: no client credentials: the provider chain has no '{s}', and {s} is unset",
+                    .{ one[1], option.feature_path("secrets", one[2]) },
+                ) catch "secrets: no client credentials");
+            }
+        }
+    } else if (0 == st.refresh.len) {
         return ctx.fail(ERRCODE, std.fmt.allocPrint(
             h.A(),
-            "secrets: no refresh token: the provider chain has no '{s}', and feature.secrets.exchange.refresh is unset",
-            .{st.secretname},
+            "secrets: no refresh token: the provider chain has no '{s}', and {s} is unset",
+            .{ st.secretname, option.feature_path("secrets", "exchange.refresh") },
         ) catch "secrets: no refresh token");
     }
 
-    const options: Value = if (ctx.client) |client| client.options_map() else st.liveopts;
-
-    // The token endpoint is RELATIVE to the base, which already carries
-    // whatever account or tenant segment the server URL declares.
-    const base = std.mem.trimEnd(u8, h.get_str(options, "base") orelse "", "/");
+    // Without exchange.url the token endpoint is RELATIVE to the base, which
+    // already carries whatever account or tenant segment the server URL declares.
+    const base = std.mem.trimEnd(u8, str_of(client_option(st, "base")), "/");
     const path = std.mem.trimStart(u8, x.path, "/");
-    const url = std.fmt.allocPrint(h.A(), "{s}/{s}", .{ base, path }) catch x.path;
+    const url = if (0 < x.url.len) x.url else std.fmt.allocPrint(h.A(), "{s}/{s}", .{ base, path }) catch x.path;
 
     // The body is SERIALISED, never concatenated: a refresh token (or a
     // configured request-field name) carrying a quote, backslash or newline
     // must arrive as that literal value, not as malformed JSON.
-    const body = h.jsonify_compact(h.jo(&.{.{ x.request, h.vstr(st.refresh) }}));
+    const body = if (x.client) grantbody(x) else h.jsonify_compact(h.jo(&.{.{ x.request, h.vstr(st.refresh) }}));
 
-    const sysfetch = h.getpath(&.{ "system", "fetch" }, options);
+    const headers: []const std.http.Header = if (x.client) h.A().dupe(std.http.Header, &.{
+        .{ .name = "content-type", .value = "application/x-www-form-urlencoded" },
+        .{ .name = "authorization", .value = std.fmt.allocPrint(h.A(), "Basic {s}", .{clientpair(st, ctx)}) catch "" },
+    }) catch return ctx.fail(ERRCODE, "secrets: out of memory") else &.{
+        .{ .name = "content-type", .value = "application/json" },
+    };
 
-    var res = try send(ctx, sysfetch, url, x.method, body);
+    const sysfetch = client_option(st, "system.fetch");
+
+    var res = try send(ctx, sysfetch, url, x.method, headers, body);
 
     // By option alone, and only while the exchange stays on its own origin.
     var at = url;
     var hops: usize = 0;
     while (x.sameorigin and hops < REDIRECT_MAX) : (hops += 1) {
         at = moved(url, at, res) orelse break;
-        res = try send(ctx, sysfetch, at, x.method, body);
+        res = try send(ctx, sysfetch, at, x.method, headers, body);
     }
 
     const status = h.to_int(h.getp(res, "status"));
@@ -831,23 +999,72 @@ fn buy(st: *State, ctx: *Context) E![]const u8 {
 
     ctx.util().clean_add(ctx, token);
 
+    st.renewat = expiry(h.getp(payload, "expires_in"));
+
     st.cred = token;
     return token;
+}
+
+// RFC 6749 §2.3.1: each half form-encoded before the pair is joined.
+fn clientpair(st: *State, ctx: *Context) []const u8 {
+    const text = std.fmt.allocPrint(h.A(), "{s}:{s}", .{ form_part(st.clientid), form_part(st.clientsecret) }) catch return "";
+    const enc = std.base64.standard.Encoder;
+    const buf = h.A().alloc(u8, enc.calcSize(text.len)) catch return "";
+    const out = enc.encode(buf, text);
+    ctx.util().clean_add(ctx, out);
+    return out;
+}
+
+fn grantbody(x: Exchange) []const u8 {
+    if (0 == x.scope.len) return "grant_type=" ++ GRANT_CLIENT;
+    return std.fmt.allocPrint(h.A(), "grant_type=" ++ GRANT_CLIENT ++ "&scope={s}", .{form_part(x.scope)}) catch
+        "grant_type=" ++ GRANT_CLIENT;
+}
+
+// The form codec ships only with a model whose points send a form body, and
+// the grant is chosen at run time, so its serialisation is repeated here.
+fn form_part(value: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (value) |b| {
+        switch (b) {
+            '0'...'9', 'A'...'Z', 'a'...'z', '*', '-', '.', '_' => out.append(h.A(), b) catch {},
+            ' ' => out.append(h.A(), '+') catch {},
+            else => out.print(h.A(), "%{X:0>2}", .{b}) catch {},
+        }
+    }
+    return out.items;
+}
+
+// Renewed a minute early, as sekreto renews its own tokens, and never within
+// a second of the purchase. A response without expires_in sets no expiry.
+fn expiry(expires: Value) ?i64 {
+    const seconds: f64 = switch (expires) {
+        .integer => |n| @floatFromInt(n),
+        .float => |f| f,
+        .string => |s| std.fmt.parseFloat(f64, std.mem.trim(u8, s, " ")) catch return null,
+        else => return null,
+    };
+    if (!(0 < seconds)) return null;
+    // A float beyond i64 would trap the conversion.
+    const ms = @min(@max(seconds - 60, 1), 1e12) * 1000;
+    return h.now_ms() + @as(i64, @intFromFloat(ms));
 }
 
 const REDIRECT_MAX = 5;
 
 // One request of the exchange.
-fn send(ctx: *Context, sysfetch: Value, url: []const u8, method: []const u8, body: []const u8) E!Value {
+fn send(ctx: *Context, sysfetch: Value, url: []const u8, method: []const u8, headers: []const std.http.Header, body: []const u8) E!Value {
     if (sysfetch == .function) {
         // The caller's transport, when there is one - the same seam the SDK
         // itself uses for every request. Never followed: a redirect would
         // carry the refresh token on.
+        const given = h.omap();
+        for (headers) |header| h.setp(given, header.name, h.vstr(header.value));
         const res = h.call_vfn(sysfetch, h.ja(&.{
             h.vstr(url),
             h.jo(&.{
                 .{ "method", h.vstr(method) },
-                .{ "headers", h.jo(&.{.{ "content-type", h.vstr("application/json") }}) },
+                .{ "headers", given },
                 .{ "body", h.vstr(body) },
                 .{ "redirect", h.vstr("manual") },
             }),
@@ -857,8 +1074,12 @@ fn send(ctx: *Context, sysfetch: Value, url: []const u8, method: []const u8, bod
     }
     // No custom transport supplied - the ordinary case (make_options leaves
     // system.fetch unset, and the SDK's default transport has no HTTP
-    // client). See raw_exchange_fetch.
-    return raw_exchange_fetch(ctx, url, method, body);
+    // client). See raw_exchange_fetch. Not the SDK fetcher, as every other
+    // target does, for that reason: only its GET-only guard comes first.
+    if (utility.getonly_refusal(url, h.jo(&.{.{ "method", h.vstr(method) }}))) |msg| {
+        return ctx.fail("fetch_getonly_block", msg);
+    }
+    return raw_exchange_fetch(ctx, url, method, headers, body);
 }
 
 // Where a 307 or 308 points, when that is on the exchange's own origin. Any
@@ -897,13 +1118,10 @@ fn port_of(uri: std.Uri) ?u16 {
 // made. It does NOT go through sekreto's checkaddr: a plaintext loopback
 // token endpoint is the caller's business, exactly as it is for go's
 // net/http path.
-fn raw_exchange_fetch(ctx: *Context, url: []const u8, method_name: []const u8, body: []const u8) E!Value {
+fn raw_exchange_fetch(ctx: *Context, url: []const u8, method_name: []const u8, headers: []const std.http.Header, body: []const u8) E!Value {
     const method = std.meta.stringToEnum(std.http.Method, method_name) orelse .POST;
-    const headers = [_]std.http.Header{
-        .{ .name = "content-type", .value = "application/json" },
-    };
 
-    const result = sekplugins.httpjson.fetchjson(h.A(), h.IO(), method, url, &headers, body) catch
+    const result = sekplugins.httpjson.fetchjson(h.A(), h.IO(), method, url, headers, body, null) catch
         return ctx.fail(ERRCODE, "secrets: out of memory");
 
     return switch (result) {

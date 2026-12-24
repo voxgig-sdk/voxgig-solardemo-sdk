@@ -9,12 +9,14 @@ import {
   Line,
   cmp,
   configDefinition,
+  configPlaced,
   configReprSetting,
   each,
   isConfigData,
   rawStringLiteral,
   targetFeatures,
   templateSafe,
+  JSON_LANG,
 } from '@voxgig/sdkgen'
 
 
@@ -29,6 +31,8 @@ import {
 import {
   formatRubyHash,
 } from './utility_rb'
+
+import { LANG } from './Language_rb'
 
 
 function rbPlugins(model: any, feature: any) {
@@ -57,7 +61,9 @@ function rbPlugins(model: any, feature: any) {
       // load, rather than one that merely carries too much.
       if (false === plugin.active || null == plugin.active) return
 
-      for (const [sym, one] of Object.entries(plugin.def?.rb || {})) {
+      for (const [given, one] of Object.entries(plugin.def?.rb || {})) {
+        // A plugin of the SDK's own is named for the project, as its templates are.
+        const sym = given.replace(/^ProjectName/, model.const.Name)
         const path = String(one)
         ; (bypath[path] = bypath[path] || []).push(sym)
         syms.push(sym)
@@ -82,14 +88,14 @@ const Config = cmp(async function Config(props: any) {
 
   const model: Model = ctx$.model
 
-  const entity = getModelPath(model, `main.${KIT}.entity`)
   const feature = targetFeatures(model, target)
 
   const headers = getModelPath(model, `main.${KIT}.config.headers`) || {}
 
   const { def: configDef, json } = configDefinition(model, target.name)
-  const configJson = templateSafe('json', json)
-  const asData = isConfigData(configJson, configReprSetting(model))
+  const configJson = templateSafe(JSON_LANG, json)
+  const asData = isConfigData(configJson, configReprSetting(model)) ||
+    configPlaced(model, target.name)
 
   const auth = configDef.options.auth
   const server = configDef.options.server
@@ -99,16 +105,15 @@ const Config = cmp(async function Config(props: any) {
   // runtime can substitute {name} placeholders in base (see make_options).
   // `#` is escaped so a default can never open a Ruby interpolation.
   const rbs = (s: string) => JSON.stringify(s).replace(/#/g, '\\#')
-  const serverBlock = null == server ? '' :
-    '        "server" => {\n' +
-    Object.entries(server).map(([name, dflt]: [string, any]) => `          ${rbs(name)} => ${rbs(dflt)},\n`).join('') +
-    '        },\n'
+  const rbHash = (obj: any, pad: string): string => '{\n' +
+    Object.entries(obj).map(([key, val]: [string, any]) => `${pad}  ${rbs(key)} => ${
+      null != val && 'object' === typeof val ? rbHash(val, pad + '  ') : rbs(val)},\n`).join('') +
+    pad + '}'
+  const serverBlock = null == server ? '' : `        "server" => ${rbHash(server, '        ')},\n`
 
   const authBlock = null != auth
     ? `        "auth" => {
-          "prefix" => "${auth.prefix}",${auth.basic ? `
-          "basic" => true,` : ''}${null == auth.in ? '' : `
-          "in" => "${auth.in}",`}${null == auth.name ? '' : `
+          "prefix" => "${auth.prefix}",${null == auth.name ? '' : `
           "name" => "${auth.name}",`}
         },\n`
     : ''
@@ -194,19 +199,10 @@ ${featurePluginsBlock}  # Return the process-wide config, built once on first us
       "options" => {
         "base" => "${baseUrl}",
 ${serverBlock}${authBlock}        "headers" => ${formatRubyHash(headers, 4)},
-        "entity" => {
-`)
-
-    each(entity, (entity: any) => {
-      Content(`          "${entity.name}" => {},
-`)
-    })
-
-    Content(`        },
       },
-      "entity" => ${templateSafe('rb', formatRubyHash(
+      "entity" => ${templateSafe(LANG, formatRubyHash(
 configDef.entity, 3))},
-    }
+${constructEntries(configDef)}    }
   end
 `)
     }
@@ -221,6 +217,20 @@ end
 `)
   })
 })
+
+
+
+// The servers a caller names, the options it needs and sets, and its schemes.
+function constructEntries(configDef: any): string {
+  return (null == configDef.servers ? '' :
+    `      "servers" => ${templateSafe(LANG, formatRubyHash(configDef.servers, 3))},\n`) +
+    (null == configDef.credential ? '' :
+      `      "credential" => ${formatRubyHash(configDef.credential, 3)},\n`) +
+    (null == configDef.needs ? '' :
+      `      "needs" => ${formatRubyHash(configDef.needs, 3)},\n`) +
+    (null == configDef.schemes ? '' :
+      `      "schemes" => ${templateSafe(LANG, formatRubyHash(configDef.schemes, 3))},\n`)
+}
 
 
 export {

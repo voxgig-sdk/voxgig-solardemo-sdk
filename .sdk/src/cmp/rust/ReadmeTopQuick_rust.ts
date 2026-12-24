@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact, entityListVar, entityItemsPhrase } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,9 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { crateIdent, rustVarName, rustMethodName, rustListMatch } from './utility_rust'
+import { crateIdent, quickClient, rustVarName, rustMethodName, rustListMatch } from './utility_rust'
+
+import { LANG } from './Language_rust'
 
 
 // A type-correct rust expression constructing a voxgig struct Value for a
@@ -32,18 +34,9 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
 
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
-  const authActive = isAuthActive(model)
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`("apikey", Value::str(std::env::var("${envName(model)}_APIKEY").unwrap_or_default())),`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`("secret", Value::str(std::env::var("${envName(model)}_SECRET").unwrap_or_default())),`] : []),
-    ...(0 === svars.length ? [] : [`("server", jo(vec![` +
-      svars.map((v: any) => `("${v.name}", Value::str("<${v.name}>"))`).join(', ') + `])),`]),
-  ]
-  const ctor = (0 === ctorFields.length
-    ? `${model.const.Name}SDK::new(Value::Noval)`
-    : `${model.const.Name}SDK::new(jo(vec![${ctorFields.map((f: string) => '\n    ' + f).join('')}\n]))`) +
-    '.expect("valid client options")'
+  const showKey = fact(model.main[KIT], 'quick').top.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
+  const ctor = quickClient(model, showKey, showSecret)
 
   Content(`\`\`\`rust
 use ${rustcrate}::{jo, ${model.const.Name}EntityBase, ${model.const.Name}SDK, Entity, Value};
@@ -62,9 +55,9 @@ let client = ${ctor};
     const idF = entityIdField(exampleEntity)
 
     if (opnames.includes('list')) {
-      Content(`// List all ${eName.toLowerCase()}s (one entity per record, Err on failure)
-let ${eVar}s = client.${method}(Value::Noval).list(${rustListMatch(exampleEntity)}, Value::Noval).unwrap();
-for ${eVar} in &${eVar}s {
+      Content(`// List all ${entityItemsPhrase(eName)} (one entity per record, Err on failure)
+let ${entityListVar(eVar, LANG)} = client.${method}(Value::Noval).list(${rustListMatch(exampleEntity)}, Value::Noval).unwrap();
+for ${eVar} in &${entityListVar(eVar, LANG)} {
     println!("{:?}", ${eVar}.data(None));
 }
 `)

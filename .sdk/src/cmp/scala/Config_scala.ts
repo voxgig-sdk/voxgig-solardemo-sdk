@@ -11,9 +11,7 @@ import {
 
 
 import {
-  KIT,
   Model,
-  getModelPath,
 } from '@voxgig/apidef'
 
 
@@ -23,11 +21,12 @@ import {
   jsonAppendLines,
 } from './utility_scala'
 
+import { LANG } from './Language_scala'
 
-// Generates core/Config.scala: the static SDK configuration (makeConfig) and
-// the by-name feature factory (makeFeature). The config itself is emitted as
-// JSON chunks parsed at runtime by utility/Json.java — chunked appends keep
-// every string constant far below the JVM 64KB limit (N-feature/N-entity safe).
+
+// Generates core/Config.scala: the SDK configuration (makeConfig) and the
+// feature factory (makeFeature), as JSON chunks utility/Json.java parses at
+// runtime, which keeps each string constant below the class-file limits.
 const Config = cmp(async function Config(props: any) {
   const ctx$ = props.ctx$
   const target = props.target
@@ -35,11 +34,8 @@ const Config = cmp(async function Config(props: any) {
   const model: Model = ctx$.model
   const scalapackage = scalaPackage(model)
 
-  const entity = getModelPath(model, `main.${KIT}.entity`)
   const { def: configDef } = configDefinition(model, target.name)
   const feature = targetFeatures(model, target)
-
-  const headers = getModelPath(model, `main.${KIT}.config.headers`) || {}
 
   const featurePlugins: Record<string, string[]> = {}
   each(feature, (f: any) => {
@@ -49,8 +45,9 @@ const Config = cmp(async function Config(props: any) {
       // arrive filtered (the trap Config_ts documents): naming a symbol the
       // trim just deleted is a build break, not a warning.
       if (false === plugin.active || null == plugin.active) return
+      // A plugin of the SDK's own package names it by the template token.
       for (const sym of Object.keys(plugin.def?.scala || {})) {
-        syms.push(sym)
+        syms.push(sym.replace(/SCALAPACKAGE/g, scalapackage))
       }
     })
     if (0 < syms.length) {
@@ -62,36 +59,24 @@ const Config = cmp(async function Config(props: any) {
     Object.keys(featurePlugins).sort().map((fname: string) =>
       `    case "${fname}" => List(${featurePlugins[fname].join(', ')})\n`).join('')
 
+  // configDefinition's def, not f.config: it carries each feature's transport role.
   const featureConfig: Record<string, any> = {}
   each(feature, (f: any) => {
-    featureConfig[f.name] = cleanModel(f.config || {})
+    featureConfig[f.name] = cleanModel(configDef.feature[f.name] || {})
   })
-
-  const optionsEntity: Record<string, any> = {}
-  each(entity, (ent: any) => {
-    optionsEntity[ent.name] = {}
-  })
-
-  const options: Record<string, any> = {
-    base: configDef.options.base,
-  }
-  // The declared defaults makeOptions fills a templated base URL from.
-  if (null != configDef.options.server) {
-    options.server = configDef.options.server
-  }
-  if (null != configDef.options.auth) {
-    options.auth = configDef.options.auth
-  }
-  options.headers = headers
-  options.entity = optionsEntity
 
   const entityConfig = configDef.entity
 
+  // The servers a caller names, the options it needs, and its auth schemes.
   const config = {
     main: { name: model.const.Name },
     feature: featureConfig,
-    options,
+    options: configDef.options,
     entity: entityConfig,
+    ...(null == configDef.servers ? {} : { servers: configDef.servers }),
+    ...(null == configDef.credential ? {} : { credential: configDef.credential }),
+    ...(null == configDef.needs ? {} : { needs: configDef.needs }),
+    ...(null == configDef.schemes ? {} : { schemes: configDef.schemes }),
   }
 
   File({ name: 'Config.' + target.ext }, () => {
@@ -106,7 +91,7 @@ import ${scalapackage}.utility.Json
 object Config {
 
   def makeConfig(): JMap[String, Object] =
-    Json.parse(configJson()).asInstanceOf[JMap[String, Object]]
+    Json.parseModel(configJson()).asInstanceOf[JMap[String, Object]]
 
   // SHARED CONFIG (sdkgen rung L2).
   //
@@ -148,7 +133,7 @@ ${featurePluginsBlock}    case _ => Nil
     val b = new StringBuilder()
 `)
 
-    Content(templateSafe('scala', jsonAppendLines(config, 'b')))
+    Content(templateSafe(LANG, jsonAppendLines(config, 'b')))
 
     Content(`    b.toString
   }

@@ -34,31 +34,67 @@ defmodule VoxgigSolardemo.Feature.Timeout do
     opts = F.opts(f)
     ms = case S.getprop(opts, "ms") do nil -> 30000; v -> v end
 
-    if ms <= 0 do
-      inner.(ctx, url, fetchdef)
-    else
-      # Annotate the fetch definition so a real transport can cancel itself
-      # (Python-idiomatic analog of an abort signal). Copy so the caller's
-      # fetchdef is not mutated.
-      fetchdef = if S.ismap(fetchdef), do: S.clone(fetchdef), else: S.jm([])
-      S.setprop(fetchdef, "timeout", ms / 1000)
+    cond do
+      ms <= 0 ->
+        inner.(ctx, url, fetchdef)
 
-      start = F.now(f)
-      {res, err} = inner.(ctx, url, fetchdef)
-      elapsed = F.now(f) - start
+      # A file transfer is held to its connect and idle limits, which the
+      # core fetcher applies, and never to a deadline on the whole exchange.
+      VoxgigSolardemo.Transfer.of(ctx, fetchdef) != nil ->
+        inner.(ctx, url, fetchdef)
 
-      if elapsed > ms do
+      true ->
+        deadline(f, ctx, url, fetchdef, inner, ms)
+    end
+  end
+
+  defp deadline(f, ctx, url, fetchdef, inner, ms) do
+    # Annotate the fetch definition so a real transport can cancel itself
+    # (Python-idiomatic analog of an abort signal). Copy so the caller's
+    # fetchdef is not mutated.
+    fetchdef = if S.ismap(fetchdef), do: S.clone(fetchdef), else: S.jm([])
+    S.setprop(fetchdef, "timeout", ms / 1000)
+
+    start = F.now(f)
+
+    # The exchange runs apart so a request that never answers is given up
+    # at the deadline; a late answer is refused by the clock as well. It
+    # joins the call's struct scope, which then frees what it allocates even
+    # when it is killed; yield and shutdown return only once it has ended.
+    token = S.scope_token()
+
+    task =
+      Task.async(fn ->
+        try do
+          {:ok, S.scope_join(token, fn -> inner.(ctx, url, fetchdef) end)}
+        rescue
+          e -> {:raised, e, __STACKTRACE__}
+        end
+      end)
+
+    outcome = Task.yield(task, trunc(ms)) || Task.shutdown(task, :brutal_kill)
+    elapsed = F.now(f) - start
+
+    case outcome do
+      {:ok, {:raised, e, st}} ->
+        reraise e, st
+
+      {:ok, {:ok, {res, err}}} when elapsed <= ms ->
+        {res, err}
+
+      _ ->
+        with {:ok, {:ok, {res, err}}} when err != nil <- outcome, do: VoxgigSolardemo.Transfer.cancel_body(res)
         track(f, ms)
         {nil, Context.make_error(ctx, "timeout", "Request exceeded timeout of " <> to_string(ms) <> "ms")}
-      else
-        {res, err}
-      end
     end
   end
 
   defp track(f, ms) do
     client = S.getprop(f, "client")
-    track = F.track_node(client, "_timeout", S.jm(["count", 0, "ms", ms]))
-    S.setprop(track, "count", S.getprop(track, "count") + 1)
+
+    F.locked(f, fn ->
+      track = F.track_node(client, "_timeout", S.jm(["count", 0, "ms", ms]))
+      S.setprop(track, "count", S.getprop(track, "count") + 1)
+    end)
   end
 end

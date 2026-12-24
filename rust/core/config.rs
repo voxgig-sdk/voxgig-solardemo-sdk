@@ -28,12 +28,13 @@ pub fn make_config() -> Value {
                         Value::str("x-api-key"),
                         Value::str("idempotency-key"),
                     ])),
+                    ("trace".to_string(), Value::Bool(false)),
                 ])),
                 ("optspec".to_string(), Value::map_of([
                     ("now".to_string(), Value::str("`$FUNCTION`")),
                     ("onEntry".to_string(), Value::str("`$FUNCTION`")),
                 ])),
-                ("strict".to_string(), Value::Bool(false)),
+                ("strict".to_string(), Value::Bool(true)),
                 ("transport".to_string(), Value::str("none")),
             ])),
             ("idempotency".to_string(), Value::map_of([
@@ -55,7 +56,7 @@ pub fn make_config() -> Value {
                 ("optspec".to_string(), Value::map_of([
                     ("keygen".to_string(), Value::str("`$FUNCTION`")),
                 ])),
-                ("strict".to_string(), Value::Bool(false)),
+                ("strict".to_string(), Value::Bool(true)),
                 ("transport".to_string(), Value::str("none")),
             ])),
             ("metrics".to_string(), Value::map_of([
@@ -64,47 +65,53 @@ pub fn make_config() -> Value {
                 ])),
                 ("optspec".to_string(), Value::map_of([
                     ("now".to_string(), Value::str("`$FUNCTION`")),
+                    ("sink".to_string(), Value::str("`$FUNCTION`")),
                 ])),
-                ("strict".to_string(), Value::Bool(false)),
+                ("strict".to_string(), Value::Bool(true)),
                 ("transport".to_string(), Value::str("none")),
             ])),
             ("paging".to_string(), Value::map_of([
                 ("options".to_string(), Value::map_of([
                     ("active".to_string(), Value::Bool(false)),
-                    ("afterVar".to_string(), Value::str("after")),
-                    ("cursorParam".to_string(), Value::str("cursor")),
-                    ("firstVar".to_string(), Value::str("first")),
-                    ("limitParam".to_string(), Value::str("limit")),
-                    ("pageParam".to_string(), Value::str("page")),
-                    ("startPage".to_string(), Value::Num(1f64)),
+                    ("next".to_string(), Value::str("auto")),
+                    ("ops".to_string(), Value::list(vec![
+                        Value::str("list"),
+                    ])),
+                    ("variable".to_string(), Value::map_of([
+                        ("after".to_string(), Value::str("after")),
+                        ("first".to_string(), Value::str("first")),
+                    ])),
+                    ("param".to_string(), Value::map_of([
+                        ("cursor".to_string(), Value::str("cursor")),
+                        ("limit".to_string(), Value::str("limit")),
+                        ("page".to_string(), Value::str("page")),
+                    ])),
+                    ("start".to_string(), Value::Num(1f64)),
                 ])),
                 ("optspec".to_string(), Value::map_of([
                     ("limit".to_string(), Value::str("`$NUMBER`")),
                     ("ops".to_string(), Value::str("`$LIST`")),
                 ])),
-                ("strict".to_string(), Value::Bool(false)),
+                ("strict".to_string(), Value::Bool(true)),
                 ("transport".to_string(), Value::str("none")),
             ])),
             ("ratelimit".to_string(), Value::map_of([
                 ("options".to_string(), Value::map_of([
                     ("active".to_string(), Value::Bool(false)),
-                    ("burst".to_string(), Value::Num(5f64)),
                     ("rate".to_string(), Value::Num(5f64)),
                 ])),
                 ("optspec".to_string(), Value::map_of([
+                    ("burst".to_string(), Value::str("`$NUMBER`")),
                     ("now".to_string(), Value::str("`$FUNCTION`")),
                     ("sleep".to_string(), Value::str("`$FUNCTION`")),
                 ])),
-                ("strict".to_string(), Value::Bool(false)),
+                ("strict".to_string(), Value::Bool(true)),
                 ("transport".to_string(), Value::str("wrap")),
             ])),
             ("retry".to_string(), Value::map_of([
                 ("options".to_string(), Value::map_of([
                     ("active".to_string(), Value::Bool(false)),
                     ("factor".to_string(), Value::Num(2f64)),
-                    ("maxDelay".to_string(), Value::Num(2000f64)),
-                    ("minDelay".to_string(), Value::Num(50f64)),
-                    ("retries".to_string(), Value::Num(2f64)),
                     ("statuses".to_string(), Value::list(vec![
                         Value::Num(408f64),
                         Value::Num(425f64),
@@ -114,12 +121,17 @@ pub fn make_config() -> Value {
                         Value::Num(503f64),
                         Value::Num(504f64),
                     ])),
+                    ("delay".to_string(), Value::map_of([
+                        ("max".to_string(), Value::Num(2000f64)),
+                        ("min".to_string(), Value::Num(50f64)),
+                    ])),
+                    ("count".to_string(), Value::Num(2f64)),
                 ])),
                 ("optspec".to_string(), Value::map_of([
                     ("jitter".to_string(), Value::str("`$BOOLEAN`")),
                     ("sleep".to_string(), Value::str("`$FUNCTION`")),
                 ])),
-                ("strict".to_string(), Value::Bool(false)),
+                ("strict".to_string(), Value::Bool(true)),
                 ("transport".to_string(), Value::str("wrap")),
             ])),
             ("secrets".to_string(), Value::map_of([
@@ -128,22 +140,41 @@ pub fn make_config() -> Value {
                     ("cache".to_string(), Value::Bool(true)),
                     ("exchange".to_string(), Value::map_of([
                         ("active".to_string(), Value::Bool(false)),
+                        ("grant".to_string(), Value::str("refresh_token")),
                         ("method".to_string(), Value::str("POST")),
                         ("path".to_string(), Value::str("auth/token")),
                         ("redirect".to_string(), Value::str("refuse")),
-                        ("refresh".to_string(), Value::str("")),
                         ("request".to_string(), Value::str("refresh_token")),
                         ("response".to_string(), Value::str("access_token")),
                         ("retries".to_string(), Value::Num(1f64)),
                         ("statuses".to_string(), Value::list(vec![
                             Value::Num(401f64),
                         ])),
+                        ("url".to_string(), Value::str("")),
                     ])),
-                    ("name".to_string(), Value::str("apikey")),
+                    ("name".to_string(), Value::str("")),
                     ("providers".to_string(), Value::empty_list()),
                 ])),
-                ("optspec".to_string(), Value::empty_map()),
-                ("strict".to_string(), Value::Bool(false)),
+                ("optspec".to_string(), Value::map_of([
+                    ("exchange".to_string(), Value::map_of([
+                        ("url".to_string(), Value::list(vec![
+                            Value::str("`$NOF`"),
+                            Value::map_of([
+                                ("min".to_string(), Value::Num(1f64)),
+                            ]),
+                            Value::list(vec![
+                                Value::str("`$EXACT`"),
+                                Value::str(""),
+                            ]),
+                            Value::list(vec![
+                                Value::str("`$LIKE`"),
+                                Value::str("^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]"),
+                            ]),
+                            Value::str("`$NIL`"),
+                        ])),
+                    ])),
+                ])),
+                ("strict".to_string(), Value::Bool(true)),
                 ("transport".to_string(), Value::str("wrap")),
             ])),
             ("test".to_string(), Value::map_of([
@@ -151,10 +182,22 @@ pub fn make_config() -> Value {
                     ("active".to_string(), Value::Bool(false)),
                 ])),
                 ("optspec".to_string(), Value::map_of([
+                    ("binary".to_string(), Value::str("`$MAP`")),
                     ("entity".to_string(), Value::str("`$MAP`")),
-                    ("net".to_string(), Value::str("`$MAP`")),
+                    ("net".to_string(), Value::map_of([
+                        ("body".to_string(), Value::str("`$MAP`")),
+                        ("errorTimes".to_string(), Value::str("`$NUMBER`")),
+                        ("failStatus".to_string(), Value::str("`$NUMBER`")),
+                        ("failTimes".to_string(), Value::str("`$NUMBER`")),
+                        ("latency".to_string(), Value::map_of([
+                            ("max".to_string(), Value::str("`$NUMBER`")),
+                            ("min".to_string(), Value::str("`$NUMBER`")),
+                        ])),
+                        ("offline".to_string(), Value::str("`$BOOLEAN`")),
+                        ("sleep".to_string(), Value::str("`$FUNCTION`")),
+                    ])),
                 ])),
-                ("strict".to_string(), Value::Bool(false)),
+                ("strict".to_string(), Value::Bool(true)),
                 ("transport".to_string(), Value::str("base")),
             ])),
             ("timeout".to_string(), Value::map_of([
@@ -167,7 +210,7 @@ pub fn make_config() -> Value {
                     ("now".to_string(), Value::str("`$FUNCTION`")),
                     ("setTimer".to_string(), Value::str("`$FUNCTION`")),
                 ])),
-                ("strict".to_string(), Value::Bool(false)),
+                ("strict".to_string(), Value::Bool(true)),
                 ("transport".to_string(), Value::str("wrap")),
             ])),
         ])),
@@ -175,10 +218,6 @@ pub fn make_config() -> Value {
             ("base".to_string(), Value::str("http://localhost:8901")),
             ("headers".to_string(), Value::map_of([
                 ("content-type".to_string(), Value::str("application/json")),
-            ])),
-            ("entity".to_string(), Value::map_of([
-                ("moon".to_string(), Value::empty_map()),
-                ("planet".to_string(), Value::empty_map()),
             ])),
         ])),
         ("entity".to_string(), Value::map_of([
@@ -271,6 +310,7 @@ pub fn make_config() -> Value {
                                         Value::str("planet_id"),
                                     ])),
                                 ])),
+                                ("credential".to_string(), Value::str("none")),
                                 ("response".to_string(), Value::map_of([
                                     ("kind".to_string(), Value::str("json")),
                                     ("media".to_string(), Value::str("application/json")),
@@ -327,6 +367,7 @@ pub fn make_config() -> Value {
                                         Value::str("planet_id"),
                                     ])),
                                 ])),
+                                ("credential".to_string(), Value::str("none")),
                                 ("response".to_string(), Value::map_of([
                                     ("kind".to_string(), Value::str("json")),
                                     ("media".to_string(), Value::str("application/json")),
@@ -399,6 +440,7 @@ pub fn make_config() -> Value {
                                         Value::str("planet_id"),
                                     ])),
                                 ])),
+                                ("credential".to_string(), Value::str("none")),
                                 ("response".to_string(), Value::map_of([
                                     ("kind".to_string(), Value::str("json")),
                                     ("media".to_string(), Value::str("application/json")),
@@ -471,6 +513,7 @@ pub fn make_config() -> Value {
                                         Value::str("planet_id"),
                                     ])),
                                 ])),
+                                ("credential".to_string(), Value::str("none")),
                             ]),
                         ])),
                     ])),
@@ -539,6 +582,7 @@ pub fn make_config() -> Value {
                                         Value::str("planet_id"),
                                     ])),
                                 ])),
+                                ("credential".to_string(), Value::str("none")),
                                 ("response".to_string(), Value::map_of([
                                     ("kind".to_string(), Value::str("json")),
                                     ("media".to_string(), Value::str("application/json")),
@@ -550,7 +594,10 @@ pub fn make_config() -> Value {
                 ("relations".to_string(), Value::map_of([
                     ("ancestors".to_string(), Value::list(vec![
                         Value::list(vec![
-                            Value::str("$.main.kit.entity.planet"),
+                            Value::map_of([
+                                ("entity".to_string(), Value::str("$.main.kit.entity.planet")),
+                                ("kind".to_string(), Value::str("param")),
+                            ]),
                         ]),
                     ])),
                 ])),
@@ -657,6 +704,11 @@ pub fn make_config() -> Value {
                                             ("reqd".to_string(), Value::Bool(true)),
                                         ]),
                                     ])),
+                                    ("path".to_string(), Value::list(vec![
+                                        Value::map_of([
+                                            ("name".to_string(), Value::str("id")),
+                                        ]),
+                                    ])),
                                 ])),
                                 ("select".to_string(), Value::map_of([
                                     ("$action".to_string(), Value::str("forbid")),
@@ -664,6 +716,7 @@ pub fn make_config() -> Value {
                                         Value::str("id"),
                                     ])),
                                 ])),
+                                ("credential".to_string(), Value::str("none")),
                                 ("response".to_string(), Value::map_of([
                                     ("kind".to_string(), Value::str("json")),
                                     ("media".to_string(), Value::str("application/json")),
@@ -712,6 +765,11 @@ pub fn make_config() -> Value {
                                             ("reqd".to_string(), Value::Bool(true)),
                                         ]),
                                     ])),
+                                    ("path".to_string(), Value::list(vec![
+                                        Value::map_of([
+                                            ("name".to_string(), Value::str("id")),
+                                        ]),
+                                    ])),
                                 ])),
                                 ("select".to_string(), Value::map_of([
                                     ("$action".to_string(), Value::str("terraform")),
@@ -719,6 +777,7 @@ pub fn make_config() -> Value {
                                         Value::str("id"),
                                     ])),
                                 ])),
+                                ("credential".to_string(), Value::str("none")),
                                 ("response".to_string(), Value::map_of([
                                     ("kind".to_string(), Value::str("json")),
                                     ("media".to_string(), Value::str("application/json")),
@@ -747,6 +806,7 @@ pub fn make_config() -> Value {
                                 ])),
                                 ("args".to_string(), Value::empty_map()),
                                 ("select".to_string(), Value::empty_map()),
+                                ("credential".to_string(), Value::str("none")),
                                 ("response".to_string(), Value::map_of([
                                     ("kind".to_string(), Value::str("json")),
                                     ("media".to_string(), Value::str("application/json")),
@@ -781,6 +841,7 @@ pub fn make_config() -> Value {
                                 ])),
                                 ("args".to_string(), Value::empty_map()),
                                 ("select".to_string(), Value::empty_map()),
+                                ("credential".to_string(), Value::str("none")),
                                 ("response".to_string(), Value::map_of([
                                     ("kind".to_string(), Value::str("json")),
                                     ("media".to_string(), Value::str("application/json")),
@@ -837,6 +898,7 @@ pub fn make_config() -> Value {
                                         Value::str("id"),
                                     ])),
                                 ])),
+                                ("credential".to_string(), Value::str("none")),
                                 ("response".to_string(), Value::map_of([
                                     ("kind".to_string(), Value::str("json")),
                                     ("media".to_string(), Value::str("application/json")),
@@ -893,6 +955,7 @@ pub fn make_config() -> Value {
                                         Value::str("id"),
                                     ])),
                                 ])),
+                                ("credential".to_string(), Value::str("none")),
                             ]),
                         ])),
                     ])),
@@ -945,6 +1008,7 @@ pub fn make_config() -> Value {
                                         Value::str("id"),
                                     ])),
                                 ])),
+                                ("credential".to_string(), Value::str("none")),
                                 ("response".to_string(), Value::map_of([
                                     ("kind".to_string(), Value::str("json")),
                                     ("media".to_string(), Value::str("application/json")),
@@ -957,6 +1021,12 @@ pub fn make_config() -> Value {
                     ("ancestors".to_string(), Value::empty_list()),
                 ])),
             ])),
+        ])),
+        ("servers".to_string(), Value::list(vec![
+            Value::map_of([
+                ("name".to_string(), Value::str("0")),
+                ("url".to_string(), Value::str("http://localhost:8901")),
+            ]),
         ])),
     ])
 }

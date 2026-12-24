@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, opRequestShape, entityIdField, entityDataIdField, entityOps, elixirAccessor, entityCollection, exampleVarName, matchExampleItems, requiredItems, requestExampleItems, sendsId, fact, seriesList } from '@voxgig/sdkgen'
+import { cmp, Content, opRequestShape, entityIdField, entityDataIdField, entityOps, entityCollection, exampleVarName, matchExampleItems, requiredItems, requestExampleItems, sendsId, fact, seriesList, entityListVar, hasParamAncestors } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,9 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { elixirLit, elixirListArgs, elixirString } from './utility_elixir'
+import { elixirLit, elixirListArgs, elixirString, quickClient } from './utility_elixir'
+
+import { LANG, elixirAccessor } from './Language_elixir'
 
 
 const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
@@ -23,25 +25,15 @@ const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
   // load op, and a required non-id load param to demonstrate (the parent key).
   const nestedEntity = Object.values(entity).find((e: any) =>
     e.active !== false &&
-    e.relations && e.relations.ancestors && 0 < e.relations.ancestors.length &&
+    hasParamAncestors(e) &&
     entityOps(e).includes('load') &&
     opRequestShape(e, 'load').items.some((it: any) =>
       !it.optional && it.name !== entityIdField(e))
   ) as any
 
-  const authActive = isAuthActive(model)
-  // The constructor refuses a templated URL it has no value for, so the quick
-  // start passes each variable the URL uses with no default.
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`"apikey" => System.get_env("${envName(model)}_APIKEY")`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`"secret" => System.get_env("${envName(model)}_SECRET")`] : []),
-    ...(0 === svars.length ? [] : [`"server" => %{` +
-      svars.map((v: any) => `"${v.name}" => "<${v.name}>"`).join(', ') + `}`]),
-  ]
-  const ctor = 0 === ctorFields.length
-    ? `${Name}.new()`
-    : `${Name}.new(H.deep(%{${ctorFields.join(', ')}}))`
+  const showKey = fact(model.main[KIT], 'quick').readme.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
+  const ctor = quickClient(model, showKey, showSecret)
 
   Content(`### ${++step}. Create a client
 
@@ -56,7 +48,7 @@ sdk = ${ctor}
   if (exampleEntity) {
     const eName = nom(exampleEntity, 'Name')
     const article = /^[aeiou]/i.test(eName) ? 'an' : 'a'
-    const eVar = exampleVarName(exampleEntity.name, 'elixir')
+    const eVar = exampleVarName(exampleEntity.name, LANG)
     const eCall = elixirAccessor(exampleEntity, entityCollection(model))
     const opnames = entityOps(exampleEntity)
     const idF = entityIdField(exampleEntity)
@@ -72,9 +64,9 @@ an entity's record.
 \`\`\`elixir
 try do
   ${eVar} = ${Name}.${eCall}(sdk)
-  ${eVar}s = ${Name}.Entity.${eName}.list(${eVar}${elixirListArgs(exampleEntity, Name)})
-  for i <- 0..(Voxgig.Struct.size(${eVar}s) - 1)//1 do
-    IO.puts(Voxgig.Struct.jsonify(${Name}.Entity.${eName}.data_get(Voxgig.Struct.getelem(${eVar}s, i))))
+  ${entityListVar(eVar, LANG)} = ${Name}.Entity.${eName}.list(${eVar}${elixirListArgs(exampleEntity, Name)})
+  for i <- 0..(Voxgig.Struct.size(${entityListVar(eVar, LANG)}) - 1)//1 do
+    IO.puts(Voxgig.Struct.jsonify(${Name}.Entity.${eName}.data_get(Voxgig.Struct.getelem(${entityListVar(eVar, LANG)}, i))))
   end
 rescue
   err -> IO.puts("list failed: " <> inspect(err))
@@ -87,7 +79,7 @@ end
     if (nestedEntity) {
       const neName = nom(nestedEntity, 'Name')
       const neArticle = /^[aeiou]/i.test(neName) ? 'an' : 'a'
-      const neVar = exampleVarName(nestedEntity.name, 'elixir')
+      const neVar = exampleVarName(nestedEntity.name, LANG)
       const neCall = elixirAccessor(nestedEntity, entityCollection(model))
 
       const neIdF = entityIdField(nestedEntity)

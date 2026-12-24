@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, canonKey, canonScalarKey, entityIdField, entityOps, matchExampleItems, requestExampleItems, fact } from '@voxgig/sdkgen'
+import { cmp, each, Content, canonKey, canonScalarKey, entityIdField, entityOps, matchExampleItems, requestExampleItems, fact, entityListVar, entitySlots, ReadmeEntityFiles } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,6 +7,9 @@ import {
 } from '@voxgig/apidef'
 
 import { ocamlVarName, ocamlListMatch, ocamlString } from './utility_ocaml'
+import { fileLang } from './fileexample_ocaml'
+
+import { LANG } from './Language_ocaml'
 
 
 // A type-correct OCaml `value` literal for a field's canonical type. Strings
@@ -61,6 +64,9 @@ const ReadmeEntity = cmp(function ReadmeEntity(props: any) {
   if (0 === publishedEntities.length) {
     return
   }
+
+  // The README shows one entity's files: the first that has a slot.
+  const filer = publishedEntities.find((e: any) => 0 < entitySlots(e).length)
 
   Content(`
 
@@ -152,8 +158,8 @@ let ${fn}_data = ${fn}.e_data_get ()
 
 \`\`\`ocaml
 (* One ENTITY per record. *)
-let ${fn}s = (Sdk_client.${fn} client Noval).e_list ${ocamlListMatch(entity)} Noval
-let ${fn}_datas = List.map (fun e -> e.e_data_get ()) ${fn}s
+let ${entityListVar(fn, LANG)} = (Sdk_client.${fn} client Noval).e_list ${ocamlListMatch(entity)} Noval
+let ${fn}_records = List.map (fun e -> e.e_data_get ()) ${entityListVar(fn, LANG)}
 \`\`\`
 
 `)
@@ -176,6 +182,10 @@ let ${fn}_data = ${fn}.e_data_get ()
 \`\`\`
 
 `)
+    }
+
+    if (entity === filer) {
+      ReadmeEntityFiles({ target, entity, lang: fileLang(model, entity, target) })
     }
   })
 })

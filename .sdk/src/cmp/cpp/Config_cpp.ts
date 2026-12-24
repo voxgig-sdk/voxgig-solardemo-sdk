@@ -21,6 +21,8 @@ import {
   cppConfigLiterals,
 } from './utility_cpp'
 
+import { LANG } from './Language_cpp'
+
 
 function pluginDefinitions(model: Model, target: any):
   Record<string, { syms: Record<string, string>, groups: number }> {
@@ -52,6 +54,45 @@ function pluginDefinitions(model: Model, target: any):
 }
 
 
+// A feature whose plugins are its own headers: one translation unit
+// includes the plugin folders that shipped, and the table names their objects.
+function FeatureTable(fname: string, symnames: string[], headers: string[]) {
+  File({ name: 'kinds.mk' }, () => {
+    Content(`# Generated beside kinds.cpp: what the \`${fname}\` feature needs from the
+# build, read by the Makefile through \`-include $(wildcard feature/*/kinds.mk)\`.
+# Do not hand-edit - change the model and regenerate.
+
+FEATURE_SRCS += feature/${fname}/kinds.cpp
+FEATURE_TEST_SRCS += $(wildcard test/feature/${fname}/*.cpp)
+`)
+  })
+
+  File({ name: 'kinds.cpp' }, () => {
+    Content(`// Generated: the plugin objects the model selected for the \`${fname}\`
+// feature, read back by core/config.hpp's featurePlugins("${fname}").
+// Do not hand-edit - change the model's plugins and regenerate.
+
+#include "../../core/sdk.hpp"
+
+#include <memory>
+#include <vector>
+
+${headers.map((h) => `#include "${h}"
+`).join('')}
+namespace sdk {
+
+std::vector<std::shared_ptr<void>> ${fname}_plugins() {
+  return {
+${symnames.map((sym) => `    std::static_pointer_cast<void>(${sym}()),
+`).join('')}  };
+}
+
+} // namespace sdk
+`)
+  })
+}
+
+
 const FeaturePlugins = cmp(async function FeaturePlugins(props: any) {
   const ctx$ = props.ctx$
   const target = props.target
@@ -71,9 +112,14 @@ const FeaturePlugins = cmp(async function FeaturePlugins(props: any) {
           .replace(/\.cpp$/, '.hpp')))).sort()
 
       Folder({ name: fname }, () => {
+        if ('secrets' !== fname) {
+          FeatureTable(fname, symnames, headers)
+          return
+        }
+
         // The build wiring (see above). Paths are SDK-root-relative, as the
-        // Makefile's own globs are. kinds.cpp itself is listed: nothing
-        // else in the tree is a .cpp the Makefile would otherwise compile.
+        // Makefile's own globs are. kinds.cpp itself is listed: the
+        // Makefile's own glob reaches utility/*.cpp alone.
         File({ name: 'kinds.mk' }, () => {
           Content(`# Generated beside kinds.cpp: what the \`${fname}\` feature needs from the
 # build, read by the Makefile through \`-include $(wildcard feature/*/kinds.mk)\`.
@@ -117,9 +163,9 @@ FEATURE_LIBS += -lssl -lcrypto
 // GENERATED beside kinds.mk, the build wiring tm/cpp/Makefile includes. Do
 // not hand-edit - change the model's plugin groups and regenerate.
 //
-// The one non-header translation unit this SDK generates: it includes the
-// header-only SDK (for the declarations feature/${fname}.hpp makes) and the
-// vendored kind headers, which core/config.hpp must never name.
+// A translation unit of libsdk.a: it includes the SDK (for the declarations
+// feature/${fname}.hpp makes) and the vendored kind headers, which
+// core/config.hpp must never name.
 
 #include "../../core/sdk.hpp"
 
@@ -173,8 +219,8 @@ SecretsRawResponse secrets_rawfetch(
   out.ok = false;
   out.err = "secrets: the token exchange has no HTTP transport: this SDK selected "
     "no secrets plugin group, so the vendored HTTPS client is not compiled; "
-    "supply options.system.fetch or activate a plugin group (URL was: \\"" +
-    url + "\\")";
+    "supply options." + util::optionPath("system.fetch") + " or activate a plugin group "
+    "(URL was: \\"" + url + "\\")";
   return out;
 }
 
@@ -238,10 +284,10 @@ SecretsRawResponse secrets_rawfetch(
 })
 
 
-// core/config.hpp: makeConfig() rebuilds the embedded API model by parsing a
-// chunked JSON literal with the vendored struct parser; makeFeature(name) is
-// the N-feature-safe by-name factory the client uses (mirrors Config_java /
-// Config_go).
+// core/config.hpp: makeConfig() rebuilds the embedded API model by parsing
+// the chunked JSON literal of core/config.cpp, compiled once into libsdk.a,
+// with the vendored struct parser; makeFeature(name) is the N-feature-safe
+// by-name factory the client uses (mirrors Config_java / Config_go).
 const Config = cmp(async function Config(props: any) {
   const ctx$ = props.ctx$
   const target = props.target
@@ -254,6 +300,20 @@ const Config = cmp(async function Config(props: any) {
   const feature = targetFeatures(model, target)
 
   const { def: configDef } = configDefinition(model, target.name)
+
+  File({ name: 'config.cpp' }, () => {
+    Content(`// Generated API configuration JSON, declared in core/config.hpp.
+
+namespace sdk {
+
+const char* config_json() {
+  return
+${templateSafe(LANG, cppConfigLiterals(configDef))};
+}
+
+} // namespace sdk
+`)
+  })
 
   File({ name: 'config.' + target.ext }, () => {
 
@@ -281,10 +341,7 @@ const Config = cmp(async function Config(props: any) {
     Content(`
 namespace sdk {
 
-inline const char* config_json() {
-  return
-${templateSafe('cpp', cppConfigLiterals(configDef))};
-}
+const char* config_json();
 
 inline Value makeConfig() { return vs::parse_json(config_json()); }
 

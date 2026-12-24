@@ -36,10 +36,26 @@ public abstract class VoxgigSolardemoEntityBase : IEntity
     }
 
 
+    // `active` is the one entity option; any other member of the accessor's
+    // argument starts the match, so `client.Moon(new() { ["planet_id"] = ... })`
+    // names the parent.
     protected VoxgigSolardemoEntityBase(VoxgigSolardemoSDK client,
-        Dictionary<string, object?>? entopts, string name)
+        Dictionary<string, object?>? entarg, string name)
     {
-        entopts ??= new Dictionary<string, object?>();
+        var entopts = new Dictionary<string, object?>();
+        var start = new Dictionary<string, object?>();
+        foreach (var kv in entarg ?? new Dictionary<string, object?>())
+        {
+            if ("active" == kv.Key)
+            {
+                entopts[kv.Key] = kv.Value;
+            }
+            else
+            {
+                start[kv.Key] = kv.Value;
+            }
+        }
+        match = Helpers.ToMapAny(StructUtils.Clone(start)) ?? start;
         if (!entopts.ContainsKey("active"))
         {
             entopts["active"] = true;
@@ -51,7 +67,8 @@ public abstract class VoxgigSolardemoEntityBase : IEntity
 
         this.name = name;
         this.client = client;
-        this.utility = client.GetUtility();
+        // The client's own utility, as every context of the client holds it.
+        this.utility = client.GetRootCtx().Utility!;
         this.entopts = entopts;
 
         this.entctx = utility.MakeContext(new Dictionary<string, object?>
@@ -65,6 +82,10 @@ public abstract class VoxgigSolardemoEntityBase : IEntity
 
     public string GetName() => name;
 
+    internal VoxgigSolardemoSDK GetClient() => client;
+
+    internal Context SessionContext() => entctx;
+
     public abstract IEntity Make();
 
     protected Dictionary<string, object?> CloneOpts()
@@ -76,6 +97,14 @@ public abstract class VoxgigSolardemoEntityBase : IEntity
     {
         if (newdata != null)
         {
+            // A record never holds bytes or a source: they move with an operation.
+            var stray = global::VoxgigSolardemoSdk.Util.SdkUtility.SourceIn(newdata);
+            if (stray != null)
+            {
+                throw entctx.MakeError("binary_source_refused", "A binary source was passed to " +
+                    "Data() in \"" + stray + "\": a record never holds one. Send it with the " +
+                    "operation that declares the field, or with entity.Binary(slot).Put().");
+            }
             var cloned = StructUtils.Clone(newdata);
             data = (object?)Helpers.ToMapAny(cloned) ?? cloned;
             utility.FeatureHook(entctx, "SetData");
@@ -124,13 +153,40 @@ public abstract class VoxgigSolardemoEntityBase : IEntity
 
     protected object? RunOp(Context ctx, Action postDone)
     {
+        var predone = false;
         try
         {
-            return RunPipeline(ctx, postDone);
+            return RunPipeline(ctx, postDone, ref predone);
         }
         catch (Exception err) when (!ReferenceEquals(err, ctx.Ctrl.Err))
         {
             return Unexpected(ctx, err);
+        }
+        finally
+        {
+            // A refusal, a failed step or a throw left before PreDone.
+            if (!predone)
+            {
+                LateDone(ctx);
+            }
+        }
+    }
+
+    // PreDone on an exit that left before it. What the hook throws leaves
+    // cleaned, in place of the error already on its way out.
+    private void LateDone(Context ctx)
+    {
+        try
+        {
+            utility.FeatureHook(ctx, "PreDone");
+        }
+        catch (Exception err) when (ctx.Ctrl.Throw != false)
+        {
+            var cause = Unwrapped(err);
+            throw utility.Clean(ctx, cause) as Exception ?? cause;
+        }
+        catch (Exception)
+        {
         }
     }
 
@@ -154,7 +210,7 @@ public abstract class VoxgigSolardemoEntityBase : IEntity
     private static Exception Unwrapped(Exception err) =>
         err is TargetInvocationException { InnerException: { } inner } ? inner : err;
 
-    private object? RunPipeline(Context ctx, Action postDone)
+    private object? RunPipeline(Context ctx, Action postDone, ref bool predone)
     {
         utility.FeatureHook(ctx, "PrePoint");
 
@@ -216,6 +272,7 @@ public abstract class VoxgigSolardemoEntityBase : IEntity
             return utility.MakeError(ctx, err);
         }
 
+        predone = true;
         utility.FeatureHook(ctx, "PreDone");
 
         postDone();

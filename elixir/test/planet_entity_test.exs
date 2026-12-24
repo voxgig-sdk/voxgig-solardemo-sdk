@@ -78,7 +78,7 @@ defmodule VoxgigSolardemo.PlanetEntityTest do
     Enum.to_list(VoxgigSolardemo.EntityBase.stream(VoxgigSolardemo.planet(VoxgigSolardemo.test(offline)), "list", nil, quiet))
 
     if VoxgigSolardemo.FeatureHarness.has_feature("rbac") do
-      denied = VoxgigSolardemo.test(nil, S.jm(["feature", S.jm(["rbac", S.jm(["active", true, "deny", true])])]))
+      denied = VoxgigSolardemo.test(nil, VoxgigSolardemo.Omni.at_path(S.jm(["feature", S.jm(["rbac", S.jm(["active", true, "deny", true])])])))
 
       err =
         assert_raise VoxgigSolardemo.Error, fn ->
@@ -111,7 +111,7 @@ defmodule VoxgigSolardemo.PlanetEntityTest do
         "PreUnexpected", fn _ctx -> S.setprop(seen, "n", S.getprop(seen, "n") + 1) end
       ])
 
-    client = VoxgigSolardemo.new(S.jm(["feature", S.jm(["test", S.jm(["active", true])]), "extend", S.jt([hook])]))
+    client = VoxgigSolardemo.Omni.extended_client(S.jm(["feature", S.jm(["test", S.jm(["active", true])]), "extend", S.jt([hook])]))
 
     err =
       try do
@@ -141,7 +141,7 @@ defmodule VoxgigSolardemo.PlanetEntityTest do
         "PreUnexpected", fn _ctx -> S.setprop(seen, "n", S.getprop(seen, "n") + 1) end
       ])
 
-    client = VoxgigSolardemo.new(S.jm(["feature", S.jm(["test", S.jm(["active", true])]), "extend", S.jt([hook])]))
+    client = VoxgigSolardemo.Omni.extended_client(S.jm(["feature", S.jm(["test", S.jm(["active", true])]), "extend", S.jt([hook])]))
 
     err =
       try do
@@ -161,7 +161,7 @@ defmodule VoxgigSolardemo.PlanetEntityTest do
 
   test "should refuse an invalid request" do
     if VoxgigSolardemo.FeatureHarness.has_feature("validate") do
-      client = VoxgigSolardemo.test(nil, S.jm(["feature", S.jm(["validate", S.jm(["active", true])])]))
+      client = VoxgigSolardemo.test(nil, VoxgigSolardemo.Omni.at_path(S.jm(["feature", S.jm(["validate", S.jm(["active", true])])])))
 
       err =
         assert_raise VoxgigSolardemo.Error, fn ->

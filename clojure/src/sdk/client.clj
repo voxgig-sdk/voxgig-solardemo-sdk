@@ -22,50 +22,118 @@
 (defmethod print-method ::options [a ^java.io.Writer w]
   (let [opts (deref a)]
     (.write w (str "#sdk/options "
-                   (vs/jsonify (core/u-clean (atom {:options opts}) opts) (vs/jm "indent" 0))))))
+                   (vs/jsonify (core/u-clean (or (:ctx (meta a)) (atom {})) opts) (vs/jm "indent" 0))))))
+
+;; A copy of what construction validated whose maps and lists, at every
+;; depth, refuse a write. A function or a feature it holds is the caller's own.
+(defn- fixed [v]
+  (cond
+    (vs/ismap v) (let [o (java.util.LinkedHashMap.)]
+                   (doseq [^java.util.Map$Entry e (.entrySet ^java.util.Map v)]
+                     (.put o (.getKey e) (fixed (.getValue e))))
+                   (java.util.Collections/unmodifiableMap o))
+    (vs/islist v) (java.util.Collections/unmodifiableList
+                   (java.util.ArrayList. ^java.util.Collection (mapv fixed v)))
+    :else v))
+
+;; A reference that refuses any value whose options are not the ones it holds.
+(defn- fix! [ref read held]
+  (set-validator! ref (fn [v]
+                        (or (identical? (read v) held)
+                            (throw (IllegalStateException.
+                                    (str "the client's options are fixed at construction: "
+                                         "build another client for other options")))))))
 
 (defn make-sdk [options]
   (let [options (or options (vs/jm))
         utility (core/make-utility)
-        cfg (config/make-config)
+        cfg (config/shared-config)
         client (with-meta
                  {:features (atom []) :mode (atom "live") :store (atom {})
                   :options (atom (vs/jm) :meta {:type ::options})
-                  :root-ctx (atom nil) :utility utility}
+                  ;; The map the client reads, made once at construction:
+                  ;; options copies it, and :options holds a fixed copy
+                  ;; that takes no write and no other value.
+                  :_options (atom nil :meta {:type ::options})
+                  :root-ctx (atom nil) :utility utility
+                  ;; Signs a redirect hop the transport follows; set by a signing feature.
+                  :signer (atom nil)}
                  {:type ::client})
         rootctx (core/make-context
                  (vs/jm "client" client "utility" utility "config" cfg "options" options "shared" (vs/jm)) nil)
-        validated ((core/uget rootctx :make-options) rootctx)]
+        validated ((core/uget rootctx :make-options) rootctx)
+        held (fixed validated)]
     (reset! (:root-ctx client) rootctx)
-    (reset! (:options client) validated)
-    (when (= true (vs/getpath validated "feature.test.active"))
+    ;; The options print cleans against the registry the root context holds.
+    (alter-meta! (:options client) assoc :ctx rootctx)
+    (alter-meta! (:_options client) assoc :ctx rootctx)
+    (reset! (:_options client) validated)
+    (reset! (:options client) held)
+    (fix! (:options client) identity held)
+    (when (= true (core/feature-option rootctx "test" "active"))
       (reset! (:mode client) "test"))
-    (core/oset! rootctx :options validated)
+    ;; The root context holds the fixed copy too, so no write into its
+    ;; options reaches the maps the option table reads.
+    (core/oset! rootctx :options held)
+    (fix! rootctx :options held)
     ;; Add features in the resolved order (make-options records an explicit
     ;; array order, else defaults to test-first). Ordering matters: the `test`
     ;; feature installs the base mock transport and the features whose model
     ;; declares `transport: 'wrap'` wrap whatever is current, so
     ;; `test` must be added before them to sit at the base of the chain.
-    (let [feature-opts (let [f (core/to-map (vs/getprop validated "feature"))] (or f (vs/jm)))
-          feature-order (let [o (vs/getpath validated "__derived__.featureorder")]
-                          (if (vs/islist o) (vec o) []))]
-      (doseq [fname feature-order]
-        (let [fopts (core/to-map (vs/getprop feature-opts fname))]
-          (when (and fopts (= true (vs/getprop fopts "active")))
-            ((core/uget rootctx :feature-add) rootctx (features/make-feature fname))))))
-    ;; Extension features (feature atoms supplied via options.extend).
-    (let [extend-val (vs/getprop validated "extend")]
-      (when (vs/islist extend-val)
-        (doseq [f (vec extend-val)]
-          (when (instance? clojure.lang.Atom f)
+    (let [extend-val (core/option rootctx (core/OPTION "extend"))
+          extend (if (vs/islist extend-val) (filterv #(instance? clojure.lang.Atom %) (vec extend-val)) [])
+          cfgf (vs/getprop cfg "feature")
+          placed (atom #{})]
+      (doseq [fname (or (core/option rootctx (core/DERIVED "featureorder")) [])]
+        (when (= true (core/feature-option rootctx fname "active"))
+          ;; An active name this SDK does not generate is an extend atom's,
+          ;; which takes the place the order gives its name.
+          (let [carried (when-not (and (vs/ismap cfgf) (some? (vs/getprop cfgf fname)))
+                          (first (filter #(= fname (:name @%)) extend)))]
+            (if (some? carried)
+              (do (swap! placed conj carried)
+                  ((core/uget rootctx :feature-add) rootctx carried))
+              ((core/uget rootctx :feature-add) rootctx (features/make-feature fname))))))
+      ;; An extend atom is active by its option, else by its own flag.
+      (doseq [f extend]
+        (let [fa (core/feature-option rootctx (:name @f) "active")]
+          (when (and (not (contains? @placed f))
+                     (or (true? fa) (and (nil? fa) (true? (:active @f)))))
             ((core/uget rootctx :feature-add) rootctx f)))))
-    ;; Initialise features (init only fires for active ones).
-    (doseq [f (deref (:features client))]
-      ((core/uget rootctx :feature-init) rootctx f))
+    ;; Initialise features (init only fires for active ones). A signer wraps
+    ;; the base transport wherever it sits in the order: it inits after the
+    ;; last base feature and before every wrapping one.
+    (let [role (fn [f] (vs/getpath cfg (vs/jt "feature" (core/feature-get-name f) "transport")))
+          all (vec (deref (:features client)))
+          signers (filterv #(= "sign" (role %)) all)
+          others (filterv #(not= "sign" (role %)) all)
+          at (inc (or (last (keep-indexed #(when (= "base" (role %2)) %1) others)) -1))]
+      (doseq [f (concat (subvec others 0 at) signers (subvec others at))]
+        ((core/uget rootctx :feature-init) rootctx f)))
     ((core/uget rootctx :feature-hook) rootctx "PostConstruct")
     client))
 
-(defn options-map [client] (core/client-options-map client))
+(defn options [client] (core/client-options client))
+
+;; A client's source constructors beyond bytes belong to a plugin of the
+;; binary feature, reached through the client while it is active.
+(defn- plugin-source [client kind plugin args]
+  (let [fa (core/client-track client :_binary)
+        source (when fa ((get @fa "source") kind))]
+    (if (fn? source)
+      (apply source (core/client-root-ctx client) args)
+      (core/sdk-throw (core/ctx-error (core/client-root-ctx client) "binary_feature_inactive"
+                                      (str "binary-" kind " needs the binary feature's " plugin
+                                           ", which this SDK does not have active."))))))
+
+(defn binary-stream
+  ([client stream] (binary-stream client stream nil))
+  ([client stream opts] (plugin-source client "stream" "stream plugin" [stream opts])))
+
+(defn binary-path
+  ([client path] (binary-path client path nil))
+  ([client path opts] (plugin-source client "path" "fs plugin" [path opts])))
 (defn get-utility [client] (core/get-utility client))
 (defn get-root-ctx [client] (core/client-root-ctx client))
 
@@ -74,22 +142,22 @@
         fetchargs (or fetchargs (vs/jm))
         ctrl (let [c (core/to-map (vs/getprop fetchargs "ctrl"))] (if c c (vs/jm)))
         ctx (core/make-context (vs/jm "opname" "prepare" "ctrl" ctrl) (core/client-root-ctx client))
-        opts (deref (:options client))
         path0 (vs/getprop fetchargs "path")
         path (if (string? path0) path0 "")
         method0 (vs/getprop fetchargs "method")
         method (.toUpperCase ^String (if (and (string? method0) (not= "" method0)) method0 "GET")
                              java.util.Locale/ROOT)
-        allow-method (vs/getpath opts "allow.method")
-        _ (when-not (core/allowed? allow-method method)
-            (core/sdk-throw (core/ctx-error ctx "spec_method_allow"
-                                            (str "Method \"" method "\" not allowed by SDK option allow.method value: \""
-                                                 (if (string? allow-method) allow-method "") "\""))))
-        params (let [p (core/to-map (vs/getprop fetchargs "params"))] (if p p (vs/jm)))
+        _ (when-not (core/allows (core/option ctx (core/DERIVED "allowmethod")) method)
+            (let [allow-method (core/option ctx (core/OPTION "allow.method"))]
+              (core/sdk-throw (core/ctx-error ctx "spec_method_allow"
+                                              (str "Method \"" method "\" not allowed by SDK option "
+                                                   (:path (core/OPTION "allow.method")) " value: \""
+                                                   (core/listed allow-method) "\"")))))
+        params (core/direct-params ctx path (core/to-map (vs/getprop fetchargs "params")))
         query (let [q (core/to-map (vs/getprop fetchargs "query"))] (if q q (vs/jm)))
         headers ((core/uget ctx :prepare-headers) ctx)
-        gstr (fn [k] (let [v (vs/getprop opts k)] (if (string? v) v "")))
-        spec (core/make-spec (vs/jm "base" (gstr "base") "prefix" (gstr "prefix") "suffix" (gstr "suffix")
+        gstr (fn [id] (let [v (core/option ctx (core/OPTION id))] (if (string? v) v "")))
+        spec (core/make-spec (vs/jm "base" (gstr "base") "prefix" (gstr "path.prefix") "suffix" (gstr "path.suffix")
                                     "path" path "method" method "params" params "query" query
                                     "headers" headers "body" (vs/getprop fetchargs "body") "step" "start"))]
     (core/oset! ctx :spec spec)
@@ -112,13 +180,13 @@
 
 ;; Is this raw-access op permitted by the SDK's allow.op option?
 (defn- op-allowed? [client op]
-  (core/allowed? (vs/getpath (core/client-options-map client) "allow.op") op))
+  (core/allows (core/option (core/client-root-ctx client) (core/DERIVED "allowop")) op))
 
 (defn- op-denied [client op]
-  (let [allow (vs/getpath (core/client-options-map client) "allow.op")]
+  (let [allow (core/option (core/client-root-ctx client) (core/OPTION "allow.op"))]
     (vs/jm "ok" false
            "err" (str "VoxgigSolardemoSDK: " op ": operation not allowed by"
-                      " SDK option allow.op value: \"" (or allow "") "\""))))
+                      " SDK option " (:path (core/OPTION "allow.op")) " value: \"" (core/listed allow) "\""))))
 
 ;; Ungated request path shared by direct and graphql, each of which checks its
 ;; own allow.op token first. Private, rather than a flag on fetchargs: a
@@ -156,7 +224,12 @@
                                (core/ctx-error ctx "request_status"
                                                (str "request: " status ": " (or (vs/getprop fetched "statusText") ""))))))
                 out (vs/jm "ok" (and (nil? body-err) (>= status 200) (< status 300))
-                           "status" status "headers" headers "data" json-data)]
+                           "status" status "headers" headers "data" json-data)
+                ;; Bytes are not text: decoding them would invent characters.
+                text (if no-body "" (vs/getprop fetched "body"))]
+            (when (and (string? text)
+                       (not (core/binary-response? nil (core/header-value headers "content-type"))))
+              (vs/setprop out "text" text))
             (when body-err (vs/setprop out "err" (core/ucall ctx :clean body-err)))
             out)
           :else (vs/jm "ok" false "err" (core/ctx-error ctx "direct_invalid" "invalid response type")))))))
@@ -213,7 +286,10 @@
   (let [sdkopts (let [c (vs/clone (or sdkopts (vs/jm)))] (if (vs/ismap c) c (vs/jm)))
         testopts (let [c (vs/clone (or testopts (vs/jm)))] (if (vs/ismap c) c (vs/jm)))]
     (.put ^java.util.Map testopts "active" true)
-    (vs/setpath sdkopts "feature.test" testopts)
+    ;; Each test option goes where the model puts it.
+    (vs/setpath sdkopts (str (:path (core/OPTION "feature")) ".test") (vs/jm))
+    (doseq [k (vec (.keySet ^java.util.Map testopts))]
+      (vs/setpath sdkopts (core/feature-path "test" k) (.get ^java.util.Map testopts k)))
     (let [sdk (make-sdk sdkopts)]
       (core/client-set-mode! sdk "test")
       sdk)))

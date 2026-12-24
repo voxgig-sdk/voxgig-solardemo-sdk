@@ -14,6 +14,7 @@ package VoxgigSolardemoUtilities;
 
 our %REGISTRY;
 
+# (HashRef $ctxmap, VoxgigSolardemoContext|undef $basectx) -> VoxgigSolardemoContext
 $REGISTRY{make_context} = sub {
   my ($ctxmap, $basectx) = @_;
   return VoxgigSolardemoContext->new($ctxmap, $basectx);

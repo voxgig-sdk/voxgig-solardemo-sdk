@@ -148,7 +148,7 @@ sub is_control_skipped {
 # "base" in this block would face no competing value and would silently
 # redirect the whole suite - credential included - to another host.
 my %LIVE_RESERVED = map { $_ => 1 }
-  qw(base prefix suffix server apikey secret);
+  qw(base path server apikey token username password key prefix suffix secret);
 
 sub live_client_options {
   my $ctrl = load_test_control();
@@ -268,6 +268,422 @@ sub live_observe {
   die $err if $strict || !$setup->{live};
   Test::More->builder->skip("$label: live run, main.kit.test.live.strict is false: $err");
   return;
+}
+
+# Each option the model sets elsewhere than the generator: from where, to where.
+# Read on first use, so this file loads where no schema.pm is generated.
+my ($OPTION, @TO_PATH, @TO_HOME);
+
+sub option_table {
+  return $OPTION if defined $OPTION;
+  require(Cwd::abs_path("$DIR/../schema.pm"));
+  $OPTION = VoxgigSolardemoSchema::option();
+  my @moved = grep { defined $_->{home} } map { $OPTION->{$_} } sort keys %$OPTION;
+  @TO_PATH = deepest(map { [$_->{home}, $_->{path}] } @moved);
+  @TO_HOME = deepest(map { [$_->{path}, $_->{home}] } @moved);
+  return $OPTION;
+}
+
+sub deepest {
+  my @moves = @_;
+  my @depth = map { $_->[0] =~ tr/.// } @moves;
+  return @moves[ sort { $depth[$b] <=> $depth[$a] || $a <=> $b } 0 .. $#moves ];
+}
+
+# Options a test writes at the generator's paths, at this SDK's model paths.
+sub at_path { option_table(); return moved($_[0], \@TO_PATH) }
+
+# Options this SDK hands back, where the generator sets them.
+sub at_home { option_table(); return moved($_[0], \@TO_HOME) }
+
+# The option ids the first scheme binds, a key or user slot before a secret.
+my @SLOTS = qw(key token user id pass secret);
+my (@BOUND, @ENTRIES, %BYNAME, @NAMES, @QUOTED, %BYKEY);
+
+# Each option by its id, and each active one by each path it was set at (D36).
+# An earlier path several options list names the one the first scheme binds,
+# else the first.
+sub option_index {
+  return if @ENTRIES;
+  my $option = option_table();
+  require(Cwd::abs_path("$DIR/../config.pm")) unless VoxgigSolardemoConfig->can('make_config');
+  my $schemes = VoxgigSolardemoConfig::make_config()->{schemes};
+  @BOUND = slot_ids('ARRAY' eq ref $schemes ? $schemes->[0] : undef);
+  @ENTRIES = map { +{ %{ $option->{$_} }, 'id' => $_ } } sort keys %$option;
+  %BYNAME = map { ($_->{id} => $_) } @ENTRIES;
+  my %bound = map { ($_ => 1) } @BOUND;
+  my $claims = sub { $bound{ $_[0]{id} } ? 0 : 1 };
+  for my $entry (sort { $claims->($a) <=> $claims->($b) || $a->{slot} <=> $b->{slot} } @ENTRIES) {
+    for my $was (@{ $entry->{active} ? $entry->{was} || [] : [] }) {
+      $BYNAME{$was} = $entry unless defined $BYNAME{$was} && $BYNAME{$was}{active};
+    }
+  }
+  @NAMES = sort keys %BYNAME;
+  # The earlier names a message can quote: camel-cased or dotted, never a word.
+  @QUOTED = sort { length($b) <=> length($a) || $a cmp $b }
+    grep { $_ ne $BYNAME{$_}{id} && /[A-Z.]/ } @NAMES;
+  # A feature's option by the key its source reads, where no id or earlier
+  # path names it.
+  for my $entry (grep { $_->{active} && defined $_->{feature} } @ENTRIES) {
+    my $key = "feature.$entry->{feature}.$entry->{key}";
+    $BYKEY{$key} = $entry->{id} unless defined $BYNAME{$key};
+  }
+  return;
+}
+
+# Where this SDK sets an option a test names by its id or by a path it was
+# set at. A name no option has, beneath one that has, follows it.
+sub path_of {
+  my ($name) = @_;
+  option_index();
+  my ($head) = sort { length($b) <=> length($a) } grep { $name eq $_ || 0 == index($name, "$_.") } @NAMES;
+  return defined $head ? $BYNAME{$head}{path} . substr($name, length $head) : renamed($name, \@TO_PATH);
+}
+
+sub home_of { option_table(); return renamed($_[0], \@TO_HOME) }
+
+# Where this SDK sets the options the first scheme binds, a key or user first.
+sub bound {
+  option_index();
+  return map { path_of($_) } @BOUND;
+}
+
+# The options that give a scheme, the first by default, a credential, at
+# their ids: its first slot takes `value`, its second `second`.
+sub credential {
+  my ($value, $second, $scheme) = @_;
+  option_index();
+  my @ids = defined $scheme ? slot_ids($scheme) : @BOUND;
+  my $opts = {};
+  for my $i (0 .. $#ids) {
+    my $val = 0 == $i ? $value : 1 == $i ? $second : undef;
+    place($opts, $ids[$i], $val) if defined $val;
+  }
+  return $opts;
+}
+
+# A value at a dotted path, merged with a map already there unless it replaces it.
+sub place {
+  my ($node, $path, $value, $replace) = @_;
+  my @keys = split /\./, $path;
+  my $last = pop @keys;
+  for my $key (@keys) {
+    $node->{$key} = {} unless 'HASH' eq ref $node->{$key};
+    $node = $node->{$key};
+  }
+  my $here = $node->{$last};
+  $node->{$last} = !$replace && 'HASH' eq ref $here && 'HASH' eq ref $value ? { %$here, %$value } : $value;
+  return;
+}
+
+# A value's kind as the option table's former forms name it: perl's undef is
+# null, and a corpus boolean is JSON::PP's.
+sub kind_of {
+  my ($val) = @_;
+  return 'null' if !defined $val || Voxgig::Struct::is_jnull($val);
+  return 'boolean' if Scalar::Util::blessed($val) && $val->isa('JSON::PP::Boolean');
+  my $type = Voxgig::Struct::typify($val);
+  return 'list' if $type & Voxgig::Struct::T_list();
+  return 'map' if $type & Voxgig::Struct::T_map();
+  return 'boolean' if $type & Voxgig::Struct::T_boolean();
+  return 'number' if $type & Voxgig::Struct::T_number();
+  return 'string' if $type & Voxgig::Struct::T_string();
+  return 'other';
+}
+
+# A value a corpus case gives in an earlier form, given to `into` in today's:
+# true where it was one. A map replaced a scalar where it holds keys no option
+# has; a number sets each leaf of the map that replaced it; a string sets a
+# list of its comma-separated parts, or a number; null switches it off.
+sub former {
+  my ($name, $value, $into) = @_;
+  option_index();
+  my $kind = kind_of($value);
+  my $map = 'map' ne $kind || grep {
+    my $sub = "$name.$_";
+    !grep { $sub eq $_ || 0 == index($_, "$sub.") } @NAMES;
+  } keys %$value;
+  my $path = path_of($name);
+  my ($entry) = grep {
+    my $earlier = $_->{earlier};
+    'HASH' eq ref $earlier && defined $earlier->{at} && ($name eq $earlier->{at} || $path eq $earlier->{at})
+      && $kind eq ($earlier->{from} // '') && $map
+  } @ENTRIES;
+  return 0 unless defined $entry;
+  if ('option_moved' eq $entry->{earlier}{code}) {
+    $into->($entry->{id}, $value);
+  }
+  elsif ('null' eq $kind) {
+    $into->("$name.active", Voxgig::Struct::JFALSE());
+  }
+  elsif ($entry->{id} ne $name) {
+    $into->($_->{id}, $value) for grep { $_->{active} && 0 == index($_->{id}, "$name.") } @ENTRIES;
+  }
+  else {
+    $into->($entry->{id}, 'ARRAY' eq ref $entry->{default}
+      ? [ grep { '' ne $_ } map { s/^\s+|\s+$//gr } split /,/, "$value" ] : 0 + $value);
+  }
+  return 1;
+}
+
+# The options a corpus case writes (D36), where this SDK sets them: each named
+# by its id or a path it was set at, in today's form; one this SDK does not
+# take, a retired one among them, is left out. A feature's options in the
+# array form of `feature` stay in its entry.
+sub translated {
+  my ($opts) = @_;
+  option_index();
+  $opts = {} unless 'HASH' eq ref $opts;
+  my $out = {};
+  my $visit;
+  $visit = sub {
+    my ($node, $prefix, $into) = @_;
+    for my $key (sort keys %$node) {
+      my $name = '' eq $prefix ? $key : "$prefix.$key";
+      my $value = $node->{$key};
+      next if former($name, $value, $into);
+      if ('HASH' eq ref $value && %$value && grep { 0 == index($_, "$name.") } @NAMES) {
+        $visit->($value, $name, $into);
+      }
+      elsif (!defined $BYNAME{$name} || !defined $BYNAME{$name}{active} || $BYNAME{$name}{active}) {
+        $into->($name, $value);
+      }
+    }
+  };
+  my $at = sub { path_of($BYKEY{ $_[0] } // $_[0]) };
+  my $feature = 'ARRAY' eq ref $opts->{feature} ? $opts->{feature} : undef;
+  my %rest = %$opts;
+  delete $rest{feature} if defined $feature;
+  $visit->(\%rest, '', sub { place($out, $at->($_[0]), $_[1]) });
+  if (defined $feature) {
+    my $block = path_of('feature') . '.';
+    place($out, path_of('feature'), [ map {
+      my $item = $_;
+      if ('HASH' ne ref $item || !defined $item->{name} || ref $item->{name}) {
+        $item;
+      }
+      else {
+        my $entry = { 'name' => $item->{name} };
+        my $own = $block . $item->{name} . '.';
+        my %fopts = %$item;
+        delete $fopts{name};
+        $visit->(\%fopts, "feature.$item->{name}", sub {
+          my ($key, $value) = @_;
+          my $path = $at->($key);
+          0 == index($path, $own) ? place($entry, substr($path, length $own), $value) : place($out, $path, $value);
+        });
+        $entry;
+      }
+    } @$feature ], 1);
+  }
+  return $out;
+}
+
+sub renamed {
+  my ($path, $moves) = @_;
+  my ($found) = sort { length($b->[0]) <=> length($a->[0]) }
+    grep { $path eq $_->[0] || 0 == index($path, $_->[0] . '.') } @$moves;
+  return defined $found ? $found->[1] . substr($path, length $found->[0]) : $path;
+}
+
+# Deepest first, each value leaves the maps it emptied and merges into a map
+# already at its new path. A feature list is moved as the map it names.
+sub moved {
+  my ($opts, $moves) = @_;
+  return $opts unless @$moves && 'HASH' eq ref $opts;
+  my $out = copied($opts);
+  my $named = sub { 'HASH' eq ref $_[0] && defined $_[0]{name} && !ref $_[0]{name} };
+  my $flist = 'ARRAY' eq ref $out->{feature} ? $out->{feature} : undef;
+  if (defined $flist) {
+    $out->{feature} = { map {
+      my %item = %{ copied($_) };
+      delete $item{name};
+      ($_->{name} => \%item);
+    } grep { $named->($_) } @$flist };
+  }
+  for my $move (@$moves) {
+    my ($found, $val) = take($out, [split /\./, $move->[0]]);
+    put($out, [split /\./, $move->[1]], $val) if $found;
+  }
+  if (defined $flist) {
+    my $fmap = 'HASH' eq ref $out->{feature} ? $out->{feature} : {};
+    my $held = sub { 'HASH' eq ref $fmap->{$_[0]} ? %{ $fmap->{$_[0]} } : () };
+    my %listed = map { $named->($_) ? ($_->{name} => 1) : () } @$flist;
+    $out->{feature} = [
+      (map { $named->($_) ? +{ 'name' => $_->{name}, $held->($_->{name}) } : $_ } @$flist),
+      (map { +{ 'name' => $_, $held->($_) } } grep { !$listed{$_} } sort keys %$fmap),
+    ];
+  }
+  return $out;
+}
+
+sub copied {
+  my ($val) = @_;
+  return 'HASH' eq ref $val ? { map { ($_ => copied($val->{$_})) } keys %$val } : $val;
+}
+
+# Whether the value was there, even as undef, and the value.
+sub take {
+  my ($node, $keys) = @_;
+  my @chain = ($node);
+  for my $key (@$keys[0 .. $#$keys - 1]) {
+    $node = $node->{$key};
+    return (0) unless 'HASH' eq ref $node;
+    push @chain, $node;
+  }
+  return (0) unless exists $node->{ $keys->[-1] };
+  my $val = delete $node->{ $keys->[-1] };
+  for (my $i = $#chain; 0 < $i && !%{ $chain[$i] }; $i--) {
+    delete $chain[$i - 1]{ $keys->[$i - 1] };
+  }
+  return (1, $val);
+}
+
+sub put {
+  my ($node, $keys, $val) = @_;
+  for my $key (@$keys[0 .. $#$keys - 1]) {
+    $node->{$key} = {} unless 'HASH' eq ref $node->{$key};
+    $node = $node->{$key};
+  }
+  my $last = $keys->[-1];
+  $node->{$last} = 'HASH' eq ref $node->{$last} && 'HASH' eq ref $val
+    ? { %$val, %{ $node->{$last} } } : $val;
+  return;
+}
+
+# A client with features of a test's own, given as `extend`. Where this SDK
+# retires that option, each active one joins the client after construction,
+# at the end of its features, as the constructor would have added it.
+sub extended_client {
+  my ($opts) = @_;
+  my $placed = at_path($opts);
+  my $extend = 'HASH' eq ref $placed ? $placed->{extend} : undef;
+  my $entry = option_table()->{extend};
+  return VoxgigSolardemoSDK->new($placed)
+    unless 'HASH' eq ref $entry && defined $entry->{retired} && 'ARRAY' eq ref $extend;
+  my %rest = %$placed;
+  delete $rest{extend};
+  my $client = VoxgigSolardemoSDK->new(\%rest);
+  for my $f (@$extend) {
+    my $active = Scalar::Util::blessed($f) && $f->can('get_active') ? $f->get_active
+      : 'HASH' eq ref $f ? $f->{active} : undef;
+    $client->{_utility}{feature_add}->($client->{_rootctx}, $f)
+      if VoxgigSolardemoHelpers::is_true($active);
+  }
+  return $client;
+}
+
+# A message naming an option by an earlier name, naming it as this SDK sets it.
+sub renamed_text {
+  my ($text) = @_;
+  option_index();
+  for my $name (@QUOTED) {
+    my $path = $BYNAME{$name}{path};
+    $text =~ s/(?<![\w.\$])\Q$name\E(?![\w\$])/$path/g;
+  }
+  return $text;
+}
+
+sub walk {
+  my ($node, $path) = @_;
+  for my $key (split /\./, $path) {
+    return undef unless 'HASH' eq ref $node;
+    $node = $node->{$key};
+  }
+  return $node;
+}
+
+# The scheme a client of these options (at their paths) uses.
+sub scheme_of {
+  my ($opts) = @_;
+  $opts = {} unless 'HASH' eq ref $opts;
+  my $scope = {};
+  for my $id ('auth.active', 'auth.scheme', 'server.name', 'base') {
+    my $val = walk($opts, path_of($id));
+    place($scope, path_of($id), $val) if defined $val;
+  }
+  my $name = walk(VoxgigSolardemoSDK->test(undef, $scope)->options(), path_of('auth.scheme'));
+  return undef unless defined $name;
+  my ($scheme) = grep { 'HASH' eq ref $_ && ($_->{name} // '') eq $name }
+    @{ VoxgigSolardemoConfig::make_config()->{schemes} // [] };
+  return $scheme;
+}
+
+# Whether a client of these options would sign.
+sub signs {
+  my $scheme = scheme_of($_[0]);
+  return defined $scheme && 'hmac' eq ($scheme->{kind} // '') ? 1 : 0;
+}
+
+# The kinds of scheme that place a credential, and those that send it as given.
+use constant PLACING => ['apikey', 'bearer', 'basic'];
+use constant RAW => ['apikey', 'bearer'];
+
+# A scheme's options by slot, the credential's slot first.
+sub slot_ids {
+  my ($scheme) = @_;
+  my $slot = 'HASH' eq ref $scheme && 'HASH' eq ref $scheme->{slot} ? $scheme->{slot} : {};
+  my %rank = map { ($SLOTS[$_] => $_) } 0 .. $#SLOTS;
+  return map { $slot->{$_} } sort { ($rank{$a} // @SLOTS) <=> ($rank{$b} // @SLOTS) } keys %$slot;
+}
+
+# A test of where the credential goes needs a scheme of one of `kinds`.
+# Options whose client would use another are pinned to the first declared
+# scheme of those kinds placing it where the primary does, each credential
+# moved to the option of the same slot there; undef where there is none.
+sub keyed {
+  my ($opts, $kinds) = @_;
+  $opts = {} unless 'HASH' eq ref $opts;
+  my %kind = map { ($_ => 1) } @{ $kinds // PLACING };
+  my $schemes = VoxgigSolardemoConfig::make_config()->{schemes} // [];
+  my $chosen = scheme_of($opts);
+  return $opts if !defined $chosen || $kind{ $chosen->{kind} // '' };
+  my $where = sub {
+    my ($scheme) = @_;
+    ('HASH' eq ref $scheme && 'HASH' eq ref $scheme->{auth} ? $scheme->{auth}{in} : undef) // 'header';
+  };
+  my ($scheme) = grep { $kind{ $_->{kind} // '' } && $where->($_) eq $where->($schemes->[0]) } @$schemes;
+  return undef unless defined $scheme;
+  my $option = option_table();
+  my $out = copied($opts);
+  my @to = slot_ids($scheme);
+  my @values = map { [ take($out, [split /\./, $option->{$_}{path}]) ] } slot_ids($chosen);
+  place($out, path_of('auth.scheme'), $scheme->{name});
+  for my $i (0 .. $#values) {
+    my ($found, $value) = @{ $values[$i] };
+    place($out, $option->{ $to[$i] }{path}, $value) if $found && defined $to[$i];
+  }
+  return $out;
+}
+
+# Why a test of where the credential goes skips: no scheme places one where
+# the client signs, or each that does encodes the key a raw case sends as given.
+use constant UNKEYED => 'a client of these options signs, and this SDK declares no scheme '
+  . 'placing a credential where its primary does';
+
+use constant UNRAW => 'this SDK declares no scheme sending a key as given where its primary '
+  . 'places one';
+
+
+# A client that would sign is refused while the signer is off, so where this
+# SDK carries the signer these options switch it on, as a caller would.
+sub signed {
+  my ($opts) = @_;
+  $opts = {} unless 'HASH' eq ref $opts;
+  my $features = VoxgigSolardemoConfig::make_config()->{feature};
+  return $opts unless 'HASH' eq ref $features && defined $features->{hmac} && signs($opts);
+  my %feature = ('HASH' eq ref $opts->{feature} ? %{ $opts->{feature} } : ());
+  my %hmac = ('HASH' eq ref $feature{hmac} ? %{ $feature{hmac} } : (), 'active' => 1);
+  return { %$opts, 'feature' => { %feature, 'hmac' => \%hmac } };
+}
+
+# The content a file flow moves, by the rule apidef writes its steps with:
+# bytes as a byte string, text as characters.
+sub file_content {
+  my ($content, $size, $seed) = @_;
+  my $n = 'text' eq $content ? 96 : 256;
+  my @k = map { ($seed + 7 * int($_ / 2)) % $n } 0 .. $size - 1;
+  return 'text' eq $content ? join('', map { 95 == $_ ? "\n" : chr(32 + $_) } @k) : pack('C*', @k);
 }
 
 1;

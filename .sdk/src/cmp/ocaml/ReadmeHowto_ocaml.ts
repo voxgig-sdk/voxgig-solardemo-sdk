@@ -1,12 +1,17 @@
 
-import { cmp, Content, canonScalarKey, entityIdField, pickExampleEntity, matchExampleItems, requestExampleItems, cdTarget, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, canonScalarKey, entityIdField, pickExampleEntity, matchExampleItems, requestExampleItems, cdTarget, directRoute, entityListVar, fact, stringLiteral, credentialIds, optionPairs, optionPath } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
-import { ocamlListMatch, ocamlOpField, ocamlVarName, ocamlString } from './utility_ocaml'
+import { ocamlListMatch, ocamlOpField, ocamlOptions, ocamlVarName, ocamlString } from './utility_ocaml'
+
+import { LANG } from './Language_ocaml'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 // A type-correct OCaml `value` literal for a field's canonical type.
@@ -24,6 +29,16 @@ function ocamlLit(type: any): string {
 const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const { target, ctx$: { model } } = props
   const dx = directRoute(model)
+
+  const ENVVAR = fact(model.main[KIT], 'env')
+  // The options a required credential needs, read as the quick start reads them.
+  const required: string[] = fact(model.main[KIT], 'auth').credential
+  const [credId, secretId] = credentialIds(model)
+  const credential: [string, any][] = [[credId, ENVVAR.apikey], [secretId, ENVVAR.secret]]
+    .filter(([id]) => null != id && required.includes(optionPath(model, id) as string))
+    .map(([id, env]) => [id, `Str (Sys.getenv "${env}")`])
+  const fetchClient = 'Sdk_client.make (' + ocamlOptions(optionPairs(model, [...credential,
+    ['base', 'Str "http://localhost:8080"'], ['system.fetch', 'mock_fetch']]), '') + ')'
 
   const entity = getModelPath(model, `main.${KIT}.entity`)
   // Pick an entity with a real op (prefer a read op) — never fabricate a
@@ -56,8 +71,8 @@ const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const testModeExample = primaryOp
     ? ('list' === primaryOp
       ? `(* Entity ops resolve to the ENTITY (list: one per record) and raise on error. *)
-  let ${fn}s = (Sdk_client.${fn} client Noval).${field} ${testArg} Noval in
-  List.iter (fun e -> print_endline (stringify (e.e_data_get ()))) ${fn}s  (* the mock records *)`
+  let ${entityListVar(fn, LANG)} = (Sdk_client.${fn} client Noval).${field} ${testArg} Noval in
+  List.iter (fun e -> print_endline (stringify (e.e_data_get ()))) ${entityListVar(fn, LANG)}  (* the mock records *)`
       : `(* Entity ops resolve to the ENTITY and raise on error. *)
   let ${fn} = (Sdk_client.${fn} client Noval).${field} ${testArg} Noval in
   print_endline (stringify (${fn}.e_data_get ()))  (* the mock response record *)`)
@@ -70,9 +85,9 @@ For endpoints not covered by entity methods:
 
 \`\`\`ocaml
 let result = Sdk_client.direct client (jo [
-    ("path", Str "${dx.path}");
+    ("path", Str ${lit(dx.path)});
     ("method", Str "${dx.method}");
-    ("params", jo [("${dx.param}", Str "example")]);
+    ("params", jo [(${lit(dx.param)}, Str "example")]);
 ]) in
 (match getp result "ok" with
  | Bool true ->
@@ -90,9 +105,9 @@ let result = Sdk_client.direct client (jo [
 \`\`\`ocaml
 (* prepare returns the fetch definition and raises on error. *)
 let fetchdef = Sdk_client.prepare client (jo [
-    ("path", Str "${dx.path}");
+    ("path", Str ${lit(dx.path)});
     ("method", Str "${dx.method}");
-    ("params", jo [("${dx.param}", Str "example")]);
+    ("params", jo [(${lit(dx.param)}, Str "example")]);
 ]) in
 print_endline (stringify (getp fetchdef "url"));
 print_endline (stringify (getp fetchdef "method"));
@@ -117,10 +132,7 @@ Replace the HTTP transport with your own function:
 let mock_fetch = Func (fun _ _args _ _ ->
     jo [("status", Num 200.); ("statusText", Str "OK"); ("headers", empty_map ());
         ("json", json_thunk (jo [("id", Str "mock01")]))]) in
-let client = Sdk_client.make (jo [
-    ("base", Str "http://localhost:8080");
-    ("system", jo [("fetch", mock_fetch)]);
-]) in
+let client = ${fetchClient} in
 ignore client
 \`\`\`
 

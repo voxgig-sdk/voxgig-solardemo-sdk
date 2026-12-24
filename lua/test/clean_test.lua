@@ -3,11 +3,14 @@
 -- The canary sweep: every credential slot holds a distinctive value, every
 -- diagnostic feature this SDK ships is switched on with a capturing sink, a
 -- real operation runs through every outcome, and every string that leaves
--- is searched for the canaries and their encoded forms; a second sweep does
--- the same for a body of bytes. With clean off the canary MUST show.
+-- is searched for the canaries and their encoded forms; further sweeps do
+-- the same for a body of bytes, a response of bytes and a capability URL.
+-- With clean off the canary MUST show.
 
 local json = require("dkjson")
+local vs = require("utility.struct.struct")
 local sdk = require("voxgig-solardemo_sdk")
+local runner = require("test.runner")
 local BaseFeature = require("feature.base_feature")
 
 
@@ -20,13 +23,19 @@ local AUTH = {
 }
 
 local CANARY = {
-  apikey = "CANARY-APIKEY-k9x2m7q4p1",
+  credential = "CANARY-APIKEY-k9x2m7q4p1",
   secret = "CANARY-SECRET-w3e8r5t2y6",
   header = "CANARY-HEADER-z1x4c7v0b3",
   value = "CANARY-VALUE-n5m8b2v9c4",
 }
 
 local MASK = "[redacted]"
+
+-- Busted's progress marks share stdout, so a suite line starts a line of
+-- its own.
+local function say(line)
+  io.write("\n", line, "\n")
+end
 
 
 local B64_ALPHABET =
@@ -69,12 +78,12 @@ end
 
 -- Every form a canary can travel in.
 local FORMS = {}
-for _, v in ipairs({ CANARY.apikey, CANARY.secret, CANARY.header, CANARY.value }) do
+for _, v in ipairs({ CANARY.credential, CANARY.secret, CANARY.header, CANARY.value }) do
   FORMS[#FORMS + 1] = v
   FORMS[#FORMS + 1] = base64(v)
   FORMS[#FORMS + 1] = percent(v)
 end
-FORMS[#FORMS + 1] = base64(CANARY.apikey .. ":" .. CANARY.secret)
+FORMS[#FORMS + 1] = base64(CANARY.credential .. ":" .. CANARY.secret)
 
 
 -- The marker a body of bytes carries.
@@ -305,7 +314,7 @@ end
 function StreamThrowFeature:init(_ctx, _options) end
 function StreamThrowFeature:PreDone(ctx)
   ctx.result.stream = function()
-    return function() error("stream saw " .. CANARY.apikey) end
+    return function() error("stream saw " .. CANARY.credential) end
   end
 end
 
@@ -415,14 +424,39 @@ local function has_feature(name)
 end
 
 
--- Offline, as every generated suite is: the test OPTION resolves a required
--- server variable to test-<name>, and installs no transport.
+-- Offline, as every generated suite is: test mode resolves a required server
+-- variable to test-<name>, and with the test feature off the scenario's own
+-- transport answers.
 local function offline(opts)
   local out = {}
   for k, v in pairs(opts) do
     out[k] = v
   end
+  if has_feature("test") then
+    local feature = {}
+    for k, v in pairs(type(opts.feature) == "table" and opts.feature or {}) do
+      feature[k] = v
+    end
+    local test = { active = false }
+    for k, v in pairs(type(feature.test) == "table" and feature.test or {}) do
+      test[k] = v
+    end
+    feature.test = test
+    out.feature = feature
+  end
   out.test = { active = true }
+  return out
+end
+
+
+-- The maps given, each over those before it, as a spread writes them.
+local function spread(...)
+  local out = {}
+  for i = 1, select("#", ...) do
+    for k, v in pairs(select(i, ...) or {}) do
+      out[k] = v
+    end
+  end
   return out
 end
 
@@ -430,7 +464,7 @@ end
 -- A client the sweep cannot build leaves nothing swept: a harness error, not
 -- a leak.
 local function construct(opts)
-  local ok, client = pcall(sdk.new, offline(opts))
+  local ok, client = pcall(runner.extended_client, offline(opts))
   if not ok then
     error("clean harness: the client could not be constructed, so nothing was swept: " ..
       tostring(client), 0)
@@ -439,7 +473,34 @@ local function construct(opts)
 end
 
 
-local function make_sdk(scenario, sinks, cleanopts, extra, auth)
+-- The options the client's scheme binds, its credential's first.
+local KEYS = runner.slot_ids(runner.scheme_of())
+
+-- The values a sweep's client registers. Where the client takes no
+-- credential, nothing else registers the credential canary the scenarios quote.
+local VALUES = { CANARY.value }
+if #KEYS == 0 then
+  VALUES[#VALUES + 1] = CANARY.credential
+end
+
+
+-- A signing scheme places no credential in the request: its signature is
+-- written on the transport's own copy, which no diagnostic reads.
+local function signs()
+  local client = construct(runner.credential(CANARY.credential, CANARY.secret))
+  local name = vs.getpath(runner.at_home(client:options()), "auth.scheme")
+  local schemes = vs.getpath(client:get_root_ctx().config, "schemes")
+  for _, s in ipairs(type(schemes) == "table" and schemes or {}) do
+    if s.name == name and s.kind == "hmac" then
+      return true
+    end
+  end
+  return false
+end
+
+
+-- Every diagnostic feature this SDK ships, on, with a capturing sink.
+local function diagnostics(sinks)
   local function capture(name)
     return function(rec) append(sinks, surfaces(name, rec)) end
   end
@@ -453,7 +514,7 @@ local function make_sdk(scenario, sinks, cleanopts, extra, auth)
     feature.log = { active = true, logger = logger }
   end
   if has_feature("debug") then
-    feature.debug = { active = true, onEntry = capture("debug") }
+    feature.debug = { active = true, trace = true, sink = capture("debug") }
   end
   if has_feature("audit") then
     feature.audit = { active = true, sink = capture("audit") }
@@ -470,8 +531,14 @@ local function make_sdk(scenario, sinks, cleanopts, extra, auth)
   if has_feature("clienttrack") then
     feature.clienttrack = { active = true }
   end
+  return feature
+end
 
-  local clean = { values = CANARY.value }
+
+local function make_sdk(scenario, sinks, cleanopts, extra, auth)
+  local feature = diagnostics(sinks)
+
+  local clean = { values = { table.unpack(VALUES) } }
   for k, v in pairs(cleanopts or {}) do
     clean[k] = v
   end
@@ -481,9 +548,7 @@ local function make_sdk(scenario, sinks, cleanopts, extra, auth)
     extend[#extend + 1] = f
   end
 
-  return construct({
-    apikey = CANARY.apikey,
-    secret = CANARY.secret,
+  return construct(spread(runner.credential(CANARY.credential, CANARY.secret), {
     headers = { ["X-Custom-Token"] = CANARY.header },
     clean = clean,
     feature = feature,
@@ -492,17 +557,16 @@ local function make_sdk(scenario, sinks, cleanopts, extra, auth)
       fetcher = function(_ctx, url, fetchdef) return scenario.respond(url, fetchdef) end,
     },
     auth = auth,
-  })
+  }))
 end
 
 
 -- The first operation that completes against a plain 200: with no
 -- arguments, else with every path parameter its points declare filled in.
 local function usable_op()
-  local plain = construct({
-    apikey = CANARY.apikey,
+  local plain = construct(spread(runner.credential(CANARY.credential), {
     utility = { fetcher = function() return response(200, { id = "i1" }) end },
-  })
+  }))
   local config = require("config_shared")()
   local entities = type(config.entity) == "table" and config.entity or {}
 
@@ -557,8 +621,26 @@ end
 
 -- The first operation with a point that sends a raw body the model marks
 -- binary, with every path parameter of that point filled in.
+-- What a call on a point must give: each path parameter, and each field its
+-- selector requires.
+local function given(point)
+  local match = {}
+  local params = type(point.args) == "table" and point.args.params or nil
+  for _, p in ipairs(type(params) == "table" and params or {}) do
+    if type(p) == "table" and type(p.name) == "string" then
+      match[p.name] = "p1"
+    end
+  end
+  local exist = type(point.select) == "table" and point.select.exist or nil
+  for _, name in ipairs(type(exist) == "table" and exist or {}) do
+    match[name] = match[name] or "p1"
+  end
+  return match
+end
+
+
 local function binary_op()
-  local plain = construct({ apikey = CANARY.apikey })
+  local plain = construct(runner.credential(CANARY.credential))
   local config = require("config_shared")()
   local entities = type(config.entity) == "table" and config.entity or {}
 
@@ -588,13 +670,7 @@ local function binary_op()
           if type(body) == "table" and body.kind == "raw" and body.binary == true
             and type(inst[op]) == "function"
           then
-            local match = {}
-            local params = type(point.args) == "table" and point.args.params or nil
-            for _, p in ipairs(type(params) == "table" and params or {}) do
-              if type(p) == "table" and type(p.name) == "string" then
-                match[p.name] = "p1"
-              end
-            end
+            local match = given(point)
             local action = type(point.select) == "table" and point.select["$action"] or nil
             if action ~= nil then
               match["$action"] = action
@@ -640,6 +716,278 @@ local function drive(client, target, ctrl, sinks, data)
 end
 
 
+-- A capability URL: another origin's presigned address, with a marker in its
+-- path and in a query value.
+local CAP_HOST = "files.example.net"
+local CAP_PATH = "CANARY-CAPPATH-r6t1y8u3i5"
+local CAP_SIG = "CANARY-CAPSIG-o2p7a4s9d3"
+local CAPABILITY = "https://" .. CAP_HOST .. "/" .. CAP_PATH .. "/object.bin?sig=" .. CAP_SIG .. "&x=1"
+
+local CAP_FORMS = {}
+for _, v in ipairs({ CAP_PATH, CAP_SIG }) do
+  CAP_FORMS[#CAP_FORMS + 1] = v
+  CAP_FORMS[#CAP_FORMS + 1] = base64(v)
+  CAP_FORMS[#CAP_FORMS + 1] = percent(v)
+end
+
+local function capability_leaks(text)
+  local found = {}
+  for _, f in ipairs(CAP_FORMS) do
+    if string.find(text, f, 1, true) ~= nil then
+      found[#found + 1] = f
+    end
+  end
+  return found
+end
+
+
+-- Every transfer this SDK can make, as the generator defines a slot: a read
+-- is a load whose point answers raw bytes; a write the first of update, patch
+-- and create whose point sends them, an unnamed one only beside an unnamed
+-- read.
+local function binary_slots()
+  local plain = construct(runner.credential(CANARY.credential))
+  local config = require("config_shared")()
+  local entities = type(config.entity) == "table" and config.entity or {}
+
+  local accessors = {}
+  for k, v in pairs(getmetatable(plain)) do
+    if type(k) == "string" and string.match(k, "^%u") and type(v) == "function" then
+      accessors[#accessors + 1] = k
+    end
+  end
+  table.sort(accessors)
+
+  local function raw(side)
+    return type(side) == "table" and side.kind == "raw" and side.binary == true
+  end
+  local function named(point)
+    local select = type(point.select) == "table" and point.select or {}
+    return type(select["$action"]) == "string" and select["$action"] or ""
+  end
+
+  local out = {}
+  for _, accessor in ipairs(accessors) do
+    local ok, inst = pcall(plain[accessor], plain)
+    if ok and type(inst) == "table" and type(inst.get_name) == "function"
+      and type(entities[inst:get_name()]) == "table"
+    then
+      local opdefs = entities[inst:get_name()].op or {}
+      local function points(op)
+        local list = type(opdefs[op]) == "table" and opdefs[op].points or nil
+        return type(list) == "table" and list or {}
+      end
+      local found, reads = {}, {}
+      for _, point in ipairs(points("load")) do
+        local slot = type(point) == "table" and named(point) or nil
+        if slot ~= nil and raw(point.response) and reads[slot] == nil then
+          reads[slot] = true
+          found[#found + 1] = { slot = slot, way = "read", point = point, media = point.response.media }
+        end
+      end
+      local writes = {}
+      for _, op in ipairs({ "update", "patch", "create" }) do
+        for _, point in ipairs(points(op)) do
+          local slot = type(point) == "table" and named(point) or nil
+          if slot ~= nil and raw(point.body) and writes[slot] == nil and (slot ~= "" or reads[""]) then
+            writes[slot] = true
+            found[#found + 1] = { slot = slot, way = "write", point = point, media = point.body.media }
+          end
+        end
+      end
+      for _, f in ipairs(found) do
+        out[#out + 1] = { accessor = accessor, slot = f.slot, way = f.way, match = given(f.point),
+          media = f.media }
+      end
+    end
+  end
+  return out
+end
+
+
+-- What the other origin answers once the redirect is followed. The denied
+-- body is written unescaped, as a server writes it.
+local function far_answer(status, body, ctype, url)
+  return { status = status, body = body,
+    headers = { ["content-type"] = ctype, ["content-location"] = url,
+      ["content-length"] = tostring(#body) } }
+end
+
+local FAR = {
+  { name = "ok", answer = function(url, slot)
+    if slot.way == "read" then
+      return far_answer(200, CONTENT, slot.media, url)
+    end
+    return far_answer(200, '{"id":"p1"}', "application/json", url)
+  end },
+  { name = "denied", answer = function(url)
+    return far_answer(403, '{"error":"signature expired","url":"' .. url .. '"}',
+      "application/json", url)
+  end },
+  { name = "transport", answer = function(url)
+    return { fail = 'connection reset (URL was: "' .. url .. '")' }
+  end },
+}
+
+
+-- Whether the SDK's own transport can run here: it needs LuaSocket, and
+-- LuaSec for https.
+local function live_transport()
+  local http_ok = pcall(require, "socket.http")
+  local ssl_ok = pcall(require, "ssl")
+  return http_ok and ssl_ok
+end
+
+
+local function drain(source)
+  if type(source) == "function" then
+    while source() ~= nil do end
+  end
+end
+
+
+-- LuaSocket, scripted where the SDK's transport hands it the built request:
+-- the API redirects every transfer to the capability URL, and that origin
+-- answers as far does. http.request sends a request and http.open reads a
+-- download as it arrives, so both stand in, each in its own shape.
+local function with_transport(far, slot, hops, fn)
+  local http = require("socket.http")
+  local request, open = http.request, http.open
+
+  local function answer(url, method)
+    hops[#hops + 1] = url
+    if string.sub(url, 1, #CAP_HOST + 9) ~= "https://" .. CAP_HOST .. "/" then
+      local get = method == "GET" or method == "HEAD"
+      return { status = get and 302 or 307, body = "",
+        headers = { location = CAPABILITY, ["content-length"] = "0" } }
+    end
+    return far.answer(url, slot)
+  end
+
+  http.request = function(reqt)
+    drain(reqt.source)
+    local a = answer(reqt.url, string.upper(reqt.method or "GET"))
+    if a.fail ~= nil then
+      return nil, a.fail
+    end
+    if type(reqt.sink) == "function" then
+      reqt.sink(a.body)
+      reqt.sink(nil)
+    end
+    return 1, a.status, a.headers, "HTTP/1.1 " .. a.status
+  end
+
+  http.open = function(host, port)
+    local url, method, a
+    local left = ""
+    local conn = {
+      c = {
+        settimeout = function() end,
+        receive = function(_, max)
+          if left == "" then
+            return nil, "closed", ""
+          end
+          local n = type(max) == "number" and max or #left
+          local chunk = string.sub(left, 1, n)
+          left = string.sub(left, n + 1)
+          return chunk
+        end,
+      },
+    }
+    function conn:sendrequestline(m, uri)
+      method = string.upper(m)
+      url = "https://" .. host .. ((port == 443 or port == nil) and "" or ":" .. port) .. uri
+    end
+    function conn:sendheaders() end
+    function conn:sendbody(_, source) drain(source) end
+    function conn:receivestatusline()
+      a = answer(url, method)
+      if a.fail ~= nil then
+        error(a.fail, 0)
+      end
+      left = a.body
+      return a.status
+    end
+    function conn:receiveheaders() return a.headers end
+    function conn:close() end
+    return conn
+  end
+
+  local ok, out = pcall(fn)
+  http.request, http.open = request, open
+  if not ok then
+    error(out, 0)
+  end
+  return out
+end
+
+
+-- A live client, as a transfer's redirect is followed only live; the other
+-- origin is one a write may follow to when listed.
+local function capability_sdk(sinks, listed, cleanopts)
+  local feature = diagnostics(sinks)
+  -- An empty table is a map to the option check, so no host is no option.
+  feature.binary = { active = false }
+  if listed then
+    feature.binary.hosts = { CAP_HOST }
+  end
+  -- Live, a signing scheme is refused without its feature.
+  if signs() then
+    feature.hmac = { active = true }
+  end
+  local clean = { values = { table.unpack(VALUES) } }
+  for k, v in pairs(cleanopts or {}) do
+    clean[k] = v
+  end
+  local ok, client = pcall(runner.extended_client, spread({
+    base = "https://api.example.test",
+  }, runner.credential(CANARY.credential, CANARY.secret), {
+    feature = feature,
+    extend = { CaptureFeature.new(sinks) },
+    clean = clean,
+  }))
+  if not ok then
+    error("clean harness: the live client could not be constructed, so nothing was swept: " ..
+      tostring(client), 0)
+  end
+  return client
+end
+
+
+local function transfer(client, slot, ctrl, sinks)
+  local held = ctrl.explain
+  local ent = client[slot.accessor](client)
+  ent:data_set(copy(slot.match))
+  ent:match_set(copy(slot.match))
+  local handle = ent:binary(slot.slot ~= "" and slot.slot or nil)
+  local ok, out, err
+  if slot.way == "read" then
+    ok, out, err = pcall(handle.bytes, handle, nil, ctrl)
+  else
+    ok, out, err = pcall(handle.put, handle, CONTENT, nil, ctrl)
+  end
+  if not ok then
+    err = out
+    out = nil
+  end
+  if err ~= nil then
+    append(sinks, surfaces("error", err))
+  end
+  if out ~= nil then
+    append(sinks, surfaces("result", out))
+  end
+  append(sinks, surfaces("match", ent:match_get()))
+  if ctrl.explain ~= nil then
+    append(sinks, surfaces("explain", ctrl.explain))
+  end
+  if held ~= nil and held ~= ctrl.explain then
+    append(sinks, surfaces("explain:held", held))
+  end
+  append(sinks, surfaces("sdk", client))
+  return err
+end
+
+
 describe("clean", function()
 
   it("no credential leaves the SDK in any form", function()
@@ -679,12 +1027,12 @@ describe("clean", function()
 
     -- A credential mistyped as a table is rejected by validation, whose
     -- message quotes the value it rejected.
-    local built, rejected = pcall(sdk.new, offline({
-      apikey = { value = CANARY.apikey },
-      clean = { values = CANARY.value },
-    }))
-    assert.is_false(built, "a credential mistyped as a table should be rejected")
-    append(sinks, surfaces("rejected", rejected))
+    if #KEYS > 0 then
+      local built, rejected = pcall(sdk.new, runner.at_path(offline(spread(
+        runner.credential({ value = CANARY.credential }), { clean = { values = { CANARY.value } } }))))
+      assert.is_false(built, "a credential mistyped as a table should be rejected")
+      append(sinks, surfaces("rejected", rejected))
+    end
 
     -- An error a feature hook raises, quoting the request, skips make_error.
     -- PreUnexpected fires only inside make_error, so its variant needs a
@@ -732,14 +1080,12 @@ describe("clean", function()
     end
 
     -- A client given no clean block at all masks by the schema defaults.
-    local bare = construct({
-      apikey = CANARY.apikey,
-      secret = CANARY.secret,
+    local bare = construct(spread(runner.credential(CANARY.credential, CANARY.secret), {
       headers = { ["X-Custom-Token"] = CANARY.header },
       utility = {
         fetcher = function(_ctx, url, fetchdef) return SCENARIOS[2].respond(url, fetchdef) end,
       },
-    })
+    }))
     local barerr = drive(bare, target, {}, sinks)
     assert.is_not_nil(barerr, "the 404 scenario must fail without a clean block")
 
@@ -755,6 +1101,17 @@ describe("clean", function()
     assert.are.same({ [MASK] = 1, [MASK .. "#1"] = 2, plain = 3 }, named)
     append(sinks, surfaces("named", named))
 
+    -- The clean registry holds every credential in plain form, and is no option.
+    local held = runner.at_home(construct(runner.credential(CANARY.credential)):options())
+    local heldjson = tojson(held)
+    if #KEYS > 0 then
+      assert.are.equal(CANARY.credential, runner.walk(held, KEYS[1]))
+    end
+    local at, upto = string.find(heldjson, CANARY.credential, 1, true)
+    local heldrest = at and (heldjson:sub(1, at - 1) .. heldjson:sub(upto + 1)) or heldjson
+    assert.are.same({}, leaks(heldrest),
+      "options() carries a credential beyond the option the caller set: " .. heldjson)
+
     local leaked = {}
     for _, s in ipairs(sinks) do
       local found = leaks(s.text)
@@ -763,7 +1120,7 @@ describe("clean", function()
       end
     end
 
-    print("clean: swept " .. #sinks .. " surface(s), " .. #leaked .. " leak(s)")
+    say("clean: swept " .. #sinks .. " surface(s), " .. #leaked .. " leak(s)")
 
     assert.are.equal(0, #leaked, "credential leaked through: " .. table.concat(leaked, "; "))
 
@@ -773,7 +1130,7 @@ describe("clean", function()
     assert.is_not_nil(notfound, "the 404 scenario must fail")
     assert.are.equal(404, notfound.status)
     local spec = notfound.spec or {}
-    if not AUTH.suppressed then
+    if not AUTH.suppressed and not signs() then
       if AUTH.where == "query" then
         assert.are.equal(MASK, header(spec.query, AUTH.name))
       elseif AUTH.where == "cookie" then
@@ -818,53 +1175,66 @@ describe("clean", function()
     end
     assert.is_true(0 < seen, "with clean off, nothing showed the canary: the sweep is blind")
 
-    if not AUTH.suppressed then
+    if not AUTH.suppressed and not signs() then
       local text = tojson(err.spec)
       assert.is_true(
-        string.find(text, CANARY.apikey, 1, true) ~= nil
-          or string.find(text, base64(CANARY.apikey .. ":" .. CANARY.secret), 1, true) ~= nil,
+        string.find(text, CANARY.credential, 1, true) ~= nil
+          or string.find(text, base64(CANARY.credential .. ":" .. CANARY.secret), 1, true) ~= nil,
         "the raw spec should carry the credential when clean is off")
     end
   end)
 
 
   -- A feature's name is not a field name: a feature called secrets does not
-  -- make its settings secret, though a sensitive field inside it still is. An
-  -- entity block, of per-entity settings or seeded records keyed by entity
-  -- name and id, is not read at all, and nor are rbac's rules, keyed by entity
-  -- and operation names.
+  -- make its settings secret, though a sensitive field inside it still is.
+  -- Seeded records keyed by entity name and id are not read at all, and nor
+  -- are rbac's rules, keyed by entity and operation names.
   it("a feature's name is read as a name", function()
-    local client = construct({
-      apikey = CANARY.apikey,
+    local client = construct(spread(runner.credential(CANARY.credential), {
       feature = {
-        secrets = { active = false, name = "ZZNAME-feat123", token = "ZZTOKEN-feat456" },
+        secrets = { active = false, name = "ZZNAME-feat123",
+                    providers = { { name = "static", token = "ZZTOKEN-feat456" } } },
         rbac = { active = false, rules = { ["zztoken.load"] = "PLAINRULE-k7j5h3g1" } },
         test = { active = false, entity = { zztoken = { ZZTOKEN01 = { note = "PLAINRECORD-t5r3e1w9" } } } },
       },
-      entity = { zztoken = { alias = { zzkey = "PLAINALIAS-m2n4b6v8" } } },
-    })
+    }))
     local clean = client:get_utility().clean
     local ctx = client:get_root_ctx()
     assert.are.equal("ZZNAME-feat123 " .. MASK, clean(ctx, "ZZNAME-feat123 ZZTOKEN-feat456"))
     assert.are.equal("record PLAINRECORD-t5r3e1w9", clean(ctx, "record PLAINRECORD-t5r3e1w9"))
-    assert.are.equal("alias PLAINALIAS-m2n4b6v8", clean(ctx, "alias PLAINALIAS-m2n4b6v8"))
     assert.are.equal("rule PLAINRULE-k7j5h3g1", clean(ctx, "rule PLAINRULE-k7j5h3g1"))
   end)
 
 
   it("the generated config's own clean block is honoured", function()
     local utility = construct({}):get_utility()
-    local config = { options = { clean = { keys = "zzsens", values = "CONFIG-SEEDED-1" } } }
-    local opts = utility.make_options({
+    local cfgclean = { keys = { "zzsens" }, values = { "CONFIG-SEEDED-1" } }
+    local config = { options = runner.at_path({ clean = cfgclean }) }
+    local ctx = {
       utility = utility,
       config = config,
-      options = { clean = { values = "CALLER-SEEDED-2" } },
-    })
-    local ctx = { options = opts }
+      options = runner.at_path({ clean = { values = { "CALLER-SEEDED-2" } } }),
+    }
+    ctx.options = utility.make_options(ctx)
     assert.are.equal("a " .. MASK .. " b " .. MASK,
       utility.clean(ctx, "a CONFIG-SEEDED-1 b CALLER-SEEDED-2"))
     assert.are.same({ my_zzsens = MASK, other = "y" }, utility.clean(ctx, { my_zzsens = "x", other = "y" }))
-    assert.are.same({ keys = "zzsens", values = "CONFIG-SEEDED-1" }, config.options.clean)
+    assert.are.same({ keys = { "zzsens" }, values = { "CONFIG-SEEDED-1" } }, cfgclean)
+  end)
+
+
+  -- A clean setting is configuration, not a credential, wherever the model
+  -- places it: a list of key names is not masked for holding one.
+  it("a clean setting registers nothing where the model places it", function()
+    local utility = construct({}):get_utility()
+    local ctx = {
+      utility = utility,
+      config = { options = {} },
+      options = runner.at_path({ clean = { keys = { "key", "pass" } } }),
+    }
+    ctx.options = utility.make_options(ctx)
+    assert.are.equal("a key pass b", utility.clean(ctx, "a key pass b"))
+    assert.are.same({ pass = MASK }, utility.clean(ctx, { pass = "v" }))
   end)
 
 
@@ -916,7 +1286,7 @@ describe("clean", function()
       end
     end
 
-    print("clean: content swept " .. #sinks .. " surface(s), " .. #leaked .. " leak(s)")
+    say("clean: content swept " .. #sinks .. " surface(s), " .. #leaked .. " leak(s)")
 
     assert.are.equal(0, #leaked, "a body of bytes leaked through: " .. table.concat(leaked, "; "))
 
@@ -999,7 +1369,7 @@ describe("clean", function()
       end
     end
 
-    print("clean: response swept " .. #sinks .. " surface(s), " .. #leaked .. " leak(s)")
+    say("clean: response swept " .. #sinks .. " surface(s), " .. #leaked .. " leak(s)")
 
     assert.are.equal(0, #leaked, "a response of bytes leaked through: " .. table.concat(leaked, "; "))
 
@@ -1033,5 +1403,100 @@ describe("clean", function()
       end
     end
     assert.is_true(0 < seen, "with clean off, nothing showed the response: the sweep is blind")
+  end)
+
+  it("no capability URL leaves the SDK in any form", function()
+    local slots = binary_slots()
+    if 0 == #slots then
+      say("clean: capability skipped, this SDK declares no binary slot")
+      say("clean: capability swept 0 surface(s), 0 leak(s)")
+      pending("no slot of this SDK moves bytes; nothing to sweep")
+      return
+    end
+    if not live_transport() then
+      say("clean: capability swept 0 surface(s), 0 leak(s): no transport follows a redirect here")
+      pending("LuaSocket and LuaSec are not both installed: no transport follows a redirect here")
+      return
+    end
+
+    local sinks = {}
+    local hops = {}
+    local errors = {}
+
+    for _, slot in ipairs(slots) do
+      -- A write follows to another origin only where its host is listed.
+      for _, listed in ipairs(slot.way == "write" and { true, false } or { false }) do
+        for _, far in ipairs(FAR) do
+          for _, variant in ipairs({
+            { name = "throw", ctrl = function() return {} end },
+            { name = "explain", ctrl = function() return { explain = {} } end },
+            { name = "nothrow", ctrl = function() return { throw = false, explain = {} } end },
+          }) do
+            local key = slot.way .. "/" .. slot.slot .. "/" .. (listed and "listed" or "unlisted") ..
+              "/" .. far.name .. "/" .. variant.name
+            local err = with_transport(far, slot, hops, function()
+              return transfer(capability_sdk(sinks, listed), slot, variant.ctrl(), sinks)
+            end)
+            if err ~= nil then
+              errors[key] = err
+            end
+          end
+        end
+      end
+    end
+
+    local leaked = {}
+    for _, s in ipairs(sinks) do
+      local found = capability_leaks(s.text)
+      if 0 < #found then
+        leaked[#leaked + 1] = s.name .. " [" .. table.concat(found, ", ") .. "]"
+      end
+    end
+
+    say("clean: capability swept " .. #sinks .. " surface(s), " .. #leaked .. " leak(s)")
+
+    assert.are.equal(0, #leaked, "a capability URL leaked through: " .. table.concat(leaked, "; "))
+
+    -- The positive half: the redirect was followed, and what was refused says so.
+    local reached = false
+    for _, h in ipairs(hops) do
+      reached = reached or h == CAPABILITY
+    end
+    assert.is_true(reached, "no transfer reached the other origin: the sweep followed nothing")
+    for _, slot in ipairs(slots) do
+      if slot.way == "write" then
+        local refused = errors["write/" .. slot.slot .. "/unlisted/ok/throw"]
+        assert.are.equal("binary_redirect_refused", type(refused) == "table" and refused.code or refused,
+          "an unlisted write must refuse the redirect")
+      end
+    end
+  end)
+
+
+  it("the sweep can see a capability URL: clean switched off shows it", function()
+    local slots = binary_slots()
+    if 0 == #slots then
+      pending("no slot of this SDK moves bytes; nothing to sweep")
+      return
+    end
+    if not live_transport() then
+      pending("LuaSocket and LuaSec are not both installed: no transport follows a redirect here")
+      return
+    end
+
+    local sinks = {}
+    local slot = slots[1]
+    local err = with_transport(FAR[3], slot, {}, function()
+      return transfer(capability_sdk(sinks, true, { active = false }), slot, { explain = {} }, sinks)
+    end)
+    assert.is_not_nil(err, "a transport failure at the other origin must fail the transfer")
+
+    local seen = 0
+    for _, s in ipairs(sinks) do
+      if 0 < #capability_leaks(s.text) then
+        seen = seen + 1
+      end
+    end
+    assert.is_true(0 < seen, "with clean off, nothing showed the capability URL: the sweep is blind")
   end)
 end)

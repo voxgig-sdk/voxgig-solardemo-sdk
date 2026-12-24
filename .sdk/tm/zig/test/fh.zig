@@ -26,17 +26,643 @@ fn vnull() Value {
 }
 
 // A live client over `opts`, given a plain base where they name none, so a
-// server variable of the API's own URL cannot refuse it.
+// server variable of the API's own URL cannot refuse it, and auth switched off
+// where they set no credential, so neither can the credential its scheme needs.
 pub fn live_client(opts: Value) *sdk.SDK {
     const o: Value = if (opts == .object) opts else h.omap();
     if (h.getp(o, "base") != .string) h.setp(o, "base", h.vstr("http://localhost:8080"));
-    return switch (sdk.SDK.new(o)) {
+    if (!credentialed(o) and h.getp(o, "auth") == .null) h.setp(o, "auth", auth_off());
+    return switch (sdk.SDK.new(at_path(o))) {
         .ok => |client| client,
         .err => |e| std.debug.panic("{s}", .{e.msg}),
     };
 }
 
+/// The auth option of a client that sends no credential.
+pub fn auth_off() Value {
+    return h.jo(&.{.{ "active", h.vbool(false) }});
+}
+
+/// Whether the options set a credential any scheme of the API binds.
+pub fn credentialed(opts: Value) bool {
+    const schemes = h.getp(sdk.make_config(), "schemes");
+    if (schemes != .array) return false;
+    for (schemes.array.data.items) |s| {
+        const slots = h.getp(s, "slot");
+        if (slots != .object) continue;
+        var it = slots.object.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.* != .string) continue;
+            const set = sdk.option.walk(opts, id_home(kv.value_ptr.string));
+            if (set == .string and 0 < set.string.len) return true;
+        }
+    }
+    return false;
+}
+
+/// The scheme a client of these options sends its credential by, were its
+/// auth on: the one they choose, else the API's primary; null where the API
+/// declares none.
+pub fn scheme_of(opts: Value) Value {
+    const scope = h.omap();
+    if (opts == .object) {
+        for ([_][]const u8{ "auth", "server", "base" }) |key| {
+            if (opts.object.get(key)) |val| h.setp(scope, key, h.clone(val));
+        }
+    }
+    const auth = h.getp(scope, "auth");
+    if (auth == .object) h.del_prop(auth, h.vstr("active"));
+    return sdk.option.scheme(sdk.test_sdk(vnull(), at_path(scope)).get_root_ctx());
+}
+
+pub fn kind_of(scheme: Value) []const u8 {
+    return h.get_str(scheme, "kind") orelse "";
+}
+
+/// These options with `key` at the option the first slot of their scheme
+/// binds, and `pass` at a Basic password's or a signing secret's.
+pub fn bound(opts: Value, key: ?[]const u8, pass: ?[]const u8) Value {
+    const out = h.omap();
+    if (opts == .object) {
+        var it = opts.object.iterator();
+        while (it.next()) |kv| h.setp(out, kv.key_ptr.*, kv.value_ptr.*);
+    }
+    const scheme = scheme_of(out);
+    if (key) |k| {
+        if (sdk.option.slot_id(scheme, null)) |id| sdk.option.place(out, id_home(id), h.vstr(k));
+    }
+    if (pass) |p| {
+        if (sdk.option.slot_id(scheme, "pass") orelse sdk.option.slot_id(scheme, "secret")) |id| {
+            sdk.option.place(out, id_home(id), h.vstr(p));
+        }
+    }
+    return out;
+}
+
+/// Where a test sets the option of an id: the generator's path for it.
+pub fn id_home(id: []const u8) []const u8 {
+    return home_of(sdk.option.path(id));
+}
+
+// ---- options ----------------------------------------------------------------
+
+const Move = struct { from: []const u8, to: []const u8 };
+
+fn deeper(_: void, a: Move, b: Move) bool {
+    return std.mem.count(u8, a.from, ".") > std.mem.count(u8, b.from, ".");
+}
+
+// Each option the model sets elsewhere than the generator: from where, to
+// where, deepest first.
+fn moves(to_path: bool) []const Move {
+    var out: std.ArrayList(Move) = .empty;
+    for (sdk.option.OPTION) |*entry| {
+        const home = entry.home orelse continue;
+        out.append(h.A(), if (to_path) .{ .from = home, .to = entry.path } else .{ .from = entry.path, .to = home }) catch {};
+    }
+    std.mem.sort(Move, out.items, {}, deeper);
+    return out.items;
+}
+
+/// Options a test writes at the generator's paths, at this SDK's model paths.
+pub fn at_path(opts: Value) Value {
+    return moved(opts, moves(true));
+}
+
+/// Options this SDK hands back, where the generator sets them.
+pub fn at_home(opts: Value) Value {
+    return moved(opts, moves(false));
+}
+
+/// Where this SDK sets an option a test names by its id or by a path it was
+/// set at. A name no option has, beneath one that has, follows it.
+pub fn path_of(name: []const u8) []const u8 {
+    const table = option_names();
+    var head: ?[]const u8 = null;
+    for (table.by_name.keys()) |n| {
+        if (!std.mem.eql(u8, name, n) and !below(name, n)) continue;
+        if (head == null or n.len > head.?.len) head = n;
+    }
+    const found = head orelse return renamed(name, moves(true));
+    const e = table.by_name.get(found).?;
+    return std.mem.concat(h.A(), u8, &.{ e.path, name[found.len..] }) catch name;
+}
+
+pub fn home_of(path: []const u8) []const u8 {
+    return renamed(path, moves(false));
+}
+
+/// A client with features of a test's own: zig takes them beside the
+/// options, so only the options move.
+pub fn extended_client(opts: Value, extend: []const sdk.Feature) sdk.NewResult {
+    return sdk.SDK.new_with(at_path(opts), extend);
+}
+
+fn renamed(path: []const u8, list: []const Move) []const u8 {
+    var found: ?Move = null;
+    for (list) |m| {
+        const under = std.mem.startsWith(u8, path, m.from) and path.len > m.from.len and path[m.from.len] == '.';
+        if (!std.mem.eql(u8, path, m.from) and !under) continue;
+        if (found == null or m.from.len > found.?.from.len) found = m;
+    }
+    const m = found orelse return path;
+    return std.mem.concat(h.A(), u8, &.{ m.to, path[m.from.len..] }) catch path;
+}
+
+fn named(item: Value) ?[]const u8 {
+    const name = h.getp(item, "name");
+    return if (name == .string) name.string else null;
+}
+
+fn str_less(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+// Deepest first, each value leaves the maps it emptied and merges into a map
+// already at its new path. A feature list is moved as the map it names.
+fn moved(opts: Value, list: []const Move) Value {
+    if (list.len == 0 or opts != .object) return opts;
+    const out = h.clone(opts);
+    const flist = h.getp(out, "feature");
+    if (flist == .array) {
+        const fmap = h.omap();
+        for (flist.array.data.items) |item| {
+            const name = named(item) orelse continue;
+            const rest = h.clone(item);
+            h.del_prop(rest, h.vstr("name"));
+            h.setp(fmap, name, rest);
+        }
+        h.setp(out, "feature", fmap);
+    }
+    for (list) |m| {
+        if (take(out, m.from)) |val| put(out, m.to, val);
+    }
+    if (flist == .array) {
+        const fmap = h.to_map(h.getp(out, "feature"));
+        const items = h.olist();
+        var listed: std.ArrayList([]const u8) = .empty;
+        for (flist.array.data.items) |item| {
+            const name = named(item) orelse {
+                items.array.append(item) catch {};
+                continue;
+            };
+            listed.append(h.A(), name) catch {};
+            items.array.append(held(fmap, name)) catch {};
+        }
+        var rest: std.ArrayList([]const u8) = .empty;
+        if (fmap == .object) {
+            var it = fmap.object.iterator();
+            outer: while (it.next()) |kv| {
+                for (listed.items) |name| {
+                    if (std.mem.eql(u8, name, kv.key_ptr.*)) continue :outer;
+                }
+                rest.append(h.A(), kv.key_ptr.*) catch {};
+            }
+        }
+        std.mem.sort([]const u8, rest.items, {}, str_less);
+        for (rest.items) |name| items.array.append(held(fmap, name)) catch {};
+        h.setp(out, "feature", items);
+    }
+    return out;
+}
+
+fn held(fmap: Value, name: []const u8) Value {
+    const item = h.jo(&.{.{ "name", h.vstr(name) }});
+    const given = h.getp(fmap, name);
+    if (given == .object) {
+        var it = given.object.iterator();
+        while (it.next()) |kv| h.setp(item, kv.key_ptr.*, kv.value_ptr.*);
+    }
+    return item;
+}
+
+// The value at a path, removed with every map that held only it; null is a value.
+fn take(node: Value, path: []const u8) ?Value {
+    var keys: std.ArrayList([]const u8) = .empty;
+    var split = std.mem.splitScalar(u8, path, '.');
+    while (split.next()) |key| keys.append(h.A(), key) catch {};
+    var chain: std.ArrayList(Value) = .empty;
+    chain.append(h.A(), node) catch {};
+    for (keys.items[0 .. keys.items.len - 1]) |key| {
+        const at = chain.items[chain.items.len - 1];
+        const next = if (at == .object) at.object.get(key) else null;
+        if (next == null or next.? != .object) return null;
+        chain.append(h.A(), next.?) catch {};
+    }
+    const last = chain.items[chain.items.len - 1];
+    if (last != .object) return null;
+    const removed = last.object.fetchOrderedRemove(keys.items[keys.items.len - 1]) orelse return null;
+    var i = chain.items.len - 1;
+    while (0 < i and chain.items[i].object.count() == 0) : (i -= 1) {
+        _ = chain.items[i - 1].object.fetchOrderedRemove(keys.items[i - 1]);
+    }
+    return removed.value;
+}
+
+fn put(node: Value, path: []const u8, val: Value) void {
+    var keys: std.ArrayList([]const u8) = .empty;
+    var split = std.mem.splitScalar(u8, path, '.');
+    while (split.next()) |key| keys.append(h.A(), key) catch {};
+    var at = node;
+    for (keys.items[0 .. keys.items.len - 1]) |key| {
+        var next = h.getp(at, key);
+        if (next != .object) {
+            next = h.omap();
+            h.setp(at, key, next);
+        }
+        at = next;
+    }
+    const last = keys.items[keys.items.len - 1];
+    const here = h.getp(at, last);
+    if (here == .object and val == .object) {
+        const merged = h.omap();
+        var git = val.object.iterator();
+        while (git.next()) |kv| h.setp(merged, kv.key_ptr.*, kv.value_ptr.*);
+        var hit = here.object.iterator();
+        while (hit.next()) |kv| h.setp(merged, kv.key_ptr.*, kv.value_ptr.*);
+        h.setp(at, last, merged);
+        return;
+    }
+    h.setp(at, last, val);
+}
+
+// ---- options by id or former path ------------------------------------------
+
+const SLOTS = [_][]const u8{ "key", "token", "user", "id", "pass", "secret" };
+
+/// The options a scheme's slots bind, a key or user slot before a secret.
+pub fn slot_ids(scheme: Value) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const slots = h.getp(scheme, "slot");
+    for (SLOTS) |slot| {
+        const id = h.getp(slots, slot);
+        if (id == .string) out.append(h.A(), id.string) catch {};
+    }
+    return out.items;
+}
+
+const Entry = sdk.option.OptionEntry;
+
+const Names = struct {
+    by_name: std.StringArrayHashMapUnmanaged(*const Entry) = .empty,
+    quoted: []const []const u8 = &.{},
+    by_key: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+};
+
+var OPTION_NAMES: ?Names = null;
+
+fn among(item: []const u8, list: []const []const u8) bool {
+    for (list) |one| {
+        if (std.mem.eql(u8, one, item)) return true;
+    }
+    return false;
+}
+
+fn longer(_: void, a: []const u8, b: []const u8) bool {
+    return a.len > b.len;
+}
+
+// Each option by its id and by each path it was set at, a former path several
+// options list naming the one the first scheme binds, else the first; the
+// earlier names a message can quote, camel-cased or dotted, longest first; and
+// a feature's option by the key its source reads, where nothing else names it.
+fn option_names() *const Names {
+    if (OPTION_NAMES) |*table| return table;
+    const a = h.A();
+    var table: Names = .{};
+    const schemes = h.getp(sdk.make_config(), "schemes");
+    const bound_ids: []const []const u8 = if (schemes == .array and 0 < schemes.array.data.items.len)
+        slot_ids(schemes.array.data.items[0])
+    else
+        &.{};
+    for (sdk.option.OPTION) |*e| table.by_name.put(a, e.id, e) catch {};
+    for ([_]bool{ true, false }) |claimed| {
+        for (sdk.option.OPTION) |*e| {
+            if (among(e.id, bound_ids) != claimed) continue;
+            for (e.was) |was| {
+                if (table.by_name.get(was)) |held_by| {
+                    if (held_by.active) continue;
+                }
+                table.by_name.put(a, was, e) catch {};
+            }
+        }
+    }
+    var quoted: std.ArrayList([]const u8) = .empty;
+    for (table.by_name.keys(), table.by_name.values()) |name, e| {
+        if (std.mem.eql(u8, name, e.id)) continue;
+        for (name) |c| {
+            if (c == '.' or std.ascii.isUpper(c)) {
+                quoted.append(a, name) catch {};
+                break;
+            }
+        }
+    }
+    std.mem.sort([]const u8, quoted.items, {}, longer);
+    table.quoted = quoted.items;
+    for (sdk.option.OPTION) |*e| {
+        if (!e.active) continue;
+        const feature = e.feature orelse continue;
+        const key = e.key orelse continue;
+        const at = std.mem.concat(a, u8, &.{ "feature.", feature, ".", key }) catch continue;
+        if (!table.by_name.contains(at)) table.by_key.put(a, at, e.id) catch {};
+    }
+    OPTION_NAMES = table;
+    return &OPTION_NAMES.?;
+}
+
+/// A value at a dotted path, merged with a map already there unless it replaces it.
+pub fn place(node: Value, at: []const u8, value: Value, replace: bool) void {
+    var here = node;
+    var keys = std.mem.splitScalar(u8, at, '.');
+    var key = keys.next() orelse return;
+    while (keys.next()) |next| {
+        var inner = h.getp(here, key);
+        if (inner != .object) {
+            inner = h.omap();
+            h.setp(here, key, inner);
+        }
+        here = inner;
+        key = next;
+    }
+    const was = h.getp(here, key);
+    if (!replace and was == .object and value == .object) {
+        const merged = h.omap();
+        var wit = was.object.iterator();
+        while (wit.next()) |kv| h.setp(merged, kv.key_ptr.*, kv.value_ptr.*);
+        var vit = value.object.iterator();
+        while (vit.next()) |kv| h.setp(merged, kv.key_ptr.*, kv.value_ptr.*);
+        h.setp(here, key, merged);
+        return;
+    }
+    h.setp(here, key, value);
+}
+
+fn value_kind(v: Value) []const u8 {
+    return switch (v) {
+        .null => "null",
+        .array => "list",
+        .object => "map",
+        .string => "string",
+        .integer, .float, .number_string => "number",
+        .bool => "boolean",
+        .function => "function",
+    };
+}
+
+// Where a translated option goes: its own entry in the array form of
+// `feature`, where it is one of that feature's, else the options.
+const Into = struct {
+    out: Value,
+    entry: ?Value = null,
+    own: []const u8 = "",
+
+    fn call(self: Into, name: []const u8, value: Value) void {
+        const path = path_of(option_names().by_key.get(name) orelse name);
+        if (self.entry) |entry| {
+            if (std.mem.startsWith(u8, path, self.own)) {
+                place(entry, path[self.own.len..], value, false);
+                return;
+            }
+        }
+        place(self.out, path, value, false);
+    }
+};
+
+// A string option's value as a number, as JavaScript's Number reads it.
+fn number(value: Value) Value {
+    if (value != .string) return value;
+    const text = std.mem.trim(u8, value.string, " \t\r\n");
+    if (0 == text.len) return h.vnum(0);
+    if (std.fmt.parseInt(i64, text, 10)) |n| return h.vnum(n) else |_| {}
+    if (std.fmt.parseFloat(f64, text)) |f| return h.vfloat(f) else |_| {}
+    return h.vfloat(std.math.nan(f64));
+}
+
+// A corpus value in a former form, given to `into` in today's; true where it was one.
+// A map holding keys no option has replaced a scalar: a number sets each leaf; a string
+// sets a list of its comma-separated parts, or a number; null switches it off.
+fn former(name: []const u8, value: Value, into: Into) bool {
+    const kind = value_kind(value);
+    if (value == .object) {
+        var unknown = false;
+        var it = value.object.iterator();
+        while (it.next()) |kv| {
+            const under = std.mem.concat(h.A(), u8, &.{ name, ".", kv.key_ptr.* }) catch continue;
+            var known = false;
+            for (option_names().by_name.keys()) |n| {
+                if (std.mem.eql(u8, n, under) or below(n, under)) known = true;
+            }
+            if (!known) unknown = true;
+        }
+        if (!unknown) return false;
+    }
+    const at = path_of(name);
+    const e = for (sdk.option.OPTION) |*cand| {
+        const earlier = cand.earlier orelse continue;
+        if ((std.mem.eql(u8, earlier.at, name) or std.mem.eql(u8, earlier.at, at)) and
+            std.mem.eql(u8, earlier.from, kind)) break cand;
+    } else return false;
+    if (std.mem.eql(u8, e.earlier.?.code, "option_moved")) {
+        into.call(e.id, value);
+    } else if (value == .null) {
+        into.call(std.mem.concat(h.A(), u8, &.{ name, ".active" }) catch name, h.vbool(false));
+    } else if (!std.mem.eql(u8, e.id, name)) {
+        for (sdk.option.OPTION) |*leaf| {
+            if (leaf.active and below(leaf.id, name)) into.call(leaf.id, value);
+        }
+    } else if (e.default_value() == .array) {
+        const list = h.olist();
+        var parts = std.mem.splitScalar(u8, h.scalar_str(value), ',');
+        while (parts.next()) |part| {
+            const item = std.mem.trim(u8, part, " \t\r\n");
+            if (0 < item.len) list.array.append(h.vstr(item)) catch {};
+        }
+        into.call(e.id, list);
+    } else {
+        into.call(e.id, number(value));
+    }
+    return true;
+}
+
+// Whether some option is named beneath this name.
+fn holds(name: []const u8) bool {
+    for (option_names().by_name.keys()) |n| {
+        if (below(n, name)) return true;
+    }
+    return false;
+}
+
+fn visit(node: Value, prefix: []const u8, into: Into) void {
+    if (node != .object) return;
+    var it = node.object.iterator();
+    while (it.next()) |kv| {
+        const name = if (0 == prefix.len) kv.key_ptr.* else std.mem.concat(h.A(), u8, &.{ prefix, ".", kv.key_ptr.* }) catch continue;
+        const value = kv.value_ptr.*;
+        if (former(name, value, into)) continue;
+        if (value == .object and 0 < value.object.count() and holds(name)) {
+            visit(value, name, into);
+        } else if (option_names().by_name.get(name)) |e| {
+            if (e.active) into.call(name, value);
+        } else {
+            into.call(name, value);
+        }
+    }
+}
+
+/// The options a corpus case writes, where this SDK sets them: by id or former
+/// path, in today's form, less any it does not take, a retired one among them.
+/// A feature's options in the array form of `feature` stay in its entry.
+pub fn translated(opts: Value) Value {
+    const out = h.omap();
+    if (opts != .object) return out;
+    const feature = h.getp(opts, "feature");
+    const top = h.omap();
+    var it = opts.object.iterator();
+    while (it.next()) |kv| {
+        if (feature == .array and std.mem.eql(u8, kv.key_ptr.*, "feature")) continue;
+        h.setp(top, kv.key_ptr.*, kv.value_ptr.*);
+    }
+    visit(top, "", .{ .out = out });
+    if (feature == .array) {
+        const block = std.mem.concat(h.A(), u8, &.{ path_of("feature"), "." }) catch "feature.";
+        const items = h.olist();
+        for (feature.array.data.items) |item| {
+            const fname = named(item) orelse {
+                items.array.append(item) catch {};
+                continue;
+            };
+            const entry = h.jo(&.{.{ "name", h.vstr(fname) }});
+            const rest = h.omap();
+            var iit = item.object.iterator();
+            while (iit.next()) |kv| {
+                if (!std.mem.eql(u8, kv.key_ptr.*, "name")) h.setp(rest, kv.key_ptr.*, kv.value_ptr.*);
+            }
+            const own = std.mem.concat(h.A(), u8, &.{ block, fname, "." }) catch block;
+            const prefix = std.mem.concat(h.A(), u8, &.{ "feature.", fname }) catch "feature";
+            visit(rest, prefix, .{ .out = out, .entry = entry, .own = own });
+            items.array.append(entry) catch {};
+        }
+        place(out, path_of("feature"), items, true);
+    }
+    return out;
+}
+
+fn word(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '$';
+}
+
+/// A message naming an option by a former name, renamed as this SDK sets it.
+pub fn renamed_text(text: []const u8) []const u8 {
+    const table = option_names();
+    var out = text;
+    for (table.quoted) |name| {
+        const into = table.by_name.get(name).?.path;
+        var buf: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < out.len) {
+            if (i + name.len <= out.len and std.mem.eql(u8, out[i .. i + name.len], name) and
+                (i == 0 or !(word(out[i - 1]) or out[i - 1] == '.')) and
+                (i + name.len == out.len or !word(out[i + name.len])))
+            {
+                buf.appendSlice(h.A(), into) catch {};
+                i += name.len;
+            } else {
+                buf.append(h.A(), out[i]) catch {};
+                i += 1;
+            }
+        }
+        out = buf.items;
+    }
+    return out;
+}
+
+fn below(path: []const u8, at: []const u8) bool {
+    return path.len > at.len and std.mem.startsWith(u8, path, at) and '.' == path[at.len];
+}
+
 // ---- feature presence guard (mirrors rust fh_present) -------------------
+
+// Whether a client of these options would sign: its scheme is one the hmac
+// feature signs with.
+pub fn signs(opts: Value) bool {
+    return std.mem.eql(u8, kind_of(scheme_of(opts)), "hmac");
+}
+
+// Why a test of where the credential goes skips: no scheme places one where
+// the client signs, or each that does encodes the key a raw case sends as given.
+pub const UNKEYED = "a client of these options signs, and this SDK declares no scheme " ++
+    "placing a credential where its primary does";
+pub const UNRAW = "this SDK declares no scheme sending a key as given where its primary places one";
+
+/// The kinds of scheme that place a credential, and those that send it as given.
+pub const PLACING: []const []const u8 = &.{ "apikey", "bearer", "basic" };
+pub const RAW: []const []const u8 = &.{ "apikey", "bearer" };
+
+pub fn placement(auth: Value) []const u8 {
+    const in = h.get_str(auth, "in") orelse "";
+    return if (0 == in.len) "header" else in;
+}
+
+/// `keyed_by` the kinds that place a credential: zig has no default argument.
+pub fn keyed(opts: Value) ?Value {
+    return keyed_by(opts, PLACING);
+}
+
+/// A test of where the credential goes needs a scheme of one of `kinds`:
+/// options whose client would use another are pinned to the first such scheme
+/// placing it where the primary does, each credential at the option of its
+/// slot; null where there is none.
+pub fn keyed_by(opts: Value, kinds: []const []const u8) ?Value {
+    const given = if (opts == .object) h.clone(opts) else h.omap();
+    const off = sdk.option.walk(given, id_home("auth.active"));
+    const chosen = if (off == .bool and !off.bool) vnull() else scheme_of(given);
+    if (chosen != .object or among(kind_of(chosen), kinds)) return given;
+    const schemes = h.getp(sdk.make_config(), "schemes");
+    if (schemes != .array or 0 == schemes.array.data.items.len) return null;
+    const primary = placement(h.getp(schemes.array.data.items[0], "auth"));
+    for (schemes.array.data.items) |s| {
+        if (!among(kind_of(s), kinds)) continue;
+        if (!std.mem.eql(u8, placement(h.getp(s, "auth")), primary)) continue;
+        const from = slot_ids(chosen);
+        const to = slot_ids(s);
+        var values: std.ArrayList(?Value) = .empty;
+        for (from) |id| values.append(h.A(), take(given, id_home(id))) catch {};
+        put(given, id_home("auth.scheme"), h.getp(s, "name"));
+        for (values.items, 0..) |value, i| {
+            const v = value orelse continue;
+            if (i < to.len) put(given, id_home(to[i]), v);
+        }
+        return given;
+    }
+    return null;
+}
+
+// A client that would sign is refused while the signer is off, so where this
+// SDK carries the signer these options switch it on, as a caller would.
+pub fn signed(opts: Value) Value {
+    const given = h.omap();
+    if (opts == .object) {
+        var it = opts.object.iterator();
+        while (it.next()) |kv| h.setp(given, kv.key_ptr.*, kv.value_ptr.*);
+    }
+    if (!fh_has_feature("hmac") or !signs(given)) return given;
+    const feature = h.omap();
+    const was = h.getp(given, "feature");
+    if (was == .object) {
+        var it = was.object.iterator();
+        while (it.next()) |kv| h.setp(feature, kv.key_ptr.*, kv.value_ptr.*);
+    }
+    const hmac = h.omap();
+    const had = h.getp(feature, "hmac");
+    if (had == .object) {
+        var it = had.object.iterator();
+        while (it.next()) |kv| h.setp(hmac, kv.key_ptr.*, kv.value_ptr.*);
+    }
+    h.setp(hmac, "active", h.vbool(true));
+    h.setp(feature, "hmac", hmac);
+    h.setp(given, "feature", feature);
+    return given;
+}
 
 pub fn fh_has_feature(name: []const u8) bool {
     const cfg = sdk.make_config();
@@ -46,7 +672,10 @@ pub fn fh_has_feature(name: []const u8) bool {
 
 pub fn fh_present(names: []const []const u8) bool {
     for (names) |name| {
-        if (!fh_has_feature(name)) return false;
+        if (!fh_has_feature(name)) {
+            std.debug.print("skip: feature not present in this SDK: {s}\n", .{name});
+            return false;
+        }
     }
     return true;
 }
@@ -309,6 +938,10 @@ pub const FhOpSpec = struct {
     headers: Value = .{ .null = {} },
     body: Value = .{ .null = {} },
     ctrl: Value = .{ .null = {} },
+    reqmatch: Value = .{ .null = {} },
+    reqdata: Value = .{ .null = {} },
+    // A streamed body's fresh copy for another attempt, as makeFetchDef sets it.
+    reopen: Value = .{ .null = {} },
 };
 
 pub const FhOpResult = struct {
@@ -321,6 +954,12 @@ pub const FhOpResult = struct {
 
 pub fn fh_err_code(err: ?*SdkError) []const u8 {
     return if (err) |e| e.code else "";
+}
+
+// Which request argument an operation reads, as the generated Context decides.
+fn fhOpInput(op: []const u8) []const u8 {
+    if (std.mem.eql(u8, op, "create") or std.mem.eql(u8, op, "update") or std.mem.eql(u8, op, "patch")) return "data";
+    return "match";
 }
 
 fn fhDefaultMethod(op: []const u8) []const u8 {
@@ -411,7 +1050,10 @@ pub const FhHarness = struct {
         ctx.op = sdk.Operation.make(h.jo(&.{
             .{ "entity", h.vstr(entity) },
             .{ "name", h.vstr(opname) },
+            .{ "input", h.vstr(fhOpInput(opname)) },
         }));
+        ctx.reqmatch = if (o.reqmatch == .object) o.reqmatch else h.omap();
+        ctx.reqdata = if (o.reqdata == .object) o.reqdata else h.omap();
 
         self.utility.feature_hook(ctx, "PostConstructEntity");
 
@@ -459,7 +1101,15 @@ pub const FhHarness = struct {
         h.setp(fetchdef, "url", h.vstr(url));
         h.setp(fetchdef, "method", h.vstr(spec.method));
         h.setp(fetchdef, "headers", spec.headers);
-        if (!h.is_noval(spec.body)) h.setp(fetchdef, "body", spec.body);
+        // Serialised, as make_fetch_def serialises a structured body.
+        if (spec.body == .object or spec.body == .array) {
+            h.setp(fetchdef, "body", h.vstr(h.jsonify_compact(spec.body)));
+        } else if (!h.is_noval(spec.body)) {
+            h.setp(fetchdef, "body", spec.body);
+        }
+        if (ctx.ctrl.signal == .function) h.setp(fetchdef, "signal", ctx.ctrl.signal);
+        if (o.reopen == .function) h.setp(fetchdef, "reopen", o.reopen);
+        ctx.out_set("fetchdef", .{ .val = fetchdef });
 
         var fetched_val: Value = h.vnull();
         var had_err = false;
@@ -513,7 +1163,12 @@ pub const FhHarness = struct {
 // the mock server, and the requested features initialised against it. Fires
 // PostConstruct once wiring is complete. Mirrors rust fh_make.
 pub fn fh_make(server: ?Fetcher, feats: []const FeatSpec) *FhHarness {
-    const client = sdk.test_sdk(vnull(), vnull());
+    return fh_make_with(server, feats, vnull());
+}
+
+// fh_make over a client built from these options.
+pub fn fh_make_with(server: ?Fetcher, feats: []const FeatSpec, sdkopts: Value) *FhHarness {
+    const client = sdk.test_sdk(vnull(), sdkopts);
     client.features.clearRetainingCapacity();
 
     const utility = client.get_utility();

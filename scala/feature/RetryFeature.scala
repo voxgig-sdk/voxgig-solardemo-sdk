@@ -3,6 +3,7 @@ package voxgig.voxgigsolardemosdk.feature
 import java.util.{ArrayList, LinkedHashMap, List => JList, Map => JMap}
 import java.util.concurrent.ThreadLocalRandom
 import voxgig.voxgigsolardemosdk.core.{Context, FetcherFn, SdkClient}
+import voxgig.voxgigsolardemosdk.utility.Transfer
 
 // Automatic retry of transient failures with exponential backoff and jitter.
 class RetryFeature extends BaseFeature("retry", "0.0.1", true) {
@@ -10,6 +11,7 @@ class RetryFeature extends BaseFeature("retry", "0.0.1", true) {
   private var client: SdkClient = null
   private var options: JMap[String, Object] = null
 
+  private val lock = new Object()
   var attempts: Int = 0
   var retries: JList[JMap[String, Object]] = new ArrayList[JMap[String, Object]]()
 
@@ -30,23 +32,48 @@ class RetryFeature extends BaseFeature("retry", "0.0.1", true) {
     val factor = FeatureOptions.foptNum(this.options, "factor", 2)
 
     var attempt = 0
+    var def0 = fetchdef
     while (true) {
       var res: Object = null
       var err: RuntimeException = null
-      try res = inner(ctx, url, fetchdef)
+      try res = inner(ctx, url, def0)
       catch { case e: RuntimeException => err = e }
 
-      if (!retryable(res, err) || attempt >= max) {
+      if (FeatureOptions.fcancelled(fetchdef) || !retryable(res, err) || attempt >= max) {
         if (err != null) throw err
         return res
       }
 
+      // A stream body is sent again only from its reopen, and only where the
+      // method may be repeated; nothing buffers it to make it so.
+      val streamed = def0.get("body").isInstanceOf[java.io.InputStream]
+      if (streamed && !Transfer.idempotent(ctx, def0)) {
+        if (err != null) throw err
+        return res
+      }
+      if (streamed && !def0.get("reopen").isInstanceOf[java.util.function.Supplier[_]]) {
+        throw spent(ctx, res, err)
+      }
+      if (streamed) {
+        def0 = new LinkedHashMap[String, Object](def0)
+        def0.put("body", Transfer.resendBody(fetchdef)._1)
+      }
+
       val wait = backoff(res, attempt, minDelay, maxDelay, factor)
       track(attempt + 1, res, err, wait)
-      sleep(wait)
+      sleep(ctx, fetchdef, wait)
       attempt += 1
     }
     null
+  }
+
+  private def spent(ctx: Context, res: Object, err: RuntimeException): RuntimeException = {
+    val failed = if (err != null) String.valueOf(err.getMessage) else "status " + FeatureOptions.fresStatus(res)
+    val out = ctx.makeError("binary_source_spent", "The request failed (" + failed +
+      ") and is not retried: its body is a stream, which cannot be sent again.")
+    if (err != null) out.initCause(err)
+    else out.initCause(new RuntimeException("status " + FeatureOptions.fresStatus(res)))
+    out
   }
 
   private def retryable(res: Object, err: RuntimeException): Boolean = {
@@ -78,27 +105,52 @@ class RetryFeature extends BaseFeature("retry", "0.0.1", true) {
     Math.min(wait, maxDelay)
   }
 
-  private def retryAfter(res: Object): Int = {
-    val v = FeatureOptions.fresHeader(res, "retry-after")
-    if ("" == v) return -1
-    val seconds = FeatureOptions.fparseInt(v, -1)
-    if (seconds < 0) return -1
-    seconds * 1000
-  }
+  private def retryAfter(res: Object): Int =
+    RetryFeature.retryAfterMs(FeatureOptions.fresHeader(res, "retry-after"), System.currentTimeMillis())
 
-  private def sleep(ms: Int): Unit = {
-    if (ms <= 0) return
-    FeatureOptions.foptSleep(this.options).accept(ms)
+  private def sleep(ctx: Context, fetchdef: JMap[String, Object], ms: Int): Unit = {
+    if (FeatureOptions.fwait(this.options, fetchdef, ms)) {
+      throw ctx.makeError("request_aborted", "request aborted")
+    }
   }
 
   private def track(attempt: Int, res: Object, err: RuntimeException, wait: Int): Unit = {
-    this.attempts += 1
     val entry = new LinkedHashMap[String, Object]()
     entry.put("attempt", java.lang.Integer.valueOf(attempt))
     entry.put("wait", java.lang.Integer.valueOf(wait))
     val status = FeatureOptions.fresStatus(res)
     if (status >= 0) entry.put("status", java.lang.Integer.valueOf(status))
     if (err != null) entry.put("error", err.getMessage)
-    this.retries.add(entry)
+    lock.synchronized {
+      this.attempts += 1
+      this.retries.add(entry)
+    }
+  }
+}
+
+
+object RetryFeature {
+  private val Months = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+  private val ImfFixdate =
+    "(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), ([0-9]{2}) ([A-Z][a-z]{2}) ([0-9]{4}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) GMT".r
+
+  // RFC 9110 Retry-After: delay-seconds or an IMF-fixdate, else -1.
+  def retryAfterMs(value: String, now: Long): Int = {
+    val s = value.replaceAll("^[ \\t]+|[ \\t]+$", "")
+    if (s.nonEmpty && s.forall(c => c >= '0' && c <= '9')) {
+      if (s.length > 6) Int.MaxValue else s.toInt * 1000
+    }
+    else s match {
+      case ImfFixdate(day, mon, year, hour, min, sec) if Months.indexOf(mon) % 3 == 0 =>
+        try {
+          val at = java.time.LocalDateTime.of(year.toInt, Months.indexOf(mon) / 3 + 1, day.toInt,
+            hour.toInt, min.toInt, Math.min(sec.toInt, 59))
+            .toEpochSecond(java.time.ZoneOffset.UTC) * 1000 + (if (sec.toInt > 59) 1000 else 0)
+          Math.min(Int.MaxValue.toLong, Math.max(0L, at - now)).toInt
+        }
+        catch { case _: java.time.DateTimeException => -1 }
+      case _ => -1
+    }
   }
 }

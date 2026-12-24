@@ -1,11 +1,12 @@
 ;; VoxgigSolardemo SDK test runner (tools.deps main entry point).
 ;; Runs the vendored omni runner's smoke test, the API-agnostic suites
-;; (primary utility, pipeline, features, netsim, concurrency), the generated API-specific
+;; (primary utility, pipeline, construction, features, netsim, concurrency), the generated API-specific
 ;; suite, and the vendored struct corpus, then reports counts and exits
 ;; non-zero on any failure. `--sdk-only` skips the corpus steps (see -main).
 (ns sdk.test-runner
   (:require [sdk.test.primary :as primary]
             [sdk.test.pipeline :as pipeline]
+            [sdk.test.construction :as construction]
             [sdk.test.feature :as feature]
             [sdk.test.netsim :as netsim]
             [sdk.test.struct-corpus :as corpus]
@@ -13,6 +14,7 @@
             [sdk.test.clean :as clean]
             [sdk.test.concurrency :as concurrency]
             [sdk.gentest :as gentest]
+            [sdk.config :as config]
             [clojure.java.io :as io]))
 
 ;; FEATURE SUITES THAT SHIP AS THEIR OWN FILE.
@@ -87,6 +89,20 @@
       (when (and (zero? @ran) (not= :skipped outcome))
         (rec suite false (str "the " fname " feature suite ran no checks"))))))
 
+;; The codec suite ships only with a model that has a codec or a raw body, so it
+;; is required by the file that shipped, as the feature suites are.
+(defn- run-codec-suite [rec]
+  (when (io/resource "sdk/test/codec_test.clj")
+    (require 'sdk.test.codec-test)
+    ((resolve 'sdk.test.codec-test/run) rec)))
+
+;; The binary feature's suite ships only with the feature, so it is required
+;; by the file that shipped; each of its blocks says what this SDK lacks.
+(defn- run-binary-suite [rec]
+  (when (io/resource "sdk/test/feature/binary/binary_test.clj")
+    (require 'sdk.test.feature.binary.binary-test)
+    ((resolve 'sdk.test.feature.binary.binary-test/run) rec)))
+
 (defn- find-corpus-file []
   (first (filter (fn [p] (.exists (java.io.File. ^String p)))
                  ["../.sdk/test/test.json" ".sdk/test/test.json" "../../.sdk/test/test.json" "test/test.json"])))
@@ -118,7 +134,10 @@
     ;; The shared corpus, driven through this SDK's utilities.
     (when-not sdk-only? (primary/run-corpus rec))
     (pipeline/run rec)
-    (feature/run rec)
+    (construction/run rec)
+    (let [ran (atom 0)]
+      (feature/run (fn [name ok? msg] (swap! ran inc) (rec name ok? msg)))
+      (println (str "feature: ran " @ran " check(s)")))
     (run-feature-suites rec)
     (netsim/run rec)
     (concurrency/run rec)
@@ -126,6 +145,12 @@
     ;; The canary sweep (generated: sdk/test/clean.clj) prints its own
     ;; `clean: swept N surface(s), M leak(s)` line, which sdkgen's lane reads.
     (clean/run rec)
+    (run-codec-suite rec)
+    (run-binary-suite rec)
+    ;; Every client reads the one config, so a suite that changed it changed
+    ;; what each client after it read.
+    (rec "config-unchanged" (.equals ^Object (config/shared-config) (config/make-config))
+         "a suite changed the config every client reads")
     (let [fails (filter (complement :ok) @results)
           np (count (filter :ok @results))
           nf (count fails)]

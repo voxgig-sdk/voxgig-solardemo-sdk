@@ -61,6 +61,7 @@ const Package = cmp(async function Package(props: any) {
     <LangVersion>12</LangVersion>
     <AssemblyName>${Name}SDK</AssemblyName>
     <RootNamespace>${Name}Sdk</RootNamespace>
+    <UseSharedCompilation>false</UseSharedCompilation>
     <!-- Loose-object-model port: suppress repetitive nullability noise. -->
     <NoWarn>$(NoWarn);CS8600;CS8601;CS8602;CS8603;CS8604;CS8618;CS8625;CS1591${vendorNoWarn}</NoWarn>
 
@@ -75,6 +76,10 @@ const Package = cmp(async function Package(props: any) {
   <ItemGroup>
     <Compile Remove="test/**" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- The tests build contexts by hand, which only this SDK can do. -->
+    <InternalsVisibleTo Include="${Name}SDKTest" />
+  </ItemGroup>
 ${depGroup}</Project>
 `)
   })
@@ -88,6 +93,7 @@ ${depGroup}</Project>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>12</LangVersion>
     <IsPackable>false</IsPackable>
+    <UseSharedCompilation>false</UseSharedCompilation>
     <NoWarn>$(NoWarn);CS8600;CS8601;CS8602;CS8603;CS8604;CS8618;CS8625;xUnit1004</NoWarn>
   </PropertyGroup>
   <ItemGroup>

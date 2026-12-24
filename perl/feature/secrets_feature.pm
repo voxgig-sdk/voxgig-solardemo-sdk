@@ -5,12 +5,13 @@
 # tm/ts/src/feature/secrets/SecretsFeature.ts - same contract, perl idiom,
 # and the GO port's structure (see THE TRANSPORT SEAM below).
 #
-# The SDK's `apikey` option keeps exactly its old meaning: an explicit
-# credential given in code. This feature makes it ONE SOURCE among several
-# rather than the only one: when active, the apikey is resolved through a
-# sekreto chain in which the explicit option (when set) is the FIRST
-# provider - a `memory` store named `options` - so an explicit value always
-# wins, by sekreto's own first-hit rule rather than by special-case logic.
+# The credential option of the client's scheme keeps exactly its meaning:
+# an explicit credential given in code. This feature makes it ONE SOURCE
+# among several rather than the only one: when active, the credential is
+# resolved through a sekreto chain in which the explicit option (when set)
+# is the FIRST provider - a `memory` store named `options` - so an explicit
+# value always wins, by sekreto's own first-hit rule rather than by
+# special-case logic.
 # When the option is unset, the remaining providers (env, dotenv, a vault)
 # are asked in order, and moving a credential from code to a vault becomes
 # a configuration change.
@@ -36,9 +37,9 @@
 # generated client.
 #
 # So the resolved credential lives in FEATURE STATE (`cred`) and the
-# Authorization header is rewritten HERE, at the seam, the same way
+# credential prepare_auth placed is rewritten HERE, at the seam, the same way
 # prepare_auth builds it (utility/prepare_auth.pm) and honouring the same
-# `auth => undef` suppression. The shared options map is never written.
+# `auth.active` switch. The shared options map is never written.
 #
 # EXCHANGE: some APIs will not take a long-lived credential at all. What
 # the chain resolves is then a REFRESH token, which buys a short-lived
@@ -55,6 +56,7 @@ use File::Basename ();
 use Cwd ();
 use MIME::Base64 ();
 use Scalar::Util ();
+use Time::HiRes ();
 
 my $__dir;
 
@@ -77,6 +79,8 @@ BEGIN {
 require(Cwd::abs_path("$__dir/../lib/Voxgig/Struct.pm"));
 require(Cwd::abs_path("$__dir/../core/helpers.pm"));
 require(Cwd::abs_path("$__dir/base_feature.pm"));
+require(Cwd::abs_path("$__dir/../utility/option.pm"));
+require(Cwd::abs_path("$__dir/../utility/prepare_headers.pm"));
 
 use Voxgig::Sekreto ();
 
@@ -84,7 +88,15 @@ package VoxgigSolardemoSecretsFeature;
 
 our @ISA = ('VoxgigSolardemoBaseFeature');
 
+my %OPTION = %VoxgigSolardemoOption::OPTION;
+
 my $REDIRECT_MAX = 5;
+
+my $GRANT_CLIENT = 'client_credentials';
+
+# An env store holds these as CLIENT_ID and CLIENT_SECRET.
+my $CLIENT_ID = 'client.id';
+my $CLIENT_SECRET = 'client.secret';
 
 sub new {
   my ($class) = @_;
@@ -96,13 +108,12 @@ sub new {
   $self->{client} = undef;
   $self->{options} = {};
 
-  # The LIVE options map (root ctx options, which IS the client's options
-  # hash). Read for `auth` and the explicit apikey; never written.
-  $self->{liveopts} = {};
   $self->{declared} = 0;
   $self->{basic} = 0;
+  $self->{where} = 'header';
+  $self->{credname} = 'Authorization';
 
-  $self->{secretname} = 'apikey';
+  $self->{secretname} = '';
   $self->{cache} = 1;
   $self->{sek} = undef;
 
@@ -112,9 +123,14 @@ sub new {
   $self->{resolved} = 0;
 
   # Exchange state: undef config when off, the refresh credential the
-  # chain resolved, and the access token bought with it.
+  # chain resolved, and the access token bought with it. The client grant
+  # holds the client's pair instead; `renewat` is when a token that stated
+  # its life is bought again, in epoch seconds.
   $self->{exchange} = undef;
   $self->{refresh} = '';
+  $self->{clientid} = '';
+  $self->{clientsecret} = '';
+  $self->{renewat} = undef;
 
   # A configuration error that init could not raise (an unknown provider
   # kind, a provider given in a shape this port cannot carry). Held rather
@@ -138,13 +154,17 @@ sub init {
   $self->{ctx} = $ctx;
   $self->{options} = Voxgig::Struct::ismap($options) ? $options : {};
   $self->{active} = VoxgigSolardemoHelpers::is_true($self->{options}{active});
-  $self->{liveopts} = Voxgig::Struct::ismap($ctx->{options}) ? $ctx->{options} : {};
 
-  # What prepare_auth was generated from: the config declares auth only
-  # where it places a credential, and Basic only where it composes one.
-  my $declared = VoxgigSolardemoHelpers::gpath($ctx->{config}, 'options.auth');
-  $self->{declared} = Voxgig::Struct::ismap($declared) ? 1 : 0;
-  $self->{basic} = $self->{declared} && VoxgigSolardemoHelpers::is_true($declared->{basic}) ? 1 : 0;
+  # What prepare_auth places: the config declares auth only where it places
+  # a credential, and the client's scheme gives its kind and placement.
+  my $scheme = VoxgigSolardemoOption::auth_scheme($ctx);
+  $self->{declared} =
+    Voxgig::Struct::ismap(VoxgigSolardemoOption::config_option($ctx, $OPTION{auth})) ? 1 : 0;
+  $self->{basic} = Voxgig::Struct::ismap($scheme) && 'basic' eq ($scheme->{kind} // '') ? 1 : 0;
+  my $where = _str(VoxgigSolardemoHelpers::gpath($scheme, 'auth.in'), 'header');
+  $self->{where} = 'query' eq $where || 'cookie' eq $where ? $where : 'header';
+  $self->{credname} =
+    _str(VoxgigSolardemoOption::config_option($ctx, $OPTION{'auth.name'}), 'Authorization');
 
   return unless $self->{active};
 
@@ -164,8 +184,9 @@ sub init {
 
   # WRAP THE TRANSPORT. The fail-closed gate needs the seam whenever the
   # feature is active, and the exchange (when on) additionally needs to
-  # SEE responses - expiry is only ever discovered from one, and this is
-  # the one place a response can be seen and the request tried again.
+  # SEE responses - a spent token is only ever discovered from one, and
+  # this is the one place a response can be seen and the request tried
+  # again.
   my $feature = $self;
   my $utility = $ctx->{utility};
   my $inner = $utility->{fetcher};
@@ -186,10 +207,12 @@ sub _build {
   my ($self, $ctx) = @_;
 
   my $o = $self->{options};
+  my $scheme = VoxgigSolardemoOption::auth_scheme($ctx);
 
+  # The provider chain is asked for the credential by its option's id.
   my $name = $o->{name};
-  $self->{secretname} =
-    (defined $name && !ref $name && '' ne $name) ? $name : 'apikey';
+  $self->{secretname} = (defined $name && !ref $name && '' ne $name)
+    ? $name : VoxgigSolardemoOption::slot_id($scheme) // '';
 
   $self->{cache} = VoxgigSolardemoHelpers::is_false($o->{cache}) ? 0 : 1;
 
@@ -207,10 +230,13 @@ sub _build {
     @statuses = (401) unless @statuses;
 
     $self->{exchange} = {
+      'grant' => ($GRANT_CLIENT eq _str($xopts->{grant}, '') ? $GRANT_CLIENT : 'refresh_token'),
       'path' => _str($xopts->{path}, 'auth/token'),
+      'url' => _str($xopts->{url}, ''),
       'method' => _str($xopts->{method}, 'POST'),
       'request' => _str($xopts->{request}, 'refresh_token'),
       'response' => _str($xopts->{response}, 'access_token'),
+      'scope' => _str($xopts->{scope}, ''),
       'statuses' => \@statuses,
       'retries' => (defined $xopts->{retries}
         ? VoxgigSolardemoHelpers::to_int($xopts->{retries}) : 1),
@@ -222,26 +248,36 @@ sub _build {
   # The explicit credential, when set, is the first store in the chain.
   #
   # WHICH option that is depends on the exchange. Without one, the secret
-  # being resolved IS the credential the transport sends, so `apikey` is
-  # it. With one, the secret is a REFRESH token and `apikey` means the
-  # opposite thing - an access token the caller already holds - so the
-  # explicit seat belongs to `exchange.refresh`, and apikey is left alone
-  # to serve as the starting access token (see _resolve_once).
-  my $explicit = !defined $self->{exchange}
-    ? VoxgigSolardemoHelpers::gp($self->{liveopts}, 'apikey')
-    : ($xopts ? $xopts->{refresh} : undef);
-  $explicit = '' unless defined $explicit && !ref $explicit;
+  # being resolved IS the credential the transport sends, so the scheme's
+  # credential option is it. With one, the secret is a REFRESH token and
+  # that option means the opposite thing - an access token the caller
+  # already holds - so the explicit seat belongs to `refresh`, and the
+  # credential is left alone to serve as the starting access token (see
+  # _resolve_once). The client grant seats its client id and secret there
+  # instead.
+  my @given = !defined $self->{exchange}
+    ? ([$self->{secretname}, VoxgigSolardemoOption::slot_option($ctx, $scheme)])
+    : $GRANT_CLIENT eq $self->{exchange}{grant}
+    ? ([$CLIENT_ID, $xopts->{clientid}], [$CLIENT_SECRET, $xopts->{clientsecret}])
+    : ([$self->{secretname}, $xopts->{refresh}]);
 
   my @providers;
+  my %values;
 
-  if ('' ne $explicit) {
+  for my $given (@given) {
+    my ($name, $explicit) = @$given;
+    next unless defined $explicit && !ref $explicit && '' ne $explicit;
     $self->_register($explicit);
-    my $key = eval { Voxgig::Sekreto::envkey($self->{secretname}, '') };
+    my $key = eval { Voxgig::Sekreto::envkey($name, '') };
     return _trim("$@") if !defined $key;
+    $values{$key} = "$explicit";
+  }
+
+  if (%values) {
     push @providers, {
       'kind' => 'memory',
       'name' => 'options',
-      'values' => { $key => "$explicit" },
+      'values' => \%values,
     };
   }
 
@@ -277,6 +313,8 @@ sub _build {
       'providers' => \@providers,
       'plugins' => $plugins,
       'cache' => $self->{cache},
+      # A vault provider's own requests meet the GET-only guard too.
+      'refuse' => sub { VoxgigSolardemoUtilities::getonly_refusal($_[1], $_[0]) },
     });
   };
 
@@ -306,11 +344,11 @@ sub sekreto {
 }
 
 
-# prepare_auth's decision: auth the config declares, not suppressed by
-# `auth => undef`.
+# prepare_auth's decision: auth the config declares, not switched off by the caller.
 sub _authon {
   my ($self) = @_;
-  return $self->{declared} && defined VoxgigSolardemoHelpers::gp($self->{liveopts}, 'auth');
+  return $self->{declared}
+    && !VoxgigSolardemoHelpers::is_false(VoxgigSolardemoOption::option($self->{ctx}, $OPTION{'auth.active'}));
 }
 
 
@@ -334,15 +372,18 @@ sub transport {
   # provider ERROR refuses the request with the provider's own message;
   # never an unauthenticated send.
   my $err = $self->resolve();
+  return (undef, $err) if Scalar::Util::blessed($err) && $err->isa('VoxgigSolardemoError');
   if (defined $err) {
     return (undef, $ctx->make_error('secrets_resolve', $err));
   }
 
-  # Inject the resolved credential into THIS request's header. The header
-  # was built by prepare_auth from the options apikey; the chain-resolved
-  # value lives in feature state instead, so the wrapper writes it here -
-  # same construction, same suppression rules.
-  $self->_reauth($fetchdef, $self->{cred}) if '' ne $self->{cred};
+  $self->_renew();
+
+  # Inject the resolved credential into THIS request, where prepare_auth
+  # placed the credential option; the chain-resolved value lives in feature
+  # state instead, so the wrapper writes it here - same construction, same
+  # suppression rules.
+  $url = $self->_reauth($url, $fetchdef, $self->{cred}) if '' ne $self->{cred};
 
   return $inner->($ctx, $url, $fetchdef) if !defined $self->{exchange};
 
@@ -363,7 +404,7 @@ sub transport {
 # picked up for the life of the client. `cache` is about caching a HIT; it
 # was never a promise to keep saying no.
 #
-# Returns an error MESSAGE (a string) or undef.
+# Returns an error MESSAGE (a string), the guard's refusal, or undef.
 sub resolve {
   my ($self) = @_;
 
@@ -385,18 +426,25 @@ sub _resolve_once {
 
   return (undef, 0) unless defined $self->{sek} && $self->_authon();
 
-  # sekreto's miss-vs-error rule, inherited: `try` returns undef on a MISS
-  # and dies on a provider ERROR.
-  my $found;
-  my $ok = eval { $found = $self->{sek}->try($self->{secretname}); 1 };
-  return (_trim(defined $@ && '' ne "$@" ? "$@" : 'secrets: provider failed'), 0)
-    if !$ok;
-  $self->_register($found);
+  # The client-credentials grant asks the chain for the client's pair, not
+  # for `name`.
+  if (defined $self->{exchange} && $GRANT_CLIENT eq $self->{exchange}{grant}) {
+    my ($id, $iderr) = $self->_secret($CLIENT_ID);
+    return ($iderr, 0) if defined $iderr;
+    my ($secret, $secreterr) = $self->_secret($CLIENT_SECRET);
+    return ($secreterr, 0) if defined $secreterr;
+    $self->{clientid} = defined $id ? "$id" : '';
+    $self->{clientsecret} = defined $secret ? "$secret" : '';
+    return $self->_hold();
+  }
+
+  my ($found, $err) = $self->_secret($self->{secretname});
+  return ($err, 0) if defined $err;
 
   if (!defined $self->{exchange}) {
     # An UNCACHED miss after an earlier hit is a REVOCATION: the chain now
     # says no provider has the secret, so the resolved value must not keep
-    # going out on the wire. (An explicit apikey OPTION is never lost this
+    # going out on the wire. (An explicit credential OPTION is never lost this
     # way - it seats FIRST in the chain as a memory provider, so the chain
     # HITS while one is set and this branch is unreachable.)
     $self->{cred} = defined $found ? "$found" : '';
@@ -404,15 +452,40 @@ sub _resolve_once {
   }
 
   # Exchanging: what the chain resolved is the REFRESH token, kept for
-  # every later purchase. A miss is not fatal here - an explicit `apikey`
-  # may already hold a usable access token, and the API is what gets to
-  # say whether it does.
+  # every later purchase. A miss is not fatal here - the credential the
+  # caller set may already be a usable access token, and the API is what
+  # gets to say whether it does.
   $self->{refresh} = defined $found ? "$found" : '';
 
+  return $self->_hold();
+}
+
+
+# sekreto's miss-vs-error rule, inherited: `try` returns undef on a MISS and
+# dies on a provider ERROR. Answers ($value, $err).
+sub _secret {
+  my ($self, $name) = @_;
+  my $found;
+  my $ok = eval { $found = $self->{sek}->try($name); 1 };
+  if (!$ok) {
+    my $e = $@;
+    # The guard's refusal, which sekreto dies with as the guard returned it.
+    return (undef, $e) if Scalar::Util::blessed($e) && $e->isa('VoxgigSolardemoError');
+    return (undef, _trim(defined $e && '' ne "$e" ? "$e" : 'secrets: provider failed'));
+  }
+  $self->_register($found);
+  return ($found, undef);
+}
+
+
+sub _hold {
+  my ($self) = @_;
+
   if ('' eq $self->{cred}) {
-    # A starting access token supplied as the OPTION.
-    my $apikey = VoxgigSolardemoHelpers::gp($self->{liveopts}, 'apikey');
-    $self->{cred} = (defined $apikey && !ref $apikey) ? "$apikey" : '';
+    # A starting access token supplied as the scheme's credential option.
+    my $given = VoxgigSolardemoOption::slot_option($self->{ctx},
+      VoxgigSolardemoOption::auth_scheme($self->{ctx}));
+    $self->{cred} = (defined $given && !ref $given) ? "$given" : '';
   }
 
   # A starting access token was supplied. Spend it: if it is stale the API
@@ -428,14 +501,25 @@ sub _resolve_once {
 }
 
 
+# A token past the life its purchase stated is replaced before it is sent.
+# A failed purchase leaves it held for the API to judge, as a failed
+# purchase on a refusal does.
+sub _renew {
+  my ($self) = @_;
+  return if !defined $self->{renewat} || Time::HiRes::time() < $self->{renewat};
+  my ($token, $err) = $self->_buy();
+  $self->{cred} = $token if !defined $err;
+  return;
+}
+
+
 # _with_refresh buys a token and tries the request again when the API says
 # the current one is spent.
 #
-# The retry rewrites the authorization header IN PLACE on the fetchdef,
-# because the header was built by the synchronous prepare_auth before this
-# request left and it carries the token that just failed. Rebuilt the way
-# prepare_auth builds it, from the same options auth.prefix, so the two
-# cannot drift.
+# The retry places the credential again, because the synchronous
+# prepare_auth placed it before this request left and it carries the token
+# that just failed. Rebuilt the way prepare_auth builds it, from the same
+# options auth.prefix, so the two cannot drift.
 sub _with_refresh {
   my ($self, $ctx, $url, $fetchdef, $inner) = @_;
 
@@ -479,7 +563,7 @@ sub _with_refresh {
       $self->{cred} = $token;
     }
 
-    $self->_reauth($fetchdef, $token);
+    $url = $self->_reauth($url, $fetchdef, $token);
 
     $attempt++;
   }
@@ -497,49 +581,94 @@ sub _spent {
 }
 
 
+# Where prepare_auth placed the credential the API refused: a header, the
+# query of the URL it returns, or the cookie. With auth off it is taken away.
 sub _reauth {
-  my ($self, $fetchdef, $token) = @_;
+  my ($self, $url, $fetchdef, $token) = @_;
 
-  return unless Voxgig::Struct::ismap($fetchdef);
-  my $headers = $fetchdef->{headers};
-  return unless Voxgig::Struct::ismap($headers);
+  my $headers = Voxgig::Struct::ismap($fetchdef) ? $fetchdef->{headers} : undef;
+
+  if ('header' ne $self->{where}) {
+    my $name = _str(VoxgigSolardemoOption::option($self->{ctx}, $OPTION{'auth.name'}),
+      $self->{credname});
+    $token = undef unless $self->_authon();
+    return _requery($url, $name, $token) if 'query' eq $self->{where};
+    if (Voxgig::Struct::ismap($headers)) {
+      # As prepare_auth's set_cookie: another cookie the caller set survives.
+      my $existing = $headers->{cookie};
+      my @kept = defined $existing && !ref $existing
+        ? @{ VoxgigSolardemoUtilities::cookie_keep($existing, { $name => 1 }) } : ();
+      push @kept, "$name=$token" if defined $token;
+      if (@kept) {
+        $headers->{cookie} = join('; ', @kept);
+      }
+      else {
+        delete $headers->{cookie};
+      }
+    }
+    return $url;
+  }
+
+  return $url unless Voxgig::Struct::ismap($headers);
 
   # Suppressed auth means NO header, the same answer prepare_auth gives.
   if (!$self->_authon()) {
     delete $headers->{'authorization'};
-    return;
+    return $url;
   }
 
   # The header prepare_auth wrote: auth.name, lower-cased.
-  my $name = VoxgigSolardemoHelpers::gpath($self->{liveopts}, 'auth.name');
+  my $name = VoxgigSolardemoOption::option($self->{ctx}, $OPTION{'auth.name'});
   $name = (defined $name && !ref $name && '' ne $name) ? lc($name) : 'authorization';
 
-  my $value = ($self->{basic}
-    && VoxgigSolardemoHelpers::is_true(VoxgigSolardemoHelpers::gpath($self->{liveopts}, 'auth.basic')))
-    ? $self->_pair($token) : "$token";
+  my $value = $self->{basic} ? $self->_pair($token) : "$token";
 
-  my $prefix = VoxgigSolardemoHelpers::gpath($self->{liveopts}, 'auth.prefix');
+  my $prefix = VoxgigSolardemoOption::option($self->{ctx}, $OPTION{'auth.prefix'});
   $prefix = '' unless defined $prefix && !ref $prefix;
 
   # Empty prefix (raw apiKey credential) must not add a leading space.
   $headers->{$name} = ('' eq $prefix) ? $value : "$prefix $value";
 
-  return;
+  return $url;
 }
 
 
-# Under Basic the token is the key half, as apikey is: prepare_auth's pair.
+# The URL with the credential's pair in its query, as make_url writes one,
+# holding the token in place of the one the API refused; with no token the
+# pair is taken out.
+sub _requery {
+  my ($url, $name, $token) = @_;
+  my $key = Voxgig::Struct::escurl("$name");
+  my ($base, $query) = split /\?/, "$url", 2;
+  my ($first, @kept);
+  for my $pair (defined $query ? split(/&/, $query) : ()) {
+    my ($k) = split /=/, $pair, 2;
+    if ($key eq ($k // '')) {
+      $first //= scalar @kept;
+    }
+    else {
+      push @kept, $pair;
+    }
+  }
+  splice @kept, $first // scalar(@kept), 0, "$key=" . Voxgig::Struct::escurl("$token")
+    if defined $token;
+  return @kept ? "$base?" . join('&', @kept) : $base;
+}
+
+
+# Under Basic the token is the user half: prepare_auth's pair.
 sub _pair {
   my ($self, $token) = @_;
-  my $secret = VoxgigSolardemoHelpers::gp($self->{liveopts}, 'secret');
-  $secret = '' unless defined $secret && !ref $secret;
-  my $pair = MIME::Base64::encode_base64("$token:$secret", '');
+  my $pass = VoxgigSolardemoOption::slot_option($self->{ctx},
+    VoxgigSolardemoOption::auth_scheme($self->{ctx}), 'pass');
+  $pass = '' unless defined $pass && !ref $pass;
+  my $pair = MIME::Base64::encode_base64("$token:$pass", '');
   $self->_register($pair);
   return $pair;
 }
 
 
-# Buy an access token with the refresh token. Returns (token, undef) or
+# Buy an access token by the exchange's grant. Returns (token, undef) or
 # (undef, message).
 sub _buy {
   my ($self) = @_;
@@ -576,54 +705,57 @@ sub _register {
 sub _buy_once {
   my ($self) = @_;
   my $x = $self->{exchange};
+  my $client = $GRANT_CLIENT eq $x->{grant};
 
-  return (undef,
-    "secrets: no refresh token: the provider chain has no '"
-      . $self->{secretname}
-      . "', and feature.secrets.exchange.refresh is unset")
-    if '' eq $self->{refresh};
+  if ($client) {
+    for my $held ([$self->{clientid}, $CLIENT_ID, 'exchange.clientid'],
+      [$self->{clientsecret}, $CLIENT_SECRET, 'exchange.clientsecret']) {
+      return (undef, "secrets: no client credentials: the provider chain has no '"
+        . $held->[1] . "', and " . VoxgigSolardemoOption::feature_path('secrets', $held->[2])
+        . ' is unset')
+        if '' eq $held->[0];
+    }
+  }
+  elsif ('' eq $self->{refresh}) {
+    return (undef,
+      "secrets: no refresh token: the provider chain has no '"
+        . $self->{secretname}
+        . "', and " . VoxgigSolardemoOption::feature_path('secrets', 'exchange.refresh') . ' is unset');
+  }
 
-  my $options = $self->{client}->options_map;
-
-  # The token endpoint is RELATIVE to the base, which already carries
-  # whatever account or tenant segment the server URL declares.
-  my $base = VoxgigSolardemoHelpers::gp($options, 'base');
+  # Without exchange.url the token endpoint is RELATIVE to the base, which
+  # already carries whatever account or tenant segment the server URL declares.
+  my $base = VoxgigSolardemoOption::option($self->{ctx}, $OPTION{base});
   $base = '' unless defined $base && !ref $base;
   $base =~ s{/+\z}{};
   my $path = $x->{path};
   $path =~ s{\A/+}{};
-  my $url = "$base/$path";
+  my $url = '' ne $x->{url} ? $x->{url} : "$base/$path";
 
-  # Deliberately NOT the SDK transport. The transport is what this feature
-  # wraps, and sending the token request back through it would recurse on
-  # the first expiry - and would route the exchange through the test mock,
-  # which knows nothing about it. `system.fetch` (the caller's own
-  # transport seam) when supplied, else the raw HTTP fetch the utility
-  # registry keeps beside its own fetcher.
-  my $fetch = VoxgigSolardemoHelpers::gpath($options, 'system.fetch');
-  if (!(defined $fetch && 'CODE' eq ref $fetch)) {
-    # utility/fetcher.pm keeps the raw HTTP transport as a package global
-    # BESIDE its registered fetcher, precisely so a caller that must not
-    # recurse through the wrapper (or trip the test-mode block) can reach
-    # it. `once` is disabled because this file names it exactly once.
-    no warnings 'once';
-    $fetch = $VoxgigSolardemoUtilities::DefaultHttpFetch;
-  }
-
-  return (undef, 'secrets: no fetch implementation for the token exchange')
-    if !(defined $fetch && 'CODE' eq ref $fetch);
+  # The SDK's own transport, beneath every feature's wrapper: it holds the
+  # test feature's block and the GET-only guard, and the wrapped one would
+  # recurse on the first expiry.
+  my $ctx = $self->{ctx};
+  no warnings 'once';
+  my $fetch = sub { $VoxgigSolardemoUtilities::REGISTRY{fetcher}->($ctx, @_) };
 
   # The body is MARSHALLED, never concatenated: a refresh token (or a
   # configured request-field name) carrying a quote, backslash or newline
   # must arrive as that literal value, not as malformed JSON.
-  my $body = Voxgig::Struct::jsonify({ $x->{request} => $self->{refresh} });
+  my $body = $client ? $self->_grantbody()
+    : Voxgig::Struct::jsonify({ $x->{request} => $self->{refresh} }, { indent => 0 });
 
   my $fetchdef = {
     'method' => $x->{method},
-    'headers' => { 'content-type' => 'application/json' },
+    'headers' => $client ? {
+      'content-type' => 'application/x-www-form-urlencoded',
+      'authorization' => 'Basic ' . $self->_clientpair(),
+    } : { 'content-type' => 'application/json' },
     'body' => $body,
     # Never followed by the client: a redirect would carry the refresh token on.
     'redirect' => 'manual',
+    # Its own bound, in milliseconds: the timeout feature's wrapper is above it.
+    'timeout' => 30000,
   };
 
   my ($res, $err);
@@ -643,6 +775,10 @@ sub _buy_once {
   };
 
   return (undef, _trim("$@")) if !$ok;
+
+  # The transport's own refusal, the GET-only guard's among them, is the
+  # operation's error.
+  return (undef, $err) if Scalar::Util::blessed($err) && $err->isa('VoxgigSolardemoError');
 
   return (undef, 'secrets: token exchange failed: ' . _trim("$err") . " from $url")
     if defined $err;
@@ -668,7 +804,49 @@ sub _buy_once {
     "secrets: token exchange returned no '" . $x->{response} . "' field from $url")
     if !(defined $token && !ref $token && '' ne "$token");
 
+  $self->{renewat} = _expiry($data->{expires_in});
+
   return ("$token", undef);
+}
+
+
+# RFC 6749 section 2.3.1: each half form-encoded before the pair is joined.
+sub _clientpair {
+  my ($self) = @_;
+  my $pair = MIME::Base64::encode_base64(
+    _form_part($self->{clientid}) . ':' . _form_part($self->{clientsecret}), '');
+  $self->_register($pair);
+  return $pair;
+}
+
+
+sub _grantbody {
+  my ($self) = @_;
+  my $scope = $self->{exchange}{scope};
+  return 'grant_type=' . $GRANT_CLIENT . ('' eq $scope ? '' : '&scope=' . _form_part($scope));
+}
+
+
+# Renewed a minute early, as sekreto renews its own tokens, and never
+# within a second of the purchase. No expires_in sets no expiry.
+sub _expiry {
+  my ($expires) = @_;
+  return undef unless defined $expires && !ref $expires
+    && $expires =~ /\A\s*\d+(?:\.\d+)?\s*\z/ && 0 < $expires;
+  my $life = $expires - 60;
+  return Time::HiRes::time() + ($life < 1 ? 1 : $life);
+}
+
+
+# The form codec's serialisation, repeated: that codec ships only with a
+# model whose points send a form body, and the grant is chosen at run time.
+sub _form_part {
+  my ($value) = @_;
+  my $out = "$value";
+  utf8::encode($out) if utf8::is_utf8($out);
+  $out =~ s/([^A-Za-z0-9*\-._ ])/sprintf('%%%02X', ord($1))/ge;
+  $out =~ tr/ /+/;
+  return $out;
 }
 
 

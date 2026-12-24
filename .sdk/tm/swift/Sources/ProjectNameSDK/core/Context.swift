@@ -15,57 +15,94 @@ func ctxProp(_ m: [String: Any?]?, _ key: String) -> Any? {
 public final class Context {
   public var id: String = ""
   public var out: [String: Any?] = [:]
-  public var ctrl: Control = Control()
-  public var meta: VMap = VMap()
-  public var client: VoxgigSolardemoSDK?
+  public var ctrl: Control
+  public var meta: VMap
+  // The client holds its own root context ("owner"), so that context holds it
+  // weakly; a context made from it holds the client for as long as it lives.
+  private var heldClient: VoxgigSolardemoSDK?
+  private weak var ownerClient: VoxgigSolardemoSDK?
+  private var owned = false
+  public var client: VoxgigSolardemoSDK? {
+    get { heldClient ?? ownerClient }
+    set { heldClient = newValue }
+  }
+  public var clientFreed: Bool { owned && nil == client }
   public var utility: Utility?
   public var op: Operation?
   public var point: VMap?
   public var config: VMap?
   public var entopts: VMap?
-  public var options: VMap?
+  // Set only inside this SDK. The root context's is a copy, so a write into
+  // the map reaches no request.
+  public internal(set) var options: VMap?
+  // The table make-options builds: each option by its slot.
+  public var optable: [Value]?
+  // The clean registry, beside the options rather than in them.
+  public var cleancfg: Utility.CleanConfig?
   public var opmap: [String: Operation] = [:]
   public var response: Response?
   public var result: Result?
   public var spec: Spec?
-  public var data: VMap = VMap()
-  public var reqdata: VMap = VMap()
-  public var match: VMap = VMap()
-  public var reqmatch: VMap = VMap()
-  public var entity: Entity?
+  public var data: VMap
+  public var reqdata: VMap
+  public var match: VMap
+  public var reqmatch: VMap
+  // The values of the point's binary fields, lifted out of reqdata.
+  public var sources: VMap? = nil
+  // A binary handle's transfer: the control's own record, counted in place.
+  public var transfer: VMap? = nil
+  // The entity owns its context, so the context holds it weakly.
+  public weak var entity: Entity?
   public var shared: VMap?
 
   public init(_ ctxmap: [String: Any?]?, _ basectx: Context?) {
     id = "C" + String(Int.random(in: 10_000_000...99_999_999))
 
     // Client
-    if let sdk = ctxProp(ctxmap, "client") as? VoxgigSolardemoSDK { client = sdk }
-    if client == nil, let b = basectx { client = b.client }
+    if let sdk = ctxProp(ctxmap, "client") as? VoxgigSolardemoSDK {
+      heldClient = sdk
+    } else if let sdk = ctxProp(ctxmap, "owner") as? VoxgigSolardemoSDK {
+      ownerClient = sdk
+      owned = true
+    } else if let b = basectx {
+      heldClient = b.client
+      owned = b.owned
+    }
 
     // Utility
     if let util = ctxProp(ctxmap, "utility") as? Utility { utility = util }
     if utility == nil, let b = basectx { utility = b.utility }
 
-    // Ctrl
-    ctrl = Control()
+    // A control or meta is made only where the base's is not taken: an
+    // entity's context, made for every listed record, takes both.
     let rawctrl = ctxProp(ctxmap, "ctrl")
     if let c = rawctrl as? Control {
       ctrl = c
     } else if let cm = rawctrl as? VMap {
+      ctrl = Control()
       if let t = cm.entries["throw"]?.asBool { ctrl.throwErr = t }
       if let e = cm.entries["explain"]?.asMap { ctrl.explain = e }
       if let a = cm.entries["actor"]?.asString { ctrl.actor = a }
+      if let s = cm.entries["signal"]?.asNative as? () -> Bool { ctrl.signal = s }
       if let p = cm.entries["paging"]?.asMap { ctrl.paging = p }
+      if let tr = cm.entries["transfer"]?.asMap { ctrl.transfer = tr }
+      if let pg = cm.entries["progress"]?.asNative as? ((VMap) -> Void) { ctrl.progress = pg }
+      if let a = cm.entries["accept"]?.asString { ctrl.accept = a }
+      if let h = cm.entries["headers"]?.asMap { ctrl.headers = h }
     } else if let b = basectx, ctxProp(ctxmap, "opname") == nil {
       ctrl = b.ctrl
+    } else {
+      ctrl = Control()
     }
+    transfer = ctrl.transfer
 
     // Meta
-    meta = VMap()
     if let mm = ctxProp(ctxmap, "meta") as? VMap {
       meta = mm
     } else if let b = basectx {
       meta = b.meta
+    } else {
+      meta = VMap()
     }
 
     // Config
@@ -79,6 +116,8 @@ public final class Context {
     // Options
     if let om = ctxProp(ctxmap, "options") as? VMap { options = om }
     if options == nil, let b = basectx { options = b.options }
+    optable = (ctxProp(ctxmap, "optable") as? [Value]) ?? basectx?.optable
+    cleancfg = (ctxProp(ctxmap, "cleancfg") as? Utility.CleanConfig) ?? basectx?.cleancfg
 
     // Entity
     if let ent = ctxProp(ctxmap, "entity") as? Entity { entity = ent }

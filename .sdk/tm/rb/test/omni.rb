@@ -17,7 +17,7 @@
 #    the runner's provider (omni overwrites it on any ctx/args entry). A
 #    five-hook provider object HIDES the live SDK from the generated
 #    utilities that reach through it - prepare_auth via
-#    client.options_map, fetcher via client.mode, feature_add via
+#    client.options, fetcher via client.mode, feature_add via
 #    client.features. So the provider here is a READ-THROUGH view of the
 #    live SDK instance: a Hash subclass holding the omni hooks whose
 #    method calls fall through to the SDK - the ruby spelling of ts's
@@ -27,7 +27,7 @@
 # 3. UNDEF-ARGUMENT ENTRIES. Entries with no `in`, `args` or `ctx` mean
 #    "call the subject the way this port always has". omni's generic rule
 #    is `args = [clone(entry.in)]`, one nil - but ruby's retired struct
-#    runner passed `[VoxgigStruct::UNDEF]`, the port's own absence
+#    runner passed `[VoxgigSolardemoStruct::UNDEF]`, the port's own absence
 #    sentinel, and subjects like pathify branch on it. `undefargs` below
 #    ports the correction from upstream omni's ruby compat shim
 #    (voxgig/omni ruby compat/struct.rb), rewriting those entries to an
@@ -258,7 +258,7 @@ module VoxgigSolardemoOmni
   #
   # omni reads a provider as a mapping (`provider[:subject]`), while
   # corpus code reaches through the runpack's client as an SDK
-  # (`client.options_map`, `client.features`). The Hash half holds the
+  # (`client.options`, `client.features`). The Hash half holds the
   # hooks; every other method resolves against the live SDK instance,
   # and attribute assignment lands on it too.
   class SdkProvider < ::Hash
@@ -334,8 +334,8 @@ module VoxgigSolardemoOmni
       # in ruby's snake_case spelling), or from the struct utilities.
       snake = underscore(name.to_s)
       found = utility.respond_to?(snake) ? utility.send(snake) : nil
-      if found.nil? && VoxgigStruct.respond_to?(name)
-        found = VoxgigStruct.method(name)
+      if found.nil? && VoxgigSolardemoStruct.respond_to?(name)
+        found = VoxgigSolardemoStruct.method(name)
       end
       wrapsubject(found)
     end
@@ -355,13 +355,15 @@ module VoxgigSolardemoOmni
       ctx = utility.make_context.call(ctxmap, nil)
       enrich(ctxmap, ctx)
       ctx.utility = utility
-      ctx.options = sdk.options_map if ctx.options.nil?
+      # A context starts with no step output; a case may set some, such as the auth step's mark.
+      ctx.out.merge!(ctxmap['out']) if ctxmap['out'].is_a?(::Hash)
+      ctx.options = sdk.options if ctx.options.nil?
       ObjView.new(ctx)
     end
 
     inject = lambda do |options, store|
-      VoxgigStruct.respond_to?(:inject) ?
-        VoxgigStruct.inject(options, store) : options
+      VoxgigSolardemoStruct.respond_to?(:inject) ?
+        VoxgigSolardemoStruct.inject(options, store) : options
     end
 
     errify = ->(err) { VoxgigSolardemoOmni.errify(err) }
@@ -407,7 +409,7 @@ module VoxgigSolardemoOmni
   # Replace struct's absence sentinel with omni's, at any depth (from
   # upstream omni's ruby compat shim).
   def absentify(val)
-    return ABSENT if val.equal?(VoxgigStruct::UNDEF)
+    return ABSENT if val.equal?(VoxgigSolardemoStruct::UNDEF)
     return val.map { |entry| absentify(entry) } if val.is_a?(::Array)
 
     if val.instance_of?(::Hash)
@@ -442,7 +444,7 @@ module VoxgigSolardemoOmni
     patched = testspec['set'].map do |entry|
       if noargs?(entry)
         entry = entry.dup
-        entry['args'] = [VoxgigStruct::UNDEF]
+        entry['args'] = [VoxgigSolardemoStruct::UNDEF]
       end
       entry
     end
@@ -464,16 +466,20 @@ module VoxgigSolardemoOmni
     out
   end
 
+  CORPUS = {}
+
+  # Every test file loads into one process, so each corpus file is parsed
+  # once here for all of them, frozen so that no test changes what the next reads.
+  def corpus(testfile)
+    path = File.expand_path(testfile, TEST_DIR)
+    CORPUS[path] ||= JSON.parse(File.read(path, encoding: 'UTF-8'), freeze: true)
+  end
+
   # struct's make_runner(testfile, client) signature, backed by vendored
   # omni. Also accepts an already-parsed spec object (omni's own
   # capability), which keeps smoke tests free of fixture files.
   def make_runner(testfile, client)
-    specref =
-      if testfile.is_a?(::String) && !File.absolute_path?(testfile)
-        File.join(TEST_DIR, testfile)
-      else
-        testfile
-      end
+    specref = testfile.is_a?(::String) ? corpus(testfile) : testfile
 
     provider = sdkprovider(client)
     runner = VoxgigOmni.make_runner(specref, provider)

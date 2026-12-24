@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, opRequestShape, entityIdField, entityDataIdField, entityOps, matchExampleItems, requiredItems, requestExampleItems, sendsId, fact, seriesList } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, opRequestShape, entityIdField, entityDataIdField, entityOps, matchExampleItems, requiredItems, requestExampleItems, sendsId, fact, seriesList, entityListVar, hasParamAncestors } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,9 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { perlListArgs, perlStringLiteral } from './utility_perl'
+import { perlListArgs, perlStringLiteral, quickClient } from './utility_perl'
+
+import { LANG } from './Language_perl'
 
 
 const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
@@ -23,25 +25,15 @@ const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
   // param to demonstrate (the parent key, e.g. page_id).
   const nestedEntity = Object.values(entity).find((e: any) =>
     e.active !== false &&
-    e.relations && e.relations.ancestors && 0 < e.relations.ancestors.length &&
+    hasParamAncestors(e) &&
     entityOps(e).includes('load') &&
     opRequestShape(e, 'load').items.some((it: any) =>
       !it.optional && it.name !== entityIdField(e))
   ) as any
 
-  const authActive = isAuthActive(model)
-  // The constructor refuses a templated URL it has no value for, so the quick
-  // start passes each variable the URL uses with no default.
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`'apikey' => $ENV{'${envName(model)}_APIKEY'},`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`'secret' => $ENV{'${envName(model)}_SECRET'},`] : []),
-    ...(0 === svars.length ? [] : [`'server' => {` +
-      svars.map((v: any) => `\n        '${v.name}' => '<${v.name}>',`).join('') + `\n    },`]),
-  ]
-  const ctor = 0 === ctorFields.length
-    ? `${model.const.Name}SDK->new`
-    : `${model.const.Name}SDK->new({${ctorFields.map((f: string) => '\n    ' + f).join('')}\n})`
+  const showKey = fact(model.main[KIT], 'quick').readme.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
+  const ctor = quickClient(model, showKey, showSecret)
 
   Content(`### ${++step}. Create a client
 
@@ -83,12 +75,12 @@ my $client = ${ctor};
 error; \`data_get\` reads each record.
 
 \`\`\`perl
-my $${eVar}s = eval { $client->${eName}->list${perlListArgs(exampleEntity)} };
+my $${entityListVar(eVar, LANG)} = eval { $client->${eName}->list${perlListArgs(exampleEntity)} };
 if (my $err = $@) {
     print "list failed: $err\\n";
 }
 else {
-    for my $${eVar} (@$${eVar}s) {
+    for my $${eVar} (@$${entityListVar(eVar, LANG)}) {
         print $${eVar}->data_get->{id}, "\\n";
     }
 }

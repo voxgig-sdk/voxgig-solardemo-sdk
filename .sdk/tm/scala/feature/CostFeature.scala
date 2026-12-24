@@ -1,7 +1,7 @@
 package SCALAPACKAGE.feature
 
 import java.util.{LinkedHashMap, Map => JMap}
-import SCALAPACKAGE.core.{Context, FetcherFn, SdkClient}
+import SCALAPACKAGE.core.{Context, FetcherFn, Helpers, SdkClient}
 import SCALAPACKAGE.utility.struct.Struct
 
 // Public per-key aggregate. Tests read `f.ops.get(key).calls`, `.amount`.
@@ -34,6 +34,8 @@ class CostRecord {
   var currency: String = ""
   var source: String = ""
   var attempts: Int = 0
+  // A typed record cannot omit a field: a call that names no action holds null.
+  var action: String = null
 }
 
 // Per-operation accumulator. Held in ctx.out for the life of one call, the
@@ -59,7 +61,7 @@ class CostPending {
 //
 // The price of an attempt comes from the first source that answers: a
 // response header (`header` x `perUnit`), the rate table (`rates`, keyed
-// '<entity>.<op>' / '<op>' / '*'), then the flat `unit`. A body figure
+// as rbac's rules are), then the flat `unit`. A body figure
 // (`path` x `perUnit`, e.g. "usage.total_tokens") is read at preDone
 // instead, from the already-parsed result. A body figure describes the whole
 // call, so it REPLACES the per-attempt estimate rather than adding to it.
@@ -74,9 +76,10 @@ class CostFeature extends BaseFeature("cost", "0.0.1", true) {
 
   private var client: SdkClient = null
   private var options: JMap[String, Object] = null
-  private var seq: Int = 0
 
-  // Aggregates (mirrors the ts client._cost record).
+  // Aggregates (mirrors the ts client._cost record), changed under the lock.
+  private val lock = new Object()
+  private var seq: Int = 0
   var currency: String = "USD"
   var total: CostTotal = new CostTotal()
   var ops: JMap[String, CostBucket] = new LinkedHashMap[String, CostBucket]()
@@ -119,15 +122,17 @@ class CostFeature extends BaseFeature("cost", "0.0.1", true) {
 
     val lim = limit()
     if (lim <= 0) return
-    if (this.total.amount < lim) return
-
-    this.budget.exceeded = true
+    val spent = lock.synchronized {
+      if (this.total.amount >= lim) this.budget.exceeded = true
+      this.total.amount
+    }
+    if (spent < lim) return
 
     if (!"deny".equals(FeatureOptions.foptStr(this.options, "onBudget", "warn"))) return
 
     val err = ctx.makeError("cost_budget",
       "Cost budget of " + lim + " " + this.currency + " is spent (" +
-        this.total.amount + " " + this.currency + " used)")
+        spent + " " + this.currency + " used)")
 
     // Short-circuit endpoint resolution; makePoint surfaces this error
     // before any network activity.
@@ -167,7 +172,9 @@ class CostFeature extends BaseFeature("cost", "0.0.1", true) {
     else pending.estimated += amount
     pending.source = source
 
-    this.total.attempts += 1
+    lock.synchronized {
+      this.total.attempts += 1
+    }
 
     // direct() and graphql() reach the transport without dispatching any
     // pipeline hooks - no prePoint to gate on, and no preDone to commit.
@@ -175,7 +182,7 @@ class CostFeature extends BaseFeature("cost", "0.0.1", true) {
     // and could run past an onBudget = "deny" ceiling indefinitely. `piped`
     // is set by prePoint, so its absence is the signal.
     if (!pending.piped) {
-      commit(ctx, pending, "_", "direct")
+      commit(ctx, pending, "_.direct", "_", "direct", null)
       ctx.out.remove(COST_PENDING_KEY)
     }
 
@@ -230,13 +237,15 @@ class CostFeature extends BaseFeature("cost", "0.0.1", true) {
       if (ctx.op.name != null && !"".equals(ctx.op.name)) opname = ctx.op.name
     }
 
-    commit(ctx, pending, entity, opname)
+    commit(ctx, pending, Helpers.opFileKey(ctx), entity, opname, Helpers.opAction(ctx))
   }
 
   // Commit one operation's spend: totals, budget, per-op and per-actor
   // attribution, and the record. Shared by finish and the raw-request path
-  // in charge, which has no preDone to reach.
-  private def commit(ctx: Context, pending: CostPending, entity: String, opname: String): Unit = {
+  // in charge, which has no preDone to reach. `key` is what the spend is
+  // filed under.
+  private def commit(ctx: Context, pending: CostPending, key: String, entity: String,
+      opname: String, action: String): Unit = {
     var amount = pending.amount
     var reported = pending.reported
     var estimated = pending.estimated
@@ -253,8 +262,6 @@ class CostFeature extends BaseFeature("cost", "0.0.1", true) {
       source = "body"
     }
 
-    spend(amount, reported, estimated)
-
     var actor = "anonymous"
     val optActor = FeatureOptions.foptStr(this.options, "actor", "")
     if (!"".equals(optActor)) actor = optActor
@@ -262,18 +269,12 @@ class CostFeature extends BaseFeature("cost", "0.0.1", true) {
       actor = ctx.ctrl.actor
     }
 
-    this.total.calls += 1
-    bump(this.ops, entity + "." + opname, amount)
-    bump(this.actors, actor, amount)
-
     // The record leaves through `last` and the sink, so its text is cleaned.
     def cs(s: String): String =
       if (ctx.utility == null || ctx.utility.clean == null) s
       else String.valueOf(ctx.utility.clean(ctx, s))
 
-    this.seq += 1
     val record = new CostRecord()
-    record.seq = this.seq
     record.entity = cs(entity)
     record.op = cs(opname)
     record.actor = cs(actor)
@@ -281,7 +282,18 @@ class CostFeature extends BaseFeature("cost", "0.0.1", true) {
     record.currency = cs(this.currency)
     record.source = cs(source)
     record.attempts = pending.attempts
-    this.last = record
+    if (action != null) record.action = cs(action)
+
+    // The spend, its sequence number and the last record change together.
+    lock.synchronized {
+      spend(amount, reported, estimated)
+      this.total.calls += 1
+      bump(this.ops, key, amount)
+      bump(this.actors, actor, amount)
+      this.seq += 1
+      record.seq = this.seq
+      this.last = record
+    }
 
     this.options match {
       case null =>
@@ -313,26 +325,17 @@ class CostFeature extends BaseFeature("cost", "0.0.1", true) {
     (0.0, "none")
   }
 
-  // The rate table uses the same lookup grammar as rbac's rules:
-  // '<entity>.<op>', then '<op>', then '*'.
+  // The rate table is keyed as rbac's rules are.
   private def rateFor(ctx: Context): java.lang.Double = {
     val rates = FeatureOptions.foptMap(this.options, "rates")
     if (rates == null) return null
 
-    var entity = ""
-    if (ctx.entity != null) entity = ctx.entity.getName()
-    else if (ctx.op != null) entity = ctx.op.entity
-    var opname = ""
-    if (ctx.op != null) opname = ctx.op.name
-
-    val keys = Array(entity + "." + opname, opname, "*")
-    var i = 0
-    while (i < keys.length) {
-      rates.get(keys(i)) match {
+    val it = Helpers.opKeys(ctx).iterator()
+    while (it.hasNext) {
+      rates.get(it.next()) match {
         case n: java.lang.Number => return java.lang.Double.valueOf(n.doubleValue())
         case _ =>
       }
-      i += 1
     }
     null
   }
@@ -353,6 +356,7 @@ class CostFeature extends BaseFeature("cost", "0.0.1", true) {
     }
   }
 
+  // spend and bump run under the lock.
   private def spend(amount: Double, reported: Double, estimated: Double): Unit = {
     this.total.amount += amount
     this.total.reported += reported

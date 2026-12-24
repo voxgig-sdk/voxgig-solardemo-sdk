@@ -2,6 +2,7 @@ package voxgig.voxgigsolardemosdk.utility
 
 import voxgig.voxgigsolardemosdk.core.Context
 import voxgig.voxgigsolardemosdk.core.Helpers
+import voxgig.voxgigsolardemosdk.core.ParamDef
 import voxgig.voxgigsolardemosdk.utility.struct.Struct
 
 // How many path segments a point has.
@@ -57,8 +58,44 @@ private fun unfilledParams(ctx: Context, point: Map<String, Any?>?): List<String
   return missing
 }
 
+// Whether the call or its entity holds a select.exist key of a point: one of
+// the point's path parameters wherever param finds it, any other key in the
+// call's argument or the entity's selector.
+private fun present(
+  ctx: Context,
+  reqselector: Map<String, Any?>?,
+  selector: Map<String, Any?>?,
+  point: Map<String, Any?>?,
+  key: String,
+): Boolean {
+  if (ParamDef.list(point).any { key == it.name }) {
+    return paramValue(ctx, point, key) != null
+  }
+  return Struct.getprop(reqselector, key, null) != null ||
+    Struct.getprop(selector, key, null) != null
+}
+
+// How many of a point's path parameters the call's own argument names, under
+// the parameter's name or the point's alias for it.
+private fun named(reqselector: Map<String, Any?>?, point: Map<String, Any?>?): Int =
+  ParamDef.list(point).count { pd ->
+    val name = pd.name ?: return@count false
+    val akey = paramAlias(point, name)
+    Struct.getprop(reqselector, name, null) != null ||
+      ("" != akey && Struct.getprop(reqselector, akey, null) != null)
+  }
+
 @Suppress("UNCHECKED_CAST")
+// Once the point is known, a body of bytes it answers is refused and the
+// sources its binary fields carry are lifted out of the data.
 fun makePoint(ctx: Context): Map<String, Any?> {
+  val point = selectPoint(ctx)
+  Sources.bytesRefused(ctx)
+  Sources.liftSources(ctx)
+  return point
+}
+
+private fun selectPoint(ctx: Context): Map<String, Any?> {
   val outPoint = ctx.out["point"]
   if (outPoint != null) {
     // A PrePoint feature hook (e.g. rbac) may short-circuit the
@@ -74,15 +111,15 @@ fun makePoint(ctx: Context): Map<String, Any?> {
   }
 
   val op = ctx.op
-  val options = ctx.options
 
-  val allowOpRaw = Struct.getpath(options, listOf("allow", "op"))
-  val allowOp = if (allowOpRaw is String) allowOpRaw else ""
-  if (!Helpers.allowed(allowOpRaw, op.name)) {
+  val allowop = Option.option(ctx, Option.DERIVED.allowop)
+  if (opKeys(ctx).none { Option.allows(allowop, it) }) {
+    val allowOp = Option.listText(Option.option(ctx, Option.OPTION["allow.op"]))
+    val action = opAction(ctx)
     throw ctx.makeError(
       "point_op_allow",
-      "Operation \"" + op.name +
-        "\" not allowed by SDK option allow.op value: \"" + allowOp + "\"",
+      "Operation \"" + op.name + (if (action == null) "" else ":" + action) +
+        "\" not allowed by SDK option " + Option.path("allow.op") + " value: \"" + allowOp + "\"",
     )
   }
 
@@ -112,8 +149,10 @@ fun makePoint(ctx: Context): Map<String, Any?> {
   ) {
     ctx.point = op.points[0]
   } else {
+    // Of the points the call satisfies, the one whose path it names most
+    // closely; the first of equals.
     var point: MutableMap<String, Any?>? = null
-    var matched = false
+    var best = -1
     for (i in op.points.indices) {
       val cand = op.points[i]
       val selectDef = Helpers.toMapAny(Struct.getprop(cand, "select"))
@@ -124,9 +163,7 @@ fun makePoint(ctx: Context): Map<String, Any?> {
         if (exist is List<*>) {
           for (ek in exist) {
             val existkey = if (ek is String) ek else ""
-            val rv = Struct.getprop(reqselector, existkey, null)
-            val sv = Struct.getprop(selector, existkey, null)
-            if (rv == null && sv == null) {
+            if (!present(ctx, reqselector, selector, cand, existkey)) {
               found = false
               break
             }
@@ -143,11 +180,14 @@ fun makePoint(ctx: Context): Map<String, Any?> {
       }
 
       if (found) {
-        point = cand
-        matched = true
-        break
+        val score = named(reqselector, cand)
+        if (best < score) {
+          point = cand
+          best = score
+        }
       }
     }
+    val matched = -1 < best
 
     // select.exist can list more than the params needed to pick a point, so
     // nothing matches — fall back to the entity's own route rather than
@@ -159,6 +199,27 @@ fun makePoint(ctx: Context): Map<String, Any?> {
       // the chosen point's $action and would wave the request through
       // whenever the fallback lands on the action point itself.
       val unmatchedAction = Struct.getprop(reqselector, "\$action", null)
+      val acting = if (unmatchedAction == null) emptyList() else op.points.filter {
+        unmatchedAction == Struct.getprop(Helpers.toMapAny(Struct.getprop(it, "select")), "\$action", null)
+      }
+      if (acting.isNotEmpty()) {
+        val missing = mutableListOf<String>()
+        for (cand in acting) {
+          val exist = Struct.getprop(Helpers.toMapAny(Struct.getprop(cand, "select")), "exist")
+          for (ek in (exist as? List<*>) ?: emptyList<Any?>()) {
+            val key = ek.toString()
+            if (!present(ctx, reqselector, selector, cand, key) && key !in missing) {
+              missing.add(key)
+            }
+          }
+        }
+        throw ctx.makeError(
+          "point_no_match",
+          "Operation \"" + op.name + "\" action \"" + Struct.stringify(unmatchedAction) +
+            "\" has no endpoint whose required fields are all given (missing: " +
+            missing.joinToString(", ") + ").",
+        )
+      }
       if (unmatchedAction != null) {
         throw ctx.makeError(
           "point_action_invalid",

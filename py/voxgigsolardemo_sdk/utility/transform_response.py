@@ -1,11 +1,15 @@
 # VoxgigSolardemo SDK utility: transform_response
 
 from __future__ import annotations
+from typing import TYPE_CHECKING, Any
 from voxgigsolardemo_sdk.utility.voxgig_struct import voxgig_struct as vs
 from voxgigsolardemo_sdk.core.helpers import to_map
 
+if TYPE_CHECKING:
+    from voxgigsolardemo_sdk.core.context import VoxgigSolardemoContext
 
-def transform_response_util(ctx):
+
+def transform_response_util(ctx: VoxgigSolardemoContext) -> Any:
     spec = ctx.spec
     result = ctx.result
     point = ctx.point

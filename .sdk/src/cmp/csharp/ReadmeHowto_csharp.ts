@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, envLocalAt, cdTarget, fact, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, isAuthActive, canonScalarKey, credentialIds, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, envLocalAt, cdTarget, fact, directRoute, stringLiteral, optionPairs, optionPath } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,12 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { csVarName, csStringLiteral } from './utility_csharp'
+import { csVarName, csStringLiteral, csOptionMap } from './utility_csharp'
+
+import { LANG } from './Language_csharp'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 // A type-correct C# literal for a field's canonical type.
@@ -26,7 +31,17 @@ function csLit(type: any): string {
 const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const { target, ctx$: { model } } = props
   const dx = directRoute(model)
+
   const ENVVAR = fact(model.main[KIT], 'env')
+  // A required credential, read as the quick start reads it.
+  const required: string[] = fact(model.main[KIT], 'auth').credential
+  const fetchOptions = optionPairs(model, [
+    ...credentialIds(model).slice(0, 2).map((id, at) => [id, [ENVVAR.apikey, ENVVAR.secret][at]])
+      .filter(([id]) => required.includes(optionPath(model, id) as string))
+      .map(([id, env]) => [id, `Environment.GetEnvironmentVariable("${env}")`] as [string, any]),
+    ['base', '"http://localhost:8080"'],
+    ['system.fetch', 'mockFetch'],
+  ])
 
   const entity = getModelPath(model, `main.${KIT}.entity`)
   // Pick an entity with a real op (prefer a read op). primaryOp is null only
@@ -102,9 +117,9 @@ For endpoints not covered by entity methods:
 \`\`\`csharp
 var result = client.Direct(new Dictionary<string, object?>
 {
-    ["path"] = "${dx.path}",
+    ["path"] = ${lit(dx.path)},
     ["method"] = "${dx.method}",
-    ["params"] = new Dictionary<string, object?> { ["${dx.param}"] = "example" },
+    ["params"] = new Dictionary<string, object?> { [${lit(dx.param)}] = "example" },
 });
 
 if (Equals(result["ok"], true))
@@ -129,9 +144,9 @@ else
 // Prepare() returns the fetch definition and raises on error.
 var fetchdef = client.Prepare(new Dictionary<string, object?>
 {
-    ["path"] = "${dx.path}",
+    ["path"] = ${lit(dx.path)},
     ["method"] = "${dx.method}",
-    ["params"] = new Dictionary<string, object?> { ["${dx.param}"] = "example" },
+    ["params"] = new Dictionary<string, object?> { [${lit(dx.param)}] = "example" },
 });
 
 Console.WriteLine(fetchdef["url"]);
@@ -163,14 +178,7 @@ Func<string, Dictionary<string, object?>, Dictionary<string, object?>> mockFetch
         ["json"] = (Func<object?>)(() => new Dictionary<string, object?> { ["id"] = "mock01" }),
     };
 
-var client = new ${model.const.Name}SDK(new Dictionary<string, object?>
-{
-    ["base"] = "http://localhost:8080",
-    ["system"] = new Dictionary<string, object?>
-    {
-        ["fetch"] = mockFetch,
-    },
-});
+var client = new ${model.const.Name}SDK(${csOptionMap(fetchOptions)});
 \`\`\`
 
 ### Run live tests

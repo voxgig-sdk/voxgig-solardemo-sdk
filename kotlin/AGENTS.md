@@ -50,7 +50,7 @@ listed here: customise that and regenerate.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | `.sdk/tm/kotlin/feature/DebugFeature.kt` | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | `.sdk/tm/kotlin/feature/DebugFeature.kt` | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | `.sdk/tm/kotlin/feature/IdempotencyFeature.kt` | `PreRequest` |
 | **metrics** — Metrics | `.sdk/tm/kotlin/feature/MetricsFeature.kt` | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | `.sdk/tm/kotlin/feature/PagingFeature.kt` | `PreRequest`, `PreResult` |

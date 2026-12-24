@@ -1,5 +1,5 @@
 
-import { cmp, Content, canonKey, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, entityListVar } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -8,6 +8,8 @@ import {
 } from '@voxgig/apidef'
 
 import { cIdent, cVarName, cString } from './utility_c'
+
+import { LANG } from './Language_c'
 
 
 // A type-correct C expression constructing a voxgig struct Value for a field's
@@ -71,9 +73,9 @@ PNError* err = NULL;
     Content(`Entity* ${evar} = ${acc}(client, NULL);
 `)
     if ('list' === primaryOp) {
-      Content(`Entity** ${evar}s = ${evar}->vt->list(${evar}, ${arg}, NULL, &err);
-for (size_t i = 0; ${evar}s && ${evar}s[i]; i++) {
-    printf("%s\\n", voxgig_to_json(${evar}s[i]->vt->data(${evar}s[i], NULL)));
+      Content(`Entity** ${entityListVar(evar, LANG)} = ${evar}->vt->list(${evar}, ${arg}, NULL, &err);
+for (size_t i = 0; ${entityListVar(evar, LANG)} && ${entityListVar(evar, LANG)}[i]; i++) {
+    printf("%s\\n", voxgig_to_json(${entityListVar(evar, LANG)}[i]->vt->data(${entityListVar(evar, LANG)}[i], NULL)));
 }
 `)
     }

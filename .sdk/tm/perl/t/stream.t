@@ -5,10 +5,10 @@
 # stream() runs an operation through the full pipeline and returns an
 # ITERATOR coderef (call it repeatedly; undef when exhausted). With the
 # streaming feature active the result carries an incremental iterator and
-# stream() yields from it (honouring chunkSize); otherwise it falls back to
+# stream() yields from it (honouring chunk.size); otherwise it falls back to
 # yielding the materialised items, so stream() always yields. API-agnostic:
-# it discovers a top-level list entity from the config (a list op point with
-# no required params) and seeds it via the test mock.
+# it discovers an entity a bare list call reaches from the config and seeds it
+# via the test mock.
 
 use strict;
 use warnings;
@@ -16,8 +16,10 @@ use Test::More;
 use FindBin;
 use lib "$FindBin::Bin/../lib";
 use Scalar::Util ();
+use Cwd ();
 
 use VoxgigSolardemoSDK;
+require(Cwd::abs_path("$FindBin::Bin/runner.pm"));
 
 # True when this SDK was generated with the named feature.
 sub has_feature {
@@ -26,8 +28,9 @@ sub has_feature {
   return (Voxgig::Struct::ismap($f) && defined $f->{$name}) ? 1 : 0;
 }
 
-# Discover an entity whose `list` op has a point with no required params, so
-# the seeded list needs no path parameters. Returns (name, AccessorMethod).
+# Discover an entity whose `list` a bare call reaches: by a point with no
+# action, no required params and no bytes for an answer. Returns (name,
+# AccessorMethod).
 sub find_list_entity {
   my $config = VoxgigSolardemoConfig::make_config();
   my $entities = VoxgigSolardemoHelpers::to_map(
@@ -36,6 +39,9 @@ sub find_list_entity {
     my $points = VoxgigSolardemoHelpers::gpath($config, "entity.$name.op.list.points");
     next unless Voxgig::Struct::islist($points);
     for my $p (@$points) {
+      my $select = VoxgigSolardemoHelpers::to_map(VoxgigSolardemoHelpers::gp($p, 'select'));
+      next if defined VoxgigSolardemoHelpers::gp($select, '$action')
+        || VoxgigSolardemoHelpers::is_true(VoxgigSolardemoHelpers::gpath($p, 'response.binary'));
       my $params = VoxgigSolardemoHelpers::gpath($p, 'args.params');
       my $reqd = Voxgig::Struct::islist($params)
         ? scalar(grep { VoxgigSolardemoHelpers::is_true($_->{reqd}) } @$params)
@@ -58,7 +64,7 @@ sub drain {
 my ($entname, $method) = find_list_entity();
 
 SKIP: {
-  skip('no top-level list entity in this SDK', 1) unless defined $entname;
+  skip('no entity in this SDK has a list a bare call reaches', 1) unless defined $entname;
 
   # Seed three items for the discovered entity via the test mock. The mock's
   # init walk sets each record id to its map key.
@@ -75,8 +81,11 @@ SKIP: {
     my $sdk = VoxgigSolardemoSDK->test({ 'entity' => $seed }, undef);
     skip("SDK has no $method accessor", 1) unless $sdk->can($method);
     my $ent = $sdk->$method(undef);
-    my $iter = $ent->stream('list', {}, undef);
-    is(ref $iter, 'CODE', 'stream returns an iterator coderef');
+    my $iter = eval { $ent->stream('list', {}, undef) };
+    unless (is(ref $iter, 'CODE', 'stream returns an iterator coderef')) {
+      diag($@);
+      last SKIP;
+    }
     my $seen = drain($iter);
     is(scalar @$seen, 3, 'stream fallback yields all materialised items');
     ok((grep { Voxgig::Struct::ismap($_) && ($_->{id} // '') eq 'S2' } @$seen),
@@ -88,8 +97,8 @@ SKIP: {
     {
       my $sdk = VoxgigSolardemoSDK->test(
         { 'entity' => $seed },
-        { 'feature' => { 'streaming' => {
-          'active' => Voxgig::Struct::JTRUE() } } });
+        VoxgigSolardemoTestRunner::at_path({ 'feature' => { 'streaming' => {
+          'active' => Voxgig::Struct::JTRUE() } } }));
       my $ent = $sdk->$method(undef);
       my $seen = drain($ent->stream('list', {}, undef));
       is(scalar @$seen, 3, 'stream (streaming active) yields all items');
@@ -97,25 +106,25 @@ SKIP: {
         'stream (streaming active) yields bare records');
     }
 
-    # chunkSize groups items into arrayref batches: 3 items / 2 -> [2, 1].
+    # chunk.size groups items into arrayref batches: 3 items / 2 -> [2, 1].
     {
       my $sdk = VoxgigSolardemoSDK->test(
         { 'entity' => $seed },
-        { 'feature' => { 'streaming' => {
-          'active' => Voxgig::Struct::JTRUE(), 'chunkSize' => 2 } } });
+        VoxgigSolardemoTestRunner::at_path({ 'feature' => { 'streaming' => {
+          'active' => Voxgig::Struct::JTRUE(), 'chunk' => { 'size' => 2 } } } }));
       my $ent = $sdk->$method(undef);
       my $batches = drain($ent->stream('list', {}, undef));
-      is(scalar @$batches, 2, 'stream chunkSize groups items into 2 batches');
-      is(scalar @{ $batches->[0] }, 2, 'stream chunkSize first batch size 2');
-      is(scalar @{ $batches->[1] }, 1, 'stream chunkSize final batch size 1');
+      is(scalar @$batches, 2, 'stream chunk.size groups items into 2 batches');
+      is(scalar @{ $batches->[0] }, 2, 'stream chunk.size first batch size 2');
+      is(scalar @{ $batches->[1] }, 1, 'stream chunk.size final batch size 1');
     }
 
     # signal cancels iteration between yields.
     {
       my $sdk = VoxgigSolardemoSDK->test(
         { 'entity' => $seed },
-        { 'feature' => { 'streaming' => {
-          'active' => Voxgig::Struct::JTRUE() } } });
+        VoxgigSolardemoTestRunner::at_path({ 'feature' => { 'streaming' => {
+          'active' => Voxgig::Struct::JTRUE() } } }));
       my $ent = $sdk->$method(undef);
       my $cancel = 0;
       my $iter = $ent->stream('list', {}, { 'signal' => sub { $cancel } });

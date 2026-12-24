@@ -1,4 +1,6 @@
-import { flowSteps, invalidRequest, opReachable, flowLoadRoute, flowLoadReadsRecord, fact } from '@voxgig/sdkgen'
+import { entitySlots, flowSteps, invalidRequest, opReachable, flowLoadRoute, flowLoadReadsRecord, fact,
+  fileContentDigest, routeParams, routeDirectPath } from '@voxgig/sdkgen'
+import { flowOwnIdParams, flowRemoveChecked } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -22,7 +24,7 @@ import {
 } from '@voxgig/sdkgen'
 
 
-import { cppVarName } from './utility_cpp'
+import { cppEntityTest, cppVarName } from './utility_cpp'
 
 
 type GenCtx = {
@@ -32,6 +34,18 @@ type GenCtx = {
 }
 
 type OpGen = (ctx: GenCtx, step: ModelEntityFlowStep, index: number) => void
+
+
+function basicFlow(model: Model, entity: ModelEntity): ModelEntityFlow | undefined {
+  const flow: ModelEntityFlow | undefined =
+    getModelPath(model, `main.${KIT}.flow.Basic${nom(entity, 'Name')}Flow`)
+  return null != flow && true === flow.active ? flow : undefined
+}
+
+
+function entityTestEmitted(model: Model, entity: ModelEntity): boolean {
+  return null != basicFlow(model, entity)
+}
 
 
 // Generates <entity>_entity_test.cpp: the model-driven basic-flow test, in
@@ -54,16 +68,20 @@ const TestEntity = cmp(function TestEntity(props: any) {
     (authSecret ? `,\n    {"${ENVVAR.secret}", Value("")}` : '')
   const serverEnvEntry = svars
     .map((v: any) => `,\n    {"${ENVVAR.server[v.name]}", Value(${JSON.stringify(v.dflt)})}`).join('')
-  const liveFields = (authActive ? `    map_put(liveopts, "apikey", getp(env, "${ENVVAR.apikey}"));\n` : '') +
-    (authSecret ? `    map_put(liveopts, "secret", getp(env, "${ENVVAR.secret}"));\n` : '') +
-    (0 === svars.length ? '' : `    map_put(liveopts, "server", vmap({${svars
-      .map((v: any) => `{${JSON.stringify(v.name)}, getp(env, "${ENVVAR.server[v.name]}")}`).join(', ')}}));\n`)
+  const liveFields = (authActive ? `    liveopts = sdktest::withCredential(liveopts, as_str(getp(env, "${ENVVAR.apikey}")).c_str()` +
+      (authSecret ? `,\n        as_str(getp(env, "${ENVVAR.secret}")).c_str()` : '') + `);\n` : '') +
+    (0 === svars.length ? '' : `    map_put(liveopts, "server", vmap({{"variable", vmap({${svars
+      .map((v: any) => `{${JSON.stringify(v.name)}, getp(env, "${ENVVAR.server[v.name]}")}`).join(', ')}})}}));\n`)
 
-  const basicflow: ModelEntityFlow | undefined =
-    getModelPath(model, `main.${KIT}.flow.Basic${nom(entity, 'Name')}Flow`)
-  if (null == basicflow || true !== basicflow.active) {
+  const basicflow = basicFlow(model, entity)
+  if (null == basicflow) {
     return
   }
+
+  const fileflow: any = getModelPath(model, `main.${KIT}.flow.File${nom(entity, 'Name')}Flow`,
+    { required: false })
+  const dofile = null != fileflow && true === fileflow.active && 'file' === fileflow.kind &&
+    (null == (entity as any).session || false === (entity as any).session.active)
 
   const idnames = buildIdNames(entity, basicflow)
   const idnamesStr = idnames.map(n => `Value("${n}")`).join(', ')
@@ -82,12 +100,16 @@ const TestEntity = cmp(function TestEntity(props: any) {
   const method = cppVarName(entity.name)
   const evar = cppVarName(entity.name)
 
-  File({ name: entity.name + '_entity_test.cpp' }, () => {
+  const { file, suite } = cppEntityTest(entity, 'entity')
+
+  File({ name: file }, () => {
 
     Content(`// Generated basic-flow test for the ${entity.name} entity (model-driven,
 // unit mode; mirrors the rust/go TestEntity generator).
 
 #include "runner_support.hpp"
+${dofile ? '#include "filecontent.hpp"\n' : ''}
+namespace ${suite} {
 
 using namespace sdk;
 using namespace sdk::rs;
@@ -109,7 +131,7 @@ static ${entity.Name}Setup ${evar}_basic_setup(const Value& extra) {
   Value entity_data = vs::parse_json(read_file(entity_data_file));
 ${fixtureIdentity(entity)}
   Value options = vmap({{"entity", getp(entity_data, "existing")}});
-  auto client = ${ProjectName}SDK::testSDK(options, extra);
+  auto client = ${ProjectName}SDK::testSDK(options, sdktest::atPath(extra));
 
   // idmap via transform (upper-cased id name synthetics), matching the donors.
   Value idmap = Struct::transform(
@@ -148,7 +170,7 @@ ${fixtureIdentity(entity)}
     // generated fields below overwrite anything they name.
     Value liveopts = live_client_options();
 ${liveFields}    client = std::make_shared<${ProjectName}SDK>(
-        Struct::merge(vlist({liveopts, extra.is_map() ? extra : vmap()})));
+        sdktest::atPath(Struct::merge(vlist({liveopts, extra.is_map() ? extra : vmap()}))));
   }
 
   ${entity.Name}Setup s;
@@ -184,13 +206,16 @@ static void ${evar}_entity_stream() {
   Value seed = vmap({{"entity", vmap({{"${entity.name}", vmap({
       {"strm01", vmap({{"id", Value("strm01")}})},
       {"strm02", vmap({{"id", Value("strm02")}})}})}})}});
-  Value sdkopts = vmap({{"feature",
-      vmap({{"streaming", vmap({{"active", Value(true)}})}})}});
+  Value fm = Helpers::toMapAny(getp(sharedConfig(), "feature"));
+  if (fm.is_map() && !getp(fm, "streaming").is_undef()) {
+    Value sdkopts = vmap({{"feature",
+        vmap({{"streaming", vmap({{"active", Value(true)}})}})}});
 
-  auto strsdk = ${ProjectName}SDK::testSDK(seed, sdkopts);
-  auto se = strsdk->${method}();
-  std::vector<Value> items = se->stream("list", Value::undef(), Value::undef());
-  ASSERT_EQ((int)items.size(), 2, "stream yields both seeded items");
+    auto strsdk = ${ProjectName}SDK::testSDK(seed, sdktest::atPath(sdkopts));
+    auto se = strsdk->${method}();
+    std::vector<Value> items = se->stream("list", Value::undef(), Value::undef());
+    ASSERT_EQ((int)items.size(), 2, "stream yields both seeded items");
+  }
 
   auto plainsdk = ${ProjectName}SDK::testSDK(seed, Value::undef());
   auto pe = plainsdk->${method}();
@@ -203,6 +228,10 @@ static void ${evar}_entity_stream() {
     const hasList = opReachable((entity.op as any)?.list, [])
     const failure = failureTests(ProjectName, entity, evar, method, hasList)
     Content(failure.code)
+    const route = routeTest(ProjectName, entity, evar, method)
+    Content(route.code)
+    const direct = directRouteTest(ProjectName, model, entity, evar)
+    Content(direct.code)
 
     Content(`
 static void ${evar}_entity_basic() {
@@ -244,15 +273,153 @@ static void ${evar}_entity_basic() {
     })
 
     Content(`}
+`)
 
-int main() {
+    if (dofile) {
+      Content(fileFlowCase(ProjectName, ENVVAR.live, evar, entity, fileflow))
+    }
+
+    Content(`
+int suite() {
   T_RUN(${evar}_entity_instance);
-${flowHasList ? `  T_RUN(${evar}_entity_stream);\n` : ''}${failure.tests.map((t) => `  T_RUN(${t});\n`).join('')}  T_RUN(${evar}_entity_basic);
-  return sdktest::summary("${entity.name}_entity_test");
+${flowHasList ? `  T_RUN(${evar}_entity_stream);\n` : ''}${[...failure.tests, ...route.tests, ...direct.tests].map((t) => `  T_RUN(${t});\n`).join('')}  T_RUN(${evar}_entity_basic);
+${dofile ? `  T_RUN(${evar}_entity_file);\n` : ''}  return sdktest::summary("${entity.name}_entity_test");
 }
+
+} // namespace ${suite}
+
+#ifndef SDK_TEST_GROUPED
+int main() { return ${suite}::suite(); }
+#endif
 `)
   })
 })
+
+
+// The entity's file flow as the test `file`, offline through the byte store.
+// Unit mode only: the flow's bindings do not name a live API's records. A
+// record the flow does not create is seeded from the step's binding, and a
+// text step, which the mock does not keep, is left to a live run.
+function fileFlowCase(ProjectName: string, livevar: string, evar: string, entity: any,
+  flow: any): string {
+  const steps: any[] = (flowSteps(flow) as any[]).filter((step: any) => false !== step.a)
+  const created = steps.some((step: any) => 'create' === step.o)
+  const idf = entityRecordIdField(entity)
+  const q = (v: any) => JSON.stringify(String(v))
+  const binding = (step: any) => Object.entries(step.m || {}).filter(([k]) => !k.endsWith('$'))
+
+  // A step bound to nothing addresses the entity's one record, seeded as `lone`.
+  const lone = entity.name + '01'
+  const unbound = (step: any) => !created && 0 === binding(step).length
+  const seeds: Record<string, Record<string, any>> = {}
+  if (!created) {
+    for (const step of steps) {
+      const m = Object.fromEntries(binding(step))
+      if (null != m.id) seeds[String(m.id)] = { ...(seeds[String(m.id)] || {}), ...m }
+      if (unbound(step)) seeds[lone] = { ...(seeds[lone] || {}), id: lone }
+    }
+  }
+  const record = (m: Record<string, any>) =>
+    `vmap({${Object.entries(m).map(([k, v]) => `{${q(k)}, Value(${q(v)})}`).join(', ')}})`
+  const seeded = Object.entries(seeds)
+  const testopts = 0 === seeded.length ? 'Value::undef()' : `vmap({{"entity", vmap({{${q(entity.name)}, ` +
+    `vmap({${seeded.map(([id, m]) => `{${q(id)}, ${record(m)}}`).join(', ')}})}})}})`
+
+  const content = (file: any) => `ff::fileContent(${q(file.content)}, ${Number(file.size)}, ${Number(file.seed)})`
+  const slot = (file: any) => '' === (file.action ?? '') ? 'std::nullopt' : `std::optional<std::string>(${q(file.action)})`
+
+  const lines: string[] = []
+  for (const step of steps) {
+    const files: any[] = step.f || []
+    const pairs = binding(step)
+    const match = `vmap({${pairs.map(([k, v]) => `{${q(k)}, ` +
+      ('id' === k && created ? `getp(record, ${q(idf)})` : `Value(${q(v)})`) + '}').join(', ')}})`
+    lines.push(`
+  // ${String(step.o).toUpperCase()}${0 < files.length ? ': ' + files.map((f) =>
+      f.via + ' ' + (f.field ?? (f.action || '(own)')) + ' ' + f.dir).join(', ') : ''}`)
+
+    if ('create' === step.o) {
+      const fields = files.map((file: any) =>
+        `{${'field' === file.via ? q(file.field) : '"$body"'}, binary::bytes(${content(file)})}`)
+      const action = files.find((file: any) => '' !== (file.action ?? ''))
+      lines.push(`  {
+    Value data = ${match};
+${null == action ? '' : `    map_put(data, "$action", Value(${q(action.action)}));\n`}    SdkEntityPtr e = fsdk->entityByName(${q(entity.name)});
+    e->createWith(data, BinarySources{${fields.join(', ')}}, Value::undef());
+    record = e->data();
+    ASSERT_FALSE(getp(record, ${q(idf)}).is_undef(), "file: the created record has its identity");
+    moved += ${files.length};
+  }`)
+      continue
+    }
+
+    if ('remove' === step.o) {
+      lines.push(`  {
+    Value m = ${match};
+    ff::at(fsdk, ${q(entity.name)}, record, m)->remove(m, Value::undef());
+  }`)
+      continue
+    }
+
+    for (const file of files) {
+      const put = 'put' === file.dir
+      if ('text' === file.content) {
+        lines.push(`  offline++;`)
+        continue
+      }
+      if (put && 'slot' === file.via) {
+        lines.push(`  {
+    binaryHandle(ff::at(fsdk, ${q(entity.name)}, record, ${match}), ${slot(file)})
+        .put(binary::bytes(${content(file)}));
+    moved++;
+  }`)
+      } else if (put) {
+        const name = 'field' === file.via ? q(file.field) : '"$body"'
+        lines.push(`  {
+    Value m = ${match};
+    Value data = Struct::clone(m);
+${'' === (file.action ?? '') ? '' : `    map_put(data, "$action", Value(${q(file.action)}));\n`}    ff::at(fsdk, ${q(entity.name)}, record, m)->${'patch' === step.o ? 'patchWith' : 'updateWith'}(data,
+        BinarySources{{${name}, binary::bytes(${content(file)})}}, Value::undef());
+    moved++;
+  }`)
+      } else {
+        const sized = null != file.size
+        lines.push(`  {
+    Value m = ${match};
+${sized ? '' : `    if (seeder) seeder->seedSlots(ff::seed(${q(entity.name)}, ${unbound(step) ?
+  `vmap({{"id", Value(${q(lone)})}})` : 'm'}, ${q(file.action ?? '')}));\n`}    std::vector<uint8_t> raw = binaryHandle(ff::at(fsdk, ${q(entity.name)}, record, m), ${slot(file)}).bytes();
+    std::string got(raw.begin(), raw.end());
+${sized ? `    ASSERT_TRUE(got == ${content(file)}, "file: the content read is what the flow wrote");
+    ASSERT_EQ(ff::fileSha256(got), std::string(${q(fileContentDigest(file.content, file.size, file.seed))}),
+        "file: the content read has the model's digest");` : `    ASSERT_TRUE(0 < got.size(), "file: content arrives");`}
+    moved++;
+  }`)
+      }
+    }
+  }
+
+  return `
+static void ${evar}_entity_file() {
+  if (getp(env_override(vmap({{"${livevar}", Value("FALSE")}})), "${livevar}") == Value("TRUE")) {
+    std::cout << "file: ${flow.name} skipped live: it runs in unit mode only\\n";
+    return;
+  }
+  auto fsdk = ${ProjectName}SDK::testSDK(${testopts}, Value::undef());
+  std::shared_ptr<TestFeature> seeder;
+  for (const auto& f : fsdk->features) {
+    if (auto t = std::dynamic_pointer_cast<TestFeature>(f)) seeder = t;
+  }
+  Value record = vmap();
+  int moved = 0;
+  int offline = 0;
+${lines.join('\n')}
+  (void)record;
+  std::cout << "file: ${flow.name} moved " << moved << " transfer(s), " << offline
+            << " left to a live run\\n";
+  ASSERT_TRUE(0 < moved, "file: the flow moved content");
+}
+`
+}
 
 
 // Failure paths through the real entity code: a failed or denied operation
@@ -261,7 +428,9 @@ ${flowHasList ? `  T_RUN(${evar}_entity_stream);\n` : ''}${failure.tests.map((t)
 function failureTests(ProjectName: string, entity: ModelEntity, evar: string,
   method: string, hasList: boolean): { code: string, tests: string[] } {
   const tests: string[] = []
-  const bad = invalidRequest(entity)
+  const found = invalidRequest(entity)
+  const loadAnswersBytes = entitySlots(entity).some((slot: any) => '' === slot.name && null != slot.read)
+  const bad = null != found && 'load' === found.op && loadAnswersBytes ? null : found
   if (!hasList && null == bad) {
     return { code: '', tests }
   }
@@ -313,8 +482,8 @@ static void ${evar}_entity_stream_error() {
   if (${evar}_has_feature("rbac")) {
     std::string code;
     try {
-      ${ProjectName}SDK::testSDK(Value::undef(), vmap({{"feature", vmap({{"rbac",
-          vmap({{"active", Value(true)}, {"deny", Value(true)}})}})}}))->${method}()
+      ${ProjectName}SDK::testSDK(Value::undef(), sdktest::atPath(vmap({{"feature", vmap({{"rbac",
+          vmap({{"active", Value(true)}, {"deny", Value(true)}})}})}})))->${method}()
           ->stream("list", Value::undef(), Value::undef());
     } catch (const SdkErrorPtr& err) {
       code = err->code;
@@ -363,8 +532,8 @@ static void ${evar}_entity_validate() {
     std::cerr << "skip: feature not present in this SDK: validate\\n";
     return;
   }
-  auto vsdk = ${ProjectName}SDK::testSDK(Value::undef(), vmap({{"feature",
-      vmap({{"validate", vmap({{"active", Value(true)}})}})}}));
+  auto vsdk = ${ProjectName}SDK::testSDK(Value::undef(), sdktest::atPath(vmap({{"feature",
+      vmap({{"validate", vmap({{"active", Value(true)}})}})}})));
   std::string code;
   try {
     vsdk->${method}()->${bad.op}(vmap({${args}}), Value::undef());
@@ -377,6 +546,75 @@ static void ${evar}_entity_validate() {
   }
 
   return { code, tests }
+}
+
+
+// A create's path parameters are given on the entity, in the data, or by the
+// client's params option.
+function routeTest(ProjectName: string, entity: ModelEntity, evar: string,
+  method: string): { code: string, tests: string[] } {
+  const params = routeParams((entity.op as any)?.create)
+  if (0 === params.length) {
+    return { code: '', tests: [] }
+  }
+  const given = 'vmap({' + params.map((p) => `{${JSON.stringify(p.name)}, Value(${JSON.stringify(p.value)})}`).join(', ') + '})'
+  const shown = params.map((p) => JSON.stringify(String(p.value))).join(', ')
+  return {
+    tests: [`${evar}_entity_create_route`],
+    code: `
+static void ${evar}_entity_create_route() {
+  std::vector<Value> explains = { vmap(), vmap(), vmap() };
+  auto rsdk = ${ProjectName}SDK::testSDK(Value::undef(), Value::undef());
+  auto onent = rsdk->${method}(${given});
+  ASSERT_TRUE(onent.get() == onent->create(vmap(), vmap({{"explain", explains[0]}})).get(),
+      "create takes its route parameters from the entity");
+  auto indata = rsdk->${method}();
+  ASSERT_TRUE(indata.get() == indata->create(${given}, vmap({{"explain", explains[1]}})).get(),
+      "create takes its route parameters from the data");
+  auto dsdk = ${ProjectName}SDK::testSDK(Value::undef(), sdktest::atPath(vmap({{"params", ${given}}})));
+  auto byopt = dsdk->${method}();
+  ASSERT_TRUE(byopt.get() == byopt->create(vmap(), vmap({{"explain", explains[2]}})).get(),
+      "create takes its route parameters from the params option");
+  for (const auto& explain : explains) {
+    Value url = getp(getp(explain, "fetchdef"), "url");
+    for (const std::string val : { ${shown} }) {
+      ASSERT_TRUE(url.is_string() && std::string::npos != url.as_string().find(val),
+          "create reaches the route its parameters fill");
+    }
+  }
+}
+`,
+  }
+}
+
+
+// A direct() call of the create's route, written as the API names its
+// placeholders, takes them from the params option under the model's names.
+function directRouteTest(ProjectName: string, model: Model, entity: ModelEntity,
+  evar: string): { code: string, tests: string[] } {
+  const path = routeDirectPath(model, (entity.op as any)?.create)
+  if ('' === path) {
+    return { code: '', tests: [] }
+  }
+  const params = routeParams((entity.op as any)?.create)
+  const given = 'vmap({' + params.map((p) => `{${JSON.stringify(p.name)}, Value(${JSON.stringify(p.value)})}`).join(', ') + '})'
+  const shown = params.map((p) => `std::string::npos != url.find(${JSON.stringify(String(p.value))})`).join(' && ')
+  return {
+    tests: [`${evar}_entity_direct_route`],
+    code: `
+static void ${evar}_entity_direct_route() {
+  auto xsdk = ${ProjectName}SDK::testSDK(Value::undef(), sdktest::atPath(vmap({{"params", ${given}}})));
+  std::string url;
+  try {
+    url = getp(xsdk->prepare(vmap({{"path", Value(${JSON.stringify(path)})}, {"method", Value("GET")}})), "url")
+      .as_string();
+  } catch (const std::exception& err) {
+    url = err.what();
+  }
+  ASSERT_TRUE(${shown}, "direct takes its route parameters from the params option");
+}
+`,
+  }
 }
 
 
@@ -609,8 +847,30 @@ const generateRemove: OpGen = (ctx, step: any, index) => {
   }
   Content(`  {
     Value ${matchvar} = vmap({{"id", getp(${srcdatavar}, ${rid(entity)})}});
-${parentMatch(step, matchvar, '    ')}    ${entvar}->remove(Struct::clone(${matchvar}), Value::undef());
+${parentMatch(step, matchvar, '    ', entity, srcdatavar)}`)
+  const checked = flowRemoveChecked(entity, step)
+  if (checked) {
+    Content(`    if (!setup.live) {
+      ASSERT_EQ_VAL(getp(Helpers::toMapAny(${entvar}->load(Struct::clone(${matchvar}), Value::undef())->data()), ${rid(entity)}),
+          getp(${srcdatavar}, ${rid(entity)}), "the record loads before remove");
+    }
+`)
   }
+  Content(`    ${entvar}->remove(Struct::clone(${matchvar}), Value::undef());
+`)
+  if (checked) {
+    Content(`    if (!setup.live) {
+      bool ${matchvar}_gone = false;
+      try {
+        ${entvar}->load(Struct::clone(${matchvar}), Value::undef());
+      } catch (const SdkErrorPtr& err) {
+        ${matchvar}_gone = err->notFound();
+      }
+      ASSERT_TRUE(${matchvar}_gone, "the removed record must not load");
+    }
+`)
+  }
+  Content(`  }
 `)
 }
 
@@ -641,10 +901,13 @@ function fixtureIdentity(entity: any): string {
 // A child's route names its parents, and an entity no earlier step has
 // filled knows none of them, so the call itself gives each parent id. A live
 // ENTID may key a parent by its field name, the fixture by its own name.
-function parentMatch(step: any, matchvar: string, indent: string): string {
+function parentMatch(step: any, matchvar: string, indent: string, entity?: any, srcdatavar?: string): string {
+  const own = null == srcdatavar ? [] : flowOwnIdParams(entity, step)
   return Object.entries(step.m || {})
     .filter(([k]: any) => k !== 'id' && !k.endsWith('$'))
-    .map(([key, val]: any) => `${indent}{
+    .map(([key, val]: any) => own.includes(key) ? `${indent}setp(${matchvar}, "${key}", getp(${srcdatavar}, "${key}").is_undef() || getp(${srcdatavar}, "${key}").is_null() ?
+${indent}  getp(${srcdatavar}, ${rid(entity)}) : getp(${srcdatavar}, "${key}"));
+` : `${indent}{
 ${indent}  Value parent_id = getp(setup.idmap, "${key}");
 ${indent}  if (parent_id.is_undef() || parent_id.is_null()) parent_id = getp(setup.idmap, "${val}");
 ${indent}  setp(${matchvar}, "${key}", parent_id);
@@ -659,7 +922,7 @@ ${indent}}
 function loadMatch(entity: any, step: any, matchvar: string, srcdatavar: string, indent: string): string {
   const route = flowLoadRoute(entity, step)
   if (null == route) {
-    return parentMatch(step, matchvar, indent)
+    return parentMatch(step, matchvar, indent, entity, null == entity.id ? undefined : srcdatavar)
   }
   if (route.offline) {
     const own = route.args.filter((arg) => null != arg.field)
@@ -700,5 +963,6 @@ const GENERATE_OP: Record<string, OpGen> = {
 
 
 export {
+  entityTestEmitted,
   TestEntity
 }

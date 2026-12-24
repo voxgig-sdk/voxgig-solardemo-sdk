@@ -16,17 +16,23 @@ class Context {
 
   id = 'C' + ('' + Math.random()).substring(2, 10)
 
-  // Store the output of each operation step.
-  out = {}
-
-  // Store for the current operation.
-  current = new WeakMap()
+  // An operation's maps, each made when first read: an entity's context,
+  // made for every listed record, reads none of them.
+  /** @type {Record<string, any> | undefined} */
+  #out
+  #data
+  #reqdata
+  #match
+  #reqmatch
+  #current
 
   // Set by makeError as it fires PreUnexpected, which fires once per operation.
   unexpectedFired = false
 
 
+  /** @type {Record<string, any>} */
   ctrl = {}
+  /** @type {Record<string, any>} */
   meta = {}
 
   client
@@ -39,18 +45,25 @@ class Context {
   entopts
   options
 
+  // The option table make-options builds; read it through utility/OptionUtility.
+  optable
+
+  // The clean registry, which holds every registered credential in plain form.
+  cleancfg
+
   opmap
 
   response
   result
   spec
 
-  data
-  reqdata
-  match
-  reqmatch
+  // The values of the point's binary fields, lifted out of reqdata.
+  sources
 
   entity
+
+  // A binary handle's transfer: the control's own record, counted in place.
+  transfer
 
   // Shared persistent store.
   shared
@@ -68,19 +81,22 @@ class Context {
     const basectrl = null == opname ? getprop(basectx, 'ctrl', this.ctrl) : this.ctrl
     this.ctrl = getprop(ctxmap, 'ctrl', basectrl)
     this.meta = getprop(ctxmap, 'meta', getprop(basectx, 'meta', this.meta))
+    this.transfer = getprop(this.ctrl, 'transfer')
 
     this.config = getprop(ctxmap, 'config', getprop(basectx, 'config'))
     this.entopts = getprop(ctxmap, 'entopts', getprop(basectx, 'entopts'))
     this.options = getprop(ctxmap, 'options', getprop(basectx, 'options'))
+    this.optable = getprop(ctxmap, 'optable', getprop(basectx, 'optable'))
+    this.cleancfg = getprop(ctxmap, 'cleancfg', getprop(basectx, 'cleancfg'))
 
     this.entity = getprop(ctxmap, 'entity', getprop(basectx, 'entity'))
     this.shared = getprop(ctxmap, 'shared', getprop(basectx, 'shared'))
     this.opmap = getprop(ctxmap, 'opmap', getprop(basectx, 'opmap'))
 
-    this.data = getprop(ctxmap, 'data', {})
-    this.reqdata = getprop(ctxmap, 'reqdata', {})
-    this.match = getprop(ctxmap, 'match', {})
-    this.reqmatch = getprop(ctxmap, 'reqmatch', {})
+    this.#data = getprop(ctxmap, 'data')
+    this.#reqdata = getprop(ctxmap, 'reqdata')
+    this.#match = getprop(ctxmap, 'match')
+    this.#reqmatch = getprop(ctxmap, 'reqmatch')
 
     this.point = getprop(ctxmap, 'point', getprop(basectx, 'point'))
     this.spec = getprop(ctxmap, 'spec', getprop(basectx, 'spec'))
@@ -91,11 +107,33 @@ class Context {
   }
 
 
+  /** @returns {Record<string, any>} */
+  get out() { return this.#out ??= {} }
+  set out(out) { this.#out = out }
+
+  get data() { return this.#data ??= {} }
+  set data(data) { this.#data = data }
+
+  get reqdata() { return this.#reqdata ??= {} }
+  set reqdata(reqdata) { this.#reqdata = reqdata }
+
+  get match() { return this.#match ??= {} }
+  set match(match) { this.#match = match }
+
+  get reqmatch() { return this.#reqmatch ??= {} }
+  set reqmatch(reqmatch) { this.#reqmatch = reqmatch }
+
+  // Store for the current operation.
+  get current() { return this.#current ??= new WeakMap() }
+  set current(current) { this.#current = current }
+
+
   resolveOp(opname) {
-    let op = getprop(this.opmap, opname)
+    const entname = getprop(this.entity, 'name', '')
+    const cacheKey = entname + ':' + opname
+    let op = getprop(this.opmap, cacheKey)
 
     if (null == op && null != opname) {
-      const entname = getprop(this.entity, 'name', '')
       const opcfg = getpath(this.config, ['entity', entname, 'op', opname])
       let input = 'match'
 
@@ -110,7 +148,7 @@ class Context {
         points: getprop(opcfg, 'points', [])
       })
 
-      setprop(this.opmap, opname, op)
+      setprop(this.opmap, cacheKey, op)
     }
 
     return op

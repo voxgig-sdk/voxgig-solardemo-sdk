@@ -5,6 +5,10 @@ local Result = require("core.result")
 local Control = require("core.control")
 local VoxgigSolardemoError = require("core.error")
 
+---@param ctx VoxgigSolardemoContext?
+---@param err any
+---@return any
+---@return VoxgigSolardemoError?
 local function make_error_util(ctx, err)
   if ctx == nil then
     local Context = require("core.context")
@@ -65,6 +69,11 @@ local function make_error_util(ctx, err)
   -- A hook's own error supplies the code as well as the message.
   if type(err) == "table" and getmetatable(err) == VoxgigSolardemoError then
     sdk_err.code = ctx.utility.clean(ctx, err.code)
+  end
+
+  -- A failed download's resume token belongs to the call that failed.
+  if type(err) == "table" and type(err.resume) == "table" then
+    sdk_err.resume = ctx.utility.clean(ctx, err.resume)
   end
 
   ctx.ctrl.err = sdk_err

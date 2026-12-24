@@ -11,6 +11,7 @@
 // throws omni::OmniError naming the entry, which T_RUN records.
 
 #include <algorithm>
+#include <clocale>
 #include <cstdlib>
 #include <memory>
 #include <set>
@@ -25,14 +26,45 @@ using namespace sdk;
 using namespace sdk::fh;
 namespace res = sdk::resolver;
 
-static const char* TEST_JSON_FILE = "../.sdk/test/test.json";
+// The options a case gives, by id or by a former path, where this SDK sets
+// them, with what makeOptions returns; an error naming an option by a former
+// name names it by today's.
+static Value translatedCorpus() {
+  Value all = Struct::clone(rs::load_test_spec());
+  Value primary = getp(all, "primary");
+  if (!primary.is_map()) return all;
+  for (const auto& sk : *primary.as_map()) {
+    const std::string& name = sk.first;
+    Value section = sk.second;
+    Value setup = Struct::getpath(section, {"DEF", "setup"});
+    if (setup.is_map()) {
+      for (const auto& kv : *setup.as_map()) map_put(setup, kv.first, sdktest::translated(kv.second));
+    }
+    if (!section.is_map()) continue;
+    for (const auto& gk : *section.as_map()) {
+      Value set = getp(gk.second, "set");
+      if (!set.is_list()) continue;
+      for (const auto& kase : *set.as_list()) {
+        for (const Value& holder : {getp(kase, "ctx"), getp(kase, "in"), Struct::getpath(kase, {"in", "config"})}) {
+          Value opts = getp(holder, "options");
+          if (opts.is_map()) map_put(holder, "options", sdktest::translated(opts));
+        }
+        Value out = Struct::getpath(kase, {"match", "out"});
+        if ("makeOptions" == name && out.is_map()) map_put(getp(kase, "match"), "out", sdktest::translated(out));
+        Value err = getp(kase, "err");
+        if (err.is_string()) map_put(kase, "err", Value(sdktest::renamedText(err.as_string())));
+      }
+    }
+  }
+  return all;
+}
 
 // One corpus runner for the whole binary. Its client is the runner's own
 // (only a DEF.client entry would use it); each test still builds the client
 // it drives, because several of them mutate it.
 static res::Run& primaryRun() {
   static res::Run run =
-      res::makeRunner(TEST_JSON_FILE, VoxgigSolardemoSDK::testSDK())
+      res::makeRunnerSpec(translatedCorpus(), VoxgigSolardemoSDK::testSDK())
           .runner("primary", Value::undef());
   return run;
 }
@@ -60,7 +92,8 @@ static std::set<std::string>& drivenSections() {
 // whole point of a shared oracle lost without a single red test. (The guard
 // lives here rather than in the runner, which is vendored verbatim; the
 // shared corpus is a v0 spec, and v0 tolerates an empty set.)
-static void runsection(const std::string& name, const res::Subject& subject) {
+static void runsection(const std::string& name, const res::Subject& subject,
+                       const Value& authopts = Value::undef()) {
   drivenSections().insert(name);
 
   Value section = Helpers::toMapAny(primaryRun().set(name));
@@ -85,11 +118,17 @@ static void runsection(const std::string& name, const res::Subject& subject) {
   if (name == "prepareAuth") {
     // Read from the config, never from a probe: a probe that finds no
     // credential is the regression this section exists to catch.
-    if (!getp(getp(sharedConfig(), Value("options")), Value("auth")).is_map()) {
+    if (!getp(sdktest::atHome(getp(sharedConfig(), Value("options"))), Value("auth")).is_map()) {
       std::cout << "  SKIP [prepareAuth]: this SDK's config declares no auth, so it places no credential\n";
       return;
     }
-    auto cred = authCredential();
+    if (!authopts.is_map()) {
+      std::cout << "  SKIP [prepareAuth]: " << as_str(authopts) << "\n";
+      return;
+    }
+    Value scheme = Value::undef();
+    sdktest::lookupAt(authopts, sdktest::pathOf("auth.scheme"), &scheme);
+    auto cred = authCredential(scheme);
     if (cred.name.empty()) {
       sdktest::record_fail(name, "prepareAuth placed no credential in headers or query");
       return;
@@ -289,11 +328,22 @@ struct TestInitFeature : public BaseFeature {
   }
 };
 
+// A context with options of its own and no table, from which a feature's
+// options are read.
+static CtxPtr featureCtx(std::shared_ptr<VoxgigSolardemoSDK> client_, UtilityPtr utility,
+                         const std::string& name, bool active) {
+  CtxSpec cs;
+  cs.setOpname("load");
+  cs.client = client_.get();
+  cs.utility = utility;
+  cs.options = sdktest::atPath(fhMap({{"feature", fhMap({{name, fhMap({{"active", Value(active)}})}})}}));
+  return utility->makeContext(cs, nullptr);
+}
+
 static void featureInitBasic() {
   auto initClient = client();
   UtilityPtr initUtility = initClient->getUtility();
-  CtxPtr ctx = makeTestCtx(initClient, initUtility);
-  map_put(ctx->options, "feature", fhMap({{"initfeat", fhMap({{"active", Value(true)}})}}));
+  CtxPtr ctx = featureCtx(initClient, initUtility, "initfeat", true);
 
   bool initCalled = false;
   auto feature = std::make_shared<TestInitFeature>("initfeat", true, &initCalled);
@@ -304,8 +354,7 @@ static void featureInitBasic() {
 static void featureInitInactive() {
   auto initClient = client();
   UtilityPtr initUtility = initClient->getUtility();
-  CtxPtr ctx = makeTestCtx(initClient, initUtility);
-  map_put(ctx->options, "feature", fhMap({{"nofeat", fhMap({{"active", Value(false)}})}}));
+  CtxPtr ctx = featureCtx(initClient, initUtility, "nofeat", false);
 
   bool initCalled = false;
   auto feature = std::make_shared<TestInitFeature>("nofeat", false, &initCalled);
@@ -326,9 +375,9 @@ static void fetcherLive() {
   };
   // Concrete base: a live construction must satisfy any server variables a
   // templated base URL declares; a literal base sidesteps the requirement.
-  Value opts = fhMap({{"base", Value("http://localhost:8080")},
+  Value opts = fhMap({{"auth", fhMap({{"active", Value(false)}})}, {"base", Value("http://localhost:8080")},
                       {"system", fhMap({{"fetch", Value(fetchFn)}})}});
-  auto liveClient = std::make_shared<VoxgigSolardemoSDK>(opts);
+  auto liveClient = std::make_shared<VoxgigSolardemoSDK>(sdktest::atPath(opts));
   UtilityPtr liveUtility = liveClient->getUtility();
 
   CtxSpec cs;
@@ -347,9 +396,9 @@ static void fetcherBlockedTestMode() {
   vs::Injector fetchFn = [](vs::Injection&, const Value&, const std::string&, const Value&) -> Value {
     return vmap();
   };
-  Value opts = fhMap({{"base", Value("http://localhost:8080")},
+  Value opts = fhMap({{"auth", fhMap({{"active", Value(false)}})}, {"base", Value("http://localhost:8080")},
                       {"system", fhMap({{"fetch", Value(fetchFn)}})}});
-  auto blockedClient = std::make_shared<VoxgigSolardemoSDK>(opts);
+  auto blockedClient = std::make_shared<VoxgigSolardemoSDK>(sdktest::atPath(opts));
   blockedClient->mode = "test";
 
   UtilityPtr blockedUtility = blockedClient->getUtility();
@@ -392,7 +441,8 @@ static void unsetEnv(const char* key) {
 // Nothing listens on port 9; this target has no transport of its own, so a
 // request the guard let through fails as fetch_no_transport.
 static void fetcherGetOnlyGuard() {
-  auto liveClient = std::make_shared<VoxgigSolardemoSDK>(fhMap({{"base", Value("http://127.0.0.1:9")}}));
+  auto liveClient = std::make_shared<VoxgigSolardemoSDK>(
+      sdktest::atPath(fhMap({{"base", Value("http://127.0.0.1:9")}, {"auth", fhMap({{"active", Value(false)}})}})));
   UtilityPtr liveUtility = liveClient->getUtility();
   CtxSpec cs;
   cs.setOpname("create");
@@ -494,6 +544,92 @@ static void makeFetchDefWithBody() {
   ASSERT_TRUE(as_str(body).find("\"name\"") != std::string::npos, "expected body to contain name");
 }
 
+static void makeFetchDefCompactBody() {
+  auto c = client();
+  UtilityPtr utility = c->getUtility();
+  CtxPtr ctx = makeTestFullCtx(c, utility);
+  Value items = vlist({Value(1), Value(true), fhMap({{"box", Value("a  b")}})});
+  ctx->spec = std::make_shared<Spec>(fhMap({
+      {"base", Value("http://localhost:8080")},
+      {"prefix", Value("")},
+      {"path", Value("items")},
+      {"suffix", Value("")},
+      {"params", vmap()},
+      {"query", vmap()},
+      {"headers", vmap()},
+      {"method", Value("POST")},
+      {"step", Value("start")},
+      {"body", fhMap({{"thing", fhMap({{"items", items}})}})}}));
+  ctx->result = std::make_shared<Result>(vmap());
+
+  Value fetchdef = utility->makeFetchDef(ctx);
+  ASSERT_EQ_VAL(getp(fetchdef, "body"), Value("{\"thing\":{\"items\":[1,true,{\"box\":\"a  b\"}]}}"),
+                "expected the body without indentation");
+
+  // A string on a point that declares no JSON body goes as given.
+  std::string given = "{\n  \"box\": 1\n}";
+  ctx->spec->body = Value(given);
+  ASSERT_EQ_VAL(getp(utility->makeFetchDef(ctx), "body"), Value(given), "expected the body as given");
+}
+
+static Value postSpec(const Value& body) {
+  return fhMap({
+      {"base", Value("http://localhost:8080")},
+      {"prefix", Value("")},
+      {"path", Value("items")},
+      {"suffix", Value("")},
+      {"params", vmap()},
+      {"query", vmap()},
+      {"headers", vmap()},
+      {"method", Value("POST")},
+      {"step", Value("start")},
+      {"body", body}});
+}
+
+static void makeFetchDefNumberDigits() {
+  auto c = client();
+  UtilityPtr utility = c->getUtility();
+  CtxPtr ctx = makeTestFullCtx(c, utility);
+  Value n = vlist({Value(1234567.89), Value(0.1234567890123456), Value(9007199254740993LL)});
+  ctx->spec = std::make_shared<Spec>(postSpec(fhMap({{"n", n}})));
+  ctx->result = std::make_shared<Result>(vmap());
+
+  ASSERT_EQ_VAL(getp(utility->makeFetchDef(ctx), "body"),
+                Value("{\"n\":[1234567.89,0.1234567890123456,9007199254740993]}"),
+                "expected every digit of each number");
+}
+
+static void makeFetchDefDecimalComma() {
+  const char* name = nullptr;
+  for (const char* candidate : {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "nl_NL.UTF-8"}) {
+    if (nullptr != std::setlocale(LC_ALL, candidate) &&
+        std::string(",") == std::localeconv()->decimal_point) {
+      name = candidate;
+      break;
+    }
+  }
+  struct RestoreLocale {
+    ~RestoreLocale() { std::setlocale(LC_ALL, "C"); }
+  } restore;
+  if (nullptr == name) {
+    std::cout << "primary_utility_test: the decimal-comma test was skipped: "
+                 "no decimal-comma locale is installed\n";
+    return;
+  }
+
+  auto c = client();
+  UtilityPtr utility = c->getUtility();
+  CtxPtr ctx = makeTestFullCtx(c, utility);
+  Value n = vlist({Value(53.3498053), Value(1234567.89)});
+  ctx->spec = std::make_shared<Spec>(postSpec(fhMap({{"n", n}})));
+  ctx->result = std::make_shared<Result>(vmap());
+
+  ASSERT_EQ_VAL(getp(utility->makeFetchDef(ctx), "body"), Value("{\"n\":[53.3498053,1234567.89]}"),
+                std::string("expected the body as the C locale writes it, under ") + name);
+  ASSERT_EQ_VAL(vs::parse_json("[53.3498053,1234567.89]"), n,
+                std::string("expected a response to read every digit, under ") + name);
+}
+
 // --- makeOptions ------------------------------------------------------------
 
 static void makeOptionsBasic() {
@@ -506,7 +642,7 @@ static void makeOptionsBasic() {
       Value opt = Helpers::toMapAny(getp(in, "options"));
       if (opt.is_map()) cs.options = opt;
       Value cfg = Helpers::toMapAny(getp(in, "config"));
-      if (cfg.is_map()) cs.config = cfg;
+      if (cfg.is_map()) cs.config = sdktest::copyMaps(cfg);
     }
     CtxPtr ctx = utility->makeContext(cs, nullptr);
     ctx->client = c.get();
@@ -521,8 +657,7 @@ static void makeRequestBasic() {
   auto c = client();
   UtilityPtr utility = c->getUtility();
   runsection("makeRequest", [&](std::vector<Value>& args) -> Value {
-    CtxPtr ctx = res::omni_ctx(arg0(args), c, utility);
-    ctx->options = c->optionsMap();
+    CtxPtr ctx = res::omni_ctx(arg0(args), c, utility, c->options());
 
     utility->makeRequest(ctx);
 
@@ -617,8 +752,7 @@ static void makeSpecBasic() {
   UtilityPtr specUtility = specClient->getUtility();
 
   runsection("makeSpec", [&](std::vector<Value>& args) -> Value {
-    CtxPtr ctx = res::omni_ctx(arg0(args), specClient, specUtility);
-    ctx->options = specClient->optionsMap();
+    CtxPtr ctx = res::omni_ctx(arg0(args), specClient, specUtility, specClient->options());
 
     specUtility->makeSpec(ctx);
 
@@ -689,7 +823,10 @@ static void paramBasic() {
     Value ctxmap = Helpers::toMapAny(arg0(args));
     if (!ctxmap.is_map()) ctxmap = vmap();
     CtxPtr ctx = res::omni_ctx(ctxmap, c, utility);
-    Value paramdef = args[1];
+    // The corpus names the parameter; param takes its record.
+    ParamDef paramdef;
+    if (args[1].is_string()) paramdef.name = args[1].as_string();
+    else paramdef = ParamDef::fromValue(args[1]);
 
     Value result = utility->param(ctx, paramdef);
 
@@ -702,9 +839,16 @@ static void paramBasic() {
 
 static void prepareAuthBasic() {
   // Constructed at the call site: see the note on makeSpec above.
-  Value setupOpts = rs::get_spec(primaryRun().spec, {"prepareAuth", "DEF", "setup", "a"});
-  auto authClient = VoxgigSolardemoSDK::testSDK(Value::undef(), setupOpts);
+  Value given = rs::get_spec(primaryRun().spec, {"prepareAuth", "DEF", "setup", "a"});
+  if (!given.is_map()) given = vmap();
+  // The case sends its key as given: a scheme that encodes or signs it cannot.
+  Value setupOpts = sdktest::keyed(given, sdktest::RAW);
+  auto authClient = VoxgigSolardemoSDK::testSDK(Value::undef(), setupOpts.is_map() ? setupOpts : given);
   UtilityPtr authUtility = authClient->getUtility();
+  if (!setupOpts.is_map()) {
+    setupOpts = Value(std::string(sdktest::keyed(given, sdktest::PLACING).is_undef() ? sdktest::UNKEYED
+                                                                                      : sdktest::UNRAW));
+  }
 
   runsection("prepareAuth", [&](std::vector<Value>& args) -> Value {
     CtxPtr ctx = res::omni_ctx(arg0(args), authClient, authUtility);
@@ -713,7 +857,7 @@ static void prepareAuthBasic() {
 
     res::omni_sync_ctx(arg0(args), ctx);
     return Value::undef();
-  });
+  }, setupOpts);
 }
 
 // --- prepareBody / prepareHeaders / prepareMethod / prepareParams -----------
@@ -939,6 +1083,9 @@ int main(int argc, char** argv) {
   T_RUN(makeContextBasic);
   T_RUN(makeFetchDefBasic);
   T_RUN(makeFetchDefWithBody);
+  T_RUN(makeFetchDefCompactBody);
+  T_RUN(makeFetchDefNumberDigits);
+  T_RUN(makeFetchDefDecimalComma);
   T_RUN(makeOptionsBasic);
   T_RUN(makeRequestBasic);
   T_RUN(makeResponseBasic);

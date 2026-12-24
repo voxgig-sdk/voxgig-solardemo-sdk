@@ -49,14 +49,53 @@ defmodule VoxgigSolardemo.Feature.Retry do
         e -> {nil, nil, e}
       end
 
-    if not retryable(opts, res, err, raised) or attempt >= retries do
-      if raised != nil, do: raise(raised), else: {res, err}
-    else
-      wait = backoff(opts, res, attempt, min_delay, max_delay, factor)
-      track(f, ctx, attempt + 1, res, err, raised, wait)
-      F.sleep(f, wait)
-      loop(f, ctx, url, fetchdef, inner, opts, retries, min_delay, max_delay, factor, attempt + 1)
+    # A stream body is sent again only from its reopen, and only where the
+    # request may be repeated; nothing buffers it.
+    streamed = VoxgigSolardemo.Transfer.streamed?(S.getprop(fetchdef, "body"))
+    reopen = S.getprop(fetchdef, "reopen")
+
+    cond do
+      F.aborted?(fetchdef) or not retryable(opts, res, err, raised) or attempt >= retries ->
+        if raised != nil, do: raise(raised), else: {res, err}
+
+      streamed and not VoxgigSolardemo.Transfer.idempotent?(ctx, fetchdef) ->
+        if raised != nil, do: raise(raised), else: {res, err}
+
+      streamed and not is_function(reopen, 0) ->
+        if err != nil, do: VoxgigSolardemo.Transfer.cancel_body(res)
+        {nil, spent(ctx, res, err || raised)}
+
+      true ->
+        wait = backoff(opts, res, attempt, min_delay, max_delay, factor)
+        track(f, ctx, attempt + 1, res, err, raised, wait)
+        # A transport may return an answer beside its error.
+        if err != nil, do: VoxgigSolardemo.Transfer.cancel_body(res)
+
+        if F.wait(f, wait, fetchdef) do
+          F.aborted(ctx)
+        else
+          fetchdef =
+            if streamed do
+              again = S.clone(fetchdef)
+              S.setprop(again, "body", reopen.())
+              again
+            else
+              fetchdef
+            end
+
+          loop(f, ctx, url, fetchdef, inner, opts, retries, min_delay, max_delay, factor, attempt + 1)
+        end
     end
+  end
+
+  defp spent(ctx, res, failure) do
+    failed = if failure != nil, do: err_str(failure), else: "status #{S.getprop(res, "status")}"
+
+    err =
+      VoxgigSolardemo.Context.make_error(ctx, "binary_source_spent", "The request failed (" <> to_string(failed) <>
+        ") and is not retried: its body is a stream, which cannot be sent again.")
+
+    %{err | cause: failure || res}
   end
 
   defp retryable(opts, res, err, raised) do
@@ -69,7 +108,12 @@ defmodule VoxgigSolardemo.Feature.Retry do
         if not is_number(status) or is_boolean(status) do
           false
         else
-          statuses = H.or_(S.getprop(opts, "statuses"), S.jt(@statuses))
+          statuses =
+            case S.getprop(opts, "statuses") do
+              nil -> S.jt(@statuses)
+              given -> given
+            end
+
           Enum.member?(struct_list(statuses), trunc(status))
         end
     end
@@ -107,23 +151,39 @@ defmodule VoxgigSolardemo.Feature.Retry do
       else
         val = F.header_get(headers, "retry-after")
 
-        cond do
-          val == nil -> nil
-          true ->
-            case Float.parse(to_string(val)) do
-              {n, _} -> n * 1000
-              :error -> nil
-            end
-        end
+        if val == nil, do: nil, else: retry_after_ms(to_string(val), System.system_time(:millisecond))
       end
+    end
+  end
+
+  @months ~w(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)
+
+  @imf_fixdate ~r/\A(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) ([A-Z][a-z]{2}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT\z/
+
+  # RFC 9110 Retry-After: delay-seconds or an IMF-fixdate, else nil.
+  def retry_after_ms(value, now) do
+    s = String.replace(value, ~r/\A[ \t]+|[ \t]+\z/, "")
+
+    cond do
+      s =~ ~r/\A[0-9]+\z/ ->
+        String.to_integer(s) * 1000
+
+      true ->
+        with [_, day, mon, year, hour, minute, sec] <- Regex.run(@imf_fixdate, s),
+             mi when mi != nil <- Enum.find_index(@months, &(&1 == mon)),
+             [d, y, hh, mm, ss] = Enum.map([day, year, hour, minute, sec], &String.to_integer/1),
+             true <- d >= 1 and d <= 31 and hh <= 23 and mm <= 59 and ss <= 60,
+             {:ok, date} <- Date.new(y, mi + 1, d) do
+          at = (Date.diff(date, ~D[1970-01-01]) * 86_400 + hh * 3600 + mm * 60 + ss) * 1000
+          max(0, at - now)
+        else
+          _ -> nil
+        end
     end
   end
 
   defp track(f, _ctx, attempt, res, err, raised, wait) do
     client = S.getprop(f, "client")
-    track = F.track_node(client, "_retry", S.jm(["attempts", 0, "retries", S.jt([])]))
-    S.setprop(track, "attempts", S.getprop(track, "attempts") + 1)
-
     status = if S.ismap(res), do: S.getprop(res, "status"), else: nil
 
     error =
@@ -133,10 +193,13 @@ defmodule VoxgigSolardemo.Feature.Retry do
         true -> nil
       end
 
-    F.list_push(
-      S.getprop(track, "retries"),
-      S.jm(["attempt", attempt, "status", status, "error", error, "wait", wait])
-    )
+    entry = S.jm(["attempt", attempt, "status", status, "error", error, "wait", wait])
+
+    F.locked(f, fn ->
+      track = F.track_node(client, "_retry", S.jm(["attempts", 0, "retries", S.jt([])]))
+      S.setprop(track, "attempts", S.getprop(track, "attempts") + 1)
+      F.list_push(S.getprop(track, "retries"), entry)
+    end)
   end
 
   defp err_str(e) do

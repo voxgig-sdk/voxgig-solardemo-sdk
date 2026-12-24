@@ -23,10 +23,10 @@ fn netsim_failstatus_simulation_surfaces_status() {
     let client = test_sdk(
         jo(vec![(
             "net",
-            jo(vec![
-                ("failTimes", Value::Num(1.0)),
-                ("failStatus", Value::Num(503.0)),
-            ]),
+            jo(vec![(
+                "fail",
+                jo(vec![("times", Value::Num(1.0)), ("status", Value::Num(503.0))]),
+            )]),
         )]),
         Value::Noval,
     );
@@ -47,7 +47,10 @@ fn netsim_latency_simulation_delays_request() {
     let client = test_sdk(
         jo(vec![(
             "net",
-            jo(vec![("latency", Value::Num(delay as f64))]),
+            jo(vec![(
+                "latency",
+                jo(vec![("min", Value::Num(delay as f64)), ("max", Value::Num(delay as f64))]),
+            )]),
         )]),
         Value::Noval,
     );
@@ -69,4 +72,26 @@ fn netsim_latency_simulation_delays_request() {
 fn netsim_plain_test_sdk_works_without_net() {
     let client = test_sdk(Value::Noval, Value::Noval);
     assert_eq!(*client.mode.borrow(), "test");
+}
+
+#[test]
+fn netsim_mock_offers_no_text() {
+    let failing = jo(vec![(
+        "net",
+        jo(vec![(
+            "fail",
+            jo(vec![("times", Value::Num(1.0)), ("status", Value::Num(503.0))]),
+        )]),
+    )]);
+    for testopts in [Value::Noval, failing] {
+        let client = test_sdk(testopts, Value::Noval);
+        let res = client
+            .direct(jo(vec![("path", Value::str("/ping"))]))
+            .expect("direct itself should not error");
+        assert_eq!(
+            getp(&res, "text"),
+            Value::Noval,
+            "a test-mode result has no text"
+        );
+    }
 }

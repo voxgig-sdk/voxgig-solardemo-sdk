@@ -4,6 +4,222 @@ declare(strict_types=1);
 // VoxgigSolardemo SDK utility: fetcher
 
 require_once __DIR__ . '/../core/Error.php';
+require_once __DIR__ . '/Binary.php';
+require_once __DIR__ . '/Transfer.php';
+require_once __DIR__ . '/Option.php';
+
+
+// A response body as it arrives: each chunk taken from the connection when
+// the caller asks for it, so little is held but the chunk in hand. A file
+// transfer's exchange is held to its connect and idle limits here, since
+// this loop, not cURL's own clock, decides when to wait for the connection.
+class VoxgigSolardemoResponseStream implements \IteratorAggregate, \JsonSerializable
+{
+    public int $status = 0;
+    public string $statusText = '';
+    public array $headers = [];
+    private bool $headed = false;
+    private array $chunks = [];
+    private mixed $multi;
+    private bool $done = false;
+    private float $started;
+    private ?float $moved = null;
+    private ?float $asked = null;
+    private ?string $failed = null;
+    private ?VoxgigSolardemoError $expired = null;
+
+    /**
+     * @param mixed $handle
+     * @param array<mixed>|null $limits
+     * @param mixed $signal
+     */
+    public function __construct(private mixed $handle, private ?array $limits = null, private mixed $signal = null)
+    {
+        $this->multi = curl_multi_init();
+        $this->started = self::now();
+    }
+
+    private static function now(): float
+    {
+        return hrtime(true) / 1e6;
+    }
+
+    // A byte moved, in either direction.
+    /**
+     * @return void
+     */
+    public function touch(): void
+    {
+        $this->moved = self::now();
+    }
+
+    /**
+     * @param mixed $_ch
+     * @param string $line
+     * @return int
+     */
+    public function header(mixed $_ch, string $line): int
+    {
+        $this->touch();
+        $trimmed = trim($line);
+        if (1 === preg_match('/^HTTP\/\S+\s+(\d+)\s*(.*)$/i', $trimmed, $m)) {
+            $this->status = (int)$m[1];
+            $this->statusText = trim($m[2]);
+            $this->headers = [];
+        } elseif ('' === $trimmed) {
+            $this->headed = $this->status >= 200;
+        } else {
+            $parts = explode(':', $trimmed, 2);
+            if (2 === count($parts)) {
+                $this->headers[strtolower(trim($parts[0]))] = trim($parts[1]);
+            }
+        }
+        return strlen($line);
+    }
+
+    /**
+     * @param mixed $_ch
+     * @param string $chunk
+     * @return int
+     */
+    public function write(mixed $_ch, string $chunk): int
+    {
+        $this->touch();
+        $this->chunks[] = $chunk;
+        return strlen($chunk);
+    }
+
+    // Runs the request until its headers are in; an error answers why.
+    /**
+     * @return VoxgigSolardemoError|string|null
+     */
+    public function start(): VoxgigSolardemoError|string|null
+    {
+        curl_multi_add_handle($this->multi, $this->handle);
+        while (!$this->headed && !$this->done) {
+            $this->pump();
+        }
+        if (null !== $this->expired) {
+            return $this->expired;
+        }
+        if (!$this->headed) {
+            $err = curl_error($this->handle) ?: 'the request got no answer';
+            $this->close();
+            return $err;
+        }
+        return null;
+    }
+
+    // The limit that runs now, and the time left on it in ms, or null.
+    private function remaining(): ?array
+    {
+        if (null === $this->limits) {
+            return null;
+        }
+        $kind = null === $this->moved ? 'connect' : 'idle';
+        $ms = $this->limits[$kind];
+        if (0 >= $ms) {
+            return null;
+        }
+        // The idle limit times the network from when the reader asked, never
+        // the reader itself.
+        $since = max($this->moved ?? $this->started, $this->asked ?? 0.0);
+        return [$kind, $ms, $ms - (self::now() - $since)];
+    }
+
+    private function pump(): void
+    {
+        do {
+            $status = curl_multi_exec($this->multi, $running);
+        } while (CURLM_CALL_MULTI_PERFORM === $status);
+        if (0 === $running) {
+            $info = curl_multi_info_read($this->multi);
+            if (is_array($info) && CURLE_OK !== $info['result']) {
+                $this->failed = curl_strerror($info['result']);
+            }
+            $this->done = true;
+            return;
+        }
+        // A read waiting on the network ends as soon as the call is cancelled.
+        if (null !== $this->signal && VoxgigSolardemoControl::cancelled($this->signal)) {
+            $this->expired = new VoxgigSolardemoError('request_aborted', "request: aborted by the caller's signal");
+            $this->close();
+            return;
+        }
+        $left = $this->remaining();
+        if (null !== $left && 0 >= $left[2]) {
+            $this->expired = VoxgigSolardemoTransfer::timeoutError($left[0], (int)$left[1]);
+            $this->close();
+            return;
+        }
+        if (empty($this->chunks)) {
+            $wait = null === $left ? 1.0 : min(1.0, max(0.001, $left[2] / 1000));
+            $wait = null === $this->signal ? $wait : min($wait, 0.05);
+            if (-1 === curl_multi_select($this->multi, $wait)) {
+                usleep((int)($wait * 1e6));
+            }
+        }
+    }
+
+    /**
+     * @return \Generator
+     */
+    public function getIterator(): \Generator
+    {
+        $this->asked = self::now();
+        for (;;) {
+            if (null !== $this->expired) {
+                throw $this->expired;
+            }
+            if (!empty($this->chunks)) {
+                yield array_shift($this->chunks);
+                $this->asked = self::now();
+                continue;
+            }
+            if ($this->done) {
+                break;
+            }
+            $this->pump();
+        }
+        $this->close();
+        if (null !== $this->failed) {
+            throw new \RuntimeException('the transfer failed: ' . $this->failed);
+        }
+    }
+
+    // Releases the connection without reading the rest.
+    /**
+     * @return void
+     */
+    public function close(): void
+    {
+        $this->done = true;
+        $this->chunks = [];
+        if (null !== $this->handle) {
+            curl_multi_remove_handle($this->multi, $this->handle);
+            curl_close($this->handle);
+            curl_multi_close($this->multi);
+            $this->handle = null;
+        }
+    }
+
+    /**
+     * @return array<mixed>
+     */
+    public function jsonSerialize(): array
+    {
+        return ['binary$' => 'stream'];
+    }
+
+    /**
+     * @return array<mixed>
+     */
+    public function __debugInfo(): array
+    {
+        return $this->jsonSerialize();
+    }
+}
+
 
 class VoxgigSolardemoFetcher
 {
@@ -35,6 +251,11 @@ class VoxgigSolardemoFetcher
     // A GET-only live run refuses any other method before it is sent, on
     // either transport below. The path alone: the query can carry a
     // credential, and nothing has cleaned this line.
+    /**
+     * @param string $fullurl
+     * @param string $method
+     * @return ?VoxgigSolardemoError
+     */
     public static function getOnlyRefusal(string $fullurl, string $method): ?VoxgigSolardemoError
     {
         if (getenv(self::GETONLY_ENV) !== 'TRUE' || $method === 'GET') {
@@ -62,42 +283,204 @@ class VoxgigSolardemoFetcher
         return is_callable($secret) && true === $secret($ctx, $name, $value);
     }
 
-    // Neither transport below follows a redirect. A GET or HEAD follows one
-    // here, unless the fetch definition says "manual", each hop passing the
-    // GET-only guard first; past REDIRECT_MAX hops, or where a body would go
-    // to another origin, the 3xx is the answer. Another origin is not sent
-    // the request's credentials.
+    // Neither transport below follows a redirect: this loop does, reading
+    // each Location itself. A GET or HEAD follows one here, unless the fetch
+    // definition says "manual", each hop passing the GET-only guard first;
+    // past REDIRECT_MAX hops, or where a body would go to another origin, the
+    // 3xx is the answer. Another origin is not sent the request's
+    // credentials. A file transfer follows a hop of any method under its own
+    // rule (VoxgigSolardemoTransfer::hopRefusal), its capability URL registered
+    // as a secret before anything can record it.
+    /**
+     * @param string $fullurl
+     * @param array<string, mixed> $fetchdef
+     * @param ?VoxgigSolardemoContext $ctx
+     * @return array{0: ?array<string, mixed>, 1: ?VoxgigSolardemoError}
+     */
     public static function defaultHttpFetch(
         string $fullurl, array $fetchdef, ?VoxgigSolardemoContext $ctx = null
     ): array {
+        [$trust, $untrusted] = self::tlsTrust($ctx);
+        if (null !== $untrusted) {
+            return [null, $untrusted];
+        }
         $method_str = strtoupper($fetchdef['method'] ?? 'GET');
-        $follow = in_array($method_str, ['GET', 'HEAD'], true) && ($fetchdef['redirect'] ?? null) !== 'manual';
+        $transfer = VoxgigSolardemoTransfer::of($ctx, $fetchdef);
+        $limits = null === $transfer ? null : VoxgigSolardemoTransfer::limits($ctx);
+        $refused = self::getOnlyRefusal($fullurl, $method_str);
+        if (null !== $refused) {
+            return [null, $refused];
+        }
+        $own = fn (string $url, array $def): array =>
+            self::sendOnce($url, strtoupper($def['method'] ?? 'GET'), $def, $trust, $limits);
+        $follow = (self::governed($ctx, $fetchdef) || in_array($method_str, ['GET', 'HEAD'], true))
+            && ($fetchdef['redirect'] ?? null) !== 'manual';
+        return $follow ? self::followRedirects($ctx, $own, $fullurl, $fetchdef) : $own($fullurl, $fetchdef);
+    }
+
+    private const FILE_REDIRECT = [301, 302, 307, 308];
+
+    // A request whose body was built from a binary source.
+    /**
+     * @param VoxgigSolardemoContext|null $ctx
+     * @return bool
+     */
+    public static function carriesFile(?VoxgigSolardemoContext $ctx): bool
+    {
+        return !empty($ctx?->sources);
+    }
+
+    // A transfer, or a request that carries a file.
+    /**
+     * @param VoxgigSolardemoContext|null $ctx
+     * @param array<mixed> $fetchdef
+     * @return bool
+     */
+    public static function governed(?VoxgigSolardemoContext $ctx, array $fetchdef): bool
+    {
+        return null !== VoxgigSolardemoTransfer::of($ctx, $fetchdef) || self::carriesFile($ctx);
+    }
+
+    // A body that is not read is let go.
+    /**
+     * @param mixed $res
+     * @return void
+     */
+    public static function releaseBody(mixed $res): void
+    {
+        $body = is_array($res) ? ($res['stream'] ?? $res['body'] ?? null) : null;
+        if (is_resource($body)) {
+            @fclose($body);
+        } elseif (is_object($body) && method_exists($body, 'close')) {
+            $body->close();
+        }
+    }
+
+    // A GET or HEAD follows a redirect, unless the fetch definition says
+    // "manual", each hop passing the GET-only guard first; past REDIRECT_MAX
+    // hops, or where a body would go to another origin, the 3xx is the
+    // answer. Another origin is not sent the request's credentials. A file
+    // transfer, or a request that carries a file, decides each hop for
+    // itself, whatever its method and whatever fetch sends it: a supplied
+    // fetch is asked not to follow, and one that followed anyway is refused.
+    /**
+     * @param ?VoxgigSolardemoContext $ctx
+     * @param callable $fetch
+     * @param string $fullurl
+     * @param array<string, mixed> $fetchdef
+     * @return array{0: ?array<string, mixed>, 1: mixed}
+     */
+    public static function followRedirects(?VoxgigSolardemoContext $ctx, callable $fetch, string $fullurl,
+        array $fetchdef): array
+    {
+        $governed = self::governed($ctx, $fetchdef);
+        $signer = $ctx?->client?->_signer ?? null;
         $url = $fullurl;
+        $def = $governed ? array_merge($fetchdef, ['redirect' => 'manual']) : $fetchdef;
+        $left = false;
         for ($hops = 0; ; $hops++) {
-            $refused = self::getOnlyRefusal($url, $method_str);
+            [$res, $err] = $fetch($url, $def);
+            if (null !== $err || !is_array($res)) {
+                return [$res, $err];
+            }
+            $status = (int)($res['status'] ?? 0);
+
+            if ($governed && (true === ($res['redirected'] ?? null) ||
+                (is_string($res['url'] ?? null) && '' !== $res['url'] && self::origin($res['url']) !== self::origin($url)))) {
+                self::releaseBody($res);
+                return [null, VoxgigSolardemoTransfer::redirectRefused($ctx, $status,
+                    'the transport followed a redirect itself')];
+            }
+
+            // A request that carries a file never resolves on a redirect it leaves.
+            $filed = null === VoxgigSolardemoTransfer::of($ctx, $def) && self::carriesFile($ctx) &&
+                in_array($status, self::FILE_REDIRECT, true);
+            $unfollowed = function (string $why) use ($ctx, $res, $status): array {
+                self::releaseBody($res);
+                return [null, VoxgigSolardemoTransfer::redirectRefused($ctx, $status, $why)];
+            };
+
+            $location = VoxgigSolardemoMedia::headerValue($res['headers'] ?? [], 'location');
+            if ('' === $location || !in_array($status, self::REDIRECT_STATUS, true) || self::REDIRECT_MAX <= $hops) {
+                return !$filed ? [$res, $err] :
+                    $unfollowed('' === $location ? 'it names no location' : 'it is past the redirect limit');
+            }
+            $next = self::resolveLocation($url, $location);
+            if (null === $next) {
+                return !$filed ? [$res, $err] : $unfollowed('its location is not a URL');
+            }
+
+            // As a browser does: a 303, or a 301 or 302 to a POST, becomes a GET.
+            $method = strtoupper($def['method'] ?? 'GET');
+            $toget = 303 === $status ? !in_array($method, ['GET', 'HEAD'], true) :
+                'POST' === $method && !in_array($status, [307, 308], true);
+            $cross = self::origin($next) !== self::origin($url);
+            $body = $toget ? null : ($def['body'] ?? null);
+
+            if ($toget && 303 !== $status && self::carriesFile($ctx)) {
+                return $unfollowed('it would send the request again without its file');
+            }
+
+            $transfer = VoxgigSolardemoTransfer::of($ctx, $def) ??
+                (null !== $body && self::carriesFile($ctx) ? ['direction' => 'write'] : null);
+            if (null !== $transfer) {
+                if ($cross) {
+                    VoxgigSolardemoTransfer::registerCapability($ctx, $next);
+                }
+                $resent = null === $body ? ['body' => null, 'spent' => false] : VoxgigSolardemoTransfer::resendBody($def);
+                $why = VoxgigSolardemoTransfer::hopRefusal($ctx, $transfer, $def, $url, $next) ??
+                    ($resent['spent'] ? 'its body, a stream, cannot be sent again' : null);
+                if (null !== $why) {
+                    return $unfollowed($why);
+                }
+                $body = $resent['body'];
+            } elseif (null !== $body && ($cross || VoxgigSolardemoTransfer::isStreamBody($body))) {
+                return [$res, $err];
+            }
+
+            $headers = [];
+            foreach ($def['headers'] ?? [] as $name => $value) {
+                $dropped = ($toget && str_starts_with(strtolower((string)$name), 'content-')) ||
+                    ($cross && self::isCredential($ctx, (string)$name, $value));
+                if (!$dropped) {
+                    $headers[$name] = $value;
+                }
+            }
+            $nextdef = array_merge($def, ['method' => $toget ? 'GET' : $method, 'headers' => $headers]);
+            if (null === $body) {
+                unset($nextdef['body'], $nextdef['reopen']);
+            } else {
+                $nextdef['body'] = $body;
+            }
+
+            $refused = self::getOnlyRefusal($next, $nextdef['method']);
             if (null !== $refused) {
                 return [null, $refused];
             }
-            [$res, $err] = self::sendOnce($url, $method_str, $fetchdef);
-            $location = is_array($res) ? ($res['headers']['location'] ?? null) : null;
-            $next = $follow && is_string($location) && $hops < self::REDIRECT_MAX
-                && in_array($res['status'], self::REDIRECT_STATUS, true)
-                ? self::resolveLocation($url, $location) : null;
-            if (null === $next) {
-                return [$res, $err];
-            }
-            if (self::origin($next) !== self::origin($url)) {
-                if (null !== ($fetchdef['body'] ?? null)) {
-                    return [$res, $err];
+
+            // A signature covers one request, so a hop is signed afresh while
+            // the chain is on its first origin; once it has left, no hop is signed.
+            $left = $left || $cross;
+            if (!$left && is_callable($signer)) {
+                [$nextdef, $refused] = $signer($ctx, $next, $nextdef);
+                if (null !== $refused) {
+                    self::releaseBody($res);
+                    return [null, $refused];
                 }
-                $fetchdef['headers'] = array_filter($fetchdef['headers'] ?? [],
-                    fn($v, $k) => !self::isCredential($ctx, (string)$k, $v), ARRAY_FILTER_USE_BOTH);
             }
+
+            self::releaseBody($res);
             $url = $next;
+            $def = $nextdef;
         }
     }
 
     // The Location resolved against the URL that answered with it (RFC 3986 5.2).
+    /**
+     * @param string $base
+     * @param string $loc
+     * @return ?string
+     */
     public static function resolveLocation(string $base, string $loc): ?string
     {
         $loc = preg_replace('/#.*$/s', '', preg_replace('/\s+/', '', $loc));
@@ -144,11 +527,98 @@ class VoxgigSolardemoFetcher
         return $scheme . '://' . ($p['host'] ?? '') . ':' . ($p['port'] ?? ('https' === $scheme ? 443 : 80));
     }
 
-    private static function sendOnce(string $fullurl, string $method_str, array $fetchdef): array
+    // The tls option: a SHA-256 pin, bare or colon-paired, and a PEM trusted
+    // as the authority. Empty is unset; null for neither.
+    /**
+     * @param ?VoxgigSolardemoContext $ctx
+     * @return array{0: ?array{pin: ?string, ca: mixed}, 1: ?string}
+     */
+    public static function tlsTrust(?VoxgigSolardemoContext $ctx): array
     {
+        $fingerprint = VoxgigSolardemoOption::option($ctx, VoxgigSolardemoOption::entry('tls.fingerprint'));
+        $ca = VoxgigSolardemoOption::option($ctx, VoxgigSolardemoOption::entry('tls.ca'));
+        $fingerprint = is_string($fingerprint) ? trim($fingerprint) : '';
+        $ca = is_string($ca) ? trim($ca) : '';
+        if ('' === $fingerprint && '' === $ca) {
+            return [null, null];
+        }
+        $pin = str_replace(':', '', preg_replace('/^sha256:/', '', strtolower($fingerprint)));
+        if ('' !== $fingerprint && !preg_match('/^[0-9a-f]{64}$/', $pin)) {
+            return [null, VoxgigSolardemoOption::path('tls.fingerprint') .
+                ' is not a SHA-256 fingerprint of 64 hex digits'];
+        }
+        return [['pin' => '' === $fingerprint ? null : $pin, 'ca' => $ca], null];
+    }
+
+    // Neither transport takes a certificate pin, so the certificate is read
+    // first by a handshake that sends nothing (verified against the ca where
+    // one is given) and compared with the pin; the request's own handshake
+    // then trusts exactly that certificate, and verifies the chain, the name
+    // and the dates against it. Answers the PEM to trust, or a refusal.
+    private static function trustAnchor(string $fullurl, array $trust, int $bound): array
+    {
+        if (null === $trust['pin']) {
+            return [$trust['ca'], null];
+        }
+        $host = parse_url($fullurl, PHP_URL_HOST);
+        $port = parse_url($fullurl, PHP_URL_PORT) ?? 443;
+        $ssl = ['capture_peer_cert' => true, 'peer_name' => $host,
+            'verify_peer' => false, 'verify_peer_name' => false];
+        [$cafile, $drop] = '' === $trust['ca'] ? [null, null] : self::pemFile($trust['ca']);
+        if (null !== $cafile) {
+            $ssl = array_merge($ssl, ['verify_peer' => true, 'verify_peer_name' => true, 'cafile' => $cafile]);
+        }
+        error_clear_last();
+        $socket = @stream_socket_client('tls://' . $host . ':' . $port, $errno, $errstr,
+            $bound / 1000, STREAM_CLIENT_CONNECT, stream_context_create(['ssl' => $ssl]));
+        if (null !== $drop) {
+            $drop();
+        }
+        if (false === $socket) {
+            return [null, $errstr ?: (error_get_last()['message'] ?? 'the TLS handshake failed')];
+        }
+        $cert = stream_context_get_params($socket)['options']['ssl']['peer_certificate'] ?? null;
+        fclose($socket);
+        if (null === $cert || openssl_x509_fingerprint($cert, 'sha256') !== $trust['pin']) {
+            return [null, "the server's certificate is not the one " .
+                VoxgigSolardemoOption::path('tls.fingerprint') . ' names'];
+        }
+        openssl_x509_export($cert, $pem);
+        return [$pem, null];
+    }
+
+    // A PEM in a file of its own, for the options that take only a path, and
+    // what removes it.
+    private static function pemFile(string $pem): array
+    {
+        $file = tempnam(sys_get_temp_dir(), 'sdktls');
+        file_put_contents($file, $pem);
+        return [$file, function () use ($file) { @unlink($file); }];
+    }
+
+    private static function sendOnce(
+        string $fullurl, string $method_str, array $fetchdef, ?array $trust = null, ?array $limits = null
+    ): array
+    {
+        if (null !== $trust && 'https' === strtolower((string)parse_url($fullurl, PHP_URL_SCHEME))) {
+            $bound = $fetchdef['timeout'] ?? null;
+            [$anchor, $refused] = self::trustAnchor($fullurl, $trust,
+                is_numeric($bound) && 0 < $bound ? (int)$bound : 30000);
+            if (null !== $refused) {
+                return [null, $refused];
+            }
+            $trust['anchor'] = $anchor;
+        } else {
+            $trust = null;
+        }
+
         $body_str = $fetchdef['body'] ?? null;
         if (is_resource($body_str)) {
             $body_str = stream_get_contents($body_str);
+        }
+        // Without cURL a body read from its sources is sent whole.
+        if ($body_str instanceof VoxgigSolardemoBodyReader && !function_exists('curl_init')) {
+            $body_str = $body_str->readAll();
         }
         $headers = $fetchdef['headers'] ?? [];
 
@@ -166,12 +636,26 @@ class VoxgigSolardemoFetcher
             $header_lines[] = 'User-Agent: ' . self::DEFAULT_USER_AGENT;
         }
 
+        // A bound in milliseconds, for a caller beneath the timeout feature.
+        $bound = $fetchdef['timeout'] ?? null;
+        $bound = is_numeric($bound) && 0 < $bound ? (int)$bound : 30000;
+
         // Prefer cURL when available — its header capture is reliable across
         // PHP versions, while file_get_contents + custom stream wrappers
         // don't propagate $http_response_header for user-defined wrappers
         // in PHP 8.3+.
         if (function_exists('curl_init')) {
-            return self::curlFetch($fullurl, $method_str, $body_str, $header_lines);
+            if (null !== $limits) {
+                $transfer = $fetchdef['transfer'] ?? null;
+                $streamed = null === $body_str && 'read' === ($transfer['direction'] ?? null);
+                try {
+                    return self::curlStream($fullurl, $method_str, $header_lines, $body_str, $limits, $streamed, $trust,
+                        $fetchdef['signal'] ?? null);
+                } catch (\Throwable $err) {
+                    return [null, $err];
+                }
+            }
+            return self::curlFetch($fullurl, $method_str, $body_str, $header_lines, $bound, $trust);
         }
 
         $opts = [
@@ -179,8 +663,15 @@ class VoxgigSolardemoFetcher
                 'method' => $method_str,
                 'ignore_errors' => true,
                 'follow_location' => 0,
+                'timeout' => $bound / 1000,
             ],
         ];
+
+        $drop = null;
+        if (null !== $trust) {
+            [$cafile, $drop] = self::pemFile($trust['anchor']);
+            $opts['ssl'] = ['verify_peer' => true, 'verify_peer_name' => true, 'cafile' => $cafile];
+        }
 
         if (is_string($body_str)) {
             $opts['http']['content'] = $body_str;
@@ -193,6 +684,9 @@ class VoxgigSolardemoFetcher
         $context = stream_context_create($opts);
         error_clear_last();
         $response_body = @file_get_contents($fullurl, false, $context);
+        if (null !== $drop) {
+            $drop();
+        }
 
         // A request that got no answer fails the operation. The stream
         // wrapper's warning names the URL, which is left out.
@@ -257,6 +751,11 @@ class VoxgigSolardemoFetcher
     // A gzip or deflate body decoded, as cURL does with CURLOPT_ENCODING; a
     // deflate body is zlib-wrapped, or raw as some servers
     // send it. Any other encoding is left as it came.
+    /**
+     * @param string $body
+     * @param string $encoding
+     * @return array{0: ?string, 1: ?string}
+     */
     public static function decodeBody(string $body, string $encoding): array
     {
         $encoding = strtolower(trim($encoding));
@@ -280,13 +779,37 @@ class VoxgigSolardemoFetcher
         return [$decoded, null];
     }
 
-    private static function curlFetch(string $fullurl, string $method, $body_str, array $header_lines): array
+    // The anchor alone: no system bundle or directory beside it. Answers
+    // what removes a file written for it, or null.
+    private static function curlTrust(mixed $ch, ?array $trust): ?\Closure
     {
+        if (null === $trust) {
+            return null;
+        }
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+        curl_setopt($ch, CURLOPT_CAPATH, null);
+        if (defined('CURLOPT_CAINFO_BLOB')) {
+            curl_setopt($ch, CURLOPT_CAINFO, null);
+            curl_setopt($ch, CURLOPT_CAINFO_BLOB, $trust['anchor']);
+            return null;
+        }
+        [$cafile, $drop] = self::pemFile($trust['anchor']);
+        curl_setopt($ch, CURLOPT_CAINFO, $cafile);
+        return $drop;
+    }
+
+    // A record request is held to a deadline on the whole exchange: the
+    // timeout feature's, where it set one, else the transport's own.
+    private static function curlFetch(
+        string $fullurl, string $method, $body_str, array $header_lines, int $bound, ?array $trust = null
+    ): array {
         $ch = self::curlHandle($fullurl);
+        $drop = self::curlTrust($ch, $trust);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_HEADER, false);
         curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+        curl_setopt($ch, CURLOPT_TIMEOUT_MS, $bound);
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
         // '' offers every encoding this cURL decodes, and decodes it: a
@@ -297,6 +820,23 @@ class VoxgigSolardemoFetcher
         }
         if (is_string($body_str)) {
             curl_setopt($ch, CURLOPT_POSTFIELDS, $body_str);
+        } elseif ($body_str instanceof VoxgigSolardemoBodyReader) {
+            // Read as it is sent: a declared length, else chunked.
+            curl_setopt($ch, CURLOPT_UPLOAD, true);
+            curl_setopt($ch, CURLOPT_READFUNCTION,
+                fn ($_ch, $_fd, int $length): string => $body_str->read($length));
+            $length = null;
+            foreach ($header_lines as $line) {
+                if (1 === preg_match('/^content-length:\s*(\d+)$/i', $line, $m)) {
+                    $length = (int)$m[1];
+                }
+            }
+            if (null !== $length) {
+                curl_setopt($ch, CURLOPT_INFILESIZE, $length);
+            } else {
+                $header_lines[] = 'Transfer-Encoding: chunked';
+                curl_setopt($ch, CURLOPT_HTTPHEADER, $header_lines);
+            }
         }
 
         $resp_headers = [];
@@ -310,6 +850,9 @@ class VoxgigSolardemoFetcher
             });
 
         $response_body = curl_exec($ch);
+        if (null !== $drop) {
+            $drop();
+        }
         if ($response_body === false) {
             $err = curl_error($ch) ?: 'curl_exec failed';
             return [
@@ -363,6 +906,106 @@ class VoxgigSolardemoFetcher
         ];
     }
 
+    // A file transfer, on a handle of its own: a download is answered as a
+    // stream, its headers first and its body read as the caller takes it,
+    // cURL's multi interface driven only when the reader needs another
+    // chunk; an upload, a redirect or an error status is read whole, and
+    // only that is decoded. The transfer's limits replace the deadline a
+    // record request is held to: cURL's connect timeout covers the real
+    // connect, and the stream's own clock runs the connect limit on until
+    // the first byte moves, then idle between bytes.
+    private static function curlStream(string $fullurl, string $method, array $header_lines,
+        mixed $body, array $limits, bool $streamed, ?array $trust = null, mixed $signal = null): array
+    {
+        $ch = curl_init($fullurl);
+        $stream = new VoxgigSolardemoResponseStream($ch, $limits, $signal);
+        $drop = self::curlTrust($ch, $trust);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT_MS, 0 < $limits['connect'] ? $limits['connect'] : 2147483647);
+        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
+        if (is_string($body)) {
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+        } elseif ($body instanceof VoxgigSolardemoBodyReader) {
+            curl_setopt($ch, CURLOPT_UPLOAD, true);
+            curl_setopt($ch, CURLOPT_READFUNCTION, function ($_ch, $_fd, int $length) use ($body, $stream): string {
+                $chunk = $body->read($length);
+                $stream->touch();
+                return $chunk;
+            });
+            // No wait on a 100-continue before the body moves.
+            $header_lines[] = 'Expect:';
+            $length = null;
+            foreach ($header_lines as $line) {
+                if (1 === preg_match('/^content-length:\s*(\d+)$/i', $line, $m)) {
+                    $length = (int)$m[1];
+                }
+            }
+            if (null !== $length) {
+                curl_setopt($ch, CURLOPT_INFILESIZE, $length);
+            } else {
+                $header_lines[] = 'Transfer-Encoding: chunked';
+            }
+        }
+        if (!empty($header_lines)) {
+            curl_setopt($ch, CURLOPT_HTTPHEADER, $header_lines);
+        }
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, [$stream, 'header']);
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, [$stream, 'write']);
+
+        $err = $stream->start();
+        if (null !== $drop) {
+            $drop();
+        }
+        if (null !== $err) {
+            return [null, $err];
+        }
+
+        $status = $stream->status;
+        if (!$streamed || $status < 200 || 299 < $status) {
+            $whole = '';
+            // An error answer to a file is read only as far as its preview.
+            $bound = $streamed && 400 <= $status ? VoxgigSolardemoTransfer::ERROR_BODY_MAX : null;
+            foreach ($stream as $chunk) {
+                $whole .= $chunk;
+                if (null !== $bound && $bound <= strlen($whole)) {
+                    $stream->close();
+                    $whole = substr($whole, 0, $bound);
+                    break;
+                }
+            }
+            [$whole, $decode_err] = self::decodeBody($whole, $stream->headers['content-encoding'] ?? '');
+            if (null !== $decode_err) {
+                return [null, $decode_err];
+            }
+            $headers = $stream->headers;
+            unset($headers['content-encoding']);
+            $decoded = '' === trim($whole) ? null : json_decode($whole, true);
+            $unreadable = '' !== trim($whole) && JSON_ERROR_NONE !== json_last_error();
+            return [[
+                'status' => $status,
+                'statusText' => $stream->statusText,
+                'headers' => $headers,
+                'json' => fn () => $decoded,
+                'body' => $whole,
+                'unreadable' => $unreadable && 200 <= $status && $status <= 299,
+            ], null];
+        }
+
+        return [[
+            'status' => $status,
+            'statusText' => $stream->statusText,
+            'headers' => $stream->headers,
+            'json' => fn () => null,
+            'stream' => $stream,
+        ], null];
+    }
+
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @param string $fullurl
+     * @param array<string, mixed> $fetchdef
+     * @return array{0: mixed, 1: ?VoxgigSolardemoError}
+     */
     public static function call(VoxgigSolardemoContext $ctx, string $fullurl, array $fetchdef): array
     {
         if ($ctx->client->mode !== 'live') {
@@ -370,13 +1013,12 @@ class VoxgigSolardemoFetcher
                 "Request blocked by mode: \"{$ctx->client->mode}\" (URL was: \"{$fullurl}\")")];
         }
 
-        $options = $ctx->client->options_map();
-        if (\Voxgig\Struct\Struct::getpath($options, 'feature.test.active') === true) {
+        if (true === VoxgigSolardemoOption::featureOption($ctx, 'test', 'active')) {
             return [null, $ctx->make_error('fetch_test_block',
                 "Request blocked as test feature is active (URL was: \"{$fullurl}\")")];
         }
 
-        $sys_fetch = self::systemFetch($options);
+        $sys_fetch = self::fetchOption($ctx);
 
         if (self::usesDefault($ctx)) {
             if (null !== $ctx->spec) {
@@ -384,26 +1026,50 @@ class VoxgigSolardemoFetcher
             }
             return self::defaultHttpFetch($fullurl, $fetchdef, $ctx);
         }
+        // A supplied fetch holds its own clock: a php call cannot be
+        // interrupted from outside it, so a transfer's limits bind only the
+        // default transport here. A transfer, or a request carrying a file,
+        // is held to the hop rule whatever fetch sends it.
         if (is_callable($sys_fetch)) {
-            return $sys_fetch($fullurl, $fetchdef);
+            $follows = null === ($fetchdef['redirect'] ?? null) || 'follow' === $fetchdef['redirect'];
+            if (!$follows || !self::governed($ctx, $fetchdef)) {
+                return $sys_fetch($fullurl, $fetchdef);
+            }
+            return self::followRedirects($ctx, fn (string $url, array $def): array => $sys_fetch($url, $def),
+                $fullurl, $fetchdef);
         }
 
-        return [null, $ctx->make_error('fetch_invalid', 'system.fetch is not a valid function')];
+        return [null, $ctx->make_error('fetch_invalid',
+            VoxgigSolardemoOption::path('system.fetch') . ' is not a valid function')];
     }
 
     // getpath answers a missing path with the struct port's UNDEF sentinel:
     // one stdClass for the whole process, which setprop writes into when it
     // is handed as a parent. It must never be read, or kept, as a fetcher.
+    /**
+     * @param mixed $options
+     * @return ?callable
+     */
     public static function systemFetch(mixed $options): mixed
     {
-        $fetch = \Voxgig\Struct\Struct::getpath($options, 'system.fetch');
+        $fetch = VoxgigSolardemoOption::walk($options, VoxgigSolardemoOption::path('system.fetch'));
+        return $fetch === \Voxgig\Struct\Struct::undef() ? null : $fetch;
+    }
+
+    private static function fetchOption(VoxgigSolardemoContext $ctx): mixed
+    {
+        $fetch = VoxgigSolardemoOption::option($ctx, VoxgigSolardemoOption::entry('system.fetch'));
         return $fetch === \Voxgig\Struct\Struct::undef() ? null : $fetch;
     }
 
     // An empty map or list for `system.fetch` names no fetcher either.
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @return bool
+     */
     public static function usesDefault(VoxgigSolardemoContext $ctx): bool
     {
-        $sys_fetch = self::systemFetch($ctx->client->options_map());
+        $sys_fetch = self::fetchOption($ctx);
         $is_empty_obj = ($sys_fetch instanceof \stdClass) && empty(get_object_vars($sys_fetch));
         $is_empty_arr = is_array($sys_fetch) && empty($sys_fetch);
         return $sys_fetch === null || $is_empty_obj || $is_empty_arr;
@@ -412,6 +1078,10 @@ class VoxgigSolardemoFetcher
     // The headers the default transport sends: the request's own, with its
     // agent when they name none. A request's headers travel by value, so the
     // transport cannot record the agent where the response is read.
+    /**
+     * @param array<string, mixed> $headers
+     * @return array<string, mixed>
+     */
     public static function sentHeaders(array $headers): array
     {
         foreach ($headers as $k => $v) {

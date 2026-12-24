@@ -1,0 +1,129 @@
+#include "result_body.hpp"
+
+#include <cctype>
+#include <string>
+
+#include "media.hpp"
+#include "transfer.hpp"
+#include "../core/sdk.hpp"
+
+namespace sdk {
+namespace util {
+
+namespace {
+
+constexpr size_t PREVIEW_LENGTH = 160;
+
+std::string cleanText(CtxPtr ctx, const std::string& s) {
+  if (!ctx->utility || !ctx->utility->clean) return s;
+  Value v = ctx->utility->clean(ctx, Value(s));
+  return v.is_string() ? v.as_string() : s;
+}
+
+// Cleaned whole: a secret the bound would split could leave its prefix.
+std::string preview(CtxPtr ctx, const Value& text) {
+  std::string raw = text.is_string() ? text.as_string() : Struct::stringify(text);
+  std::string flat;
+  bool space = false;
+  for (unsigned char c : raw) {
+    if (std::isspace(c)) {
+      space = !flat.empty();
+      continue;
+    }
+    if (space) {
+      flat += ' ';
+      space = false;
+    }
+    flat += static_cast<char>(c);
+  }
+  flat = cleanText(ctx, flat);
+  size_t points = 0;
+  size_t end = 0;
+  for (; end < flat.size(); end++) {
+    if ((static_cast<unsigned char>(flat[end]) & 0xC0) == 0x80) continue;
+    if (PREVIEW_LENGTH == points) break;
+    points++;
+  }
+  return end < flat.size() ? flat.substr(0, end) + "..." : flat;
+}
+
+constexpr std::size_t ERROR_BODY_MAX = 65536;
+
+void errorPreview(CtxPtr ctx, const ResponsePtr& response) {
+  std::string text;
+  try {
+    while (text.size() < ERROR_BODY_MAX) {
+      std::string chunk = response->readChunk(ctx);
+      if (chunk.empty()) break;
+      text += chunk;
+    }
+  } catch (const SdkErrorPtr&) {
+  }
+  if (ERROR_BODY_MAX < text.size()) text.resize(ERROR_BODY_MAX);
+  response->cancelBody();
+  response->body = Value(text);
+  Value parsed = vs::parse_json(text);
+  if (parsed.is_null() && "null" != trimmed(text)) parsed = Value::undef();
+  response->jsonFunc = [parsed]() { return parsed; };
+}
+
+}  // namespace
+
+ResultPtr resultBody(CtxPtr ctx) {
+  ResponsePtr response = ctx->response;
+  ResultPtr result = ctx->result;
+
+  if (result) {
+    if (response && isRawResponse(ctx->point) && ctx->utility->codec.raw && !result->err &&
+        !response->err && result->status < 400) {
+      ctx->utility->codec.raw(ctx);
+      return result;
+    }
+    // An error answer to a file point is read to a bound for its preview;
+    // the rest is let go.
+    if (response && isRawResponse(ctx->point) && is_true(getp(getp(ctx->point, "response"), "binary")) &&
+        400 <= result->status && response->stream.is_injector()) {
+      errorPreview(ctx, response);
+    }
+    if (response && response->jsonFunc && !is_nullish(response->body)) {
+      result->body = response->jsonFunc();
+    }
+    if (response && response->body.is_string()) result->text = response->body;
+    if (response && response->unreadable) {
+      Value sent = ctx->spec ? ctx->spec->headers : Value::undef();
+      result->err = unreadableBody(ctx, result->status, result->headers, response->body, sent,
+        result->err);
+    }
+  }
+  return result;
+}
+
+// A body that is not JSON. An HTTP failure keeps its own error, with the
+// response described; otherwise the code tells a wrong content type from
+// malformed JSON.
+SdkErrorPtr unreadableBody(CtxPtr ctx, int status, const Value& headers, const Value& text,
+                           const Value& sent, SdkErrorPtr failed) {
+  std::string type = headerValue(headers, "content-type");
+  std::string agent = cleanText(ctx, headerValue(sent, "user-agent"));
+  std::string detail = "HTTP " + std::to_string(status) + ", content-type " +
+    (type.empty() ? std::string("none") : type) + ", user-agent " +
+    (agent.empty() ? std::string("transport default") : agent);
+
+  // Only text is quoted: bytes are a file's.
+  if (!is_nullish(text) && !isBinaryResponse(ctx->point, type)) {
+    detail += ", body: " + preview(ctx, text);
+  }
+
+  if (failed) {
+    failed->msg += " (" + detail + ")";
+    return failed;
+  }
+  if (type.empty() || lowerOf(type).find("json") != std::string::npos) {
+    return ctx->makeError("response_json_invalid", "response: body is not valid JSON (" + detail + ")");
+  }
+  return ctx->makeError("response_content_type",
+    "response: expected JSON, got " + type + " (" + detail + ")");
+}
+
+}  // namespace util
+}  // namespace sdk

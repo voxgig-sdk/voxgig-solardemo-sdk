@@ -14,7 +14,7 @@ void tests() {
     test('instance', (t) async {
       final testsdk = VoxgigSolardemoSDK.test();
       final ent = testsdk.Planet();
-      ok(null != ent);
+      equal('planet', ent.name);
     });
 
 test('stream', (t) async {
@@ -38,7 +38,7 @@ test('stream', (t) async {
         };
       }
 
-      final testsdk = VoxgigSolardemoSDK.test(seed, sdkopts);
+      final testsdk = VoxgigSolardemoSDK.test(seed, atPath(sdkopts));
       final ent = testsdk.Planet();
 
       final seen = [];
@@ -56,6 +56,31 @@ test('stream', (t) async {
         seen2.add(item);
       }
       equal(2, seen2.length);
+    });
+
+
+test('PreDone and PreUnexpected fire once on every exit', (t) async {
+      for (final refuse in [true, false]) {
+        final probe = HookProbe(refuse);
+        final testsdk = extendedClient({
+          'feature': {
+            'test': {'active': true}
+          },
+          'extend': [probe]
+        });
+        dynamic failed;
+        try {
+          await testsdk.Planet().load(<String, dynamic>{});
+        } catch (err) {
+          failed = err;
+        }
+        equal(1, probe.count('PreDone'), 'refuse: $refuse');
+        equal(null == failed ? 0 : 1, probe.count('PreUnexpected'),
+            'refuse: $refuse');
+        if (refuse) {
+          equal('probe_refused', (failed as dynamic).code);
+        }
+      }
     });
 
 
@@ -128,7 +153,19 @@ test('stream', (t) async {
 
       // REMOVE
       final planet_ref01_match_rm0 = <String, dynamic>{'id': planet_ref01_data['id']};
+      if (!live) {
+        equal((await planet_ref01_ent.load(planet_ref01_match_rm0)).data()['id'], planet_ref01_data['id']);
+      }
       await planet_ref01_ent.remove(planet_ref01_match_rm0);
+      if (!live) {
+        dynamic gone;
+        try {
+          await planet_ref01_ent.load(planet_ref01_match_rm0);
+        } catch (err) {
+          gone = err;
+        }
+        ok(true == gone?.notFound, 'the record is still there after remove');
+      }
 
 
       // LIST
@@ -158,7 +195,7 @@ Map<String, dynamic> basicSetup([dynamic extra]) {
 
   options['entity'] = entityData['existing'];
 
-  var client = VoxgigSolardemoSDK.test(options, extra);
+  var client = VoxgigSolardemoSDK.test(options, atPath(extra));
   final struct = client.utility().struct;
   final merge = struct.merge;
   final transform = struct.transform;
@@ -195,7 +232,7 @@ Map<String, dynamic> basicSetup([dynamic extra]) {
   final live = 'TRUE' == env['VOXGIG_SOLARDEMO_TEST_LIVE'];
 
   if (live) {
-    client = VoxgigSolardemoSDK(merge([
+    client = VoxgigSolardemoSDK(atPath(merge([
       // FIRST, so the generated fields below win: sdk-test-control.json's
       // test.client.options adds to the live client, it does not redirect it.
       liveClientOptions(),
@@ -206,7 +243,7 @@ Map<String, dynamic> basicSetup([dynamic extra]) {
       // all - so a bare 'extra' silently discarded the apikey and server
       // values above and handed the SDK null.
       extra ?? <String, dynamic>{}
-    ]));
+    ])));
   }
 
   final setup = <String, dynamic>{

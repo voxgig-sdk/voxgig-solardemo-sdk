@@ -1,5 +1,8 @@
 -- VoxgigSolardemo SDK utility: done
 
+---@param ctx VoxgigSolardemoContext
+---@return any
+---@return VoxgigSolardemoError?
 local function done_util(ctx)
   ctx.utility.clean_explain(ctx)
 

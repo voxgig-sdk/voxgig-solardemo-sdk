@@ -50,7 +50,7 @@ listed here: customise that and regenerate.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | `.sdk/tm/swift/Sources/ProjectNameSDK/feature/DebugFeature.swift` | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | `.sdk/tm/swift/Sources/ProjectNameSDK/feature/DebugFeature.swift` | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | `.sdk/tm/swift/Sources/ProjectNameSDK/feature/IdempotencyFeature.swift` | `PreRequest` |
 | **metrics** — Metrics | `.sdk/tm/swift/Sources/ProjectNameSDK/feature/MetricsFeature.swift` | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | `.sdk/tm/swift/Sources/ProjectNameSDK/feature/PagingFeature.swift` | `PreRequest`, `PreResult` |

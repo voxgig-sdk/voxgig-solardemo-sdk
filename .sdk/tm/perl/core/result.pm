@@ -33,6 +33,8 @@ sub new {
     status_text => $status_text,
     headers     => (Voxgig::Struct::ismap($h) ? $h : {}),
     body        => VoxgigSolardemoHelpers::gp($resmap, 'body'),
+    # The body verbatim, where the transport read it as text.
+    text        => VoxgigSolardemoHelpers::gp($resmap, 'text'),
     err         => VoxgigSolardemoHelpers::gp($resmap, 'err'),
     resdata     => VoxgigSolardemoHelpers::gp($resmap, 'resdata'),
     resmatch    => (Voxgig::Struct::ismap($rm) ? $rm : undef),

@@ -15,6 +15,7 @@ package VoxgigSolardemoUtilities;
 
 our %REGISTRY;
 
+# (VoxgigSolardemoContext $ctx) -> (Str, VoxgigSolardemoError|undef)
 $REGISTRY{make_url} = sub {
   my ($ctx) = @_;
   my $spec = $ctx->{spec};
@@ -34,7 +35,8 @@ $REGISTRY{make_url} = sub {
 
   # A route ending in a slash keeps it, as defined or as passed to direct(), for
   # Django, and a host with no path takes /, or luasocket reads a query as the host.
-  my $orig = $ctx->{point} ? VoxgigSolardemoHelpers::gp($ctx->{point}, 'orig') : undef;
+  # A followed link keeps its own ending, whatever the route's.
+  my $orig = $ctx->{point} && !$spec->{followed} ? VoxgigSolardemoHelpers::gp($ctx->{point}, 'orig') : undef;
   my $slashed = grep { defined $_ && !ref $_ && m{/\z} } $orig, $spec->{path};
   $url .= '/' if $slashed
     && !(defined $spec->{suffix} && '' ne $spec->{suffix}) && $url !~ m{/\z};
@@ -74,8 +76,10 @@ $REGISTRY{make_url} = sub {
     for my $item (@$query_items) {
       my ($key, $val) = @$item;
       if (VoxgigSolardemoHelpers::rb_truthy($val) && defined $key && !ref $key) {
-        $url .= $qsep . Voxgig::Struct::escurl("$key") . '=' . Voxgig::Struct::escurl("$val");
-        $qsep = '&';
+        for my $pair (_make_url_query_pairs($ctx, $key, $val)) {
+          $url .= $qsep . $pair;
+          $qsep = '&';
+        }
         $resmatch->{$key} = $val unless $authquery{$key};
       }
     }
@@ -84,5 +88,50 @@ $REGISTRY{make_url} = sub {
   $result->{resmatch} = $resmatch;
   return ($url, undef);
 };
+
+my %MAKE_URL_QUERY_DELIMITER = (
+  spaceDelimited => '%20', pipeDelimited => '%7C', tabDelimited => '%09',
+);
+
+sub _make_url_esc { return Voxgig::Struct::escurl('' . $_[0]) }
+
+# A query value as its parameter's style and explode send it, where OpenAPI's
+# default is form and exploded. An empty list or map sends nothing.
+sub _make_url_query_pairs {
+  my ($ctx, $key, $val) = @_;
+  my $islist = Voxgig::Struct::islist($val);
+  my $ismap = Voxgig::Struct::ismap($val);
+  return (_make_url_esc($key) . '=' . _make_url_esc($val)) unless $islist || $ismap;
+  my $ql = $ctx->{point} ? VoxgigSolardemoHelpers::gpath($ctx->{point}, 'args.query') : undef;
+  my @args = Voxgig::Struct::islist($ql) ? @$ql : ();
+  my $arg;
+  for my $field ('orig', 'name') {
+    for my $qd (@args) {
+      my $wire = VoxgigSolardemoHelpers::gp($qd, $field);
+      $arg = $qd if !defined $arg && defined $wire && !ref $wire && $wire eq $key;
+    }
+  }
+  my $style = defined $arg ? VoxgigSolardemoHelpers::gp($arg, 'style') : undef;
+  $style = 'form' unless defined $style && !ref $style;
+  my $explode = defined $arg ? VoxgigSolardemoHelpers::gp($arg, 'explode') : undef;
+  $explode = (Voxgig::Struct::is_jbool($explode) || 'JSON::PP::Boolean' eq ref $explode)
+    ? ($explode ? 1 : 0) : ('form' eq $style ? 1 : 0);
+  my (@pairs, @parts);
+  for my $item (@{ Voxgig::Struct::items($val) }) {
+    my ($k, $v) = @$item;
+    if ($ismap && 'deepObject' eq $style) {
+      push @pairs, _make_url_esc($key . '[' . $k . ']') . '=' . _make_url_esc($v);
+    } elsif ($explode) {
+      push @pairs, _make_url_esc($islist ? $key : $k) . '=' . _make_url_esc($v);
+    } elsif ($islist) {
+      push @parts, _make_url_esc($v);
+    } else {
+      push @parts, _make_url_esc($k), _make_url_esc($v);
+    }
+  }
+  push @pairs, _make_url_esc($key) . '=' . join($MAKE_URL_QUERY_DELIMITER{$style} // ',', @parts)
+    if @parts;
+  return @pairs;
+}
 
 1;

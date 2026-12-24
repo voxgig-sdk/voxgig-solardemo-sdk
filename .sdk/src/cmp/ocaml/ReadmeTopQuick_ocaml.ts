@@ -1,12 +1,14 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact, entityListVar } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
-import { ocamlVarName, ocamlListMatch, ocamlString } from './utility_ocaml'
+import { ocamlVarName, ocamlListMatch, ocamlString, quickClient } from './utility_ocaml'
+
+import { LANG } from './Language_ocaml'
 
 
 // A type-correct OCaml `value` literal for a param: numeric/boolean/array/
@@ -29,17 +31,9 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
 
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
-  const authActive = isAuthActive(model)
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`("apikey", Str (Sys.getenv "${envName(model)}_APIKEY"))`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`("secret", Str (Sys.getenv "${envName(model)}_SECRET"))`] : []),
-    ...(0 === svars.length ? [] : [`("server", jo [` +
-      svars.map((v: any) => `("${v.name}", Str "<${v.name}>")`).join('; ') + `])`]),
-  ]
-  const ctor = 0 === ctorFields.length
-    ? `Sdk_client.make0 ()`
-    : `Sdk_client.make (jo [${ctorFields.join('; ')}])`
+  const showKey = fact(model.main[KIT], 'quick').top.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
+  const ctor = quickClient(model, showKey, showSecret)
 
   Content(`\`\`\`ocaml
 open Voxgig_struct
@@ -59,8 +53,8 @@ let () =
 
     if (opnames.includes('list')) {
       Content(`  (* List all ${fn} records (one ENTITY per record; raises on error) *)
-  let ${fn}s = (Sdk_client.${fn} client Noval).e_list ${ocamlListMatch(exampleEntity)} Noval in
-  List.iter (fun e -> print_endline (stringify (e.e_data_get ()))) ${fn}s;
+  let ${entityListVar(fn, LANG)} = (Sdk_client.${fn} client Noval).e_list ${ocamlListMatch(exampleEntity)} Noval in
+  List.iter (fun e -> print_endline (stringify (e.e_data_get ()))) ${entityListVar(fn, LANG)};
 `)
     }
 

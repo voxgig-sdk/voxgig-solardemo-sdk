@@ -1,5 +1,5 @@
 
-import { cmp, Content, canonKey, entityIdField, entityOps, opRequestShape } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, entityIdField, entityOps, opRequestShape, entityListVar, entityItemsPhrase } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -9,6 +9,8 @@ import {
 
 import { hsClient, hsVarName } from './utility_haskell'
 
+import { LANG } from './Language_haskell'
+
 
 // A type-correct Haskell `Value` literal for a param.
 function hsLit(type: any, placeholder: string = 'example'): string {
@@ -16,7 +18,7 @@ function hsLit(type: any, placeholder: string = 'example'): string {
   if ('INTEGER' === k || 'NUMBER' === k) return 'VNum 1'
   if ('BOOLEAN' === k) return 'VBool True'
   if ('ARRAY' === k || 'OBJECT' === k) return 'VNoval'
-  return `VStr "${placeholder}"`
+  return `Str "${placeholder}"`
 }
 
 
@@ -30,8 +32,9 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
   const client = hsClient(model)
 
   Content(`\`\`\`haskell
+{-# LANGUAGE PatternSynonyms #-}
 ${client.imports}import qualified SdkClient as Sdk
-import VoxgigStruct (Value (..), emptyMap, stringify)
+import VoxgigStruct (Value (..), pattern Str, emptyMap, stringify)
 import SdkHelpers (jo)
 
 main :: IO ()
@@ -46,12 +49,12 @@ ${client.lines}`)
 
     if (opnames.includes('list')) {
       Content(`
-  -- List all ${eName.toLowerCase()}s (one entity per record, raises on error)
+  -- List all ${entityItemsPhrase(eName.toLowerCase())} (one entity per record, raises on error)
   ent <- Sdk.${eFn} sdk VNoval
   match <- emptyMap
   ctrl <- emptyMap
-  ${eFn}s <- Sdk.eList ent match ctrl
-  mapM_ (\\en -> putStrLn =<< stringify =<< Sdk.eDataGet en) ${eFn}s
+  ${entityListVar(eFn, LANG)} <- Sdk.eList ent match ctrl
+  mapM_ (\\en -> putStrLn =<< stringify =<< Sdk.eDataGet en) ${entityListVar(eFn, LANG)}
 `)
     }
 

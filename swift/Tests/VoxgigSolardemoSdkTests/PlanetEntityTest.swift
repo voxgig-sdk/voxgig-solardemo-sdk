@@ -5,21 +5,66 @@ import XCTest
 @testable import VoxgigSolardemoSdk
 
 final class PlanetEntityTest: XCTestCase {
-  func testInstance() {
-    let sdk = VoxgigSolardemoSDK.testSDK(nil, nil)
+  func testInstance() throws {
+    let sdk = try VoxgigSolardemoSDK.testSDK(nil, nil)
     let ent = sdk.Planet()
     XCTAssertEqual(ent.getName(), "planet")
   }
 
+  func testFreed() throws {
+    struct Held { weak var ent: VoxgigSolardemoEntityBase? }
+    let sdkopts: VMap? = !PlanetEntityTest.hasFeature("streaming") ? nil : SdkRunner.atPath(vm(
+      ("feature", .map(vm(("streaming", .map(vm(("active", .bool(true))))))))))
+    let sdk = try VoxgigSolardemoSDK.testSDK(vm(("entity", .map(vm(("planet", .map(vm(
+      ("f1", .map(vm(("id", .string("f1"))))),
+      ("f2", .map(vm(("id", .string("f2")))))))))))), sdkopts)
+
+    var made = Held()
+    do {
+      let ent = sdk.Planet()
+      made.ent = ent
+    }
+    XCTAssertNil(made.ent, "an entity the caller let go outlived its scope")
+
+    var ran = Held()
+    var items: [Held] = []
+    do {
+      let ent = sdk.Planet()
+      ran.ent = ent
+      let out = try? ent.list(VMap(), nil)
+      items = (out?.asList?.items ?? []).map { Held(ent: $0.asNative as? VoxgigSolardemoEntityBase) }
+    }
+    XCTAssertNil(ran.ent, "an entity that ran list outlived its scope")
+    XCTAssertFalse(items.isEmpty, "list made no entity")
+    XCTAssertTrue(items.allSatisfy { nil == $0.ent }, "an entity list made outlived its scope")
+
+    weak var kept: VoxgigSolardemoSDK? = nil
+    var ent: VoxgigSolardemoEntityBase? = nil
+    do {
+      let client = try VoxgigSolardemoSDK.testSDK(nil, nil)
+      kept = client
+      ent = client.Planet()
+    }
+    XCTAssertNotNil(kept, "an entity let its client go")
+    do {
+      _ = try ent!.list(VMap(), nil)
+    } catch {
+      let code = (error as? VoxgigSolardemoError)?.code ?? ""
+      XCTAssertFalse(["client_freed", "fetch_no_client"].contains(code), "\(error)")
+    }
+    ent = nil
+    XCTAssertNil(kept, "a client outlived its last entity")
+  }
+
   func testStream() async throws {
     // Seed two records (under the test feature's entity key) and activate
-    // the streaming feature.
+    // the streaming feature where this SDK generates it.
     let fixtures = vm(("entity", .map(vm(("planet", .map(vm(
       ("s1", .map(vm(("id", .string("s1"))))),
       ("s2", .map(vm(("id", .string("s2"))))))))))))
-    let sdkopts = vm(
-      ("feature", .map(vm(("streaming", .map(vm(("active", .bool(true)))))))))
-    let sdk = VoxgigSolardemoSDK.testSDK(fixtures, sdkopts)
+    let sdkopts: VMap? = !PlanetEntityTest.hasFeature("streaming") ? nil : SdkRunner.atPath(vm(
+      ("feature", .map(vm(("streaming", .map(vm(("active", .bool(true))))))))))
+    let sdk = try VoxgigSolardemoSDK.testSDK(fixtures, sdkopts)
     let ent = sdk.Planet()
 
     // Materialised list result for the same op.
@@ -35,7 +80,7 @@ final class PlanetEntityTest: XCTestCase {
 
     // Fallback: with streaming inactive, stream still yields the materialised
     // items.
-    let sdk2 = VoxgigSolardemoSDK.testSDK(fixtures, nil)
+    let sdk2 = try VoxgigSolardemoSDK.testSDK(fixtures, nil)
     let ent2 = sdk2.Planet()
     var streamed2: [Value] = []
     let seq2 = try ent2.stream("list", VMap(), nil)
@@ -59,8 +104,8 @@ final class PlanetEntityTest: XCTestCase {
     XCTAssertEqual(quiet.count, 0, "throw false should end the stream quietly")
 
     if PlanetEntityTest.hasFeature("rbac") {
-      let denied = VoxgigSolardemoSDK.testSDK(nil,
-        vm(("feature", .map(vm(("rbac", .map(vm(("active", .bool(true)), ("deny", .bool(true))))))))))
+      let denied = try VoxgigSolardemoSDK.testSDK(nil, SdkRunner.atPath(
+        vm(("feature", .map(vm(("rbac", .map(vm(("active", .bool(true)), ("deny", .bool(true)))))))))))
       var denyerr: Error? = nil
       do { _ = try denied.Planet().stream("list", VMap(), nil) } catch { denyerr = error }
       XCTAssertEqual((denyerr as? VoxgigSolardemoError)?.code, "rbac_denied",
@@ -87,7 +132,7 @@ final class PlanetEntityTest: XCTestCase {
       override func preUnexpected(_ ctx: Context) { unexpected += 1 }
     }
     let hook = CountHook()
-    let sdk = VoxgigSolardemoSDK.testSDK(vm(("net", .map(vm(("offline", .bool(true)))))), nil)
+    let sdk = try VoxgigSolardemoSDK.testSDK(vm(("net", .map(vm(("offline", .bool(true)))))), nil)
     sdk.features.append(hook)
     var err: Error? = nil
     do { _ = try sdk.Planet().list(VMap(), nil) } catch { err = error }
@@ -103,7 +148,8 @@ final class PlanetEntityTest: XCTestCase {
   // An invalid request fails with validate's own error, before it is sent.
   func testValidate() throws {
     try XCTSkipUnless(PlanetEntityTest.hasFeature("validate"), "feature not present in this SDK: validate")
-    let client = VoxgigSolardemoSDK.testSDK(nil, vm(("feature", .map(vm(("validate", .map(vm(("active", .bool(true))))))))))
+    let client = try VoxgigSolardemoSDK.testSDK(nil, SdkRunner.atPath(
+      vm(("feature", .map(vm(("validate", .map(vm(("active", .bool(true)))))))))))
     var err: Error? = nil
     do { _ = try client.Planet().list(vm(("diameter", .string("x"))), nil) } catch { err = error }
     XCTAssertEqual((err as? VoxgigSolardemoError)?.code, "validate_failed",

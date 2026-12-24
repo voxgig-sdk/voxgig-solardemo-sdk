@@ -53,6 +53,7 @@ class PlanetDirectTest < Minitest::Test
       assert_equal 200, Helpers.to_int(result["status"])
       assert result["data"].is_a?(Array)
       assert_equal 2, result["data"].length
+      assert_equal setup[:body], result["text"]
       assert_equal 1, setup[:calls].length
     end
   end
@@ -117,6 +118,7 @@ class PlanetDirectTest < Minitest::Test
       if result["data"].is_a?(Hash)
         assert_equal "direct01", result["data"]["id"]
       end
+      assert_equal setup[:body], result["text"]
       assert_equal 1, setup[:calls].length
     end
   end
@@ -141,7 +143,7 @@ def planet_direct_setup(mockres)
     # test.client.options adds to the live client, it does not redirect it.
     merged_opts = Runner.live_client_options.merge({
     })
-    client = VoxgigSolardemoSDK.new(merged_opts)
+    client = VoxgigSolardemoSDK.new(Runner.at_path(merged_opts))
     idmap = env["VOXGIG_SOLARDEMO_TEST_PLANET_ENTID"]
     return {
       client: client,
@@ -151,33 +153,33 @@ def planet_direct_setup(mockres)
     }
   end
 
+  mockres = { "id" => "direct01" } if mockres.nil?
+  body = JSON.generate(mockres)
+
   mock_fetch = ->(url, init) {
     calls.push({ "url" => url, "init" => init })
     return {
       "status" => 200,
       "statusText" => "OK",
       "headers" => {},
-      "json" => ->() {
-        if !mockres.nil?
-          return mockres
-        end
-        return { "id" => "direct01" }
-      },
-      "body" => "mock",
+      "json" => ->() { mockres },
+      "body" => body,
     }, nil
   }
 
-  client = VoxgigSolardemoSDK.new({
+  client = VoxgigSolardemoSDK.new(Runner.at_path({
+    "auth" => { "active" => false },
     "base" => "http://localhost:8080",
     "system" => {
       "fetch" => mock_fetch,
     },
-  })
+  }))
 
   {
     client: client,
     calls: calls,
     live: false,
     idmap: {},
+    body: body,
   }
 end

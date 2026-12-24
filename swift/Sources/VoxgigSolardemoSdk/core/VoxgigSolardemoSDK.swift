@@ -18,12 +18,17 @@ import Foundation
 
 public final class VoxgigSolardemoSDK {
   public var mode = "live"
-  private var options: VoxgigSolardemoSdk.VMap = VoxgigSolardemoSdk.VMap()
+  private var _options: VoxgigSolardemoSdk.VMap = VoxgigSolardemoSdk.VMap()
   private let utility: VoxgigSolardemoSdk.Utility
   public var features: [BaseFeature] = []
   private var rootctx: VoxgigSolardemoSdk.Context!
+  // The active binary feature, set by its initFeature.
+  var binaryTransfers: VoxgigSolardemoSdk.BinaryTransfers? = nil
+  // A signing feature's signer, which the base transport asks to sign each
+  // redirect hop it follows itself.
+  public var signer: ((VoxgigSolardemoSdk.Context, String, VoxgigSolardemoSdk.VMap) throws -> VoxgigSolardemoSdk.VMap)?
 
-  public init(_ optionsIn: VoxgigSolardemoSdk.VMap? = nil) {
+  public init(_ optionsIn: VoxgigSolardemoSdk.VMap? = nil) throws {
     utility = VoxgigSolardemoSdk.Utility()
 
     // The process-wide config (sdkgen rung L2): read-only on the request path,
@@ -31,7 +36,7 @@ public final class VoxgigSolardemoSDK {
     let config = SdkConfig.sharedConfig()
 
     var ctxmap: [String: Any?] = [
-      "client": self,
+      "owner": self,
       "utility": utility,
       "config": config,
       "shared": VoxgigSolardemoSdk.VMap(),
@@ -40,49 +45,67 @@ public final class VoxgigSolardemoSDK {
 
     rootctx = utility.makeContext(ctxmap, nil)
 
-    options = utility.makeOptions(rootctx)
+    _options = try utility.makeOptions(rootctx)
 
-    if gpath(options, "feature", "test", "active") == .bool(true) {
+    if featureOption(rootctx, "test", "active") == .bool(true) {
       mode = "test"
     }
 
-    rootctx.options = options
+    // A copy: the client reads its own map, through the table made from it,
+    // so a write into the context's changes no request.
+    rootctx.options = clone(.map(_options)).asMap ?? VoxgigSolardemoSdk.VMap()
 
     // Add features in the resolved order (makeOptions puts an explicit list
     // order first, else defaults to test-first). Ordering matters: the `test`
     // feature installs the base mock transport and the features whose model
     // declares `transport: 'wrap'` wrap whatever is current, so `test`
     // must be added before them to sit at the base of the chain.
-    let featureOpts = gp(options, "feature").asMap ?? VoxgigSolardemoSdk.VMap()
-    if let featureOrder = gpath(options, "__derived__", "featureorder").asList {
-      for fnameVal in featureOrder.items {
-        let fname = fnameVal.asString ?? ""
-        if fname != "", let fopts = gp(featureOpts, fname).asMap,
-          fopts.entries["active"]?.asBool == true {
-          utility.featureAdd(rootctx, SdkConfig.makeFeature(fname))
-        }
+    let root: VoxgigSolardemoSdk.Context = rootctx
+    let extend: [BaseFeature] = (option(root, OPTION["extend"]).asList?.items ?? [])
+      .compactMap { $0.asNative as? BaseFeature }
+    var placed: [BaseFeature] = []
+    for fnameVal in option(root, DERIVED.featureorder).asList?.items ?? [] {
+      let fname = fnameVal.asString ?? ""
+      if fname == "" || featureOption(root, fname, "active") != .bool(true) {
+        continue
+      }
+      let gen = SdkConfig.makeFeature(fname)
+      // An active name with no generated class is legal when an
+      // extend-supplied instance carries that name (station's adopt
+      // path): the instance takes the slot the order gives its name.
+      if gen.getName() != fname, let carried = extend.first(where: { $0.getName() == fname }) {
+        placed.append(carried)
+        utility.featureAdd(rootctx, carried)
+      } else {
+        utility.featureAdd(rootctx, gen)
       }
     }
 
-    // Add extension features.
-    if let extList = gp(options, "extend").asList {
-      for f in extList.items {
-        if let feat = f.asNative as? BaseFeature {
-          utility.featureAdd(rootctx, feat)
-        }
-      }
+    // An extend feature is active by its option, else by its own flag.
+    func extActive(_ feat: BaseFeature) -> Bool {
+      featureOption(root, feat.getName(), "active").asBool ?? feat.getActive()
+    }
+    for feat in extend where !placed.contains(where: { $0 === feat }) && extActive(feat) {
+      utility.featureAdd(rootctx, feat)
     }
 
-    // Initialize features.
-    for f in features {
+    // A signer wraps the base transport wherever it sits in the order: it
+    // inits after the last base feature and before every wrapping one.
+    func role(_ f: BaseFeature) -> String {
+      gpath(config, "feature", f.getName(), "transport").asString ?? ""
+    }
+    let rest = features.filter { "sign" != role($0) }
+    let at = (rest.lastIndex { "base" == role($0) } ?? -1) + 1
+    let signers = features.filter { "sign" == role($0) }
+    for f in Array(rest[..<at]) + signers + Array(rest[at...]) {
       utility.featureInit(rootctx, f)
     }
 
     utility.featureHook(rootctx, "PostConstruct")
   }
 
-  public func optionsMap() -> VoxgigSolardemoSdk.VMap {
-    return clone(.map(options)).asMap ?? VoxgigSolardemoSdk.VMap()
+  public func options() -> VoxgigSolardemoSdk.VMap {
+    return clone(.map(_options)).asMap ?? VoxgigSolardemoSdk.VMap()
   }
 
   public func getUtility() -> VoxgigSolardemoSdk.Utility {
@@ -102,27 +125,25 @@ public final class VoxgigSolardemoSDK {
 
     let ctx = utility.makeContext(["opname": "prepare", "ctrl": ctrl], rootctx)
 
-    let options = self.options
-
     let path = gp(fetchargs, "path").asString ?? ""
     var method = gp(fetchargs, "method").asString ?? ""
     if method == "" { method = "GET" }
     method = method.uppercased()
 
-    if !allowed(gpath(options, "allow", "method"), method) {
+    if !allows(option(ctx, DERIVED.allowmethod), method) {
       throw ctx.makeError("spec_method_allow",
-        "Method \"\(method)\" not allowed by SDK option allow.method value: \""
-          + (gpath(options, "allow", "method").asString ?? "") + "\"")
+        "Method \"\(method)\" not allowed by SDK option " + optionPath("allow.method") + " value: \""
+          + listText(option(ctx, OPTION["allow.method"])) + "\"")
     }
 
-    let pathParams = gp(fetchargs, "params").asMap ?? VoxgigSolardemoSdk.VMap()
+    let pathParams = directParams(ctx, path, gp(fetchargs, "params").asMap)
     let query = gp(fetchargs, "query").asMap ?? VoxgigSolardemoSdk.VMap()
 
     let headers = utility.prepareHeaders(ctx)
 
-    let basev = gp(options, "base").asString ?? ""
-    let prefix = gp(options, "prefix").asString ?? ""
-    let suffix = gp(options, "suffix").asString ?? ""
+    let basev = option(ctx, OPTION["base"]).asString ?? ""
+    let prefix = option(ctx, OPTION["path.prefix"]).asString ?? ""
+    let suffix = option(ctx, OPTION["path.suffix"]).asString ?? ""
 
     let specmap = VoxgigSolardemoSdk.VMap()
     specmap.entries["base"] = .string(basev)
@@ -169,17 +190,17 @@ public final class VoxgigSolardemoSDK {
 
   // Is this raw-access op permitted by the SDK's allow.op option?
   private func opAllowed(_ op: String) -> Bool {
-    return allowed(gpath(options, "allow", "op"), op)
+    return allows(option(rootctx, DERIVED.allowop), op)
   }
 
   private func opDenied(_ op: String) -> VoxgigSolardemoSdk.VMap {
-    let allow = gpath(options, "allow", "op").asString ?? ""
+    let allow = listText(option(rootctx, OPTION["allow.op"]))
     let r = VoxgigSolardemoSdk.VMap()
     r.entries["ok"] = .bool(false)
     r.entries["err"] = .nat(VoxgigSolardemoError(
       op + "_allow",
       "VoxgigSolardemoSDK: \(op): operation not allowed by SDK option "
-        + "allow.op value: \"\(allow)\"", nil))
+        + optionPath("allow.op") + " value: \"\(allow)\"", nil))
     return r
   }
 
@@ -259,6 +280,13 @@ public final class VoxgigSolardemoSDK {
       r.entries["status"] = .int(Int64(status))
       r.entries["headers"] = headers
       r.entries["data"] = jsonData
+      // Bytes are not text: decoding them would invent characters.
+      let textv: String? = noBody ? "" : gp(fm, "body").asString
+      if let text = textv,
+        !VoxgigSolardemoSdk.Response.isBinary(nil, VoxgigSolardemoSdk.Response.headerValue(headers, "content-type"))
+      {
+        r.entries["text"] = .string(text)
+      }
       if let bodyErr = bodyErr {
         r.entries["err"] = utility.clean(ctx, .nat(bodyErr))
       }
@@ -341,15 +369,19 @@ public final class VoxgigSolardemoSDK {
   }
 
 
-  public static func testSDK(_ testoptsIn: VoxgigSolardemoSdk.VMap?, _ sdkoptsIn: VoxgigSolardemoSdk.VMap?) -> VoxgigSolardemoSDK {
+  public static func testSDK(_ testoptsIn: VoxgigSolardemoSdk.VMap?, _ sdkoptsIn: VoxgigSolardemoSdk.VMap?) throws -> VoxgigSolardemoSDK {
     let sdkopts = clone(.map(sdkoptsIn ?? VoxgigSolardemoSdk.VMap())).asMap ?? VoxgigSolardemoSdk.VMap()
 
     let testopts = clone(.map(testoptsIn ?? VoxgigSolardemoSdk.VMap())).asMap ?? VoxgigSolardemoSdk.VMap()
     testopts.entries["active"] = .bool(true)
 
-    _ = try? setpath(.map(sdkopts), jtp("feature", "test"), .map(testopts))
+    // Each test option goes where the model places it.
+    _ = try? setpath(.map(sdkopts), .string(optionPath("feature") + ".test"), .map(VoxgigSolardemoSdk.VMap()))
+    for (key, val) in testopts.entries {
+      _ = try? setpath(.map(sdkopts), .string(featurePath("test", key)), val)
+    }
 
-    let sdk = VoxgigSolardemoSDK(sdkopts)
+    let sdk = try VoxgigSolardemoSDK(sdkopts)
     sdk.mode = "test"
     return sdk
   }

@@ -3,13 +3,14 @@ import { test, describe } from 'node:test'
 import { equal } from 'node:assert'
 
 import { VoxgigSolardemoSDK } from '../..'
+import { atPath, credential } from './index'
 
 
 describe('Custom', () => {
 
   test('basic', async () => {
-    const client = VoxgigSolardemoSDK.test({}, {
-      apikey: 'APIKEY01',
+    const client = VoxgigSolardemoSDK.test({}, atPath({
+      ...credential('APIKEY01'),
 
       // NOTE: original utility.options must remain in place.
       utility: {
@@ -35,7 +36,7 @@ describe('Custom', () => {
         result: () => ({ util: 'RESULT' }),
         spec: () => ({ util: 'SPEC' }),
       }
-    })
+    }))
 
     const u: any = client.utility()
 

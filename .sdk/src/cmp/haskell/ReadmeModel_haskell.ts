@@ -6,7 +6,7 @@ import {
   getModelPath,
 } from '@voxgig/apidef'
 
-import { hsOptionRows, hsVarName } from './utility_haskell'
+import { hsCredential, hsDottedNote, hsOptionRows, hsVarName } from './utility_haskell'
 
 
 const ReadmeModel = cmp(function ReadmeModel(props: any) {
@@ -29,18 +29,19 @@ const ReadmeModel = cmp(function ReadmeModel(props: any) {
   }
   const opRows = ['load', 'list', 'create', 'update', 'patch', 'remove']
     .filter((o) => opUnion.has(o)).map((o) => opRowDefs[o] + '\n').join('')
+  const client = hsCredential(model, [['base', 'Str "https://api.example.com"']])
 
   Content(`### Client constructors
 
 \`\`\`haskell
+{-# LANGUAGE PatternSynonyms #-}
 import qualified SdkClient as Sdk
-import VoxgigStruct (Value (..))
+import VoxgigStruct (Value (..), pattern Str)
 import SdkHelpers (jo)
-
+${client.imports}
 makeClient :: IO Sdk.Client
 makeClient = do
-  opts <- jo [("base", VStr "https://api.example.com")]
-  Sdk.newSdk opts
+${client.lines}  Sdk.newSdk opts
 \`\`\`
 
 \`newSdk :: Value -> IO Client\` constructs a client from an options map;
@@ -48,7 +49,7 @@ makeClient = do
 
 | Option (map key) | Type | Description |
 | --- | --- | --- |
-${hsOptionRows(model, (name: string) => '`' + name + '`')}
+${hsOptionRows(model, (name: string) => '`' + name + '`', target)}${hsDottedNote(model, target)}
 ### Test client
 
 \`\`\`haskell
@@ -107,7 +108,10 @@ you branch on via its \`ok\` field (read with \`getp result "ok"\`):
 | \`status\` | \`Int\` | HTTP status code. |
 | \`headers\` | \`Value\` | Response headers. |
 | \`data\` | \`Value\` | Parsed JSON response body. |
+| \`text\` | \`String\` | Response body as received, before parsing. |
 
+\`text\` is empty when the response has no body, and absent when the body is
+bytes rather than text.
 On error, \`ok\` is \`False\` and \`err\` carries the error value.
 
 `)

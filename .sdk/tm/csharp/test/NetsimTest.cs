@@ -27,14 +27,13 @@ public class NetsimTest
     }
 
     [Fact]
-    public void FailstatusSimulationSurfacesStatus()
+    public void ASimulatedFailureSurfacesItsStatus()
     {
         var client = VoxgigSolardemoSDK.TestSDK(new Dictionary<string, object?>
         {
             ["net"] = new Dictionary<string, object?>
             {
-                ["failTimes"] = 1,
-                ["failStatus"] = 503,
+                ["fail"] = new Dictionary<string, object?> { ["times"] = 1, ["status"] = 503 },
             },
         }, null);
         var res = client.Direct(new Dictionary<string, object?> { ["path"] = "/ping" });
@@ -48,7 +47,10 @@ public class NetsimTest
         var delay = 60;
         var client = VoxgigSolardemoSDK.TestSDK(new Dictionary<string, object?>
         {
-            ["net"] = new Dictionary<string, object?> { ["latency"] = delay },
+            ["net"] = new Dictionary<string, object?>
+            {
+                ["latency"] = new Dictionary<string, object?> { ["min"] = delay, ["max"] = delay },
+            },
         }, null);
         var sw = Stopwatch.StartNew();
         client.Direct(new Dictionary<string, object?> { ["path"] = "/ping" });
@@ -63,5 +65,26 @@ public class NetsimTest
     {
         var client = VoxgigSolardemoSDK.TestSDK(null, null);
         Assert.NotNull(client);
+    }
+
+    [Fact]
+    public void MockOffersNoText()
+    {
+        var clients = new[]
+        {
+            VoxgigSolardemoSDK.TestSDK(null, null),
+            VoxgigSolardemoSDK.TestSDK(new Dictionary<string, object?>
+            {
+                ["net"] = new Dictionary<string, object?>
+                {
+                    ["fail"] = new Dictionary<string, object?> { ["times"] = 1, ["status"] = 503 },
+                },
+            }, null),
+        };
+        foreach (var client in clients)
+        {
+            var res = client.Direct(new Dictionary<string, object?> { ["path"] = "/ping" });
+            Assert.False(res.ContainsKey("text"), "a test-mode result has no text");
+        }
     }
 }

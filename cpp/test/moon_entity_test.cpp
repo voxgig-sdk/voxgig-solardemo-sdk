@@ -3,6 +3,8 @@
 
 #include "runner_support.hpp"
 
+namespace moon_entity_test {
+
 using namespace sdk;
 using namespace sdk::rs;
 
@@ -23,7 +25,7 @@ static MoonSetup moon_basic_setup(const Value& extra) {
   Value entity_data = vs::parse_json(read_file(entity_data_file));
 
   Value options = vmap({{"entity", getp(entity_data, "existing")}});
-  auto client = VoxgigSolardemoSDK::testSDK(options, extra);
+  auto client = VoxgigSolardemoSDK::testSDK(options, sdktest::atPath(extra));
 
   // idmap via transform (upper-cased id name synthetics), matching the donors.
   Value idmap = Struct::transform(
@@ -56,7 +58,7 @@ static MoonSetup moon_basic_setup(const Value& extra) {
     // generated fields below overwrite anything they name.
     Value liveopts = live_client_options();
     client = std::make_shared<VoxgigSolardemoSDK>(
-        Struct::merge(vlist({liveopts, extra.is_map() ? extra : vmap()})));
+        sdktest::atPath(Struct::merge(vlist({liveopts, extra.is_map() ? extra : vmap()}))));
   }
 
   MoonSetup s;
@@ -87,8 +89,8 @@ static void moon_entity_validate() {
     std::cerr << "skip: feature not present in this SDK: validate\n";
     return;
   }
-  auto vsdk = VoxgigSolardemoSDK::testSDK(Value::undef(), vmap({{"feature",
-      vmap({{"validate", vmap({{"active", Value(true)}})}})}}));
+  auto vsdk = VoxgigSolardemoSDK::testSDK(Value::undef(), sdktest::atPath(vmap({{"feature",
+      vmap({{"validate", vmap({{"active", Value(true)}})}})}})));
   std::string code;
   try {
     vsdk->moon()->list(vmap({{"planet_id", Value(1)}}), Value::undef());
@@ -96,6 +98,40 @@ static void moon_entity_validate() {
     code = err->code;
   }
   ASSERT_EQ(code, std::string("validate_failed"), "an invalid request fails with validate_failed");
+}
+
+static void moon_entity_create_route() {
+  std::vector<Value> explains = { vmap(), vmap(), vmap() };
+  auto rsdk = VoxgigSolardemoSDK::testSDK(Value::undef(), Value::undef());
+  auto onent = rsdk->moon(vmap({{"planet_id", Value("route101")}}));
+  ASSERT_TRUE(onent.get() == onent->create(vmap(), vmap({{"explain", explains[0]}})).get(),
+      "create takes its route parameters from the entity");
+  auto indata = rsdk->moon();
+  ASSERT_TRUE(indata.get() == indata->create(vmap({{"planet_id", Value("route101")}}), vmap({{"explain", explains[1]}})).get(),
+      "create takes its route parameters from the data");
+  auto dsdk = VoxgigSolardemoSDK::testSDK(Value::undef(), sdktest::atPath(vmap({{"params", vmap({{"planet_id", Value("route101")}})}})));
+  auto byopt = dsdk->moon();
+  ASSERT_TRUE(byopt.get() == byopt->create(vmap(), vmap({{"explain", explains[2]}})).get(),
+      "create takes its route parameters from the params option");
+  for (const auto& explain : explains) {
+    Value url = getp(getp(explain, "fetchdef"), "url");
+    for (const std::string val : { "route101" }) {
+      ASSERT_TRUE(url.is_string() && std::string::npos != url.as_string().find(val),
+          "create reaches the route its parameters fill");
+    }
+  }
+}
+
+static void moon_entity_direct_route() {
+  auto xsdk = VoxgigSolardemoSDK::testSDK(Value::undef(), sdktest::atPath(vmap({{"params", vmap({{"planet_id", Value("route101")}})}})));
+  std::string url;
+  try {
+    url = getp(xsdk->prepare(vmap({{"path", Value("/api/planet/{planet_id}/moon")}, {"method", Value("GET")}})), "url")
+      .as_string();
+  } catch (const std::exception& err) {
+    url = err.what();
+  }
+  ASSERT_TRUE(std::string::npos != url.find("route101"), "direct takes its route parameters from the params option");
 }
 
 static void moon_entity_basic() {
@@ -168,7 +204,20 @@ static void moon_entity_basic() {
       if (parent_id.is_undef() || parent_id.is_null()) parent_id = getp(setup.idmap, "planet01");
       setp(moon_ref01_match_rm0, "planet_id", parent_id);
     }
+    if (!setup.live) {
+      ASSERT_EQ_VAL(getp(Helpers::toMapAny(moon_ref01_ent->load(Struct::clone(moon_ref01_match_rm0), Value::undef())->data()), "id"),
+          getp(moon_ref01_data, "id"), "the record loads before remove");
+    }
     moon_ref01_ent->remove(Struct::clone(moon_ref01_match_rm0), Value::undef());
+    if (!setup.live) {
+      bool moon_ref01_match_rm0_gone = false;
+      try {
+        moon_ref01_ent->load(Struct::clone(moon_ref01_match_rm0), Value::undef());
+      } catch (const SdkErrorPtr& err) {
+        moon_ref01_match_rm0_gone = err->notFound();
+      }
+      ASSERT_TRUE(moon_ref01_match_rm0_gone, "the removed record must not load");
+    }
   }
 
   // LIST
@@ -186,9 +235,17 @@ static void moon_entity_basic() {
 
 }
 
-int main() {
+int suite() {
   T_RUN(moon_entity_instance);
   T_RUN(moon_entity_validate);
+  T_RUN(moon_entity_create_route);
+  T_RUN(moon_entity_direct_route);
   T_RUN(moon_entity_basic);
   return sdktest::summary("moon_entity_test");
 }
+
+} // namespace moon_entity_test
+
+#ifndef SDK_TEST_GROUPED
+int main() { return moon_entity_test::suite(); }
+#endif

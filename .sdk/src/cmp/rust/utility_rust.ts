@@ -4,7 +4,10 @@ import {
   walk,
 } from '@voxgig/struct'
 
-import { sdkName, canonScalarKey, requiredItems } from '@voxgig/sdkgen'
+import { sdkName, canonScalarKey, requiredItems, envName, fact, optionPairs, serverVariableOption, credentialIds } from '@voxgig/sdkgen'
+import type { OptionPairs } from '@voxgig/sdkgen'
+
+import { KIT } from '@voxgig/apidef'
 
 
 // Rust keywords (strict + reserved) that are illegal as an identifier.
@@ -24,6 +27,7 @@ const RUST_METHOD_RESERVED = new Set<string>([
   'clone', 'new', 'default', 'drop', 'from', 'into', 'to_string',
   'as_ref', 'as_mut', 'borrow', 'borrow_mut', 'deref', 'deref_mut',
   'eq', 'ne', 'cmp', 'partial_cmp', 'hash', 'fmt', 'next', 'iter',
+  'binary',
 ])
 
 
@@ -154,12 +158,60 @@ function rustListMatch(entity: any): string {
 }
 
 
+// Option pairs as a map of `jo` calls; with an indent, one pair to a line and
+// a nested map on its key's line.
+function rustOptions(pairs: OptionPairs, indent?: string): string {
+  const pair = ([k, v]: [string, any, string?]): string =>
+    '(' + JSON.stringify(k) + ', ' + (Array.isArray(v) ? rustOptions(v) : v) + ')'
+  if (null == indent) {
+    return 'jo(vec![' + pairs.map(pair).join(', ') + '])'
+  }
+  return 'jo(vec![' + pairs.map((p) => (null == p[2] ? '' : '\n' + indent + '    // ' + p[2]) +
+    '\n' + indent + '    ' + pair(p) + ',').join('') + '\n' + indent + '])'
+}
+
+
+// The constructor refuses a templated URL it has no value for.
+function quickClient(model: any, showKey: boolean, showSecret: boolean): string {
+  const env = (name: string) => `Value::str(std::env::var("${envName(model)}_${name}").unwrap_or_default())`
+  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
+  const [credId, secretId] = credentialIds(model)
+  const pairs = optionPairs(model, [
+    ...(showKey && null != credId ? [[credId, env('APIKEY')] as [string, any]] : []),
+    ...(showSecret && null != secretId ? [[secretId, env('SECRET')] as [string, any]] : []),
+    ...(0 === svars.length ? [] : [[serverVariableOption(model),
+      svars.map((v: any) => [v.name, `Value::str(${JSON.stringify('<' + v.name + '>')})`])] as [string, any]]),
+  ])
+  return `${model.const.Name}SDK::new(` + (0 === pairs.length ? 'Value::Noval' : rustOptions(pairs, '')) +
+    ').expect("valid client options")'
+}
+
+
+const THREADS_TEXT = `A client, its entities and each \`Value\` are built on \`Rc\` and
+\`RefCell\`, so none of them moves to another thread, and each thread that
+calls the API makes a client of its own. Each thread that makes a client holds
+one copy of the model's config: the thread builds it with its first client,
+its clients share it, and it stays until the thread ends. For a model of 20
+entities, in a release build on Linux, one client on one thread raised a
+program's resident size by about 2.4 MB: 1 MB of it was the thread's copy of
+the config, and the rest the SDK's code, loaded once per program. One client
+on each of four threads raised it by about 5.4 MB, four copies of 1 MB, and a
+second client on a thread that already had one added about 40 KB. The copy
+grows with the model. A program with many threads makes its clients on a few
+of them, such as a small pool of workers that each keep one client, rather
+than on every thread.
+`
+
+
 export {
+  THREADS_TEXT,
   rustListMatch,
   rustMethodName,
   rustRawString,
   clean,
   crateIdent,
   formatRustValue,
+  quickClient,
+  rustOptions,
   rustVarName,
 }

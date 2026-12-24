@@ -1,10 +1,12 @@
 // planet entity test - basic flow (generated from the API model).
 
+using System.Text;
 using System.Text.Json;
 
 using VoxgigSolardemoSdk.Feature;
 using Voxgig.Struct;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace VoxgigSolardemoSdk.Test;
 
@@ -15,6 +17,13 @@ public class PlanetEntityTest
     // fails the test.
     // An account with no record for a test to read skips it either way.
     private const bool LIVE_STRICT = true;
+
+    private readonly ITestOutputHelper _out;
+
+    public PlanetEntityTest(ITestOutputHelper output)
+    {
+        _out = output;
+    }
 
     [Fact]
     public void Instance()
@@ -129,7 +138,24 @@ public class PlanetEntityTest
         {
             ["id"] = planetRef01Data!["id"],
         };
+        if (!setup.Live)
+        {
+            Assert.True(TestRunner.LiveSameId(StructUtils.GetProp(Helpers.ToMapAny(((IEntity)planetRef01Ent.Load(planetRef01MatchRm0, null)!).Data()), "id"), StructUtils.GetProp(planetRef01Data, "id")), "the record loads before remove");
+        }
         planetRef01Ent.Remove(planetRef01MatchRm0, null);
+        if (!setup.Live)
+        {
+            var planetRef01MatchRm0Gone = false;
+            try
+            {
+                planetRef01Ent.Load(planetRef01MatchRm0, null);
+            }
+            catch (Exception err)
+            {
+                planetRef01MatchRm0Gone = err is VoxgigSolardemoError planetRef01MatchRm0Err && planetRef01MatchRm0Err.NotFound;
+            }
+            Assert.True(planetRef01MatchRm0Gone, "the removed record must not load");
+        }
 
         if (setup.Live)
         {
@@ -205,7 +231,7 @@ public class PlanetEntityTest
     [Fact]
     public async Task Stream()
     {
-        var setup = PlanetBasicSetup(new Dictionary<string, object?>
+        var setup = PlanetBasicSetup(!Fh.HasFeature("streaming") ? null : new Dictionary<string, object?>
         {
             ["feature"] = new Dictionary<string, object?>
             {
@@ -276,8 +302,8 @@ public class PlanetEntityTest
 
         if (Fh.HasFeature("rbac"))
         {
-            var denied = VoxgigSolardemoSDK.TestSDK(null,
-                new Dictionary<string, object?> { ["feature"] = new Dictionary<string, object?> { ["rbac"] = new Dictionary<string, object?> { ["active"] = true, ["deny"] = true } } });
+            var denied = VoxgigSolardemoSDK.TestSDK(null, TestRunner.AtPath(
+                new Dictionary<string, object?> { ["feature"] = new Dictionary<string, object?> { ["rbac"] = new Dictionary<string, object?> { ["active"] = true, ["deny"] = true } } }));
             var denyerr = await Assert.ThrowsAnyAsync<VoxgigSolardemoError>(async () =>
             {
                 await foreach (var _ in denied.Planet().Stream("list", null, null)) { }
@@ -302,7 +328,7 @@ public class PlanetEntityTest
     public void Unexpected()
     {
         var hook = new FailHook();
-        var client = new VoxgigSolardemoSDK(new Dictionary<string, object?>
+        var client = TestRunner.ExtendedClient(new Dictionary<string, object?>
         {
             ["feature"] = new Dictionary<string, object?> { ["test"] = new Dictionary<string, object?> { ["active"] = true } },
             ["extend"] = new List<object?> { hook },
@@ -325,8 +351,8 @@ public class PlanetEntityTest
             Console.WriteLine("skip: feature not present in this SDK: validate");
             return;
         }
-        var client = VoxgigSolardemoSDK.TestSDK(null,
-            new Dictionary<string, object?> { ["feature"] = new Dictionary<string, object?> { ["validate"] = new Dictionary<string, object?> { ["active"] = true } } });
+        var client = VoxgigSolardemoSDK.TestSDK(null, TestRunner.AtPath(
+            new Dictionary<string, object?> { ["feature"] = new Dictionary<string, object?> { ["validate"] = new Dictionary<string, object?> { ["active"] = true } } }));
         var err = Assert.ThrowsAny<VoxgigSolardemoError>(() => client.Planet().List(
             new Dictionary<string, object?> { ["diameter"] = "x" }, null));
         Assert.Equal("validate_failed", err.Code);
@@ -353,7 +379,7 @@ public class PlanetEntityTest
             ["entity"] = entityData["existing"],
         };
 
-        var client = VoxgigSolardemoSDK.TestSDK(options, extra);
+        var client = VoxgigSolardemoSDK.TestSDK(options, TestRunner.AtPath(extra));
 
         // Generate idmap via transform, matching the TS pattern.
         var idmap = StructUtils.Transform(
@@ -396,17 +422,16 @@ public class PlanetEntityTest
             // argument at all - so a bare 'extra' silently discarded the apikey
             // and server values above and handed the SDK null.
             var extraOpts = extra ?? new Dictionary<string, object?>();
+            var liveOpts = new Dictionary<string, object?>();
             var mergedOpts = StructUtils.Merge(new List<object?>
             {
                 // FIRST, so the generated fields below win: sdk-test-control.json's
                 // test.client.options adds to the live client, it does not redirect it.
                 TestRunner.LiveClientOptions(),
-                new Dictionary<string, object?>
-                {
-                },
+                liveOpts,
                 extraOpts,
             });
-            client = new VoxgigSolardemoSDK(Helpers.ToMapAny(mergedOpts));
+            client = new VoxgigSolardemoSDK(TestRunner.AtPath(Helpers.ToMapAny(mergedOpts)));
         }
 
         var live = Equals(env["VOXGIG_SOLARDEMO_TEST_LIVE"], "TRUE");

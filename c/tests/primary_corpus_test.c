@@ -25,7 +25,7 @@
  *
  * NOT YET DRIVEN (the corpus carries them; no subject here yet): check,
  * clean, featureAdd, featureHook, featureInit, fetcher, makeFetchDef,
- * makePoint, makeResult.
+ * makeResult.
  */
 
 #include "feature_harness.h" /* test_sdk + Fetcher helpers + ctest.h */
@@ -155,10 +155,23 @@ static Context* corpus_ctx(VoxgigSolardemoSDK* cl, voxgig_value* ctxmap) {
   if (dt && !v_is_noval(dt)) ctx->data = voxgig_retain(dt);
   voxgig_value* mt = mget(ctxmap, "match");
   if (mt && !v_is_noval(mt)) ctx->mtch = voxgig_retain(mt);
+  /* A case's own options are read as a context built by hand reads them. */
   voxgig_value* op = mget(ctxmap, "options");
-  if (voxgig_is_map(op)) ctx->options = voxgig_clone(op);
+  if (voxgig_is_map(op)) {
+    ctx->options = voxgig_clone(op);
+    ctx->optable = NULL;
+  }
   voxgig_value* cf = mget(ctxmap, "config");
   if (voxgig_is_map(cf)) ctx->config = voxgig_clone(cf);
+  /* A context starts with no step output; a case may set some, such as the
+   * auth step's mark. */
+  voxgig_value* out = mget(ctxmap, "out");
+  if (voxgig_is_map(out)) {
+    voxgig_map* om = voxgig_as_map(out);
+    for (size_t i = 0; i < om->len; i++) {
+      ctx_out_extra_set(ctx, om->entries[i].key, voxgig_clone(om->entries[i].value));
+    }
+  }
   return ctx;
 }
 
@@ -245,7 +258,9 @@ static int wanted(const char* name) {
   return 0;
 }
 
-typedef int (*prepfn)(omni_json* basic, const char** why);
+/* A prep may choose the section's client, and answers -1 to skip it, saying
+ * why. */
+typedef int (*prepfn)(omni_json* spec, omni_json* basic, VoxgigSolardemoSDK** cl, const char** why);
 
 /* Resolve `primary.<name>.basic` and run it, after `prep` when there is
  * one. An ABSENT section, or one with no entries, is a FAILURE: a section
@@ -257,6 +272,8 @@ static void runset_with(const char* name, ctxfn cf, argfn af, prepfn prep) {
   char* err = NULL;
   const char* why = NULL;
   int failed;
+  int ready;
+  VoxgigSolardemoSDK* cl;
   psubj* p;
 
   if (!wanted(name)) return;
@@ -279,7 +296,13 @@ static void runset_with(const char* name, ctxfn cf, argfn af, prepfn prep) {
     return;
   }
 
-  if (NULL != prep && !prep(basic, &why)) {
+  cl = client_for(omni_spec(pack));
+  ready = NULL == prep ? 1 : prep(omni_spec(pack), basic, &cl, &why);
+  if (ready < 0) {
+    printf("PRIMARY-SKIP %s - %s\n", name, why);
+    return;
+  }
+  if (0 == ready) {
     row_add(name, cases, 1, why);
     return;
   }
@@ -287,7 +310,7 @@ static void runset_with(const char* name, ctxfn cf, argfn af, prepfn prep) {
   p = (psubj*)omni_pool_alloc(POOL, sizeof(psubj));
   p->cf = cf;
   p->af = af;
-  p->cl = client_for(omni_spec(pack));
+  p->cl = cl;
 
   failed = omni_runsetflags(pack, basic, omnivx_flags(1, name),
                             omnivx_rawsubject(POOL, primary_call, p), &err);
@@ -316,6 +339,27 @@ static voxgig_value* s_make_url(Context* c, voxgig_value* a, char** e) {
   ERRSET(e, pe);
   return u ? v_str(u) : v_undef();
 }
+/* The context takes no entity from a map, so the op is resolved here as
+ * context.c resolves it; a refusal is read as its code. */
+static voxgig_value* s_make_point(Context* c, voxgig_value* a, char** e) {
+  (void)e;
+  voxgig_value* m = arg_at(a, 0);
+  voxgig_value* en = mget(mget(m, "entity"), "name");
+  voxgig_value* on = mget(m, "opname");
+  const char* entname = en && v_is_str(en) ? voxgig_as_string(en) : "";
+  const char* opname = on && v_is_str(on) ? voxgig_as_string(on) : "";
+  const char* keys[6] = {"entity", entname, "op", opname, "points", NULL};
+  voxgig_value* points = getpath_c(c->config, keys);
+  const char* input = (0 == strcmp(opname, "update") || 0 == strcmp(opname, "create") ||
+                       0 == strcmp(opname, "patch")) ? "data" : "match";
+  c->op = operation_new(cmap(4, "entity", v_str(entname), "name", v_str(opname),
+                             "input", v_str(input),
+                             "points", voxgig_is_list(points) ? points : v_list()));
+  PNError* pe = NULL;
+  voxgig_value* point = make_point_util(c, &pe);
+  if (pe) return cmap(1, "code", v_str(pe->code));
+  return point ? point : v_undef();
+}
 static voxgig_value* s_make_request(Context* c, voxgig_value* a, char** e) {
   (void)a;
   PNError* pe = NULL;
@@ -338,9 +382,9 @@ static voxgig_value* s_make_spec(Context* c, voxgig_value* a, char** e) {
   if (s) c->spec = s;
   return s ? spec_to_value(s) : v_undef();
 }
-/* Where this SDK's prepare_auth puts the credential, probed once over empty
- * headers and query. `pair` is the `<scheme>=` lead-in of a cookie
- * credential, which rides the header bag under "cookie". */
+/* Where a client's prepare_auth puts the credential, probed once over empty
+ * headers and query. `pair` is the `<name>=` lead-in of a cookie credential,
+ * which rides the header bag under "cookie". */
 typedef struct acred {
   int found;
   int query;
@@ -348,12 +392,10 @@ typedef struct acred {
   char pair[128];
 } acred;
 
-static acred auth_credential(void) {
+static acred auth_credential(VoxgigSolardemoSDK* cl) {
   acred cred;
   int q;
   PNError* pe = NULL;
-  VoxgigSolardemoSDK* cl = test_sdk(v_undef(), cmap(2, "apikey", v_str("PROBE"),
-    "auth", cmap(2, "prefix", v_str(""), "basic", v_bool(false))));
   Context* ctx = corpus_ctx(cl, cmap(1, "spec", cmap(1, "step", v_str("s"))));
 
   memset(&cred, 0, sizeof(cred));
@@ -367,12 +409,12 @@ static acred auth_credential(void) {
     if (!voxgig_is_map(bag) || 0 == voxgig_as_map(bag)->len) continue;
     m = voxgig_as_map(bag);
     text = voxgig_is_string(m->entries[0].value) ? voxgig_as_string(m->entries[0].value) : "";
-    n = strlen(text);
     cred.found = 1;
     cred.query = q;
     snprintf(cred.name, sizeof(cred.name), "%s", m->entries[0].key);
-    if (!q && 0 == strcmp(cred.name, "cookie") && 6 <= n && 0 == strcmp(text + n - 6, "=PROBE")) {
-      snprintf(cred.pair, sizeof(cred.pair), "%.*s", (int)(n - 5), text);
+    if (!q && 0 == strcmp(cred.name, "cookie") && NULL != strchr(text, '=')) {
+      n = (size_t)(strchr(text, '=') - text) + 1;
+      snprintf(cred.pair, sizeof(cred.pair), "%.*s", (int)n, text);
     }
     return cred;
   }
@@ -428,8 +470,18 @@ static void auth_retarget(omni_json* node, const acred* cred) {
  * for wherever this SDK puts it. Only that entry moves, under the real name
  * and into the real container, and a cookie credential's value becomes its
  * pair: every other header and query parameter stays where it was. */
-static int auth_prep(omni_json* basic, const char** why) {
-  acred cred = auth_credential();
+static int auth_prep(omni_json* spec, omni_json* basic, VoxgigSolardemoSDK** cl, const char** why) {
+  omni_json* setup = omni_map_get(omni_map_get(omni_map_get(spec, "DEF"), "setup"), "a");
+  voxgig_value* given = omni_ismap(setup) ? omnivx_tovx(setup) : v_map();
+  /* The case sends its key as given: a scheme that encodes or signs it cannot. */
+  voxgig_value* opts = keyed(given, RAW);
+  acred cred;
+  if (NULL == opts) {
+    *why = NULL == keyed(given, PLACING) ? UNKEYED : UNRAW;
+    return -1;
+  }
+  *cl = test_sdk(v_undef(), opts);
+  cred = auth_credential(*cl);
   if (!cred.found) {
     *why = "prepare_auth placed no credential in headers or query";
     return 0;
@@ -441,7 +493,7 @@ static int auth_prep(omni_json* basic, const char** why) {
 /* Read from the config, never from a probe: a probe that finds no credential
  * is the regression this section exists to catch. */
 static int places_credential(void) {
-  return voxgig_is_map(mget(mget(shared_config(), "options"), "auth"));
+  return voxgig_is_map(getp(at_home(mget(shared_config(), "options")), "auth"));
 }
 
 static voxgig_value* s_prepare_auth(Context* c, voxgig_value* a, char** e) {
@@ -452,8 +504,11 @@ static voxgig_value* s_prepare_auth(Context* c, voxgig_value* a, char** e) {
   return c->spec ? spec_to_value(c->spec) : v_undef();
 }
 static voxgig_value* s_prepare_body(Context* c, voxgig_value* a, char** e) {
-  (void)a; (void)e;
-  return prepare_body_util(c);
+  (void)a;
+  PNError* pe = NULL;
+  voxgig_value* r = prepare_body_util(c, &pe);
+  ERRSET(e, pe);
+  return r;
 }
 static voxgig_value* s_prepare_headers(Context* c, voxgig_value* a, char** e) {
   (void)a; (void)e;
@@ -505,7 +560,12 @@ static voxgig_value* s_transform_response(Context* c, voxgig_value* a, char** e)
 }
 static voxgig_value* s_param(Context* c, voxgig_value* a, char** e) {
   (void)e;
-  return param_util(c, arg_at(a, 1));
+  // The corpus names the parameter; param takes its record.
+  voxgig_value* named = arg_at(a, 1);
+  ParamDef pd = voxgig_is_string(named)
+      ? param_def_from_value(cmap(1, "name", named))
+      : param_def_from_value(named);
+  return param_util(c, &pd);
 }
 static voxgig_value* s_make_error(Context* c, voxgig_value* a, char** e) {
   voxgig_value* a1 = arg_at(a, 1);
@@ -538,9 +598,9 @@ static voxgig_value* s_make_options(voxgig_value* a, char** e) {
   voxgig_value* in = arg_at(a, 0);
   Context* c = corpus_ctx(SHARED, v_map());
   voxgig_value* cf = mget(in, "config");
-  if (cf) c->config = voxgig_retain(cf);
+  if (cf) c->config = voxgig_clone(cf);
   voxgig_value* op = mget(in, "options");
-  if (op) c->options = voxgig_retain(op);
+  if (op) c->options = op;
   PNError* pe = NULL;
   voxgig_value* r = make_options_util(c, &pe);
   ERRSET(e, pe);
@@ -559,6 +619,45 @@ static voxgig_value* s_operator(voxgig_value* a, char** e) {
               "name", nm ? voxgig_retain(nm) : v_str("_"),
               "points", voxgig_is_list(pts) ? voxgig_retain(pts) : v_list());
 }
+/* The options a case gives, by id or by a former path, where this SDK sets
+ * them, with what make_options returns; an error naming an option by a former
+ * name names it by today's. */
+static void translated_corpus(voxgig_value* spec) {
+  voxgig_map* sm = voxgig_is_map(spec) ? voxgig_as_map(spec) : NULL;
+  for (size_t s = 0; NULL != sm && s < sm->len; s++) {
+    const char* name = sm->entries[s].key;
+    voxgig_value* section = sm->entries[s].value;
+    voxgig_value* setup = getpath2(section, "DEF", "setup");
+    voxgig_map* um = voxgig_is_map(setup) ? voxgig_as_map(setup) : NULL;
+    for (size_t k = 0; NULL != um && k < um->len; k++) {
+      setp(setup, um->entries[k].key, translated(um->entries[k].value));
+    }
+    voxgig_map* gm = voxgig_is_map(section) ? voxgig_as_map(section) : NULL;
+    for (size_t g = 0; NULL != gm && g < gm->len; g++) {
+      voxgig_value* set = getp(gm->entries[g].value, "set");
+      voxgig_list* cl = v_is_list(set) ? voxgig_as_list(set) : NULL;
+      for (size_t c = 0; NULL != cl && c < cl->len; c++) {
+        voxgig_value* kase = cl->items[c];
+        voxgig_value* holders[3] = { getp(kase, "ctx"), getp(kase, "in"), getpath2(kase, "in", "config") };
+        for (int h = 0; h < 3; h++) {
+          voxgig_value* opts = getp(holders[h], "options");
+          if (voxgig_is_map(opts)) setp(holders[h], "options", translated(opts));
+        }
+        voxgig_value* out = getpath2(kase, "match", "out");
+        if (0 == strcmp("makeOptions", name) && voxgig_is_map(out)) {
+          setp(getp(kase, "match"), "out", translated(out));
+        }
+        voxgig_value* err = getp(kase, "err");
+        if (voxgig_is_string(err)) {
+          char* renamed = renamed_text(voxgig_as_string(err));
+          setp(kase, "err", v_str(renamed));
+          free(renamed);
+        }
+      }
+    }
+  }
+}
+
 /* ---- main --------------------------------------------------------------- */
 
 int main(int argc, char** argv) {
@@ -571,7 +670,13 @@ int main(int argc, char** argv) {
   NONLY = argc - 1;
   POOL = omni_pool_new();
 
-  RUNNER = omni_make_runner(POOL, TEST_JSON_FILE, NULL, NULL, &err);
+  omni_json* all = omni_loadspec(POOL, TEST_JSON_FILE, &err);
+  if (NULL != all) {
+    voxgig_value* vx = omnivx_tovx(all);
+    translated_corpus(getp(vx, "primary"));
+    all = omnivx_tomni(POOL, vx);
+  }
+  RUNNER = NULL == all ? NULL : omni_make_runner(POOL, TEST_JSON_FILE, all, NULL, &err);
   if (NULL == RUNNER) {
     fprintf(stderr, "primary corpus: %s\n", NULL == err ? "cannot make runner" : err);
     return 1;
@@ -581,6 +686,7 @@ int main(int argc, char** argv) {
 
   runset("done", s_done, NULL);
   runset("makeUrl", s_make_url, NULL);
+  runset("makePoint", s_make_point, NULL);
   runset("makeRequest", s_make_request, NULL);
   runset("makeResponse", s_make_response, NULL);
   runset("makeSpec", s_make_spec, NULL);

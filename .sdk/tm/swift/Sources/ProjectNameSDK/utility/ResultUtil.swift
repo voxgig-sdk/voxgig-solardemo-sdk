@@ -3,6 +3,27 @@
 
 import Foundation
 
+// A 401 or 403 to a request the auth step marked as sent without a
+// credential names the options the scheme takes that the client has not set,
+// or says auth is switched off. No mark, no hint.
+func credentialHint(_ ctx: Context, _ status: Int) -> String {
+  let mark = ctx.out["credential"] as? VMap
+  var needs: [String] = []
+  if case .list(let listed) = gp(mark, "needs") { needs = listed.items.map { stringify($0) } }
+  var unset: [String] = []
+  if case .list(let listed) = gp(mark, "unset") { unset = listed.items.map { stringify($0) } }
+  guard 401 == status || 403 == status, case .bool(false) = gp(mark, "sent"), !needs.isEmpty else {
+    return ""
+  }
+  if case .bool(true) = gp(mark, "off") {
+    return ": auth is switched off for this client"
+  }
+  if unset.isEmpty {
+    return ""
+  }
+  return ": the " + unset.joined(separator: " and ") + (1 < unset.count ? " options are" : " option is") + " not set"
+}
+
 func resultBasicUtil(_ ctx: Context) -> Result {
   let response = ctx.response
   let result = ctx.result
@@ -12,7 +33,7 @@ func resultBasicUtil(_ ctx: Context) -> Result {
     result.statusText = response.statusText
 
     if result.status >= 400 {
-      let msg = "request: \(result.status): \(result.statusText)"
+      let msg = "request: \(result.status): \(result.statusText)" + credentialHint(ctx, result.status)
       if let e = result.err {
         result.err = ctx.makeError("request_status", errMessage(e) + ": " + msg)
       } else {
@@ -31,9 +52,34 @@ func resultBodyUtil(_ ctx: Context) -> Result {
   let result = ctx.result
 
   if let result = result {
+    if let resp = response, result.err == nil, resp.err == nil, result.status < 400,
+      gpath(ctx.point, "response", "kind").asString == "raw",
+      let readRaw = ctx.utility?.codec["raw"] as? ((Context) throws -> Void)
+    {
+      do {
+        try readRaw(ctx)
+      } catch {
+        result.err = error
+      }
+      return result
+    }
+    // An answer still unread, a file point's error among them, is read to a
+    // bound for its preview, and the rest let go.
+    if let resp = response, let reader = resp.stream,
+      400 <= result.status || gpath(ctx.point, "response", "kind").asString == "raw"
+    {
+      let preview = boundedText(reader, errorBodyMax)
+      resp.cancel?()
+      resp.stream = nil
+      resp.body = .string(preview)
+      if let parsed = try? JSON.parse(preview) {
+        result.body = parsed
+      }
+    }
     if let jf = response?.jsonFunc, let resp = response, !isNil(resp.body) {
       result.body = jf()
     }
+    if let text = response?.body.asString { result.text = text }
     if let resp = response, resp.unreadable {
       let sent: Value = ctx.spec == nil ? .noval : .map(ctx.spec!.headers)
       result.err = Response.unreadableBody(
@@ -42,6 +88,20 @@ func resultBodyUtil(_ ctx: Context) -> Result {
   }
 
   return result!
+}
+
+// The most of an error answer's body read for its preview.
+let errorBodyMax = 65536
+
+func boundedText(_ reader: () throws -> Data?, _ max: Int) -> String {
+  var all = Data()
+  while all.count < max {
+    guard let chunk = try? reader() else {
+      break
+    }
+    all.append(chunk.prefix(max - all.count))
+  }
+  return String(decoding: all, as: UTF8.self)
 }
 
 func resultHeadersUtil(_ ctx: Context) -> Result {
@@ -66,10 +126,11 @@ private func stripAction(_ reqdata: Value) -> Value {
 }
 
 // A header, cookie or query argument travels where prepareHeadersUtil or
-// prepareQueryUtil sends it, so the body is built from the request data
-// without it, unless the point marks it as a field the body keeps.
+// prepareQueryUtil sends it, and a `path` one in the URL, so the body is built
+// from the request data without it, unless the point marks it as a field the
+// body keeps.
 private func routedArgNames(_ ctx: Context) -> [String] {
-  return (callArgs(ctx, "header") + callArgs(ctx, "cookie") + callArgs(ctx, "query")).map { $0.name }
+  return ["header", "cookie", "query", "path"].flatMap { callArgs(ctx, $0) }.map { $0.name }
     .filter { !fieldArg(ctx, $0) }
 }
 
@@ -100,7 +161,90 @@ func transformRequestUtil(_ ctx: Context) -> Value {
   let reqform = gp(tfm, "req")
   if isNil(reqform) { return stripAction(reqdata) }
 
-  return stripAction(transformKept(.map(vm(("reqdata", reqdata))), reqform))
+  let fields = bodyFields(reqform)
+  let body = transformKept(.map(vm(("reqdata", canonicalData(reqdata, fields)))), reqform)
+  return stripAction(passThrough(ctx, reqdata, body, fields))
+}
+
+// The field a `reqdata.<name>` reference reads, where the name is an identifier.
+private func fieldRef(_ val: Value) -> String? {
+  guard let ref = val.asString, ref.hasPrefix("`reqdata."), ref.hasSuffix("`") else { return nil }
+  let name = ref.dropFirst("`reqdata.".count).dropLast()
+  guard let first = name.first, first == "_" || (first.isASCII && first.isLetter),
+    name.allSatisfy({ $0 == "_" || ($0.isASCII && ($0.isLetter || $0.isNumber)) }) else { return nil }
+  return String(name)
+}
+
+// The (original, canonical) name pairs of a request transform that maps each
+// top-level body field to one request data field; nil for any other shape.
+private func bodyFields(_ reqform: Value) -> [(String, String)]? {
+  guard let form = reqform.asMap, !form.entries.isEmpty else { return nil }
+  var fields: [(String, String)] = []
+  for (key, val) in form.entries {
+    guard let canon = fieldRef(val) else { return nil }
+    fields.append((key, canon))
+  }
+  return fields
+}
+
+// The request data with each field given only under its original name copied
+// to its canonical name, which the transform reads.
+private func canonicalData(_ data: Value, _ fields: [(String, String)]?) -> Value {
+  guard let fields = fields, let src = data.asMap else { return data }
+  var out: VMap? = nil
+  for (orig, canon) in fields {
+    if orig != canon && isNil(src.entries[canon] ?? .noval), let val = src.entries[orig], !isNil(val) {
+      if out == nil { out = VMap(src.entries) }
+      out!.entries[canon] = val
+    }
+  }
+  return out == nil ? data : .map(out!)
+}
+
+// The request data read the way the transform reads it, as a copy holding each
+// field of a flat transform under its canonical name only.
+func canonicalRequest(_ point: VMap?, _ data: Value) -> Value {
+  guard let tfm = gp(point, "transform").asMap, let fields = bodyFields(gp(tfm, "req")),
+    let src = canonicalData(data, fields).asMap else { return data }
+  let out = VMap(src.entries)
+  let canons = Set(fields.map { $0.1 })
+  for (orig, _) in fields where !canons.contains(orig) {
+    out.entries.removeValue(forKey: orig)
+  }
+  return .map(out)
+}
+
+// A field the point neither sends nor routes keeps the name the caller gave.
+private func passThrough(_ ctx: Context, _ data: Value, _ body: Value, _ fields: [(String, String)]?) -> Value {
+  let kind = gpath(ctx.point, "body", "kind").asString
+  guard let fields = fields, let src = data.asMap, let out = body.asMap,
+    kind != "form", kind != "multipart" else { return body }
+  var known = pointNames(ctx.point)
+  for (orig, canon) in fields {
+    known.insert(orig)
+    known.insert(canon)
+  }
+  for (key, val) in src.entries where out.entries[key] == nil && !known.contains(key) && !key.hasPrefix("$") {
+    out.entries[key] = val
+  }
+  return body
+}
+
+// Every name, in either spelling, of a point's arguments and its id alias.
+private func pointNames(_ point: VMap?) -> Set<String> {
+  var names = Set<String>()
+  for kind in ["params", "header", "cookie", "query"] {
+    for ad in gpath(point, "args", kind).asList?.items ?? [] {
+      for key in ["name", "orig"] {
+        if let n = gp(ad, key).asString { names.insert(n) }
+      }
+    }
+  }
+  for (key, val) in gp(point, "alias").asMap?.entries ?? [:] {
+    names.insert(key)
+    if let n = val.asString { names.insert(n) }
+  }
+  return names
 }
 
 func transformResponseUtil(_ ctx: Context) -> Value {
@@ -134,9 +278,8 @@ func transformResponseUtil(_ ctx: Context) -> Value {
 // stays raw, so a hook can still read the header it must add to. See
 // docs/explanation/secret-redaction.md.
 
-// The derived clean block, MUTABLE after makeOptions since features register
-// values later. Carried as a native object under options.__derived__.clean,
-// which JSON.stringify prints as "<function>" rather than as the registry.
+// The clean registry, MUTABLE after makeOptions since features register
+// values later. Held on the context beside the options, never in them.
 // Nested in Utility, whose registry it is, so no entity type can collide
 // with it.
 extension Utility {
@@ -207,39 +350,43 @@ private func cleanNormKey(_ key: String) -> String {
     .replacingOccurrences(of: "_", with: "")
 }
 
-private func cleanSplit(_ v: Value) -> [String] {
-  let text = v.asString ?? (isNil(v) ? "" : stringify(v))
-  return text.split(separator: ",", omittingEmptySubsequences: false)
-    .map { $0.trimmingCharacters(in: .whitespaces) }
-    .filter { $0 != "" }
+// The names a list of keys gives, each as a key is compared.
+private func cleanKeys(_ v: Value) -> [String] {
+  cleanValues(v).map(cleanNormKey).filter { "" != $0 }
 }
 
-func cleanSplitValues(_ v: Value) -> [String] {
-  if let l = v.asList {
-    return l.items.compactMap { $0.asString }
-  }
-  return cleanSplit(v)
+func cleanValues(_ v: Value) -> [String] {
+  v.asList?.items.compactMap { $0.asString } ?? []
 }
 
 private func cleanCount(_ v: Value, _ dflt: Int) -> Int {
-  var n: Double
   switch v {
-  case .int(let i): n = Double(i)
-  case .double(let d): n = d
-  case .string(let s):
-    guard let d = Double(s.trimmingCharacters(in: .whitespaces)) else { return dflt }
-    n = d
-  default: return dflt
+  case .int(let i):
+    return 0 <= i ? Int(i) : dflt
+  case .double(let d):
+    return d.rounded(.down) == d && 0 <= d && d < 9.0e15 ? Int(d) : dflt
+  default:
+    return dflt
   }
-  n = n.rounded(.down)
-  return n.isFinite && 0 <= n ? Int(n) : dflt
+}
+
+// Each clean setting's default: the table's where the spec holds a type, else the spec's.
+func cleanDefaults() -> VMap {
+  let out = VMap()
+  for key in ["active", "keys", "values", "mask", "hint", "min"] {
+    let entry = OPTION["clean." + key]
+    let dflt = entry?.dflt ?? .noval
+    out.entries[key] = dflt.isNoval
+      ? optionWalk(SdkSchema.optspec, entry?.path ?? "clean." + key) : clone(dflt)
+  }
+  return out
 }
 
 func makeCleanConfig(_ cleanopts: Value) -> Utility.CleanConfig {
   let opts = cleanopts.asMap ?? VMap()
   let cfg = Utility.CleanConfig()
   cfg.active = gp(opts, "active") != .bool(false)
-  cfg.keys = cleanSplit(gp(opts, "keys")).map(cleanNormKey)
+  cfg.keys = cleanKeys(gp(opts, "keys"))
   cfg.values = []
   cfg.mask = gp(opts, "mask").asString ?? "[redacted]"
   cfg.hint = cleanCount(gp(opts, "hint"), 0)
@@ -247,13 +394,13 @@ func makeCleanConfig(_ cleanopts: Value) -> Utility.CleanConfig {
   return cfg
 }
 
-// A context without options (makeError accepts a bare one) still masks by
-// the schema defaults.
+// A context without a registry (makeError accepts a bare one) still masks by
+// the defaults.
 func cleanConfigOf(_ ctx: Context) -> Utility.CleanConfig {
-  if let cfg = gpath(ctx.options, "__derived__", "clean").asNative as? Utility.CleanConfig {
+  if let cfg = ctx.cleancfg {
     return cfg
   }
-  return makeCleanConfig(gp(SdkSchema.optspec, "clean"))
+  return makeCleanConfig(.map(cleanDefaults()))
 }
 
 // The encoded forms a value travels in.
@@ -275,14 +422,16 @@ func cleanAddUtil(_ ctx: Context, _ value: Value) {
 }
 
 // Every scalar under a sensitive name, at any depth and of any shape: a
-// credential mistyped as a map or a number is still a credential.
-func cleanAddSensitiveUtil(_ ctx: Context, _ val: Value) {
+// credential mistyped as a map or a number is still a credential, and the
+// validation error that rejects it quotes it.
+func cleanAddSensitiveUtil(_ ctx: Context, _ val: Value, _ under: Bool = false) {
   var seen: [ObjectIdentifier] = []
-  cleanAddSensitiveAt(ctx, val, false, 0, &seen)
+  cleanAddSensitiveAt(ctx, val, under, 0, &seen, nil)
 }
 
 private func cleanAddSensitiveAt(
-  _ ctx: Context, _ val: Value, _ under: Bool, _ depth: Int, _ seen: inout [ObjectIdentifier]
+  _ ctx: Context, _ val: Value, _ under: Bool, _ depth: Int, _ seen: inout [ObjectIdentifier],
+  _ parent: String?
 ) {
   if cleanMaxDepth <= depth { return }
   switch val {
@@ -295,14 +444,16 @@ private func cleanAddSensitiveAt(
   case .list(let l):
     if seen.contains(ObjectIdentifier(l)) { return }
     seen.append(ObjectIdentifier(l))
-    for item in l.items {
-      cleanAddSensitiveAt(ctx, item, under, depth + 1, &seen)
+    for (i, item) in l.items.enumerated() {
+      cleanAddSensitiveAt(ctx, item, under, depth + 1, &seen, String(i))
     }
   case .map(let m):
     if seen.contains(ObjectIdentifier(m)) { return }
     seen.append(ObjectIdentifier(m))
+    // The keys under `feature` name features, not fields: `secrets` is no secret.
+    let named = !(1 == depth && "feature" == parent)
     for (k, item) in m.entries {
-      cleanAddSensitiveAt(ctx, item, under || cleanKeyUtil(ctx, k), depth + 1, &seen)
+      cleanAddSensitiveAt(ctx, item, under || (named && cleanKeyUtil(ctx, k)), depth + 1, &seen, k)
     }
   default:
     return
@@ -354,16 +505,28 @@ private func cleanBinaryBodiesOf(
 
   let body = gp(ctx.point, "body")
   if gp(body, "kind").asString == "raw", gp(body, "binary").asBool == true {
+    let raw = ctx.sources?.entries[rawBodyKey] ?? ctx.reqdata.entries[rawBodyKey] ?? Value.noval
+    let held: Value = (raw.asNative as? BinarySource).map { Value.nat($0.data) } ?? Value.noval
     bodies.append(Utility.CleanBinaryBody(
-      live: known([ctx.spec?.body ?? Value.noval, rawBodyOf(ctx.reqdata)]),
+      live: known([ctx.spec?.body ?? Value.noval, raw, held]),
       media: gp(body, "media").asString, sized: true))
+  }
+
+  // An encoded multipart body, and a form body that carries a file.
+  let kind = gp(body, "kind").asString
+  let files = gp(body, "fields").asList?.items.contains { gp($0, "binary").asBool == true } ?? false
+  if kind == "multipart" || (kind == "form" && files) {
+    let sent = ctx.spec.map { Response.headerValue(.map($0.headers), "content-type") } ?? ""
+    bodies.append(Utility.CleanBinaryBody(
+      live: known([ctx.spec?.body ?? Value.noval]),
+      media: sent.isEmpty ? nil : sent, sized: true))
   }
 
   if let response = ctx.response {
     let type = Response.headerValue(response.headers, "content-type")
     if Response.isBinary(ctx.point, type) {
       bodies.append(Utility.CleanBinaryBody(
-        live: known([response.body]), media: type.isEmpty ? nil : type, sized: false))
+        live: known([response.body, ctx.result?.text.map { Value.string($0) } ?? .noval]), media: type.isEmpty ? nil : type, sized: false))
     }
   }
 
@@ -534,6 +697,12 @@ private func cleanNative(
   if let ctx = any as? Context {
     return cleanSnapshot(cfg, bin, .map(ctx.rawRecord()), key, depth, &seen)
   }
+  if let source = any as? BinarySourceBase {
+    return cleanSensitiveKey(cfg, key) ? .string(cfg.mask) : .map(source.describe())
+  }
+  if let plan = any as? BodyPlan {
+    return cleanSensitiveKey(cfg, key) ? .string(cfg.mask) : .map(plan.describe())
+  }
   if let ent = any as? Entity {
     return .string(ent.getName())
   }
@@ -630,6 +799,9 @@ func doneUtil(_ ctx: Context) throws -> Value {
     // out of the ctrl map), so a replacement would leave them reading the
     // raw one.
     if let cleaned = cleanUtil(ctx, .map(explain)).asMap, cleaned !== explain {
+      if let live = explain.entries["fetchdef"]?.asMap, let copied = cleaned.entries["fetchdef"]?.asMap {
+        cleaned.entries["fetchdef"] = .map(sentFetchdef(copied, live))
+      }
       explain.entries = cleaned.entries
     }
     if let rm = explain.entries["result"]?.asMap {
@@ -642,6 +814,33 @@ func doneUtil(_ ctx: Context) throws -> Value {
   }
 
   return try makeErrorUtil(ctx, nil)
+}
+
+// The body is serialised here, where clean cannot mask a field by its name,
+// so only its size is kept; explain.spec.body holds the payload. A record
+// cleaned before has no body left, and keeps the size it was given.
+private func sentFetchdef(_ cleaned: VMap, _ live: VMap) -> VMap {
+  let fetchdef = VMap()
+  for key in ["url", "method", "headers"] {
+    if let val = cleaned.entries[key] {
+      fetchdef.entries[key] = val
+    }
+  }
+  switch live.entries["body"] ?? .noval {
+  case .string(let text):
+    fetchdef.entries["bodySize"] = .int(Int64(text.count))
+  case .native(let ref):
+    if let data = ref.value as? Data {
+      fetchdef.entries["bodySize"] = .int(Int64(data.count))
+    } else if let bytes = ref.value as? [UInt8] {
+      fetchdef.entries["bodySize"] = .int(Int64(bytes.count))
+    }
+  default:
+    if let size = live.entries["bodySize"] {
+      fetchdef.entries["bodySize"] = size
+    }
+  }
+  return fetchdef
 }
 
 // Whether a named value is a secret: by its name, or by a registered value

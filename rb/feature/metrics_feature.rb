@@ -1,12 +1,15 @@
 # VoxgigSolardemo SDK metrics feature
 #
 # Statistics capture. Records per-operation counters and latency for every
-# call: totals plus a breakdown keyed by "<entity>.<op>". Timing starts at
+# call: totals plus a breakdown keyed by "<entity>.<op>", or
+# "<entity>.<op>:<action>" for a custom action. Timing starts at
 # endpoint resolution (PrePoint) and stops when the call returns (PreDone)
 # or fails (PreUnexpected) - exactly once per operation. The clock is
 # injectable ("now", ms) for deterministic tests.
 
 require_relative 'base_feature'
+require_relative '../utility/op_key'
+require_relative '../utility/transfer'
 
 class VoxgigSolardemoMetricsFeature < VoxgigSolardemoBaseFeature
   def initialize
@@ -18,6 +21,7 @@ class VoxgigSolardemoMetricsFeature < VoxgigSolardemoBaseFeature
     @client = nil
     @options = {}
     @starts = {}
+    @lock = Mutex.new
   end
 
   def init(ctx, options)
@@ -64,16 +68,47 @@ class VoxgigSolardemoMetricsFeature < VoxgigSolardemoBaseFeature
 
     m = @client.instance_variable_get(:@_metrics)
     return if m.nil?
-    key = "#{ctx.op ? ctx.op.entity : '_'}.#{ctx.op ? ctx.op.name : '_'}"
+    key = VoxgigSolardemoUtilities.op_file_key(ctx)
+    # Bytes a file transfer moved, beside the counts; never the bytes.
+    moved = VoxgigSolardemoUtilities.transfer_moved(ctx)
+    sink = @options["sink"]
 
-    op = m["ops"][key]
-    if op.nil?
-      op = { "count" => 0, "ok" => 0, "err" => 0, "totalMs" => 0, "maxMs" => 0 }
-      m["ops"][key] = op
+    counted = @lock.synchronize do
+      op = m["ops"][key]
+      if op.nil?
+        op = { "count" => 0, "ok" => 0, "err" => 0, "totalMs" => 0, "maxMs" => 0 }
+        m["ops"][key] = op
+      end
+
+      _bump(m["total"], ok, dur)
+      _bump(op, ok, dur)
+
+      if !moved.nil? && moved["bytes"].is_a?(Numeric)
+        way = moved["direction"] == "read" ? "read" : "written"
+        [m["total"], op].each do |bucket|
+          bucket["bytes"] ||= { "read" => 0, "written" => 0 }
+          bucket["bytes"][way] += moved["bytes"]
+        end
+      end
+
+      # The sink reads copies taken under the lock.
+      sink.is_a?(Proc) ? VoxgigSolardemoStruct.clone(m) : nil
     end
 
-    _bump(m["total"], ok, dur)
-    _bump(op, ok, dur)
+    unless counted.nil?
+      begin
+        sink.call(_counters(ctx, counted))
+      rescue StandardError
+      end
+    end
+  end
+
+  # Each bucket is cleaned on its own, so a sensitive word in an operation
+  # name cannot mask the counters filed under it.
+  def _counters(ctx, m)
+    clean = ctx.utility.clean
+    ops = m["ops"].transform_values { |bucket| clean.call(ctx, bucket) }
+    { "total" => clean.call(ctx, m["total"]), "ops" => ops }
   end
 
   def _bump(bucket, ok, dur)

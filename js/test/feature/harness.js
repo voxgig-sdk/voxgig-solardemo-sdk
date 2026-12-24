@@ -9,6 +9,7 @@
 // features actually present in this SDK are exercised (see `hasFeature`).
 
 const { config, stdutil } = require('../..')
+const { atPath } = require('../utility/index')
 
 
 const struct = stdutil.struct
@@ -63,6 +64,12 @@ function defaultServer() {
 }
 
 
+// Which request argument an operation reads, as the generated Context decides.
+function opInput(op) {
+  return ('create' === op || 'update' === op || 'patch' === op) ? 'data' : 'match'
+}
+
+
 function defaultMethod(op) {
   if ('create' === op) return 'POST'
   if ('update' === op || 'patch' === op) return 'PATCH'
@@ -83,25 +90,6 @@ function makeClient(spec) {
     clean: stdutil.clean,
     cleanAdd: stdutil.cleanAdd,
     fetcher: server,
-    param: (ctx, name) => {
-      const p = (ctx.spec && ctx.spec.params) || {}
-      const q = (ctx.spec && ctx.spec.query) || {}
-      return null != p[name] ? p[name] : q[name]
-    },
-  }
-
-  // One clean registry per client, as makeOptions gives a real one, so a value
-  // a feature registers with cleanAdd is masked by every clean after it.
-  const derived = stdutil.makeOptions({
-    utility, options: { feature: { test: { active: true } } }, config: {},
-  }).__derived__
-
-  const client = {
-    _mode: spec.mode || 'test',
-    _features: [],
-    _options: { base, headers: spec.headers || {}, feature: {}, __derived__: derived },
-    options() { return this._options },
-    utility() { return utility },
   }
 
   function makeErr(code, msg) {
@@ -109,6 +97,26 @@ function makeClient(spec) {
     e.code = code
     e.isSdkError = true
     return e
+  }
+
+  // One clean registry and option table per client, as makeOptions gives a
+  // real one, so a value a feature registers with cleanAdd is masked by every
+  // clean after it.
+  const regctx = {
+    utility,
+    options: atPath({ base, headers: spec.headers || {}, feature: { test: { active: true } },
+      ...(spec.options || {}) }),
+    config: { feature: { test: {} } },
+    error: makeErr,
+  }
+  stdutil.makeOptions(regctx)
+
+  const client = {
+    _mode: spec.mode || 'test',
+    _features: [],
+    _options: atPath({ base, headers: spec.headers || {}, feature: {} }),
+    options() { return this._options },
+    utility() { return utility },
   }
 
   let idseq = 0
@@ -120,11 +128,15 @@ function makeClient(spec) {
       client,
       utility,
       options: client._options,
+      optable: regctx.optable,
+      cleancfg: regctx.cleancfg,
       out: {},
       ctrl: over.ctrl || {},
       meta: {},
       op: over.op,
       entity: over.entity,
+      reqdata: over.reqdata || {},
+      reqmatch: over.reqmatch || {},
       spec: undefined,
       response: undefined,
       result: undefined,
@@ -206,9 +218,11 @@ function makeClient(spec) {
     const method = o.method || defaultMethod(opname)
 
     const ctx = makeCtx({
-      op: { name: opname, entity },
+      op: { name: opname, entity, input: opInput(opname) },
       entity: { name: entity },
       ctrl: o.ctrl || {},
+      reqdata: o.reqdata,
+      reqmatch: o.reqmatch,
     })
 
     await featureHook(ctx, 'PostConstructEntity')
@@ -236,15 +250,19 @@ function makeClient(spec) {
         response = ctx.out.request
       }
       else {
+        const body = ctx.spec.body
         const fetchdef = {
           url: ctx.spec.url,
           method: ctx.spec.method,
           headers: ctx.spec.headers,
-          body: ctx.spec.body,
+          // Serialised, as makeFetchDef serialises a structured body.
+          body: null != body && 'object' === typeof body && !ArrayBuffer.isView(body) ?
+            struct.jsonify(body, { indent: 0 }) : body,
         }
         if (null != ctx.ctrl.signal) {
           fetchdef.signal = ctx.ctrl.signal
         }
+        ctx.out.fetchdef = fetchdef
         response = await utility.fetcher(ctx, fetchdef.url, fetchdef)
       }
       ctx.response = response

@@ -17,6 +17,26 @@ object Media {
     return "application/json" == m || "text/json" == m || m.endsWith("+json")
   }
 
+  // Every response type a point declares, in model order.
+  fun declaredMedia(point: Any?): List<String> {
+    val res = Struct.getprop(point, "response", null)
+    val types = mutableListOf<String>()
+    (Struct.getprop(res, "media", null) as? String)?.takeIf { it.isNotEmpty() }?.let { types.add(it) }
+    val alts = Struct.getprop(res, "alternatives", null)
+    if (alts is List<*>) {
+      for (alt in alts) {
+        (Struct.getprop(alt, "media", null) as? String)?.takeIf { it.isNotEmpty() }?.let { types.add(it) }
+      }
+    }
+    return types
+  }
+
+  // The declared type a call names with ctrl.accept, in its declared spelling.
+  fun chosenMedia(point: Any?, accept: String): String? {
+    val want = accept.trim().lowercase()
+    return declaredMedia(point).firstOrNull { want == it.lowercase() }
+  }
+
   // The declared JSON type alone, else every declared type in the model's
   // order; null when no success response declares a body.
   fun acceptOf(point: Any?): String? {
@@ -45,7 +65,7 @@ object Media {
   // on a point that declares a JSON body.
   fun requestBody(point: Any?, body: Any): Any = when {
     body is ByteArray || body is InputStream -> body
-    Struct.isnode(body) || isJsonRequest(point) -> Struct.jsonify(body)
+    Struct.isnode(body) || isJsonRequest(point) -> Struct.jsonify(body, mapOf("indent" to 0))
     else -> body
   }
 
@@ -73,11 +93,40 @@ object Media {
     return headers
   }
 
-  // Bytes, an InputStream or a String, sent as they are. An InputStream can be
-  // read once, so it is read here, before the first attempt, and a retry sends
-  // the same bytes again.
-  fun rawBody(reqdata: Map<String, Any?>?): Any? {
-    val body = reqdata?.get(RAW_BODY)
-    return if (body is InputStream) body.readBytes() else body
+  // Bytes, an InputStream or a String, sent as they are. A caller's bare
+  // InputStream is read once, so it is read here, before the first attempt,
+  // within maxBuffer, and a retry sends the same bytes again. Past the bound
+  // the read stops and the call fails before any request.
+  fun rawBody(ctx: KOTLINPACKAGE.core.Context?, body: Any?): Any? {
+    if (body !is InputStream) {
+      return body
+    }
+    val max = maxBuffer(ctx)
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    try {
+      var n = body.read(buf)
+      while (0 <= n) {
+        if (max < out.size().toLong() + n) {
+          body.close()
+          val msg = "A stream given as the body is read into memory before it is sent, and " +
+            "this one is longer than " + Option.path("limit.buffer") + " ($max bytes): send it as " +
+            "client.binary.stream(...), which the binary feature streams."
+          throw ctx?.makeError("binary_too_large", msg)
+            ?: KOTLINPACKAGE.core.SdkError("binary_too_large", msg, null)
+        }
+        out.write(buf, 0, n)
+        n = body.read(buf)
+      }
+    } catch (e: java.io.IOException) {
+      throw java.io.UncheckedIOException(e)
+    }
+    return out.toByteArray()
+  }
+
+  internal fun maxBuffer(ctx: KOTLINPACKAGE.core.Context?): Long {
+    val fallback = Transfer.numericOption(
+      Option.walk(KOTLINPACKAGE.core.Schema.optspec, Option.path("limit.buffer")), 16777216L)
+    return Transfer.numericOption(Option.option(ctx, Option.OPTION["limit.buffer"]), fallback)
   }
 }

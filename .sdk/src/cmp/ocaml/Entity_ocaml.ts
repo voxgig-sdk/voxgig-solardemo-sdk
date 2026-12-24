@@ -4,6 +4,7 @@ import * as Path from 'node:path'
 import {
   cmp,
   File, Content, Fragment,
+  entitySlots, entitySession,
 } from '@voxgig/sdkgen'
 
 import {
@@ -25,6 +26,12 @@ const Entity = cmp(function Entity(props: any) {
   const ops = ['load', 'list', 'create', 'update', 'patch', 'remove']
     .map((opname: string) => entityOp(opname, opnames.includes(opname), entity.name))
     .join('')
+
+  // The entity's binary slots, by name; '' is its own bytes, reached with no name.
+  const slots = entitySlots(entity)
+  const binary = 0 === slots.length ? '' : binaryAccessor(slots)
+
+  const session = entitySession(entity)
 
   File({ name: entityModule(entity.name) + '.' + target.ext }, () => {
 
@@ -56,9 +63,22 @@ exception Op_return of value
       }
     })
 
+    if (0 < slots.length) {
+      Content(`let binary_slots : (string * Handle_codec.slot_def) list = [
+${slots.map((slot: any) => `  ("${ocamlString(slot.name)}", { Handle_codec.sl_action = "${ocamlString(slot.action)}"; sl_read = ${optStr(slot.read)}; sl_write = ${optStr(slot.write)} });\n`).join('')}]
+
+`)
+    }
+
     Content(`
-let rec make (client : sdk_client) (entopts_in : value) : entity_obj =
-  let entopts = match to_map entopts_in with Map _ as m -> m | _ -> empty_map () in
+(* \`active\` is the one entity option; any other member of the accessor's
+ * argument starts the match, so an argument holding \`planet_id\` names the parent. *)
+let rec make (client : sdk_client) (entarg : value) : entity_obj =
+  let entopts = empty_map () in
+  let start = empty_map () in
+  (match to_map entarg with
+   | Map m -> List.iter (fun (k, v) -> setp (if "active" = k then entopts else start) k v) m.entries
+   | _ -> ());
   (match getp entopts "active" with Bool false -> () | _ -> setp entopts "active" (Bool true));
   let utility = client.cl_utility in
   let root =
@@ -69,7 +89,7 @@ let rec make (client : sdk_client) (entopts_in : value) : entity_obj =
     e_utility = utility;
     e_entopts = entopts;
     e_data = empty_map ();
-    e_match = empty_map ();
+    e_match = clone start;
     e_entctx = root;
     e_make = (fun () -> make client entopts);
     e_data_set = (fun _ -> ());
@@ -81,13 +101,19 @@ let rec make (client : sdk_client) (entopts_in : value) : entity_obj =
      * (which types as 'a) stands in. *)
     e_load = (fun _ _ -> failwith "op not installed");
     e_list = (fun _ _ -> failwith "op not installed");
-    e_create = (fun _ _ -> failwith "op not installed");
-    e_update = (fun _ _ -> failwith "op not installed");
-    e_patch = (fun _ _ -> failwith "op not installed");
+    e_create = (fun ?sources:_ _ _ -> failwith "op not installed");
+    e_update = (fun ?sources:_ _ _ -> failwith "op not installed");
+    e_patch = (fun ?sources:_ _ _ -> failwith "op not installed");
     e_remove = (fun _ _ -> failwith "op not installed");
     e_deleted = false;
     e_mark_deleted = (fun () -> ());
     e_stream = (fun _ _ _ -> Seq.empty);
+    e_binary = (fun slot -> raise (Sdk_error_exc (mk_error "binary_slot_unknown"
+      ("Entity \\"${ocamlString(entity.name)}\\" has no binary slot \\"" ^ Option.value slot ~default:"" ^ "\\"."))));
+    e_info = [];
+    e_tokens = [];
+    e_session = ${null == session ? 'None' : `Some { sd_dialect = "${ocamlString(session.dialect)}"; sd_append = "${ocamlString(session.append)}"; sd_offset = "${ocamlString(session.offset)}" }`};
+    e_sstate = None;
   } in
   let entctx = utility.u_make_context
       { (default_ctxspec ()) with cs_entity = Some ent; cs_entopts = Some entopts } (Some root) in
@@ -145,10 +171,47 @@ let rec make (client : sdk_client) (entopts_in : value) : entity_obj =
         | x :: rest -> if aborted () then Seq.Nil else Seq.Cons (x, seq_of rest) in
       seq_of raw);
   ignore run_op;
-${ops}  ent
-`)
+${ops}${0 === slots.length ? '' : '  ent.e_binary <- Handle_codec.make ent binary_slots;\n'}  ent
+${binary}${null == session ? '' : sessionDriver()}`)
   })
 })
+
+
+function optStr(v: any): string {
+  return null == v ? 'None' : 'Some "' + ocamlString(String(v)) + '"'
+}
+
+
+// An entity's bytes never enter its data: they are reached by slot. The slot
+// is a string, with a constant per name; optional when the entity's own
+// bytes are a slot, and absent when they are the only one.
+function binaryAccessor(slots: any[]): string {
+  const named = slots.map((slot: any) => slot.name).filter((name: string) => '' !== name)
+  const consts = named.map((name: string) =>
+    `let slot_${ocamlVarName(name)} = "${ocamlString(name)}"\n`).join('')
+  const fn = 0 === named.length
+    ? `let binary (ent : entity_obj) : binary_handle = ent.e_binary None\n`
+    : named.length < slots.length
+      ? `let binary ?slot (ent : entity_obj) : binary_handle = ent.e_binary slot\n`
+      : `let binary (ent : entity_obj) (slot : string) : binary_handle = ent.e_binary (Some slot)\n`
+  return '\n' + consts + fn
+}
+
+
+function sessionDriver(): string {
+  return `
+(* An upload session: send moves a whole source through the entity's own
+ * operations, from the offset the server holds; token is what resumes it in
+ * another process, plain data and a capability; resume answers a new
+ * instance ready to send. *)
+let send ?opts ?ctrl (ent : entity_obj) (source : binary_source) : entity_obj =
+  Sdk_binary.session_send ?opts ?ctrl ent source
+
+let token (ent : entity_obj) : session_token = Sdk_binary.session_token_of ent
+
+let resume (ent : entity_obj) (t : session_token) : entity_obj = Sdk_binary.session_resume ent t
+`
+}
 
 
 export {

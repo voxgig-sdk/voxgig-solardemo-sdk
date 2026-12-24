@@ -1,5 +1,5 @@
 
-import { cmp, Content, pickExampleEntity } from '@voxgig/sdkgen'
+import { cmp, Content, pickExampleEntity, entityListVar } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,6 +7,8 @@ import {
 } from '@voxgig/apidef'
 
 import { hsTestCall, hsVarName } from './utility_haskell'
+
+import { LANG } from './Language_haskell'
 
 
 const ReadmeTopTest = cmp(function ReadmeTopTest(props: any) {
@@ -17,8 +19,9 @@ const ReadmeTopTest = cmp(function ReadmeTopTest(props: any) {
   const { entity: exampleEntity, primaryOp } = pickExampleEntity(entity)
 
   Content(`\`\`\`haskell
+{-# LANGUAGE PatternSynonyms #-}
 import qualified SdkClient as Sdk
-import VoxgigStruct (Value (..), emptyMap, stringify)
+import VoxgigStruct (Value (..), pattern Str, emptyMap, stringify)
 import SdkHelpers (jo)
 
 main :: IO ()
@@ -29,7 +32,8 @@ main = do
     const eFn = hsVarName(exampleEntity.name)
     const { argExpr, seedLines } = hsTestCall(exampleEntity, primaryOp, '  ')
     const opCap = 'e' + primaryOp.charAt(0).toUpperCase() + primaryOp.slice(1)
-    const resVar = hsVarName(exampleEntity.name) + ('list' === primaryOp ? 's' : '')
+    const one = hsVarName(exampleEntity.name)
+    const resVar = 'list' === primaryOp ? entityListVar(one, LANG) : one
     Content(`  -- The offline mock starts empty: seed the record the call reads.
 ${seedLines}
   sdk <- Sdk.testSdk seed VNoval

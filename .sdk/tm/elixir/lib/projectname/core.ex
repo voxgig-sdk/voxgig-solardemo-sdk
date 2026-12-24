@@ -17,7 +17,12 @@ defmodule VoxgigSolardemo.Control do
       "err", nil,
       "explain", S.getprop(m, "explain"),
       "actor", S.getprop(m, "actor"),
-      "paging", S.getprop(m, "paging")
+      "paging", S.getprop(m, "paging"),
+      "transfer", S.getprop(m, "transfer"),
+      "signal", S.getprop(m, "signal"),
+      # One of the point's declared response types, sent as Accept.
+      "accept", S.getprop(m, "accept"),
+      "headers", S.getprop(m, "headers")
     ])
   end
 end
@@ -45,7 +50,9 @@ defmodule VoxgigSolardemo.Spec do
       "path", d.("path", ""),
       # The query parameters prepare_auth placed: the credential, which the
       # request sends and the entity's match leaves out.
-      "authquery", d.("authquery", S.jt([]))
+      "authquery", d.("authquery", S.jt([])),
+      # Whether the path is a followed link's, not the route's.
+      "followed", d.("followed", false)
     ])
   end
 end
@@ -73,6 +80,8 @@ defmodule VoxgigSolardemo.Result do
       "status_text", if(is_binary(st), do: st, else: ""),
       "headers", if(S.ismap(headers), do: headers, else: S.jm([])),
       "body", S.getprop(m, "body"),
+      # The body verbatim, where the transport read it as text.
+      "text", (fn t -> if(is_binary(t), do: t, else: nil) end).(S.getprop(m, "text")),
       "err", S.getprop(m, "err"),
       "resdata", S.getprop(m, "resdata"),
       "resmatch", if(S.ismap(rm), do: rm, else: nil)
@@ -102,6 +111,11 @@ defmodule VoxgigSolardemo.Response do
       "headers", S.getprop(m, "headers"),
       "json_func", if(S.isfunc(jf), do: jf, else: nil),
       "body", S.getprop(m, "body"),
+      # A reader of the body, its headers readable before the first byte.
+      "stream", S.getprop(m, "stream"),
+      "cancel", if(S.isfunc(S.getprop(m, "cancel")), do: S.getprop(m, "cancel"), else: nil),
+      # The undecoded bytes, where a transport keeps them beside the text.
+      "bytes_func", if(S.isfunc(S.getprop(m, "bytes")), do: S.getprop(m, "bytes"), else: nil),
       "err", S.getprop(m, "err"),
       # Set by a transport that could not read a non-blank body as JSON.
       "unreadable", S.getprop(m, "unreadable") == true

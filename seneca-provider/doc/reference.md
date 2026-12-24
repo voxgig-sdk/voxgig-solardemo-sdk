@@ -81,7 +81,7 @@ Any option the `VoxgigSolardemoSDK` constructor accepts:
 | Key | Effect |
 | --- | ------ |
 | `base` | Base URL for API requests. The SDK's own default is `http://localhost:8901`, the server the API definition declares. |
-| `prefix` / `suffix` | URL fragments placed around the path. |
+| `path.prefix` / `path.suffix` | URL fragments placed around the path. |
 | `headers` | Headers sent on every request. These win over the `authorization` header the provider adds from a configured key. |
 | `system` | System overrides, e.g. a custom `fetch`. |
 
@@ -114,6 +114,16 @@ The plugin registers 2 entity canons.
 A canon carries only the commands its API operations support — an entity the
 API offers no delete for has no `remove$` — so the tables below are the
 whole of what each one answers.
+
+`seneca-entity` stops reading a canon passed as one string at the first
+character other than a letter, digit, underscore or slash, so the string
+`'provider/voxgig-solardemo/planet'` names another entity, which this
+plugin never answers. Pass the parts as separate arguments, as every example
+here does:
+
+```js
+seneca.entity('provider', 'voxgig-solardemo', 'planet')
+```
 
 | Seneca canon | SDK accessor | Route | API key | Parent keys | Commands |
 | ------------ | ------------ | ----- | ------- | ----------- | -------- |
@@ -150,10 +160,10 @@ also defines are passed through unchanged in both directions.
 
 ```js
 const moons = await seneca
-  .entity('provider/voxgig-solardemo/moon')
+  .entity('provider', 'voxgig-solardemo', 'moon')
   .list$({ planet_id: '...' })
 const moon = await seneca
-  .entity('provider/voxgig-solardemo/moon')
+  .entity('provider', 'voxgig-solardemo', 'moon')
   .load$({ planet_id: '...', id: '...' })
 ```
 
@@ -181,10 +191,10 @@ also defines are passed through unchanged in both directions.
 
 ```js
 const planets = await seneca
-  .entity('provider/voxgig-solardemo/planet')
+  .entity('provider', 'voxgig-solardemo', 'planet')
   .list$()
 const planet = await seneca
-  .entity('provider/voxgig-solardemo/planet')
+  .entity('provider', 'voxgig-solardemo', 'planet')
   .load$('...')
 ```
 
@@ -197,7 +207,7 @@ id field, so the same call does both.
 ```js
 // Create — no id.
 const planet = await seneca
-  .entity('provider/voxgig-solardemo/planet')
+  .entity('provider', 'voxgig-solardemo', 'planet')
   .make$({ diameter: 1234, kind: 'kind-value', name: 'name-value' })
   .save$()
 
@@ -355,7 +365,7 @@ inspecting the status at the call site.
 
 ```js
 try {
-  await seneca.entity('provider/voxgig-solardemo/planet').list$()
+  await seneca.entity('provider', 'voxgig-solardemo', 'planet').list$()
 }
 catch (err) {
   console.error(err.code, err.status, err.notFound)

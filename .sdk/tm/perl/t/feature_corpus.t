@@ -20,8 +20,13 @@ use FindBin;
 use lib "$FindBin::Bin/../lib";
 use Cwd ();
 use Scalar::Util ();
+use Time::HiRes ();
+use JSON::PP ();
 
 use VoxgigSolardemoSDK;
+require(Cwd::abs_path("$FindBin::Bin/runner.pm"));
+
+my $OPTION = VoxgigSolardemoSchema::option();
 
 my $TEST_JSON = Cwd::abs_path("$FindBin::Bin/../SDKREL/.sdk/test/test.json");
 
@@ -36,6 +41,8 @@ unless (defined $TEST_JSON && -e $TEST_JSON) {
 
 # The standard operation names, in the order the runner prefers them.
 my @FEATURE_CORPUS_OPS = qw(load list create update patch remove);
+
+my $DIRECT = { key => 'direct', accessor => '', entity => '', op => 'direct' };
 
 my $CORPUS = do {
   open my $fh, '<', $TEST_JSON or die "cannot read $TEST_JSON: $!";
@@ -66,18 +73,30 @@ ok(defined $CORPUS->{feature}, 'the corpus carries a feature section');
 # Returns the shape the real fetcher returns: a (response, err) PAIR, with the
 # parsed body behind a `json` coderef and `body` as the raw string. A script
 # that only set `body` would look like an empty result, which reads as a
-# feature defect rather than a mis-shaped script.
+# feature defect rather than a mis-shaped script. Each URL it is sent is kept
+# in `$sent`, the time it was sent in `$at`, and its headers and body in
+# `$got`; a `cut` response is one whose body stops before its end.
 sub scripted_fetcher {
-  my ($res) = @_;
+  my ($res, $sent, $at, $got) = @_;
+  $sent ||= [];
+  $at ||= [];
+  $got ||= [];
   my $n = -1;
   return sub {
     my ($ctx, $fullurl, $fetchdef) = @_;
     $n++;
+    push @$sent, $fullurl;
+    push @$got, { 'headers' => { %{ (ref $fetchdef eq 'HASH' && $fetchdef->{headers}) || {} } },
+      'body' => (ref $fetchdef eq 'HASH' ? $fetchdef->{body} : undef) };
+    push @$at, Time::HiRes::time() * 1000;
     my $spec = {};
     if (ref $res eq 'ARRAY' && @$res) {
       my $i = $n >= scalar(@$res) ? scalar(@$res) - 1 : $n;
       $spec = $res->[$i] || {};
     }
+
+    # A delay answers that many ms later: this transport cannot be stopped.
+    Time::HiRes::sleep($spec->{delay} / 1000) if defined $spec->{delay};
 
     if (($spec->{throw} || 0) eq '1' || (defined $spec->{throw} && $spec->{throw})) {
       return (undef, 'scripted transport failure');
@@ -85,6 +104,18 @@ sub scripted_fetcher {
 
     my $status = defined $spec->{status} ? int($spec->{status}) : 200;
     my $body = defined $spec->{body} ? $spec->{body} : {};
+
+    if ($spec->{cut}) {
+      my $raw = Voxgig::Struct::stringify($body);
+      return ({
+        'status'     => $status,
+        'statusText' => ($status < 400 ? 'OK' : 'ERR'),
+        'headers'    => { %{ $spec->{headers} || {} } },
+        'json'       => sub { undef },
+        'body'       => substr($raw, 0, int(length($raw) / 2)),
+        'unreadable' => 1,
+      }, undef);
+    }
 
     return ({
       'status'     => $status,
@@ -97,19 +128,59 @@ sub scripted_fetcher {
 }
 
 
-# Build a client the way a caller would.
-#
-# The plain constructor, not the test-mode one: the `test` feature is
-# transport: 'base' and REPLACES the transport, so a client in test mode
-# would shadow the script. The `test` OPTION installs no transport: it says
-# the client is not live, so a required server variable becomes test-<name>.
-sub build_client {
+# Where this SDK sets an option a case names, and a value at a path: the
+# runner's, which construction and the other suites share.
+sub path_of { return VoxgigSolardemoTestRunner::path_of(@_) }
+
+sub place { return VoxgigSolardemoTestRunner::place(@_) }
+
+
+# A case names an option by its id, or a path it was set at, and may give it
+# in an earlier form (D36): each is placed where this SDK sets it, before
+# tokens are read, so a token stays as the case wrote it.
+sub translated {
   my ($kase) = @_;
-  my $opts = {
-    'test' => { 'active' => 1 },
-    'utility' => { 'fetcher' => scripted_fetcher($kase->{res}) },
-  };
-  $opts->{feature} = $kase->{feature} if defined $kase->{feature};
+  my %given = %{ $kase->{options} || {} };
+  delete $given{feature};
+  $given{feature} = $kase->{feature} if defined $kase->{feature};
+  my $options = VoxgigSolardemoTestRunner::translated(\%given);
+  my @keys = split /\./, path_of('feature');
+  my $last = pop @keys;
+  my $holder = $options;
+  $holder = Voxgig::Struct::ismap($holder) ? $holder->{$_} : undef for @keys;
+  my $feature = Voxgig::Struct::ismap($holder) ? delete $holder->{$last} : undef;
+  return { %$kase, 'options' => $options, 'feature' => $feature };
+}
+
+
+# A case's features, with the mock transport off where the case names no
+# test feature itself, so test mode answers from the case's script.
+sub scripted {
+  my ($feature) = @_;
+  my $features = VoxgigSolardemoConfig::make_config()->{feature};
+  return $feature
+    if !(Voxgig::Struct::ismap($features) && defined $features->{test})
+    || (defined $feature && !Voxgig::Struct::islist($feature))
+    || grep { Voxgig::Struct::ismap($_) && 'test' eq ($_->{name} // '') } @{ $feature || [] };
+  return [ @{ $feature || [] }, { 'name' => 'test', 'active' => Voxgig::Struct::JFALSE() } ];
+}
+
+
+# Build a client the way a caller would, in test mode, so a required server
+# variable becomes test-<name>.
+sub build_client {
+  my ($kase, $sent, $at, $got) = @_;
+  # A case's `options` are client options beside its features: a credential,
+  # a seam, even `test` itself. A key a token became is a dotted path.
+  my $opts = {};
+  place($opts, path_of('test.active'), Voxgig::Struct::JTRUE());
+  my $given = {};
+  place($given, $_, $kase->{options}{$_}) for sort keys %{ $kase->{options} || {} };
+  $opts = { %$opts, %$given };
+  my $features = scripted($kase->{feature});
+  place($opts, path_of('feature'), $features, 1) if defined $features;
+  place($opts, path_of('utility'),
+    { 'fetcher' => scripted_fetcher($kase->{res}, $sent, $at, $got) }, 1);
   return VoxgigSolardemoSDK->new($opts);
 }
 
@@ -162,11 +233,25 @@ sub candidates {
 
 
 sub invoke {
-  my ($client, $op, $ctrl) = @_;
+  my ($client, $op, $ctrl, $args) = @_;
   my $acc = $op->{accessor};
   my $fn  = $op->{op};
   my $ent = $client->$acc();
-  return $ent->$fn({}, $ctrl);
+  return $ent->$fn({ %{ $args || {} } }, $ctrl);
+}
+
+
+my %ITEM_ARGS = (id => 'corpus-item');
+
+# A write of one entity (#ITEM) that completes when driven with %ITEM_ARGS.
+sub usable_item {
+  my ($accessor) = @_;
+  for my $cand (candidates(build_client({}))) {
+    next unless $cand->{accessor} eq $accessor && grep { $_ eq $cand->{op} } qw(update patch remove);
+    next unless eval { invoke(build_client({}), $cand, {}, \%ITEM_ARGS); 1 };
+    return $cand;
+  }
+  return undef;
 }
 
 
@@ -175,9 +260,10 @@ sub invoke {
 # with no arguments, and a case failing for that reason would read as a
 # feature defect.
 sub usable_ops {
-  my ($want) = @_;
+  my ($want, $acts) = @_;
   my @picked;
   for my $cand (candidates(build_client({}))) {
+    next if $acts && !grep { $_ eq $cand->{op} } @$acts;
     my $ok = eval { invoke(build_client({}), $cand, {}); 1 };
     next unless $ok;
     push @picked, $cand;
@@ -212,6 +298,214 @@ sub resolve {
 }
 
 
+# A read and a write of one entity (#READ, #WRITE), each driven as usable_ops
+# drives an op.
+sub usable_pair {
+  my %found;
+  for my $cand (candidates(build_client({}))) {
+    my $role = (grep { $_ eq $cand->{op} } qw(list load)) ? 'read'
+      : (grep { $_ eq $cand->{op} } qw(create update patch remove)) ? 'write' : undef;
+    next unless defined $role;
+    my $seen = $found{ $cand->{accessor} } ||= {};
+    next if $seen->{$role};
+    next unless eval { invoke(build_client({}), $cand, {}); 1 };
+    $seen->{$role} = $cand;
+    return $seen if $seen->{read} && $seen->{write};
+  }
+  return undef;
+}
+
+
+# An operation's endpoints, read from the client's config.
+sub points_of {
+  my ($client, $op) = @_;
+  my ($entity, $opname) = split /\./, $op->{key}, 2;
+  my $node = $client->{_rootctx}{config};
+  for my $key ('entity', $entity, 'op', $opname, 'points') {
+    $node = ref $node eq 'HASH' ? $node->{$key} : undef;
+  }
+  return ref $node eq 'ARRAY' ? @$node : ();
+}
+
+sub action_of {
+  my ($point) = @_;
+  my $select = ref $point eq 'HASH' && ref $point->{select} eq 'HASH' ? $point->{select} : {};
+  return ($select->{'$action'}, ref $select->{exist} eq 'ARRAY' ? $select->{exist} : []);
+}
+
+
+# #ACTION and #ACTNAME: an operation with an action every endpoint carrying it
+# needs a field for, read from the config rather than driven.
+sub usable_action {
+  my $probe = build_client({});
+  for my $cand (candidates($probe)) {
+    my @points = points_of($probe, $cand);
+    for my $point (@points) {
+      my ($name) = action_of($point);
+      next unless defined $name && !ref $name && length $name;
+      my $every = !grep {
+        my ($act, $exist) = action_of($_);
+        defined $act && $act eq $name && !@$exist
+      } @points;
+      return [$cand, $name] if $every;
+    }
+  }
+  return undef;
+}
+
+
+# #ALT and #ACCEPT: an operation whose one endpoint declares a response type
+# beside its first, driven as usable_ops drives an op.
+sub usable_alt {
+  my $probe = build_client({});
+  for my $cand (candidates($probe)) {
+    my @points = points_of($probe, $cand);
+    next unless 1 == scalar(@points);
+    my $alts = ((ref $points[0]{response} eq 'HASH') ? $points[0]{response}{alternatives} : undef) || [];
+    my $accept = ref $alts eq 'ARRAY' && @$alts && ref $alts->[0] eq 'HASH' ? $alts->[0]{media} : undef;
+    next unless defined $accept && length $accept;
+    next unless eval { invoke(build_client({}), $cand, {}); 1 };
+    return [$cand, $accept];
+  }
+  return undef;
+}
+
+
+# Each option written #SINK or #FAILSINK becomes a coderef keeping what it is
+# called with in `$sunk`; #FAILSINK then dies.
+sub sinks {
+  my ($node, $sunk) = @_;
+  if (!ref $node && defined $node && ($node eq '#SINK' || $node eq '#FAILSINK')) {
+    my $fail = $node eq '#FAILSINK';
+    return sub {
+      push @$sunk, $_[0];
+      die "corpus sink failure\n" if $fail;
+      return;
+    };
+  }
+  return [ map { sinks($_, $sunk) } @$node ] if ref $node eq 'ARRAY';
+  return { map { $_ => sinks($node->{$_}, $sunk) } keys %$node } if ref $node eq 'HASH';
+  return $node;
+}
+
+
+# A `refused` case builds no client: construction fails, naming the text.
+sub refusal {
+  my ($kase, $label) = @_;
+  my $built = eval {
+    build_client({ feature => sinks($kase->{feature}, []), options => $kase->{options} });
+    1;
+  };
+  my $err = "$@";
+  ok(!$built, "$label: the client is refused") or return;
+  ok(index($err, $kase->{refused}) >= 0, "$label: the refusal names $kase->{refused}")
+    or diag("refused with: $err");
+  return;
+}
+
+
+# Read one operation through the entity's stream; how many it yields.
+sub stream_items {
+  my ($client, $op, $ctrl, $args) = @_;
+  my $acc = $op->{accessor};
+  my $next = $client->$acc()->stream($op->{op}, { %{ $args || {} } }, { ctrl => $ctrl });
+  my $items = 0;
+  $items++ while defined $next->();
+  return $items;
+}
+
+
+# #HMAC: a declared scheme that signs; where the case carries `format`, one
+# that signs with exactly that compiled format.
+sub signing_scheme {
+  my ($client, $format) = @_;
+  my $json = JSON::PP->new->canonical;
+  my ($found) = grep {
+    'hmac' eq ($_->{kind} // '')
+      && (!defined $format || $json->encode($_->{hmac}) eq $json->encode($format))
+  } @{ $client->{_rootctx}{config}{schemes} || [] };
+  return $found;
+}
+
+
+# Each request a case expects, in order: its path, its whole query, the
+# headers it names, matched in any case and undef where one must be absent,
+# and its body as the text sent. A path is compared without its leading
+# slash, which an SDK with no base omits.
+sub check_sent {
+  my ($sent, $got, $expect, $label) = @_;
+  is(scalar(@$sent), scalar(@$expect), "$label: requests sent")
+    or diag(join(' | ', @$sent));
+  for my $i (0 .. $#$expect) {
+    my $want = $expect->[$i];
+    my ($path, $rawquery) = split /\?/, ($sent->[$i] // '') =~ s{\A[a-z][a-z0-9+.-]*://[^/?#]*}{}ir, 2;
+    if (defined $want->{path}) {
+      is($path =~ s{\A/+}{}r, $want->{path} =~ s{\A/+}{}r, "$label: request $i path");
+    }
+    if (defined $want->{query}) {
+      my %query;
+      for my $pair (split /&/, $rawquery // '') {
+        my ($k, $v) = map { my $t = $_ // ''; $t =~ tr/+/ /; $t =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/ge; $t }
+          split /=/, $pair, 2;
+        $query{$k} = $v;
+      }
+      is_deeply(\%query, $want->{query}, "$label: request $i query");
+    }
+    for my $hname (sort keys %{ $want->{headers} || {} }) {
+      my ($key) = grep { lc($_) eq lc($hname) } keys %{ $got->[$i]{headers} };
+      is(defined $key ? $got->[$i]{headers}{$key} : undef, $want->{headers}{$hname},
+        "$label: request $i header $hname");
+    }
+    is($got->[$i]{body}, $want->{body}, "$label: request $i body") if defined $want->{body};
+  }
+  return;
+}
+
+
+# One step: it may wait before its call, may add request headers for its
+# call, may cancel its call `cancel` ms after it starts, and may pass `args`
+# as the operation's first argument. A `stream` step reads the operation
+# through stream, and `items` is how many it yields. The call must settle
+# `within` ms of its start.
+sub step_call {
+  my ($client, $op, $step, $ctrl) = @_;
+  Time::HiRes::sleep($step->{wait} / 1000) if defined $step->{wait};
+  my $started = Time::HiRes::time();
+  if (defined $step->{cancel}) {
+    my $deadline = $started + $step->{cancel} / 1000;
+    $ctrl = { %{ $ctrl || {} }, signal => sub { Time::HiRes::time() >= $deadline } };
+  }
+  my $ok = eval { step_once($client, $op, $step, $ctrl); 1 };
+  my $err = $@;
+  my $took = int((Time::HiRes::time() - $started) * 1000);
+  die "$op->{key}: settled after $took ms, want within $step->{within} ms\n"
+    if defined $step->{within} && $took > $step->{within};
+  die $err unless $ok;
+  return;
+}
+
+sub step_once {
+  my ($client, $op, $step, $ctrl) = @_;
+  # A `direct` step is a raw request, which fails unless it answers 2xx.
+  if (Voxgig::Struct::ismap($step->{direct})) {
+    my $res = $client->direct({ %{ $step->{direct} }, ctrl => $ctrl });
+    die($res->{err} // 'direct: ' . ($res->{status} // '') . "\n") unless $res->{ok};
+    return $res;
+  }
+  my $args = Voxgig::Struct::ismap($step->{args}) ? $step->{args} : {};
+  if ($step->{stream}) {
+    my $items = stream_items($client, $op, $ctrl, $args);
+    is($items, $step->{items}, "$op->{key}: items streamed") if defined $step->{items};
+    return $items;
+  }
+  # A step's headers are its call's own, passed through the control.
+  $ctrl = { %{ $ctrl || {} },
+    'headers' => { %{ ($ctrl || {})->{headers} || {} }, %{ $step->{headers} } } }
+    if Voxgig::Struct::ismap($step->{headers});
+  return invoke($client, $op, $ctrl, $args);
+}
+
+
 # The highest #OPn a case mentions.
 sub tokens_used {
   my ($kase) = @_;
@@ -234,6 +528,31 @@ sub member {
 }
 
 
+# A step with `together: N` is N calls. Perl runs one call at a time, so
+# they go in turn; each call's error, or undef, is returned.
+sub calls {
+  my ($client, $op, $step, $ctrl) = @_;
+  my @errs;
+  for (1 .. ($step->{together} || 1)) {
+    my $ok = eval { step_call($client, $op, $step, $ctrl); 1 };
+    push @errs, $ok ? undef : ($@ || 'failed');
+  }
+  return @errs;
+}
+
+
+# The most requests seen in any window of `ms`.
+sub busiest {
+  my ($sent, $ms) = @_;
+  my $most = 0;
+  for my $from (@$sent) {
+    my $n = grep { $from <= $_ && $_ < $from + $ms } @$sent;
+    $most = $n if $n > $most;
+  }
+  return $most;
+}
+
+
 # Assert that `actual` contains `expect`, recursively. Cases assert only the
 # fields they are about, so a full deep comparison would force every case to
 # restate the whole record.
@@ -246,6 +565,13 @@ sub subset {
       ok($found, "$path.$k exists") or next;
       subset($got, $expect->{$k}, "$path.$k");
     }
+    return;
+  }
+
+  if (ref $expect eq 'ARRAY') {
+    ok(ref $actual eq 'ARRAY' && scalar(@$actual) == scalar(@$expect),
+      "$path has " . scalar(@$expect) . ' item(s)') or return;
+    subset($actual->[$_], $expect->[$_], "$path\[$_\]") for 0 .. $#$expect;
     return;
   }
 
@@ -271,13 +597,99 @@ sub subset {
 }
 
 
-# Whether the SDK built the feature at all. The activity record is the
-# wrong probe: most features create theirs on first use, so an idle client
-# has none and every section but the eager ones read as inert.
-sub present {
-  my ($client, $name) = @_;
-  return scalar grep { ref $_ && ($_->{name} // '') eq $name }
-    @{ $client->{features} || [] };
+# #WAS and #NOW: a former path of one option alone, and the path that option
+# is set at now; #RETIRED: an option that is retired; #REQUIRED: one that is
+# required. Each is one a case's options can hold: none is in the feature or
+# utility map, which its client is given whole.
+sub option_tokens {
+  my @whole = (path_of('feature'), path_of('utility'));
+  my $held = sub { my ($path) = @_; !grep { $path eq $_ || 0 == index($path, "$_.") } @whole };
+  my @entries = map { $OPTION->{$_} } sort keys %$OPTION;
+  my $sole = sub {
+    my ($path) = @_;
+    $held->($path) && 1 == grep { my $e = $_; $e->{active} && grep { $_ eq $path } @{ $e->{was} || [] } } @entries;
+  };
+  my %tokens;
+  my ($moved) = grep { $_->{active} && $held->($_->{path}) && grep { $sole->($_) } @{ $_->{was} || [] } } @entries;
+  @tokens{ '#WAS', '#NOW' } = ((grep { $sole->($_) } @{ $moved->{was} })[0], $moved->{path}) if $moved;
+  my ($retired) = grep { defined $_->{retired} && $held->($_->{path}) } @entries;
+  $tokens{'#RETIRED'} = $retired->{path} if $retired;
+  my ($required) = grep { $_->{active} && $_->{required} && $held->($_->{path}) } @entries;
+  $tokens{'#REQUIRED'} = $required->{path} if $required;
+  return \%tokens;
+}
+
+
+# One case of any section: refused at construction, or its steps run against a
+# client of its options, then what it expects of the requests, the sink and,
+# for a feature section, the feature's own record.
+sub run_case {
+  my ($kase, $by_key, $label, $name) = @_;
+  if (defined $kase->{refused}) {
+    refusal($kase, $label);
+    return;
+  }
+
+  my $sent = [];
+  my @at;
+  my $got = [];
+  my $sunk = [];
+  my $client = build_client({ %$kase, feature => sinks($kase->{feature}, $sunk) },
+    $sent, \@at, $got);
+
+  # A case-level ctrl is one control object every step shares.
+  my $shared = $kase->{ctrl};
+  for my $step (@{ $kase->{op} || [] }) {
+    my $op = defined $step->{direct} ? $DIRECT : $by_key->{ $step->{op} // '' };
+    ok(defined $op, "$label: operation " . ($step->{op} // '') . ' is known') or next;
+    my $ctrl = $step->{ctrl} || $shared || {};
+    my $wanterr = $step->{err};
+
+    for my $err (calls($client, $op, $step, $ctrl)) {
+      if (!defined $wanterr) {
+        ok(!defined $err, "$label: $op->{key} succeeded")
+          or diag("failed unexpectedly: $err");
+        next;
+      }
+
+      ok(defined $err, "$label: $op->{key} failed as expected") or next;
+
+      if (!ref $wanterr) {
+        # The CODE, not the message: make_error prefixes and humanises the
+        # text, so matching it would pass on any error mentioning the word.
+        my $code = (Scalar::Util::blessed($err) && $err->can('code'))
+          ? $err->code : undef;
+        is($code, $wanterr, "$label: error code");
+      }
+    }
+  }
+
+  if (my $pace = $kase->{pace}) {
+    my $most = busiest(\@at, $pace->{ms});
+    ok($most <= $pace->{max},
+      "$label: $most requests within $pace->{ms} ms, want at most $pace->{max}");
+  }
+
+  check_sent($sent, $got, $kase->{sent}, $label) if defined $kase->{sent};
+  subset($sunk, $kase->{sink}, "$label: sink") if defined $kase->{sink};
+  subset(record($client, $name), $kase->{out}, "$label: _$name") if defined $name;
+  return;
+}
+
+
+# Whether this SDK was generated with the feature: a client switching on one
+# it was not is refused at construction.
+sub generated {
+  my ($name) = @_;
+  my $f = VoxgigSolardemoConfig::make_config()->{feature};
+  return (ref $f eq 'HASH' && defined $f->{$name}) ? 1 : 0;
+}
+
+# The operations a feature acts on, where its `ops` option names them.
+sub acts_on {
+  my ($name) = @_;
+  my $acts = (VoxgigSolardemoConfig::make_config()->{feature}{$name}{options} || {})->{ops};
+  return ref $acts eq 'ARRAY' ? $acts : undef;
 }
 
 sub record {
@@ -285,8 +697,8 @@ sub record {
   return $client->{"_$name"};
 }
 
-# The first feature a case composes that this SDK does not generate, probed
-# as a section's own feature is. Such a case is skipped rather than failed.
+# The first feature a case composes that this SDK does not generate. Such a
+# case is skipped rather than failed.
 sub missing_feature {
   my ($kase, $have) = @_;
   my $spec = $kase->{feature};
@@ -295,15 +707,214 @@ sub missing_feature {
     : ();
   for my $name (@names) {
     next unless defined $name && !ref $name;
-    $have->{$name} //=
-      present(build_client({ feature => [ { name => $name, active => 1 } ] }), $name) ? 1 : 0;
+    $have->{$name} //= generated($name);
     return $name unless $have->{$name};
   }
   return undef;
 }
 
 
+# A binary slot the corpus can drive: the first read slot, by entity then
+# slot name, whose entity can also write one. `#SLOT1` names it, and `#MEDIA`
+# is the media type its read declares.
+sub slot_for {
+  my ($client) = @_;
+  my $entities = VoxgigSolardemoConfig::make_config()->{entity} || {};
+  my %accessor;
+  for my $op (candidates($client)) {
+    my ($entity) = split /\./, $op->{key};
+    $accessor{$entity} = $op->{accessor};
+  }
+  my $slot_of = sub {
+    my ($pt) = @_;
+    my $act = ref $pt->{select} eq 'HASH' ? $pt->{select}{'$action'} : undef;
+    return defined $act ? "$act" : '';
+  };
+  my $binary = sub {
+    my ($node) = @_;
+    return ref $node eq 'HASH' && 'raw' eq ($node->{kind} // '') && $node->{binary} ? 1 : 0;
+  };
+  for my $entity (sort keys %$entities) {
+    next unless defined $accessor{$entity};
+    my $ops = $entities->{$entity}{op} || {};
+    my $points = sub { my $op = $ops->{ $_[0] }; return @{ (ref $op eq 'HASH' ? $op->{points} : undef) || [] } };
+    my @reads = grep { $binary->($_->{response}) } $points->('load');
+    my %writes = map { $slot_of->($_) => 1 }
+      grep { $binary->($_->{body}) } map { $points->($_) } qw(update patch create);
+    my ($read) = grep { $writes{ $slot_of->($_) } }
+      sort { $slot_of->($a) cmp $slot_of->($b) } @reads;
+    next unless defined $read;
+    my %params;
+    for my $part (@{ $read->{parts} || [] }) {
+      $params{$1} = 'p1' if defined $part && "$part" =~ /\A\{(.+)\}\z/;
+    }
+    return { accessor => $accessor{$entity}, slot => $slot_of->($read),
+      media => '' . ($read->{response}{media} // ''), params => \%params };
+  }
+  return undef;
+}
+
+
+# The text a case states as a string or as a repeat rule.
+sub case_text {
+  my ($body) = @_;
+  return "$body" if defined $body && !ref $body;
+  return ('' . $body->{repeat}) x int($body->{times} || 0)
+    if ref $body eq 'HASH' && defined $body->{repeat};
+  return '';
+}
+
+
+# A scripted transport for byte bodies: each answer's body is the case's text
+# as bytes, a download's as the stream the transport answers it with, and
+# every request is kept as it was sent.
+sub bytes_fetcher {
+  my ($res, $sent) = @_;
+  my $n = -1;
+  return sub {
+    my ($ctx, $fullurl, $fetchdef) = @_;
+    $n++;
+    my %headers;
+    my $fh = Voxgig::Struct::ismap($fetchdef->{headers}) ? $fetchdef->{headers} : {};
+    $headers{ lc $_ } = '' . ($fh->{$_} // '') for keys %$fh;
+    my $body = $fetchdef->{body};
+    my $text = '';
+    if (ref $body eq 'CODE') {
+      while (defined(my $chunk = $body->())) { last unless length $chunk; $text .= $chunk }
+    }
+    elsif (ref $body eq 'GLOB' || (Scalar::Util::blessed($body) && $body->can('read'))) {
+      local $/;
+      my $in = $body;
+      $text = <$in> // '';
+    }
+    elsif (defined $body) {
+      $text = "$body";
+    }
+    utf8::decode($text) unless utf8::is_utf8($text);
+    push @$sent, { headers => \%headers, body => $text };
+
+    my $spec = $res->[$n < scalar(@$res) ? $n : scalar(@$res) - 1] || {};
+    my %answer;
+    my $sh = $spec->{headers} || {};
+    $answer{ lc $_ } = '' . $sh->{$_} for keys %$sh;
+    my $status = defined $spec->{status} ? int($spec->{status}) : 200;
+    my $bytes = case_text($spec->{body});
+    utf8::encode($bytes) if utf8::is_utf8($bytes);
+    my $json = $bytes =~ /\S/ ? eval { Voxgig::Struct::parse_json($bytes) } : undef;
+    my $reply = {
+      'status' => $status,
+      'statusText' => ($status < 400 ? 'OK' : 'ERR'),
+      'headers' => \%answer,
+      'json' => sub { $json },
+    };
+    my $transfer = $fetchdef->{transfer};
+    if (ref $transfer eq 'HASH' && 'read' eq ($transfer->{direction} // '')
+      && $status >= 200 && $status < 300) {
+      my $left = $bytes;
+      $reply->{stream} = sub { my $out = $left; $left = undef; return $out };
+      $reply->{cancel} = sub { $left = undef };
+    }
+    else {
+      $reply->{body} = $bytes;
+    }
+    return ($reply, undef);
+  };
+}
+
+
+# A feature.binary case: one handle call on #SLOT1, and what it resolved to,
+# what it refused with, what the handle records, and what was sent.
+sub run_binary_case {
+  my ($kase, $ref) = @_;
+  my $label = $kase->{name} || '';
+  my @sent;
+  my $opts = {};
+  place($opts, $_, $kase->{options}{$_}) for sort keys %{ $kase->{options} || {} };
+  place($opts, path_of('test.active'), Voxgig::Struct::JTRUE());
+  my $features = scripted($kase->{feature});
+  place($opts, path_of('feature'), $features, 1) if defined $features;
+  place($opts, path_of('utility'), { 'fetcher' => bytes_fetcher($kase->{res}
+    || [ { status => 200, body => '' } ], \@sent) }, 1);
+  my $client = VoxgigSolardemoSDK->new($opts);
+  my $acc = $ref->{accessor};
+  my $ent = $client->$acc();
+  $ent->data_set({ %{ $ref->{params} } });
+  $ent->match_set({ %{ $ref->{params} } });
+  my $handle = '' eq $ref->{slot} ? $ent->binary : $ent->binary($ref->{slot});
+  my $call = $kase->{slot} || {};
+
+  my $got;
+  my $ok = eval {
+    $got = 'put' eq ($call->{call} // '')
+      ? $handle->put($call->{source}, $call->{opts}, $call->{ctrl})
+      : $handle->bytes($call->{opts}, $call->{ctrl});
+    1;
+  };
+  my $err = $ok ? undef : $@;
+
+  my $out = $kase->{out} || {};
+  if (!defined $out->{err}) {
+    ok($ok, "$label: succeeded") or diag('failed unexpectedly: '
+      . ((Scalar::Util::blessed($err) && $err->can('code')) ? $err->code . ' ' : '') . "$err");
+  }
+  else {
+    ok(!$ok, "$label: failed as expected");
+    if ("$out->{err}" =~ /\Astatus:(\d+)\z/) {
+      my $want = $1;
+      is((Scalar::Util::blessed($err) && $err->can('status')) ? $err->status : undef, $want,
+        "$label: error status");
+    }
+    else {
+      is((Scalar::Util::blessed($err) && $err->can('code')) ? $err->code : undef, $out->{err},
+        "$label: error code");
+    }
+  }
+  if (defined $out->{bytes}) {
+    my $text = defined $got ? "$got" : '';
+    utf8::decode($text) unless utf8::is_utf8($text);
+    is($text, case_text($out->{bytes}), "$label: bytes");
+  }
+  subset($handle->info, $out->{info}, "$label: info") if defined $out->{info};
+  if (defined $out->{sent} && !ref $out->{sent}) {
+    is(scalar(@sent), $out->{sent}, "$label: requests sent");
+  }
+  elsif (defined $out->{sent}) {
+    ok(scalar(@sent) > 0, "$label: something was sent")
+      and subset($sent[-1], $out->{sent}, "$label: sent");
+  }
+  return;
+}
+
+
+# The binary section drives a slot's handle rather than an operation.
+sub run_binary_section {
+  my ($cases) = @_;
+  my $ref = slot_for(build_client({}));
+  unless (defined $ref) {
+    diag('feature.binary: this SDK has no binary slot to drive');
+    return;
+  }
+  my $ran = 0;
+  for my $raw (@$cases) {
+    my $kase = resolve(translated($raw), { '#SLOT1' => $ref->{slot}, '#MEDIA' => $ref->{media} });
+    my $label = $kase->{name} || '';
+    $ran++;
+    my $done = eval { run_binary_case($kase, $ref); 1 };
+    fail("$label: $@") unless $done;
+  }
+  diag(sprintf('feature.binary: ran %d of %d case(s) against slot "%s"',
+    $ran, scalar(@$cases), $ref->{slot}));
+  ok($ran > 0, 'at least one feature.binary case ran');
+  return;
+}
+
+
 my @ops = usable_ops(2);
+my $pair = usable_pair();
+my $item = $pair ? usable_item($pair->{read}{accessor}) : undef;
+my ($other) = $pair ? grep { $_->{accessor} ne $pair->{read}{accessor} } @ops : ();
+my $action = usable_action();
+my $alt = usable_alt();
 
 # At least one operation, or every case would skip and this file would report
 # green having run nothing.
@@ -324,23 +935,51 @@ for my $name (sort keys %{ $CORPUS->{feature} || {} }) {
     "corpus section feature.$name has cases (an emptied fixture must fail loudly)")
     or next;
 
-  # Probed by ACTIVATING it: the feature defaults to inactive, so an idle
-  # client never builds it and its absence says nothing.
-  my $probe = build_client({ feature => [ { name => $name, active => 1 } ] });
-  unless (present($probe, $name)) {
+  unless (generated($name)) {
     # The one line every runner prints for an inert section.
     diag("feature.$name: inert (this SDK does not generate the feature)");
     next;
   }
 
-  my %by_key = map { $_->{key} => $_ } @ops;
+  if ('binary' eq $name) {
+    run_binary_section($cases);
+    next;
+  }
 
+  my $acts = acts_on($name);
+  my @acting = $acts ? usable_ops(2, $acts) : @ops;
+  unless (@acting) {
+    diag(sprintf('feature.%s: inert (this SDK has no usable operation the feature acts on: %s)',
+      $name, join(', ', @$acts)));
+    next;
+  }
+
+  my %by_key = map { $_->{key} => $_ } @ops, @acting, ($pair ? values %$pair : ()), ($item ? $item : ()),
+    map { $_ ? $_->[0] : () } $action, $alt;
+
+  my $probe = build_client({});
   my $ran = 0;
   for my $raw (@$cases) {
     my $need = tokens_used($raw);
-    if ($need > scalar(@ops)) {
+    if ($need > scalar(@acting)) {
       diag(sprintf('skip "%s": needs %d operations, this SDK offers %d',
-        $raw->{name} // '', $need, scalar(@ops)));
+        $raw->{name} // '', $need, scalar(@acting)));
+      next;
+    }
+
+    my $paired = Voxgig::Struct::stringify($raw) =~ /#(READ|WRITE|ITEM|OTHER)\b/;
+    if ($paired && !$pair) {
+      diag(sprintf('skip "%s": needs a read and a write of one entity, this SDK offers none',
+        $raw->{name} // ''));
+      next;
+    }
+    my ($lacking) = grep {
+      my ($tok, $found) = @$_;
+      !$found && Voxgig::Struct::stringify($raw) =~ /\Q$tok\E\b/
+    } (['#ITEM', $item], ['#OTHER', $other], ['#ACTION', $action], ['#ACTNAME', $action],
+      ['#ALT', $alt], ['#ACCEPT', $alt], ['#HMAC', signing_scheme($probe, $raw->{format})]);
+    if ($lacking) {
+      diag(sprintf('skip "%s": needs %s, which this SDK cannot drive', $raw->{name} // '', $lacking->[0]));
       next;
     }
 
@@ -353,54 +992,96 @@ for my $name (sort keys %{ $CORPUS->{feature} || {} }) {
 
     my %tokens;
     for my $i (0 .. $need - 1) {
-      $tokens{ '#OP' . ($i + 1) } = $ops[$i]{key};
+      $tokens{ '#OP' . ($i + 1) } = $acting[$i]{key};
     }
-    my $kase = resolve($raw, \%tokens);
+    if ($paired) {
+      $tokens{'#READ'} = $pair->{read}{key};
+      $tokens{'#WRITE'} = $pair->{write}{key};
+      $tokens{'#ITEM'} = $item->{key} if $item;
+      $tokens{'#OTHER'} = $other->{key} if $other;
+    }
+    @tokens{ '#ACTION', '#ACTNAME' } = ($action->[0]{key}, $action->[1]) if $action;
+    @tokens{ '#ALT', '#ACCEPT' } = ($alt->[0]{key}, $alt->[1]) if $alt;
+    my $signing = signing_scheme($probe, $raw->{format});
+    $tokens{'#HMAC'} = $signing->{name} if $signing;
+    my $kase = resolve(translated($raw), \%tokens);
     my $label = $kase->{name} || '';
     $ran++;
 
     # Every failing case is reported, not only the first.
-    my $done = eval {
-      my $client = build_client($kase);
-
-      for my $step (@{ $kase->{op} || [] }) {
-        my $op = $by_key{ $step->{op} };
-        ok(defined $op, "$label: operation $step->{op} is known") or next;
-        my $ctrl = $step->{ctrl} || {};
-        my $wanterr = $step->{err};
-
-        my $ok = eval { invoke($client, $op, $ctrl); 1 };
-        my $err = $@;
-
-        if (!defined $wanterr) {
-          ok($ok, "$label: $step->{op} succeeded")
-            or diag("failed unexpectedly: $err");
-          next;
-        }
-
-        ok(!$ok, "$label: $step->{op} failed as expected") or next;
-
-        if (!ref $wanterr) {
-          # The CODE, not the message: make_error prefixes and humanises the
-          # text, so matching it would pass on any error mentioning the word.
-          my $code = (Scalar::Util::blessed($err) && $err->can('code'))
-            ? $err->code : undef;
-          is($code, $wanterr, "$label: error code");
-        }
-      }
-
-      subset(record($client, $name), $kase->{out}, "$label: _$name");
-      1;
-    };
+    my $done = eval { run_case($kase, \%by_key, $label, $name); 1 };
     fail("$label: $@") unless $done;
+  }
+
+  # A section whose every case composes a feature this SDK does not generate
+  # is inert, as one naming such a feature is.
+  my @absent = $ran ? () : map { missing_feature($_, \%have) } @$cases;
+  if (@absent && !grep { !defined } @absent) {
+    my %named = map { $_ => 1 } @absent;
+    diag(sprintf('feature.%s: inert (every case needs a feature this SDK does not generate: %s)',
+      $name, join(', ', sort keys %named)));
+    next;
   }
 
   # Say how many ran. A partial run is legitimate (an SDK with one operation
   # skips the cases needing two) but it should be visible rather than
   # inferred from a green tick.
   diag(sprintf('feature.%s: ran %d of %d case(s) against %d operation(s)',
-    $name, $ran, scalar(@$cases), scalar(@ops)));
+    $name, $ran, scalar(@$cases), scalar(@acting)));
   ok($ran > 0, "at least one feature.$name case ran");
+}
+
+
+# The option sections. A case needing an option this SDK does not have (#WAS,
+# #RETIRED, #REQUIRED) skips by name, and a section whose every case does is
+# inert.
+for my $name (sort keys %{ $CORPUS->{option} || {} }) {
+  my $cases = ((($CORPUS->{option}{$name} || {})->{basic} || {})->{set}) || [];
+  ok(scalar(@$cases) > 0, "corpus section option.$name has cases") or next;
+
+  my $options = option_tokens();
+  my %by_key = map { $_->{key} => $_ } @ops;
+  my $ran = 0;
+  my @lacking;
+  for my $raw (@$cases) {
+    my $text = Voxgig::Struct::stringify($raw);
+    my $need = tokens_used($raw);
+    my ($absent) = grep { !defined $options->{$_} && $text =~ /\Q$_\E\b/ }
+      ('#WAS', '#NOW', '#RETIRED', '#REQUIRED');
+    if (defined $absent) {
+      diag(sprintf('skip "%s": needs %s, which this SDK does not have', $raw->{name} // '', $absent));
+      push @lacking, $absent;
+      next;
+    }
+    if ($need > scalar(@ops)) {
+      diag(sprintf('skip "%s": needs %d operations, this SDK offers %d',
+        $raw->{name} // '', $need, scalar(@ops)));
+      next;
+    }
+    my $missing = missing_feature($raw, \%have);
+    if (defined $missing) {
+      diag(sprintf('skip "%s": needs the %s feature, which this SDK does not generate',
+        $raw->{name} // '', $missing));
+      next;
+    }
+
+    my %tokens = %$options;
+    $tokens{ '#OP' . ($_ + 1) } = $ops[$_]{key} for 0 .. $need - 1;
+    my $kase = resolve(translated($raw), \%tokens);
+    my $label = $kase->{name} || '';
+    $ran++;
+    my $done = eval { run_case($kase, \%by_key, $label); 1 };
+    fail("$label: $@") unless $done;
+  }
+
+  if (0 == $ran && scalar(@lacking) == scalar(@$cases)) {
+    my %named = map { $_ => 1 } @lacking;
+    diag(sprintf('option.%s: inert (every case needs an option this SDK does not have: %s)',
+      $name, join(', ', sort keys %named)));
+    next;
+  }
+  diag(sprintf('option.%s: ran %d of %d case(s)', $name, $ran, scalar(@$cases)));
+  ok($ran > 0, "at least one option.$name case ran");
 }
 
 done_testing();

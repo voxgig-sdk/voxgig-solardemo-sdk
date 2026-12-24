@@ -1,5 +1,5 @@
 
-import { cmp, Content, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, cdTarget, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, cdTarget, directRoute, entityListVar, fact, stringLiteral, credentialIds, optionPairs, optionPath } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,12 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { zigVarName } from './utility_zig'
+import { zigOptions, zigVarName } from './utility_zig'
+
+import { LANG, zigAccessor } from './Language_zig'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 // A type-correct zig expression constructing a voxgig struct Value.
@@ -26,13 +31,23 @@ const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const { target, ctx$: { model } } = props
   const dx = directRoute(model)
 
+  const ENVVAR = fact(model.main[KIT], 'env')
+  // The options a required credential needs, read as the quick start reads them.
+  const required: string[] = fact(model.main[KIT], 'auth').credential
+  const [credId, secretId] = credentialIds(model)
+  const credential: [string, any][] = [[credId, ENVVAR.apikey], [secretId, ENVVAR.secret]]
+    .filter(([id]) => null != id && required.includes(optionPath(model, id) as string))
+    .map(([id, env]) => [id, `h.vstr(init.environ_map.get("${env}") orelse "")`])
+  const baseClient = `sdk.${model.const.Name}SDK.new(` +
+    zigOptions(optionPairs(model, [...credential, ['base', 'h.vstr("http://localhost:8080")']]), '') + ')'
+
   const entity = getModelPath(model, `main.${KIT}.entity`)
   // Pick an entity with a real op (prefer a read op). primaryOp is null only
   // when NO entity exposes any op (a direct()-only SDK).
   const { entity: exampleEntity, primaryOp } = pickExampleEntity(entity)
   const eName = exampleEntity ? nom(exampleEntity, 'Name') : 'Entity'
   const eVar = exampleEntity ? zigVarName(exampleEntity.name) : 'entity'
-  const method = exampleEntity ? zigVarName(exampleEntity.name) : 'entity'
+  const method = exampleEntity ? zigAccessor(exampleEntity.name) : 'entity'
   const idF = exampleEntity ? entityIdField(exampleEntity) : null
   const isMatchOp = 'load' === primaryOp || 'remove' === primaryOp
   let testArg = 'h.vnull()'
@@ -59,8 +74,8 @@ const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const testModeExample = 'list' === primaryOp
     ? `// list's .ok is one entity per mock record, .err the error.
 switch (client.${method}(h.vnull()).list(${testArg}, h.vnull())) {
-    .ok => |${eVar}s| {
-        for (${eVar}s) |${eVar}| {
+    .ok => |${entityListVar(eVar, LANG)}| {
+        for (${entityListVar(eVar, LANG)}) |${eVar}| {
             std.debug.print("{s}\\n", .{h.stringify(${eVar}.asEntity().data(null))});
         }
     },
@@ -84,9 +99,9 @@ For endpoints not covered by entity methods:
 
 \`\`\`zig
 const result = client.direct(h.jo(&.{
-    .{ "path", h.vstr("${dx.path}") },
+    .{ "path", h.vstr(${lit(dx.path)}) },
     .{ "method", h.vstr("${dx.method}") },
-    .{ "params", h.jo(&.{.{ "${dx.param}", h.vstr("example") }}) },
+    .{ "params", h.jo(&.{.{ ${lit(dx.param)}, h.vstr("example") }}) },
 }));
 
 if (h.get_bool(result, "ok") orelse false) {
@@ -104,9 +119,9 @@ if (h.get_bool(result, "ok") orelse false) {
 \`\`\`zig
 // prepare() returns the fetch definition (an error union — use \`catch\`/\`try\`).
 const fetchdef = client.prepare(h.jo(&.{
-    .{ "path", h.vstr("${dx.path}") },
+    .{ "path", h.vstr(${lit(dx.path)}) },
     .{ "method", h.vstr("${dx.method}") },
-    .{ "params", h.jo(&.{.{ "${dx.param}", h.vstr("example") }}) },
+    .{ "params", h.jo(&.{.{ ${lit(dx.param)}, h.vstr("example") }}) },
 })) catch unreachable;
 
 std.debug.print("{s}\\n", .{h.get_str(fetchdef, "url") orelse ""});
@@ -129,9 +144,7 @@ ${testModeExample}
 Override the base URL to reach a local or staging server:
 
 \`\`\`zig
-const client = switch (sdk.${model.const.Name}SDK.new(h.jo(&.{
-    .{ "base", h.vstr("http://localhost:8080") },
-}))) {
+const client = switch (${baseClient}) {
     .ok => |c| c,
     .err => |e| std.debug.panic("{s}", .{e.msg}),
 };

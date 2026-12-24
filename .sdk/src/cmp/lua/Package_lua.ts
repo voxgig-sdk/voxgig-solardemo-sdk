@@ -8,7 +8,6 @@ import {
   collectDeps,
   each,
   pkgDescription,
-  luaString,
   keywords,
   repoInfo, packageName,
   fact,
@@ -26,6 +25,8 @@ import {
 import type {
   Model,
 } from '@voxgig/apidef'
+
+import { luaString } from './Language_lua'
 
 
 // The vendored modules the secrets feature needs whatever its chain names
@@ -120,6 +121,10 @@ dependencies = {
       if ('station' === f.name) {
         featureModules +=
           `    ["feature.station.voxgig_station"] = "feature/station/voxgig_station.lua",\n`
+      }
+      if ('hmac' === f.name) {
+        featureModules +=
+          `    ["feature.hmac.crypto"] = "feature/hmac/crypto.lua",\n`
       }
       if ('secrets' === f.name) {
         const mods = [...SECRETS_CORE_MODULES]

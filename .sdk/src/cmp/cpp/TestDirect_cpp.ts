@@ -16,10 +16,16 @@ import {
   pointPlaceholders,
   pointIsGraphql,
   graphqlDirectSkip,
+  stringLiteral,
 } from '@voxgig/sdkgen'
 
 
-import { cppVarName } from './utility_cpp'
+import { cppEntityTest, cppVarName } from './utility_cpp'
+
+import { LANG } from './Language_cpp'
+
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
 
 
 function normalizePathParams(
@@ -55,6 +61,12 @@ function normalizePathParams(
 }
 
 
+function directTestEmitted(entity: ModelEntity): boolean {
+  const opnames = Object.keys(entity.op || {})
+  return opnames.includes('load') || opnames.includes('list')
+}
+
+
 // Generates <entity>_direct_test.cpp: direct-call unit tests using a mock
 // system.fetch (mirrors the rust/go TestDirect generator).
 const TestDirect = cmp(function TestDirect(props: any) {
@@ -65,12 +77,12 @@ const TestDirect = cmp(function TestDirect(props: any) {
 
   const ProjectName = model.const.Name
 
+  if (!directTestEmitted(entity)) {
+    return
+  }
   const opnames = Object.keys(entity.op || {})
   const hasLoad = opnames.includes('load')
   const hasList = opnames.includes('list')
-  if (!hasLoad && !hasList) {
-    return
-  }
 
   const loadOp = (entity.op as any)?.load
   const listOp = (entity.op as any)?.list
@@ -99,12 +111,16 @@ const TestDirect = cmp(function TestDirect(props: any) {
   const listRest = hasList && null != listPoint && !pointIsGraphql(listPoint)
   const loadRest = hasLoad && null != loadPoint && !pointIsGraphql(loadPoint)
 
-  File({ name: entity.name + '_direct_test.cpp' }, () => {
+  const { file, suite } = cppEntityTest(entity, 'direct')
+
+  File({ name: file }, () => {
 
     Content(`// Generated direct-call tests for the ${entity.name} entity (unit mode;
 // a mock system.fetch records calls). Mirrors the rust/go TestDirect.
 
 #include "runner_support.hpp"
+
+namespace ${suite} {
 
 using namespace sdk;
 using namespace sdk::rs;
@@ -116,35 +132,40 @@ struct ${entity.Name}DirectSetup {
   std::shared_ptr<${ProjectName}SDK> client;
   Value calls;
   bool live = false;
+  std::string body;
 };
 
 static ${entity.Name}DirectSetup ${evar}_direct_setup(const Value& mockres) {
   Value calls = vlist();
   Value cshared = calls;
+  Value data = is_nullish(mockres) ? vmap({{"id", Value("direct01")}}) : mockres;
+  std::string body = Struct::jsonify(data);
 
-  vs::Injector mock_fetch = [cshared, mockres](vs::Injection&, const Value& args, const std::string&, const Value&) -> Value {
+  vs::Injector mock_fetch = [cshared, data, body](vs::Injection&, const Value& args, const std::string&, const Value&) -> Value {
     Value url = vs::getelem(args, Value(int64_t(0)));
     Value init = vs::getelem(args, Value(int64_t(1)));
     cshared.as_list()->push_back(vmap({{"url", url}, {"init", init}}));
-    Value data = is_nullish(mockres) ? vmap({{"id", Value("direct01")}}) : mockres;
     Value out = vmap();
     map_put(out, "status", Value(200));
     map_put(out, "statusText", Value("OK"));
     map_put(out, "headers", vmap());
     map_put(out, "json", json_thunk(data));
+    map_put(out, "body", Value(body));
     return out;
   };
 
   Value opts = vmap({
+    {"auth", vmap({{"active", Value(false)}})},
     {"base", Value("http://localhost:8080")},
     {"system", vmap({{"fetch", Value(mock_fetch)}})}
   });
-  auto client = std::make_shared<${ProjectName}SDK>(opts);
+  auto client = std::make_shared<${ProjectName}SDK>(sdktest::atPath(opts));
 
   ${entity.Name}DirectSetup s;
   s.client = client;
   s.calls = calls;
   s.live = false;
+  s.body = body;
   return s;
 }
 `)
@@ -173,12 +194,12 @@ static void ${evar}_direct_list() {
 `)
       listParams.forEach((p: any, i: number) => {
         const placeholder = 'direct0' + (i + 1)
-        Content(`  setp(params, "${p.n}", Value("${placeholder}"));
+        Content(`  setp(params, ${lit(p.n)}, Value(${lit(placeholder)}));
 `)
       })
       Content(`
   Value result = client->direct(vmap({
-    {"path", Value("${listPath}")},
+    {"path", Value(${lit(listPath)})},
     {"method", Value("GET")},
     {"params", params}
   }));
@@ -188,6 +209,7 @@ static void ${evar}_direct_list() {
   Value data = getp(result, "data");
   ASSERT_TRUE(data.is_list(), "expected data to be an array");
   ASSERT_EQ((int)Struct::size(data), 2, "expected 2 items");
+  ASSERT_EQ_VAL(getp(result, "text"), Value(setup.body), "expected text to be the body sent");
   ASSERT_EQ((int)setup.calls.as_list()->size(), 1, "expected 1 call");
 `)
       if (listParams.length > 0) {
@@ -227,12 +249,12 @@ static void ${evar}_direct_load() {
 `)
       loadParams.forEach((p: any, i: number) => {
         const placeholder = 'direct0' + (i + 1)
-        Content(`  setp(params, "${p.n}", Value("${placeholder}"));
+        Content(`  setp(params, ${lit(p.n)}, Value(${lit(placeholder)}));
 `)
       })
       Content(`
   Value result = client->direct(vmap({
-    {"path", Value("${loadPath}")},
+    {"path", Value(${lit(loadPath)})},
     {"method", Value("GET")},
     {"params", params}
   }));
@@ -245,6 +267,7 @@ static void ${evar}_direct_load() {
     if (data.is_map()) {
       ASSERT_EQ_VAL(getp(data, "id"), Value("direct01"), "expected data.id to be direct01");
     }
+    ASSERT_EQ_VAL(getp(result, "text"), Value(setup.body), "expected text to be the body sent");
     ASSERT_EQ((int)setup.calls.as_list()->size(), 1, "expected 1 call");
     Value call = (*setup.calls.as_list())[0];
     ASSERT_EQ_VAL(getp(getp(call, "init"), "method"), Value("GET"), "expected method GET");
@@ -261,9 +284,8 @@ static void ${evar}_direct_load() {
 `)
     }
 
-    // main
     Content(`
-int main() {
+int suite() {
 `)
     if (hasList && listPoint) Content(`  T_RUN(${evar}_direct_list);
 `)
@@ -271,11 +293,18 @@ int main() {
 `)
     Content(`  return sdktest::summary("${entity.name}_direct_test");
 }
+
+} // namespace ${suite}
+
+#ifndef SDK_TEST_GROUPED
+int main() { return ${suite}::suite(); }
+#endif
 `)
   })
 })
 
 
 export {
+  directTestEmitted,
   TestDirect
 }

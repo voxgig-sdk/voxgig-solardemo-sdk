@@ -10,6 +10,7 @@ import {
   isConfigData,
   targetFeatures,
   templateSafe,
+  JSON_LANG,
 } from '@voxgig/sdkgen'
 
 
@@ -24,6 +25,8 @@ import {
   formatElixir,
   elixirString,
 } from './utility_elixir'
+
+import { LANG } from './Language_elixir'
 
 
 const Config = cmp(async function Config(props: any) {
@@ -53,7 +56,7 @@ const Config = cmp(async function Config(props: any) {
     each(f.plugin, (plugin: any) => {
       if (false === plugin.active || null == plugin.active) return
       for (const sym of Object.keys(plugin.def?.elixir || {})) {
-        syms.push(sym)
+        syms.push(sym.replace(/^ProjectName\./, Name + '.'))
       }
     })
     if (0 < syms.length) {
@@ -80,7 +83,7 @@ const Config = cmp(async function Config(props: any) {
 
   Folder({ name: 'lib' }, () => {
     const { def: configDef, json } = configDefinition(model, target.name)
-    const configJson = templateSafe('json', json)
+    const configJson = templateSafe(JSON_LANG, json)
     const asData = isConfigData(configJson, configReprSetting(model))
 
     const entityClean = configDef.entity
@@ -143,7 +146,8 @@ defmodule ${Name}.Config do
     if cached != nil and usable?(cached) do
       cached
     else
-      cfg = make_config()
+      # Kept: built inside a caller's struct scope, it would be freed with it.
+      cfg = Voxgig.Struct.keep(make_config())
       :persistent_term.put(@shared_key, cfg)
       cfg
     end
@@ -194,8 +198,8 @@ defmodule ${Name}.Config do
       // so a templated server URL described a different config either side of
       // the threshold. Same fix as dart, rust and zig.
       Content(`      },
-      "options" => ${templateSafe('elixir', formatElixir(configDef.options, 3))},
-      "entity" => ${templateSafe('elixir', formatElixir(entityClean, 3))}
+      "options" => ${templateSafe(LANG, formatElixir(configDef.options, 3))},
+      "entity" => ${templateSafe(LANG, formatElixir(entityClean, 3))}${constructEntries(configDef)}
     })
   end
 
@@ -212,7 +216,8 @@ defmodule ${Name}.Config do
     if cached != nil and usable?(cached) do
       cached
     else
-      cfg = make_config()
+      # Kept: built inside a caller's struct scope, it would be freed with it.
+      cfg = Voxgig.Struct.keep(make_config())
       :persistent_term.put(@shared_key, cfg)
       cfg
     end
@@ -229,6 +234,22 @@ ${featurePluginsBlock}end
     })
   })
 })
+
+
+
+// The servers a caller names, the options a client is refused without, the
+// options that set its credential, and the security schemes it can choose
+// between.
+function constructEntries(configDef: any): string {
+  return (null == configDef.servers ? '' :
+    `,\n      "servers" => ${templateSafe(LANG, formatElixir(configDef.servers, 3))}`) +
+    (null == configDef.credential ? '' :
+      `,\n      "credential" => ${formatElixir(configDef.credential, 3)}`) +
+    (null == configDef.needs ? '' :
+      `,\n      "needs" => ${formatElixir(configDef.needs, 3)}`) +
+    (null == configDef.schemes ? '' :
+      `,\n      "schemes" => ${templateSafe(LANG, formatElixir(configDef.schemes, 3))}`)
+}
 
 
 export {

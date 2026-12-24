@@ -1,6 +1,6 @@
 
-import { cmp, each, Content, canonToType, File, isAuthActive, entityIdField, entityOps, bodyNote, elixirAccessor, entityCollection, exampleVarName, matchExampleItems, requestExampleItems, featureDocs, fact, clientOptions, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, codecTier, canonToType, File, isAuthActive, entityIdField, entityOps, bodyNote, entityCollection, exampleVarName, matchExampleItems, requestExampleItems, featureDocs, fact, optionDocs, requiredItems, entityListVar } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefFiles, ReadmeRefOptions, ReadmeRefServers } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -9,6 +9,9 @@ import {
 
 // Type names come from the shared canonToType 'elixir' column (single source of truth).
 import { elixirLit, elixirListArgs, elixirString } from './utility_elixir'
+import { fileLang } from './fileexample_elixir'
+
+import { LANG, elixirAccessor } from './Language_elixir'
 
 
 const LIST_ALL = ' The match is optional — call `list(entity)` to list all records.'
@@ -53,9 +56,8 @@ const ReadmeRef = cmp(function ReadmeRef(props: any) {
 
   File({ name: 'REFERENCE.md' }, () => {
 
-    const OPTION_KIND: Record<string, string> = { string: 'String.t()', map: 'map()', list: 'list()' }
-    const optionRows = clientOptions(model)
-      .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const optionKeys = 0 === optionDocs(model, [], target).length ? '' :
+      'The keys `options` takes are listed under [Client options](#client-options).\n'
 
     Content(`# ${model.Name} ${target.title} SDK Reference
 
@@ -73,12 +75,11 @@ sdk = ${Name}.new(options)
 Create a new SDK client. \`options\` is a struct value node — build one from a
 native map with \`${Name}.Helpers.deep/1\`.
 
-**Options:**
+${optionKeys}`)
 
-| Name | Type | Description |
-| --- | --- | --- |
-${optionRows}
+    ReadmeRefServers({ target })
 
+    Content(`
 ### Constructors
 
 #### \`${Name}.test(testopts \\\\ nil, sdkopts \\\\ nil)\`
@@ -100,12 +101,14 @@ sdk = ${Name}.test()
       Content(`#### \`${Name}.${elixirAccessor(ent, entityCollection(model))}(client, entopts \\\\ nil)\`
 
 Create a \`${Name}.Entity.${ent.Name}\` handle.
+Its \`active\` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 `)
     })
 
 
-    Content(`#### \`options_map(client) :: map()\`
+    Content(`#### \`options(client) :: map()\`
 
 Return a deep copy of the current SDK options.
 
@@ -116,7 +119,7 @@ Return the SDK utility node.
 #### \`direct(client, fetchargs) :: map()\`
 
 Make a direct HTTP request to any API endpoint. Returns a result node with
-\`ok\`, \`status\`, \`headers\`, and \`data\` (or \`err\` on failure). This escape
+\`ok\`, \`status\`, \`headers\`, \`data\`, and \`text\` (or \`err\` on failure). This escape
 hatch never raises — branch on \`Voxgig.Struct.getprop(result, "ok")\`.
 
 **fetchargs keys:**
@@ -141,7 +144,7 @@ on error.
     // Entity reference sections
     publishedEntities.map((ent: any) => {
       const EName = ent.Name
-      const eVar = exampleVarName(ent.name, 'elixir')
+      const eVar = exampleVarName(ent.name, LANG)
       const eCall = elixirAccessor(ent, entityCollection(model))
       const opnames = entityOps(ent)
       const fields = Object.values(ent.fields || {})
@@ -177,7 +180,7 @@ ${eVar} = ${Name}.${eCall}(sdk)
         each(fields, (field: any) => {
           const req = field.r ? 'Yes' : 'No'
           const desc = fact(model.main[KIT], 'field')[ent.name]?.[field.n]?.desc.cell ?? ''
-          Content(`| \`${field.n}\` | \`${canonToType(field.t, 'elixir').replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
+          Content(`| \`${field.n}\` | \`${canonToType(field.t, LANG).replace(/\|/g, '\\|')}\` | ${req} | ${desc} |
 `)
         })
 
@@ -223,7 +226,7 @@ ${eVar} = ${Name}.Entity.${EName}.${opname}(${eVar}, ${arg})
           }
           else if ('list' === opname) {
             Content(`\`\`\`elixir
-${eVar}s = ${Name}.Entity.${EName}.list(${eVar}${elixirListArgs(ent, Name)})
+${entityListVar(eVar, LANG)} = ${Name}.Entity.${EName}.list(${eVar}${elixirListArgs(ent, Name)})
 \`\`\`
 
 `)
@@ -235,7 +238,7 @@ ${eVar}s = ${Name}.Entity.${EName}.list(${eVar}${elixirListArgs(ent, Name)})
 ${eVar} = ${Name}.Entity.${EName}.create(${eVar}, ${Name}.Helpers.deep(%{
 `)
             createItems.map((it: any) => {
-              Content(`  ${elixirString(it.name)} => ${elixirLit(it.type, 'example_' + it.name)},  # ${canonToType(it.type, 'elixir')}
+              Content(`  ${elixirString(it.name)} => ${elixirLit(it.type, 'example_' + it.name)},  # ${canonToType(it.type, LANG)}
 `)
             })
             Content(`}))
@@ -263,12 +266,18 @@ ${updateLines}  # ${'patch' === opname ? 'Only the fields to change' : 'Fields t
 
           if ('create' === opname || 'update' === opname || 'patch' === opname) {
             const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
               values: 'a binary',
+              source: 'a source made by `' + Name + '.Binary.bytes(data, name: name, type: type)`',
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
             })
             if ('' !== note) Content(note)
           }
         })
       }
+
+
+      ReadmeRefFiles({ target, entity: ent, lang: fileLang(model, ent, target) })
 
 
       // Common functions
@@ -300,6 +309,9 @@ Return the entity name.
 
 `)
     })
+
+
+    ReadmeRefOptions({ target })
 
 
     // Features section

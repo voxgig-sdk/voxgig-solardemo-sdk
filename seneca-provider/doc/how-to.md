@@ -31,7 +31,7 @@ Every resource this plugin covers is a Seneca entity under
 
 ```js
 const planets = await seneca
-  .entity('provider/voxgig-solardemo/planet')
+  .entity('provider', 'voxgig-solardemo', 'planet')
   .list$()
 ```
 
@@ -53,7 +53,7 @@ the parent's id; see [Work with nested entities](#work-with-nested-entities).
 
 ```js
 const planet = await seneca
-  .entity('provider/voxgig-solardemo/planet')
+  .entity('provider', 'voxgig-solardemo', 'planet')
   .load$('planet0')
 ```
 
@@ -62,7 +62,7 @@ it does not throw, so test the value rather than wrapping the call:
 
 ```js
 const missing = await seneca
-  .entity('provider/voxgig-solardemo/planet')
+  .entity('provider', 'voxgig-solardemo', 'planet')
   .load$('nosuch')
 
 if (null == missing) {
@@ -81,7 +81,7 @@ is a create:
 
 ```js
 const planet = await seneca
-  .entity('provider/voxgig-solardemo/planet')
+  .entity('provider', 'voxgig-solardemo', 'planet')
   .make$({ diameter: 100, kind: 'kind0', name: 'name0' })
   .save$()
 
@@ -101,7 +101,7 @@ load, change, save:
 
 ```js
 const planet = await seneca
-  .entity('provider/voxgig-solardemo/planet')
+  .entity('provider', 'voxgig-solardemo', 'planet')
   .load$('planet0')
 
 planet.diameter = 999
@@ -117,7 +117,7 @@ some merge, some replace.
 
 ```js
 await seneca
-  .entity('provider/voxgig-solardemo/planet')
+  .entity('provider', 'voxgig-solardemo', 'planet')
   .remove$('planet0')
 ```
 
@@ -140,16 +140,16 @@ the provider requires those keys on every command.
 For reads the keys go in the query; for writes they go in the data:
 
 ```js
-await seneca.entity('provider/voxgig-solardemo/moon').list$({ planet_id: 'planet0' })
+await seneca.entity('provider', 'voxgig-solardemo', 'moon').list$({ planet_id: 'planet0' })
 
-await seneca.entity('provider/voxgig-solardemo/moon')
+await seneca.entity('provider', 'voxgig-solardemo', 'moon')
   .load$({ planet_id: 'planet0', id: 'moon0' })
 
-await seneca.entity('provider/voxgig-solardemo/moon')
+await seneca.entity('provider', 'voxgig-solardemo', 'moon')
   .make$({ diameter: 100, kind: 'kind0', name: 'name0', planet_id: 'planet0' })
   .save$()
 
-await seneca.entity('provider/voxgig-solardemo/moon')
+await seneca.entity('provider', 'voxgig-solardemo', 'moon')
   .remove$({ planet_id: 'planet0', id: 'moon0' })
 ```
 
@@ -227,7 +227,7 @@ the provider configuration is the convention's shape, and stays empty:
 ```js
   .use('provider', {
     provider: {
-      voxgig-solardemo: {
+      'voxgig-solardemo': {
         keys: {
           apikey: { value: '' },
         },
@@ -316,7 +316,7 @@ and body, before anything leaves the process.
 Raw data becomes a Seneca entity again through `data$`:
 
 ```js
-const ent = seneca.entity('provider/voxgig-solardemo/planet').data$(res.data)
+const ent = seneca.entity('provider', 'voxgig-solardemo', 'planet').data$(res.data)
 ```
 
 ## Develop against a local SDK checkout

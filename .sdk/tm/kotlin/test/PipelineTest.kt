@@ -4,14 +4,20 @@ package KOTLINPACKAGE.sdktest
 // error and edge branches (missing spec/response/result, 4xx handling,
 // transport failures, feature add semantics, auth placement).
 
+import java.lang.management.ManagementFactory
+import java.lang.reflect.Modifier
+import java.util.Base64
+
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions
 import org.junit.jupiter.api.Test
 
 import KOTLINPACKAGE.core.Context
 import KOTLINPACKAGE.core.Entity
+import KOTLINPACKAGE.core.Helpers
 import KOTLINPACKAGE.core.Operation
 import KOTLINPACKAGE.core.VoxgigSolardemoSDK
 import KOTLINPACKAGE.core.Response
@@ -20,6 +26,7 @@ import KOTLINPACKAGE.core.SdkError
 import KOTLINPACKAGE.core.Spec
 import KOTLINPACKAGE.core.Utility
 import KOTLINPACKAGE.feature.BaseFeature
+import KOTLINPACKAGE.utility.Option
 import KOTLINPACKAGE.utility.struct.Struct
 import KOTLINPACKAGE.sdktest.FeatureHarness.fhErrCode
 import KOTLINPACKAGE.sdktest.FeatureHarness.fhMap
@@ -29,7 +36,7 @@ import KOTLINPACKAGE.sdktest.FeatureHarness.fhResponse
 class PipelineTest {
 
   private fun plClient(sdkopts: MutableMap<String, Any?>?): VoxgigSolardemoSDK {
-    return VoxgigSolardemoSDK.testSDK(null, sdkopts)
+    return VoxgigSolardemoSDK.testSDK(null, sdkopts?.let { RunnerSupport.atPath(it) })
   }
 
   private fun plCtx(client: VoxgigSolardemoSDK, utility: Utility, ctrl: MutableMap<String, Any?>?): Context {
@@ -45,25 +52,30 @@ class PipelineTest {
 
   // --- feature order ------------------------------------------------------
 
-  // resolveOpts runs makeOptions over an options.feature value (map or list)
-  // and returns the derived options so __derived__.featureorder can be
-  // asserted.
-  private fun resolveOpts(feature: Any?): MutableMap<String, Any?> {
+  // The options makeOptions resolves, and the context whose table holds the
+  // order it derives.
+  private data class Resolved(val opts: MutableMap<String, Any?>, val ctx: Context)
+
+  // resolveOpts runs makeOptions over an options.feature value (map or list).
+  // The config declares each feature named here: makeOptions refuses any other.
+  private fun resolveOpts(feature: Any?): Resolved {
     val client = plClient(null)
     val utility = client.getUtility()
     val options = linkedMapOf<String, Any?>("feature" to feature)
-    val cfg = linkedMapOf<String, Any?>("options" to linkedMapOf<String, Any?>())
+    val generated = linkedMapOf<String, Any?>()
+    for (name in listOf("cache", "metrics", "retry", "test")) generated[name] = linkedMapOf<String, Any?>()
+    val cfg = linkedMapOf<String, Any?>("options" to linkedMapOf<String, Any?>(), "feature" to generated)
     val ctxmap = linkedMapOf<String, Any?>()
     ctxmap["client"] = client
     ctxmap["utility"] = utility
-    ctxmap["options"] = options
+    ctxmap["options"] = RunnerSupport.atPath(options)
     ctxmap["config"] = cfg
     val ctx = utility.makeContext(ctxmap, client.getRootCtx())
-    return utility.makeOptions(ctx)
+    return Resolved(utility.makeOptions(ctx), ctx)
   }
 
-  private fun featureOrder(opts: MutableMap<String, Any?>): String {
-    val raw = Struct.getpath(opts, listOf("__derived__", "featureorder"))
+  private fun featureOrder(resolved: Resolved): String {
+    val raw = Option.option(resolved.ctx, Option.DERIVED.featureorder)
     val names = mutableListOf<String>()
     if (raw is List<*>) {
       for (o in raw) {
@@ -91,8 +103,8 @@ class PipelineTest {
     val o = resolveOpts(feature)
     assertEquals("metrics,test", featureOrder(o))
     // The list is normalized to a map for merge/init; opts are preserved.
-    assertEquals(true, Struct.getpath(o, listOf("feature", "metrics", "active")))
-    assertEquals(true, Struct.getpath(o, listOf("feature", "test", "active")))
+    assertEquals(true, Struct.getpath(o.opts, listOf("feature", "metrics", "active")))
+    assertEquals(true, Struct.getpath(o.opts, listOf("feature", "test", "active")))
   }
 
   @Test
@@ -274,6 +286,133 @@ class PipelineTest {
     assertEquals(0, (result.resdata as List<Any?>).size)
   }
 
+  // --- listed records -------------------------------------------------------
+
+  // The first entity the client makes, whatever this API names it.
+  private fun plAnEntity(client: VoxgigSolardemoSDK): Entity? {
+    for (accessor in VoxgigSolardemoSDK::class.java.methods.sortedBy { it.name }) {
+      val args = accessor.parameterTypes
+      if (Modifier.isStatic(accessor.modifiers) || 1 != args.size || Map::class.java != args[0] ||
+        !Entity::class.java.isAssignableFrom(accessor.returnType)) {
+        continue
+      }
+      val ent = accessor.invoke(client, null)
+      if (ent is Entity) {
+        return ent
+      }
+    }
+    return null
+  }
+
+  // A hook that records each name it fires, in front of the utility's own.
+  private fun plRecording(utility: Utility): MutableList<String> {
+    val fired = mutableListOf<String>()
+    val hook = utility.featureHook
+    utility.featureHook = { ctx, name ->
+      fired.add(name)
+      hook(ctx, name)
+    }
+    return fired
+  }
+
+  // These records as a list operation's result, shaped by makeResult.
+  private fun plListed(client: VoxgigSolardemoSDK, ent: Entity, records: MutableList<Any?>): List<Any?> {
+    val utility = client.getRootCtx().utility!!
+    val ctx = utility.makeContext(fhMap("opname", "list", "entity", ent), client.getRootCtx())
+    ctx.spec = Spec(stepSpecMap())
+    ctx.result = Result(fhMap("resdata", records))
+    return utility.makeResult(ctx).resdata as? List<Any?> ?: listOf()
+  }
+
+  // Whether an entity holds this utility, read off the entity.
+  private fun plHolds(ent: Any, utility: Utility): Boolean {
+    var c: Class<*>? = ent.javaClass
+    while (c != null) {
+      try {
+        val held = c.getDeclaredField("utility")
+        held.isAccessible = true
+        return utility === held.get(ent)
+      } catch (e: NoSuchFieldException) {
+        c = c.superclass
+      }
+    }
+    throw AssertionError(ent.javaClass.name + " holds no utility")
+  }
+
+  private fun plItems(): MutableList<Any?> =
+    mutableListOf(fhMap("id", "item0"), fhMap("id", "item1"), fhMap("id", "item2"))
+
+  @Test
+  fun listedRecordIsOneEntityOnTheClientUtilityWithEachHookOnce() {
+    val client = plClient(null)
+    val ent = plAnEntity(client)
+    Assumptions.assumeTrue(ent != null, "this SDK has no entity")
+    val utility = client.getRootCtx().utility!!
+    val fired = plRecording(utility)
+    val listed = plListed(client, ent!!, plItems())
+    val counts = listOf("PostConstructEntity", "SetData", "GetData").map { name -> fired.count { it == name } }
+    assertEquals(listOf(3, 3, 3), counts,
+      "PostConstructEntity, SetData and GetData fired " + counts + " times for 3 records")
+    assertEquals(3, listed.size)
+    for (i in listed.indices) {
+      assertTrue(plHolds(listed[i]!!, utility),
+        "listed record " + i + " holds a utility of its own, not the client's")
+      assertEquals(Struct.jsonify(plItems()[i]), Struct.jsonify((listed[i] as Entity).data()))
+    }
+  }
+
+  @Test
+  fun entitySeesAUtilityMemberTheClientSetsAfterTheEntityWasMade() {
+    val client = plClient(null)
+    val ent = plAnEntity(client)
+    Assumptions.assumeTrue(ent != null, "this SDK has no entity")
+    val fired = plRecording(client.getRootCtx().utility!!)
+    ent!!.data(fhMap("id", "item0"))
+    assertEquals(listOf("SetData", "GetData"), fired,
+      "expected SetData and GetData through the client's hook, got " + fired)
+  }
+
+  // A context's control and meta are never null, so each is made here by
+  // the context that cannot take it: one given a ctrl map, and one given
+  // every value of the base but its meta, with no base. The rounds
+  // alternate, so that only what differs is compared, however far the JIT
+  // has compiled the context.
+  @Test
+  fun contextMakesNoControlOrMetaItTakesFromItsBase() {
+    val bean = ManagementFactory.getThreadMXBean()
+    Assumptions.assumeTrue(bean is com.sun.management.ThreadMXBean && bean.isThreadAllocatedMemoryEnabled,
+      "this JVM counts no allocation per thread")
+    val counter = bean as com.sun.management.ThreadMXBean
+    val client = plClient(null)
+    val ent = plAnEntity(client)
+    Assumptions.assumeTrue(ent != null, "this SDK has no entity")
+    val base = client.getRootCtx()
+    val utility = base.utility!!
+    val taking = fhMap("entity", ent)
+    val ctrlmap = fhMap("entity", ent, "ctrl", linkedMapOf<String, Any?>())
+    val nobase = fhMap("entity", ent, "client", base.client, "utility", base.utility, "ctrl", base.ctrl,
+      "config", base.config, "entopts", base.entopts, "options", base.options, "cleancfg", base.cleancfg,
+      "shared", base.shared, "opmap", base.opmap, "point", base.point, "spec", base.spec,
+      "result", base.result, "response", base.response)
+    fun made(ctxmap: MutableMap<String, Any?>, from: Context?): Long {
+      val before = counter.currentThreadAllocatedBytes
+      for (i in 0 until 100) {
+        utility.makeContext(ctxmap, from)
+      }
+      return counter.currentThreadAllocatedBytes - before
+    }
+    var taken = Long.MAX_VALUE
+    var ctrl = Long.MAX_VALUE
+    var meta = Long.MAX_VALUE
+    for (round in 0 until 5) {
+      taken = minOf(taken, made(taking, base))
+      ctrl = minOf(ctrl, made(ctrlmap, base))
+      meta = minOf(meta, made(nobase, null))
+    }
+    assertTrue(taken < ctrl && taken < meta, "a context taking its base's control and meta allocated " +
+      taken + " bytes, one making its control " + ctrl + ", one making its meta " + meta)
+  }
+
   // --- makeRequest ----------------------------------------------------------
 
   private fun reqSpec(): Spec {
@@ -344,6 +483,37 @@ class PipelineTest {
     ctx.spec = reqSpec()
     utility.makeRequest(ctx)
     assertNotNull(ctx.ctrl.explain!!["fetchdef"], "expected explain.fetchdef recorded")
+  }
+
+  @Test
+  fun done_cleanedExplainKeepsTheBodySizeNeverASensitiveField() {
+    val field = "CANARY-PW-j4k8m2n6p0"
+    var sent: Any? = null
+    val client = plClient(null)
+    val utility = client.getUtility()
+    utility.fetcher = { _, _, fd ->
+      sent = fd["body"]
+      fhResponse(200, null, null)
+    }
+
+    val ctx = plCtx(client, utility, fhMap("explain", linkedMapOf<String, Any?>()))
+    val spec = reqSpec()
+    spec.method = "POST"
+    spec.body = fhMap("password", field, "title", "t")
+    ctx.spec = spec
+    utility.makeRequest(ctx)
+    val explain = ctx.ctrl.explain!!
+    explain["spec"] = spec
+    ctx.result = Result(fhMap("ok", true))
+    utility.done(ctx)
+    val body = sent
+    assertTrue(body is String && body.contains(field), "expected the transport to be handed the field, got $body")
+    assertFalse(explain.toString().contains(field), "the explain record carries the field: $explain")
+    @Suppress("UNCHECKED_CAST")
+    val fetchdef = explain["fetchdef"] as MutableMap<String, Any?>
+    assertEquals((body as String).length, fetchdef["bodySize"], "expected the body's size")
+    assertFalse(fetchdef.containsKey("body"), "expected no body, got $fetchdef")
+    assertEquals("POST", fetchdef["method"])
   }
 
   // --- done / makeError -------------------------------------------------------
@@ -483,9 +653,34 @@ class PipelineTest {
     return Spec(m)
   }
 
+  // A client that signs leaves the credential to the hmac feature, so these
+  // cases run on the scheme keyed pins, and skip where the API declares none.
+  private fun authKeyed(sdkopts: MutableMap<String, Any?>): MutableMap<String, Any?> {
+    val pinned = RunnerSupport.keyed(sdkopts)
+    Assumptions.assumeTrue(null != pinned, RunnerSupport.UNKEYED)
+    return pinned!!
+  }
+
+  private fun authScheme(sdkopts: Map<String, Any?>): Any? = Helpers.toMapAny(sdkopts["auth"])?.get("scheme")
+
+  // The scheme decides what goes out: a key or a token as it is, HTTP Basic
+  // the user and password joined and base64-encoded (RFC 7617).
+  private fun basic(sdkopts: Map<String, Any?>?): Boolean =
+    "basic" == RunnerSupport.schemeOf(RunnerSupport.atPath(sdkopts ?: mapOf()))?.get("kind")
+
+  private fun sent(sdkopts: Map<String, Any?>?, key: String, pass: String? = null): String =
+    if (basic(sdkopts)) Base64.getEncoder().encodeToString("$key:${pass ?: ""}".toByteArray(Charsets.UTF_8)) else key
+
+  // The credential the first scheme binds, with auth options of the test's own.
+  private fun authOpts(key: Any?, auth: MutableMap<String, Any?>, pass: Any? = null): MutableMap<String, Any?> {
+    val opts = RunnerSupport.credential(key, pass)
+    opts["auth"] = auth
+    return opts
+  }
+
   @Test
   fun prepareAuth_guardsMissingSpec() {
-    val client = plClient(fhMap("apikey", "K"))
+    val client = plClient(RunnerSupport.credential("K"))
     val utility = client.getUtility()
     val ctx = plCtx(client, utility, null)
     ctx.spec = null
@@ -493,31 +688,34 @@ class PipelineTest {
   }
 
   @Test
-  fun prepareAuth_apikeyWithPrefixSpaceJoined() {
-    val cred = AuthCredential.discover()
-    val client = plClient(fhMap("apikey", "K", "auth", fhMap("prefix", "Bearer", "basic", false)))
+  fun prepareAuth_credentialWithPrefixSpaceJoined() {
+    val sdkopts = authKeyed(authOpts("K", fhMap("prefix", "Bearer")))
+    val cred = AuthCredential.discover(authScheme(sdkopts))
+    val client = plClient(sdkopts)
     val utility = client.getUtility()
     val ctx = plCtx(client, utility, null)
     ctx.spec = authSpec(null)
     utility.prepareAuth(ctx)
-    assertEquals(AuthCredential.expected(cred, "Bearer", "K"), AuthCredential.actual(ctx.spec!!, cred))
+    assertEquals(AuthCredential.expected(cred, "Bearer", sent(sdkopts, "K")), AuthCredential.actual(ctx.spec!!, cred))
   }
 
   @Test
-  fun prepareAuth_rawApikeyEmptyPrefixAsIs() {
-    val cred = AuthCredential.discover()
-    val client = plClient(fhMap("apikey", "K", "auth", fhMap("prefix", "", "basic", false)))
+  fun prepareAuth_rawCredentialEmptyPrefixAsIs() {
+    val sdkopts = authKeyed(authOpts("K", fhMap("prefix", "")))
+    val cred = AuthCredential.discover(authScheme(sdkopts))
+    val client = plClient(sdkopts)
     val utility = client.getUtility()
     val ctx = plCtx(client, utility, null)
     ctx.spec = authSpec(null)
     utility.prepareAuth(ctx)
-    assertEquals(AuthCredential.expected(cred, "", "K"), AuthCredential.actual(ctx.spec!!, cred))
+    assertEquals(AuthCredential.expected(cred, "", sent(sdkopts, "K")), AuthCredential.actual(ctx.spec!!, cred))
   }
 
   @Test
-  fun prepareAuth_emptyApikeyDropsHeader() {
-    val cred = AuthCredential.discover()
-    val client = plClient(fhMap("apikey", "", "auth", fhMap("prefix", "Bearer", "basic", false)))
+  fun prepareAuth_emptyCredentialDropsHeader() {
+    val sdkopts = authKeyed(authOpts("", fhMap("prefix", "Bearer")))
+    val cred = AuthCredential.discover(authScheme(sdkopts))
+    val client = plClient(sdkopts)
     val utility = client.getUtility()
     val ctx = plCtx(client, utility, null)
     ctx.spec = AuthCredential.seed(cred)
@@ -526,13 +724,13 @@ class PipelineTest {
   }
 
   @Test
-  fun prepareAuth_missingApikeyDropsHeader() {
-    val cred = AuthCredential.discover()
-    val client = plClient(fhMap("auth", fhMap("prefix", "Bearer", "basic", false)))
-    val options = client.optionsMap()
-    val apikey = options["apikey"]
-    if (apikey is String && "" != apikey) {
-      // SDK options carry a configured apikey; case not reproducible here.
+  fun prepareAuth_missingCredentialDropsHeader() {
+    val sdkopts = authKeyed(fhMap("auth", fhMap("prefix", "Bearer")))
+    val cred = AuthCredential.discover(authScheme(sdkopts))
+    val client = plClient(sdkopts)
+    if (RunnerSupport.slotIds(RunnerSupport.schemeOf(RunnerSupport.atPath(sdkopts)))
+        .any { Option.walk(client.options(), Option.OPTION.getValue(it).path).let { v -> v is String && "" != v } }) {
+      // SDK options carry a configured credential; case not reproducible here.
       return
     }
     val utility = client.getUtility()
@@ -543,18 +741,75 @@ class PipelineTest {
   }
 
   @Test
-  fun prepareAuth_publicApiNoAuthBlockDropsHeader() {
-    val cred = AuthCredential.discover()
-    val client = plClient(fhMap("apikey", "K"))
-    val options = client.optionsMap()
-    if (options["auth"] != null) {
-      // Option validation supplies an auth shape for this SDK.
-      return
-    }
+  fun prepareAuth_authOffDropsHeader() {
+    val sdkopts = authKeyed(authOpts("K", fhMap("active", false)))
+    val cred = AuthCredential.discover(authScheme(sdkopts))
+    val client = plClient(sdkopts)
     val utility = client.getUtility()
     val ctx = plCtx(client, utility, null)
     ctx.spec = AuthCredential.seed(cred)
     utility.prepareAuth(ctx)
     assertFalse(AuthCredential.contains(ctx.spec!!, cred), "expected credential dropped")
+  }
+
+  // HTTP Basic joins the user with a password, which may be empty (RFC 7617):
+  // Lob documents its key as the user with a blank password.
+  @Test
+  fun prepareAuth_basicSendsTheUserWithABlankPassword() {
+    if (!basic(null)) return
+    val cred = AuthCredential.discover(null)
+    assertTrue(null != cred && "headers" == cred.bag && "" == cred.pair,
+      "the probe found no HTTP Basic credential in a header, where this SDK's first scheme is HTTP Basic: $cred")
+    val placed = { key: String, pass: String?, seed: Boolean ->
+      val client = plClient(authOpts(key, fhMap("prefix", "Basic"), pass))
+      val utility = client.getUtility()
+      val ctx = plCtx(client, utility, null)
+      ctx.spec = if (seed) AuthCredential.seed(cred) else authSpec(null)
+      utility.prepareAuth(ctx)
+      AuthCredential.actual(ctx.spec!!, cred)
+    }
+    assertEquals("Basic " + sent(null, "K", "S"), placed("K", "S", false))
+    assertEquals("Basic " + sent(null, "K"), placed("K", null, false))
+    assertEquals("Basic " + sent(null, "K"), placed("K", "", false))
+    assertEquals(null, placed("", "S", true))
+  }
+
+  // --- makePoint: allow.op ---------------------------------------------------
+
+  private fun plPoint(allow: String, reqmatch: MutableMap<String, Any?>, points: MutableList<Any?>): Any? {
+    val client = plClient(null)
+    val utility = client.getUtility()
+    val ctx = plCtx(client, utility, null)
+    ctx.op = Operation(fhMap("name", "load", "entity", "episode", "input", "match", "points", points))
+    // Options of its own, read as given: a context with no table.
+    ctx.optable = null
+    ctx.options = RunnerSupport.atPath(fhMap("allow", fhMap("op", mutableListOf<Any?>(allow))))
+    ctx.reqmatch = reqmatch
+    ctx.match = linkedMapOf()
+    return try {
+      utility.makePoint(ctx)
+    } catch (e: SdkError) {
+      e.code
+    }
+  }
+
+  @Test
+  fun makePoint_allowListEntryMayNameAnAction() {
+    val plain = fhMap("method", "GET", "parts", mutableListOf<Any?>("episode", "{id}"),
+      "select", fhMap("exist", mutableListOf<Any?>("id")))
+    val audio = fhMap("method", "GET", "parts", mutableListOf<Any?>("episode", "{id}", "audio"),
+      "select", fhMap("exist", mutableListOf<Any?>("id"), "\$action", "audio"))
+    val points = mutableListOf<Any?>(plain, audio)
+    val record = fhMap("id", "e1")
+    val action = fhMap("\$action", "audio", "id", "e1")
+
+    assertTrue(audio === plPoint("episode.load:audio", action, points))
+    assertEquals("point_op_allow", plPoint("episode.load:audio", record, points))
+    assertTrue(audio === plPoint("Episode.Load:AUDIO", action, points))
+    assertEquals("point_op_allow", plPoint("episode.load:video", action, points))
+    assertTrue(audio === plPoint("episode.load", action, points))
+    assertTrue(audio === plPoint("load", action, points))
+    assertTrue(plain === plPoint("load", record, points))
+    assertEquals("point_op_allow", plPoint("list", record, points))
   }
 }

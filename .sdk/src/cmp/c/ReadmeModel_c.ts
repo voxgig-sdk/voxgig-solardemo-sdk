@@ -1,5 +1,8 @@
 
-import { cmp, each, Content, isAuthActive, fact, clientOptions, entityOps, entityPath, introOps } from '@voxgig/sdkgen'
+import {
+  cmp, each, Content, isAuthActive, fact, optionDocs, entityOps, entityPath, introOps, optionPath,
+  serverVariableOption,
+} from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -32,14 +35,14 @@ const ReadmeModel = cmp(function ReadmeModel(props: any) {
     .filter((o) => opUnion.has(o)).map((o) => opRowDefs[o] + '\n').join('')
   const listResult = opUnion.has('list') ? ', and `list` a `NULL`-terminated array\nof entities, one per record' : ''
 
-  // A closed value union holds no feature instance, so there is no `extend`.
-  const OPTION_KIND: Record<string, string> = { string: 'string', map: 'map', list: '' }
-  const optionRows = clientOptions(model).filter((o: any) => 'extend' !== o.name)
-    .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+  // A closed value union holds no feature instance or function: no `extend` or `utility`.
+  const optionRows = optionDocs(model, ['extend', 'utility'], target)
+    .map((o: any) => '| `' + o.name + '` | ' + o.typeCell + ' | ' + o.desc + ' |\n').join('')
   const required = fact(model.main[KIT], 'server').filter((v: any) => v.required)
     .map((v: any) => '`' + v.name + '`')
-  const refusal = 0 === required.length ? '' : `
-Construction refuses \`options\` without a \`server\` value for ${required.join(' or ')}:
+  const server = optionPath(model, serverVariableOption(model))
+  const refusal = 0 === required.length || null == server ? '' : `
+Construction refuses \`options\` without a \`${server}\` value for ${required.join(' or ')}:
 \`${ident}_sdk_new\` returns \`NULL\` and sets \`*err\` to a \`PNError\` whose
 \`code\` is \`server_var_required\` and whose message names the variable.
 `
@@ -109,7 +112,10 @@ it returns a result map you branch on via \`getp(result, "ok")\`:
 | \`status\` | \`number\` | HTTP status code. |
 | \`headers\` | \`map\` | Response headers. |
 | \`data\` | \`any\` | Parsed JSON response body. |
+| \`text\` | \`string\` | Response body as received, before parsing. |
 
+\`text\` is empty when the response has no body, and absent when the body is
+bytes rather than text or the client is in test mode.
 On error, \`ok\` is \`false\` and \`err\` carries the error value.
 
 `)

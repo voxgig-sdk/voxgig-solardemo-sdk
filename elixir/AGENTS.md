@@ -50,13 +50,13 @@ listed here: customise that and regenerate.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | `.sdk/tm/elixir/lib/projectname/feature/debug.ex` | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | `.sdk/tm/elixir/lib/projectname/feature/debug.ex` | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | `.sdk/tm/elixir/lib/projectname/feature/idempotency.ex` | `PreRequest` |
 | **metrics** — Metrics | `.sdk/tm/elixir/lib/projectname/feature/metrics.ex` | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | `.sdk/tm/elixir/lib/projectname/feature/paging.ex` | `PreRequest`, `PreResult` |
 | **ratelimit** — Rate limiting | `.sdk/tm/elixir/lib/projectname/feature/ratelimit.ex` | — |
 | **retry** — Retry | `.sdk/tm/elixir/lib/projectname/feature/retry.ex` | — |
-| **secrets** — Secrets | `.sdk/tm/elixir/lib/projectname/feature/secrets/` | `PreSpec` |
+| **secrets** — Secrets | `.sdk/tm/elixir/lib/projectname/feature/secrets.ex` | `PreSpec` |
 | **test** — Test transport | `.sdk/tm/elixir/lib/projectname/feature/test.ex` | `GetData`, `GetMatch`, `PostConstruct`, `PostConstructEntity`, `PrePoint`, `PreRequest`, `PreResponse`, `PreResult`, `PreSpec`, `SetData`, `SetMatch` |
 | **timeout** — Timeout | `.sdk/tm/elixir/lib/projectname/feature/timeout.ex` | — |
 

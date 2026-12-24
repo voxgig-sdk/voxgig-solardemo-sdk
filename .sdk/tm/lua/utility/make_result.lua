@@ -1,5 +1,8 @@
 -- VoxgigSolardemo SDK utility: make_result
 
+---@param ctx VoxgigSolardemoContext
+---@return VoxgigSolardemoResult?
+---@return VoxgigSolardemoError?
 local function make_result_util(ctx)
   if ctx.out["result"] ~= nil then
     return ctx.out["result"], nil

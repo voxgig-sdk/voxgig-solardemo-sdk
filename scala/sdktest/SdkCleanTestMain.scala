@@ -5,16 +5,22 @@
 // the same for a body of bytes. With clean off the canary MUST show.
 // Run: scala-cli run . --main-class SdkCleanTestMain
 
-import java.io.{ByteArrayInputStream, InputStream, PrintWriter, StringWriter}
-import java.lang.reflect.{Method, Modifier}
-import java.net.URLEncoder
+import java.io.{ByteArrayInputStream, IOException, InputStream, PrintWriter, StringWriter}
+import java.lang.reflect.{InvocationTargetException, Method, Modifier}
+import java.net.{Authenticator, CookieHandler, ProxySelector, URI, URLEncoder}
+import java.net.http.{HttpClient, HttpHeaders, HttpRequest, HttpResponse}
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
-import java.util.{ArrayList, Base64, LinkedHashMap, List => JList, Map => JMap}
+import java.time.Duration
+import java.util.{ArrayList, Base64, LinkedHashMap, Optional, TreeMap, List => JList, Map => JMap}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, Executor, Flow}
 import java.util.function.{Consumer, Supplier}
+import javax.net.ssl.{SSLContext, SSLParameters, SSLSession}
 import java.util.logging.{Handler, Level, LogRecord, Logger}
 
 import voxgig.voxgigsolardemosdk.core.{Config, Context, Helpers, Response, Result, SdkEntity, SdkError, Spec, VoxgigSolardemoSDK}
 import voxgig.voxgigsolardemosdk.feature.BaseFeature
+import voxgig.voxgigsolardemosdk.utility.OptionUtility
 import voxgig.voxgigsolardemosdk.utility.struct.Struct
 
 object SdkCleanTestMain {
@@ -24,10 +30,18 @@ object SdkCleanTestMain {
   private val AUTH_WHERE = "header"
   private val AUTH_NAME = "authorization"
 
-  private val CANARY_APIKEY = "CANARY-APIKEY-k9x2m7q4p1"
+  private val CANARY_CREDENTIAL = "CANARY-APIKEY-k9x2m7q4p1"
   private val CANARY_SECRET = "CANARY-SECRET-w3e8r5t2y6"
   private val CANARY_HEADER = "CANARY-HEADER-z1x4c7v0b3"
   private val CANARY_VALUE = "CANARY-VALUE-n5m8b2v9c4"
+
+  // The options the client's scheme binds, its credential's first.
+  private lazy val KEYS: List[String] = SdkTestSupport.slotIds(SdkTestSupport.schemeOf())
+
+  // The values a sweep's client registers. Where the client takes no
+  // credential, nothing else registers the credential canary the scenarios quote.
+  private lazy val VALUES: JList[Object] =
+    SdkTestSupport.jl((CANARY_VALUE :: (if (KEYS.isEmpty) List(CANARY_CREDENTIAL) else Nil))*)
 
   private val MASK = "[redacted]"
 
@@ -36,9 +50,9 @@ object SdkCleanTestMain {
 
   // Every form a canary can travel in.
   private val FORMS: List[String] =
-    List(CANARY_APIKEY, CANARY_SECRET, CANARY_HEADER, CANARY_VALUE)
+    List(CANARY_CREDENTIAL, CANARY_SECRET, CANARY_HEADER, CANARY_VALUE)
       .flatMap(v => List(v, b64(v), URLEncoder.encode(v, StandardCharsets.UTF_8))) :+
-      b64(CANARY_APIKEY + ":" + CANARY_SECRET)
+      b64(CANARY_CREDENTIAL + ":" + CANARY_SECRET)
 
   // The marker a body of bytes carries.
   private val CONTENT = "CANARY-CONTENT-b7n3v9x1c5"
@@ -60,6 +74,32 @@ object SdkCleanTestMain {
   private def om(kv: (String, Object)*): JMap[String, Object] = SdkTestSupport.om(kv*)
   private def I(n: Int): java.lang.Integer = java.lang.Integer.valueOf(n)
   private def B(b: Boolean): java.lang.Boolean = java.lang.Boolean.valueOf(b)
+
+  // Every string a value holds, private fields included, as a debugger shows them.
+  private def dump(v: Any, depth: Int = 0): String =
+    if (v == null || 12 < depth) ""
+    else v match {
+      case s: String => s
+      case m: JMap[_, _] =>
+        val out = new StringBuilder("{")
+        val it = m.entrySet().iterator()
+        while (it.hasNext) {
+          val e = it.next()
+          out.append(dump(e.getKey, depth + 1)).append('=').append(dump(e.getValue, depth + 1)).append(' ')
+        }
+        out.append('}').toString
+      case l: java.lang.Iterable[_] =>
+        val out = new StringBuilder("[")
+        val it = l.iterator()
+        while (it.hasNext) out.append(dump(it.next(), depth + 1)).append(' ')
+        out.append(']').toString
+      case _ if v.getClass.getName.startsWith("java.") || v.getClass.getName.startsWith("scala.") =>
+        String.valueOf(v)
+      case _ =>
+        v.getClass.getDeclaredFields.filter(f => !Modifier.isStatic(f.getModifiers)).map { f =>
+          try { f.trySetAccessible(); dump(f.get(v), depth + 1) } catch { case _: Exception => "" }
+        }.mkString("{", " ", "}")
+    }
 
   private def hasFeature(name: String): Boolean = {
     val fm = Helpers.toMapAny(Config.sharedConfig().get("feature"))
@@ -177,7 +217,7 @@ object SdkCleanTestMain {
   final class StreamThrowFeature extends BaseFeature("streamthrow", "0.0.1", true) {
     override def preDone(ctx: Context): Unit = {
       val failing: Supplier[java.util.Iterator[Object]] = () => new java.util.Iterator[Object] {
-        override def hasNext: Boolean = throw new RuntimeException("stream saw " + CANARY_APIKEY)
+        override def hasNext: Boolean = throw new RuntimeException("stream saw " + CANARY_CREDENTIAL)
         override def next(): Object = throw new NoSuchElementException()
       }
       ctx.result.stream = failing
@@ -238,10 +278,22 @@ object SdkCleanTestMain {
         "unreadable" -> B(true))
     })
 
-  // Offline, as every generated suite is: the test OPTION resolves a required
-  // server variable to test-<name>, and installs no transport.
+  // Offline, as every generated suite is: test mode resolves a required
+  // server variable to test-<name>, and with the test feature off the
+  // scenario's own transport answers.
   private def offline(opts: JMap[String, Object]): JMap[String, Object] = {
     val out = new LinkedHashMap[String, Object](opts)
+    if (hasFeature("test")) {
+      val feature = new LinkedHashMap[String, Object]()
+      val was = Helpers.toMapAny(opts.get("feature"))
+      if (was != null) feature.putAll(was)
+      val test = new LinkedHashMap[String, Object]()
+      test.put("active", B(false))
+      val had = Helpers.toMapAny(feature.get("test"))
+      if (had != null) test.putAll(had)
+      feature.put("test", test)
+      out.put("feature", feature)
+    }
     out.put("test", om("active" -> B(true)))
     out
   }
@@ -249,14 +301,27 @@ object SdkCleanTestMain {
   // A client the sweep cannot build leaves nothing swept: a harness error, not
   // a leak.
   private def construct(opts: JMap[String, Object]): VoxgigSolardemoSDK =
-    try new VoxgigSolardemoSDK(offline(opts))
+    try SdkTestSupport.extendedClient(offline(opts))
     catch {
       case e: RuntimeException => throw new IllegalStateException(
         "clean harness: the client could not be constructed, so nothing was swept: " + e.getMessage, e)
     }
 
-  private def makeSdk(scenario: Scenario, sinks: ArrayList[Sink], cleanopts: JMap[String, Object],
-      extra: BaseFeature = null, auth: JMap[String, Object] = null): VoxgigSolardemoSDK = {
+  // A signing scheme places no credential in the request: its signature is
+  // written on the transport's own copy, which no diagnostic reads.
+  private lazy val signs: Boolean = {
+    val sdk = construct(SdkTestSupport.credential(CANARY_CREDENTIAL, CANARY_SECRET))
+    val name = Struct.getpath(SdkTestSupport.atHome(sdk.options()), java.util.List.of("auth", "scheme"))
+    val schemes = sdk.getRootCtx().config.get("schemes") match {
+      case l: JList[_] => l.toArray.toList
+      case _ => Nil
+    }
+    schemes.exists(s => name != null && name == Struct.getprop(s, "name") &&
+      "hmac" == Struct.getprop(s, "kind"))
+  }
+
+  // Every diagnostic feature this SDK ships, each with a capturing sink.
+  private def diagnostics(sinks: ArrayList[Sink]): JMap[String, Object] = {
     def capture(name: String): Consumer[Object] = (rec: Object) => collect(sinks, name, rec)
 
     val feature = new LinkedHashMap[String, Object]()
@@ -271,23 +336,27 @@ object SdkCleanTestMain {
       })
       feature.put("log", om("active" -> B(true), "logger" -> logger))
     }
-    if (hasFeature("debug")) feature.put("debug", om("active" -> B(true), "onEntry" -> capture("debug")))
+    if (hasFeature("debug")) feature.put("debug", om("active" -> B(true), "trace" -> B(true), "sink" -> capture("debug")))
     if (hasFeature("audit")) feature.put("audit", om("active" -> B(true), "sink" -> capture("audit")))
     if (hasFeature("telemetry")) feature.put("telemetry", om("active" -> B(true), "exporter" -> capture("telemetry")))
     if (hasFeature("cost")) feature.put("cost", om("active" -> B(true), "sink" -> capture("cost")))
     if (hasFeature("metrics")) feature.put("metrics", om("active" -> B(true)))
     if (hasFeature("clienttrack")) feature.put("clienttrack", om("active" -> B(true)))
+    feature
+  }
+
+  private def makeSdk(scenario: Scenario, sinks: ArrayList[Sink], cleanopts: JMap[String, Object],
+      extra: BaseFeature = null, auth: JMap[String, Object] = null): VoxgigSolardemoSDK = {
+    val feature = diagnostics(sinks)
 
     val clean = new LinkedHashMap[String, Object]()
-    clean.put("values", CANARY_VALUE)
+    clean.put("values", VALUES)
     if (cleanopts != null) clean.putAll(cleanopts)
 
     val fetcher: (Context, String, JMap[String, Object]) => Object =
       (_, url, fetchdef) => scenario.respond(url, fetchdef)
 
-    val opts = new LinkedHashMap[String, Object]()
-    opts.put("apikey", CANARY_APIKEY)
-    opts.put("secret", CANARY_SECRET)
+    val opts = SdkTestSupport.credential(CANARY_CREDENTIAL, CANARY_SECRET)
     opts.put("headers", om("X-Custom-Token" -> CANARY_HEADER))
     opts.put("clean", clean)
     opts.put("feature", feature)
@@ -350,6 +419,10 @@ object SdkCleanTestMain {
               }
             case _ =>
           }
+          Struct.getprop(Struct.getprop(point, "select"), "exist") match {
+            case keys: JList[_] => keys.toArray.foreach(k => out.putIfAbsent(String.valueOf(k), "p1"))
+            case _ =>
+          }
         }
       case _ =>
     }
@@ -361,7 +434,8 @@ object SdkCleanTestMain {
   private def usableOp(): Target = {
     val plainFetch: (Context, String, JMap[String, Object]) => Object =
       (_, _, _) => response(200, om("id" -> "i1"), null)
-    val plain = construct(om("apikey" -> CANARY_APIKEY, "utility" -> om("fetcher" -> plainFetch)))
+    val plain = construct(SdkTestSupport.merge(SdkTestSupport.credential(CANARY_CREDENTIAL),
+      om("utility" -> om("fetcher" -> plainFetch))))
     val entities = Helpers.toMapAny(Config.sharedConfig().get("entity"))
     if (entities == null) return null
     val rank = Map("list" -> 0, "load" -> 1)
@@ -398,7 +472,7 @@ object SdkCleanTestMain {
   // The first operation with a point that sends a raw body the model marks
   // binary, with every path parameter of that point filled in.
   private def binaryOp(): Target = {
-    val client = construct(om("apikey" -> CANARY_APIKEY))
+    val client = construct(SdkTestSupport.credential(CANARY_CREDENTIAL))
     val entities = Helpers.toMapAny(Config.sharedConfig().get("entity"))
     if (entities == null) return null
     var found: Target = null
@@ -470,7 +544,7 @@ object SdkCleanTestMain {
   private def sweep(rep: SdkTestReport): Unit = {
     val target = usableOp()
     if (target == null) {
-      println("clean: skipped: " + NO_OP)
+      println("SKIP clean-no-credential-leaves-the-sdk: " + NO_OP)
       return
     }
 
@@ -499,17 +573,19 @@ object SdkCleanTestMain {
     // out whichever name prepareAuth placed.
     drive(makeSdk(SCENARIOS.head, sinks, null, auth = om("name" -> "zzcred")), target, null, sinks)
 
-    // A credential mistyped as a map. Validation here collects its errors
-    // rather than throwing, so there is no rejection to sweep: sweep the
-    // client it built, an operation it runs, and a message quoting the value.
-    val fetch404: (Context, String, JMap[String, Object]) => Object =
-      (_, url, fetchdef) => SCENARIOS(1).respond(url, fetchdef)
-    val mistyped = new VoxgigSolardemoSDK(offline(om("apikey" -> om("value" -> CANARY_APIKEY),
-      "clean" -> om("values" -> CANARY_VALUE), "utility" -> om("fetcher" -> fetch404))))
-    collect(sinks, "mistyped", mistyped)
-    drive(mistyped, target, null, sinks)
-    collect(sinks, "mistyped:quoted",
-      mistyped.getUtility().clean(mistyped.getRootCtx(), "found map: " + CANARY_APIKEY))
+    // A credential mistyped as a map is rejected by validation, whose message
+    // quotes the value it rejected; with and without a clean block.
+    for (cleanblock <- if (KEYS.isEmpty) Nil else List(om("clean" -> om("values" -> SdkTestSupport.jl(CANARY_VALUE))), om())) {
+      val rejected =
+        try {
+          new VoxgigSolardemoSDK(SdkTestSupport.atPath(offline(SdkTestSupport.merge(
+            SdkTestSupport.credential(om("value" -> CANARY_CREDENTIAL)), cleanblock))))
+          null
+        }
+        catch { case e: RuntimeException => e }
+      rep.check("clean.mistyped", rejected != null, "a credential mistyped as a map should be rejected")
+      if (rejected != null) collect(sinks, "rejected", rejected)
+    }
 
     // An exception a feature hook throws, quoting the request, skips makeError.
     for (unexpected <- List(false, true)) {
@@ -552,6 +628,15 @@ object SdkCleanTestMain {
     val coded = probe.getUtility().clean(probe.getRootCtx(), new SdkError("code_" + CANARY_VALUE, "coded", null))
     collect(sinks, "coded", coded)
 
+    // The clean registry holds every credential in plain form, and is no option.
+    val held = SdkTestSupport.atHome(construct(SdkTestSupport.credential(CANARY_CREDENTIAL)).options())
+    val helddump = dump(held)
+    if (KEYS.nonEmpty) rep.check("clean.options-credential",
+      CANARY_CREDENTIAL == OptionUtility.walk(held, KEYS.head), "options() lost the caller's credential")
+    rep.check("clean.options-registry",
+      leaks(helddump.replaceFirst(java.util.regex.Pattern.quote(CANARY_CREDENTIAL), "")).isEmpty,
+      "options() carries a credential beyond the option the caller set: " + helddump)
+
     val all = sinks.toArray(new Array[Sink](0)).toList
     val leaked = all.map(s => (s.name, leaks(s.text))).filter(l => l._2.nonEmpty)
 
@@ -569,7 +654,7 @@ object SdkCleanTestMain {
         rep.eqI("clean.404-status", 404, nf.status)
         val specm = Helpers.toMapAny(nf.spec)
         val spec = if (specm == null) new LinkedHashMap[String, Object]() else specm
-        if (!AUTH_SUPPRESSED) {
+        if (!AUTH_SUPPRESSED && !signs) {
           if ("query" == AUTH_WHERE) {
             rep.eq("clean.query-masked", MASK, header(spec.get("query"), AUTH_NAME))
           } else if ("cookie" == AUTH_WHERE) {
@@ -602,7 +687,7 @@ object SdkCleanTestMain {
   private def sensitivity(rep: SdkTestReport): Unit = {
     val target = usableOp()
     if (target == null) {
-      println("clean: skipped: " + NO_OP)
+      println("SKIP clean-the-sweep-can-see-a-leak: " + NO_OP)
       return
     }
 
@@ -623,11 +708,11 @@ object SdkCleanTestMain {
     rep.check("clean.off.shows-canary", leaked.nonEmpty,
       "with clean off, nothing showed the canary: the sweep is blind")
 
-    if (!AUTH_SUPPRESSED) err match {
+    if (!AUTH_SUPPRESSED && !signs) err match {
       case e: SdkError =>
         val text = Struct.jsonify(plain(e.spec))
         rep.check("clean.off.raw-spec",
-          text.contains(CANARY_APIKEY) || text.contains(b64(CANARY_APIKEY + ":" + CANARY_SECRET)),
+          text.contains(CANARY_CREDENTIAL) || text.contains(b64(CANARY_CREDENTIAL + ":" + CANARY_SECRET)),
           "the raw spec should carry the credential when clean is off")
       case _ =>
     }
@@ -636,7 +721,7 @@ object SdkCleanTestMain {
   private def contentSweep(rep: SdkTestReport): Unit = {
     val target = binaryOp()
     if (target == null) {
-      println("clean: skipped: " + NO_BINARY_OP)
+      println("SKIP clean-no-body-of-bytes-leaves-the-sdk: " + NO_BINARY_OP)
       return
     }
 
@@ -696,7 +781,11 @@ object SdkCleanTestMain {
       rep.check(name + ".explained", explained != null, "the explain record is missing")
       if (explained != null) {
         rep.eq(name + ".explain-spec", desc, bodyOf(explained.get("spec")))
-        rep.eq(name + ".explain-fetch", desc, bodyOf(explained.get("fetchdef")))
+        // The explained fetch keeps the size of what was sent, never the body.
+        val fetched = Helpers.toMapAny(explained.get("fetchdef"))
+        rep.check(name + ".explain-fetch", fetched != null && !fetched.containsKey("body"),
+          "the explained fetch keeps the body: " + fetched)
+        if (fetched != null) rep.eq(name + ".explain-fetch-size", I(CONTENT_BYTES.length), fetched.get("bodySize"))
       }
     }
 
@@ -738,7 +827,7 @@ object SdkCleanTestMain {
   private def contentSensitivity(rep: SdkTestReport): Unit = {
     val target = binaryOp()
     if (target == null) {
-      println("clean: skipped: " + NO_BINARY_OP)
+      println("SKIP clean-the-sweep-can-see-a-body: " + NO_BINARY_OP)
       return
     }
 
@@ -757,7 +846,7 @@ object SdkCleanTestMain {
   private def responseSweep(rep: SdkTestReport): Unit = {
     val target = usableOp()
     if (target == null) {
-      println("clean: skipped: " + NO_OP)
+      println("SKIP clean-no-response-of-bytes-leaves-the-sdk: " + NO_OP)
       return
     }
 
@@ -800,7 +889,7 @@ object SdkCleanTestMain {
   private def responseSensitivity(rep: SdkTestReport): Unit = {
     val target = usableOp()
     if (target == null) {
-      println("clean: skipped: " + NO_OP)
+      println("SKIP clean-the-sweep-can-see-a-response: " + NO_OP)
       return
     }
 
@@ -814,51 +903,351 @@ object SdkCleanTestMain {
       "with clean off, nothing showed the response: the sweep is blind")
   }
 
+  // A capability URL: another origin's presigned address, with a marker in
+  // its path and in a query value.
+  private val CAP_HOST = "files.example.net"
+  private val CAP_PATH = "CANARY-CAPPATH-r6t1y8u3i5"
+  private val CAP_SIG = "CANARY-CAPSIG-o2p7a4s9d3"
+  private val CAPABILITY = "https://" + CAP_HOST + "/" + CAP_PATH + "/object.bin?sig=" + CAP_SIG + "&x=1"
+
+  private val NO_SLOT = "this SDK declares no binary slot"
+
+  private var slotSkipSaid = false
+
+  private val CAP_FORMS: List[String] =
+    List(CAP_PATH, CAP_SIG).flatMap(v => List(v, b64(v), URLEncoder.encode(v, StandardCharsets.UTF_8)))
+
+  private def capabilityLeaks(text: String): List[String] = CAP_FORMS.filter(f => text.contains(f))
+
+  // One transfer this SDK can make: a slot's read or a slot's write.
+  final class Slot(val accessor: Method, val slot: String, val way: String,
+      val matchArgs: JMap[String, Object], val media: String)
+
+  private def binarySlots(): List[Slot] = {
+    val probe = construct(SdkTestSupport.credential(CANARY_CREDENTIAL))
+    val entities = Helpers.toMapAny(Config.sharedConfig().get("entity"))
+    if (entities == null) return Nil
+    val out = new ArrayList[Slot]()
+    for (m <- accessors()) {
+      val inst = entityOf(probe, m)
+      val opdefs =
+        if (inst == null || !inst.getClass.getMethods.exists(_.getName == "binary")) null
+        else Helpers.toMapAny(Struct.getprop(entities.get(inst.getName()), "op"))
+      // As the generator defines a slot: an unnamed write is one only beside an
+      // unnamed read, and a slot is written by its first writer.
+      val reads = new ArrayList[String]()
+      val written = new ArrayList[String]()
+      if (opdefs != null) for (opname <- List("load", "update", "patch", "create")) {
+        Struct.getprop(opdefs.get(opname), "points") match {
+          case points: JList[_] =>
+            points.asInstanceOf[JList[Object]].forEach { point =>
+              val res = Struct.getprop(point, "response")
+              val body = Struct.getprop(point, "body")
+              val slotname = Struct.getprop(Struct.getprop(point, "select"), "$action", null) match {
+                case s: String => s
+                case _ => ""
+              }
+              val read = "load" == opname && "raw" == Struct.getprop(res, "kind") &&
+                java.lang.Boolean.TRUE == Struct.getprop(res, "binary")
+              val write = "load" != opname && "raw" == Struct.getprop(body, "kind") &&
+                java.lang.Boolean.TRUE == Struct.getprop(body, "binary") && !written.contains(slotname) &&
+                ("" != slotname || reads.contains(""))
+              if (read) reads.add(slotname)
+              if (write) written.add(slotname)
+              if (read || write) {
+                val media = Struct.getprop(if (read) res else body, "media", null)
+                out.add(new Slot(m, slotname,
+                  if (read) "read" else "write", filled(om("points" -> SdkTestSupport.jl(point))),
+                  media match { case s: String => s; case _ => null }))
+              }
+            }
+          case _ =>
+        }
+      }
+    }
+    out.toArray(new Array[Slot](0)).toList
+  }
+
+  // What the other origin answers once the redirect is followed.
+  final class Far(val name: String, val status: Int)
+
+  private val FAR: List[Far] = List(new Far("ok", 200), new Far("denied", 403), new Far("transport", 0))
+
+  // The JDK client, scripted: the API redirects every transfer to the
+  // capability URL, and that origin answers as far does. The redirect is
+  // followed only by the SDK's own transport, which reaches the network
+  // through this client, so it stands in for it.
+  final class StubClient(far: Far, slot: Slot, hops: ArrayList[String]) extends HttpClient {
+
+    override def send[T](req: HttpRequest, handler: HttpResponse.BodyHandler[T]): HttpResponse[T] = {
+      val href = req.uri().toString
+      hops.add(href)
+      val hmap = new TreeMap[String, JList[String]]()
+      var status = 0
+      var body = Array.emptyByteArray
+      if (!href.startsWith("https://" + CAP_HOST + "/")) {
+        status = if ("GET" == req.method()) 302 else 307
+        hmap.put("location", JList.of(CAPABILITY))
+      }
+      else if (0 == far.status) throw new IOException("fetch failed (URL was: " + href + ")")
+      else {
+        status = far.status
+        val bytes = 200 == status && "read" == slot.way
+        hmap.put("content-type", JList.of(if (bytes && slot.media != null) slot.media else "application/json"))
+        hmap.put("content-location", JList.of(href))
+        // Written unescaped, so the URL appears in the body as it is.
+        body = (if (bytes) CONTENT
+          else if (200 == status) "{\"id\":\"p1\"}"
+          else "{\"error\":\"signature expired\",\"url\":\"" + href + "\"}")
+          .getBytes(StandardCharsets.UTF_8)
+      }
+      val code = status
+      val hh = HttpHeaders.of(hmap, (_: String, _: String) => true)
+      val sub = handler.apply(new HttpResponse.ResponseInfo {
+        def statusCode(): Int = code
+        def headers(): HttpHeaders = hh
+        def version(): HttpClient.Version = HttpClient.Version.HTTP_1_1
+      })
+      val sent = body
+      sub.onSubscribe(new Flow.Subscription {
+        private var done = false
+        def request(n: Long): Unit = if (!done) {
+          done = true
+          if (sent.nonEmpty) sub.onNext(JList.of(ByteBuffer.wrap(sent)))
+          sub.onComplete()
+        }
+        def cancel(): Unit = done = true
+      })
+      val value = sub.getBody().toCompletableFuture().join()
+      new HttpResponse[T] {
+        def statusCode(): Int = code
+        def request(): HttpRequest = req
+        def previousResponse(): Optional[HttpResponse[T]] = Optional.empty()
+        def headers(): HttpHeaders = hh
+        def body(): T = value
+        def sslSession(): Optional[SSLSession] = Optional.empty()
+        def uri(): URI = req.uri()
+        def version(): HttpClient.Version = HttpClient.Version.HTTP_1_1
+      }
+    }
+
+    override def sendAsync[T](req: HttpRequest,
+        handler: HttpResponse.BodyHandler[T]): CompletableFuture[HttpResponse[T]] =
+      try CompletableFuture.completedFuture(send(req, handler))
+      catch { case e: Exception => CompletableFuture.failedFuture[HttpResponse[T]](e) }
+
+    override def sendAsync[T](req: HttpRequest, handler: HttpResponse.BodyHandler[T],
+        push: HttpResponse.PushPromiseHandler[T]): CompletableFuture[HttpResponse[T]] =
+      sendAsync(req, handler)
+
+    override def cookieHandler(): Optional[CookieHandler] = Optional.empty()
+    override def connectTimeout(): Optional[Duration] = Optional.empty()
+    override def followRedirects(): HttpClient.Redirect = HttpClient.Redirect.NEVER
+    override def proxy(): Optional[ProxySelector] = Optional.empty()
+    override def sslContext(): SSLContext = null
+    override def sslParameters(): SSLParameters = new SSLParameters()
+    override def authenticator(): Optional[Authenticator] = Optional.empty()
+    override def version(): HttpClient.Version = HttpClient.Version.HTTP_1_1
+    override def executor(): Optional[Executor] = Optional.empty()
+  }
+
+  // The transport's client for a request with no proxy and no TLS trust,
+  // which the transport keeps to itself.
+  private val DIRECT_CLIENT = "\n\n"
+
+  private def withClient[R](client: HttpClient)(fn: => R): R = {
+    val owner = Class.forName("voxgig.voxgigsolardemosdk.utility.Fetcher$")
+    val field = owner.getDeclaredField("clients")
+    field.setAccessible(true)
+    val clients = field.get(owner.getField("MODULE$").get(null))
+      .asInstanceOf[ConcurrentHashMap[String, HttpClient]]
+    val was = clients.put(DIRECT_CLIENT, client)
+    try fn
+    finally if (was == null) clients.remove(DIRECT_CLIENT) else clients.put(DIRECT_CLIENT, was)
+  }
+
+  // A live client, as a transfer's redirect is followed only live; the other
+  // origin is one a write may follow to when listed.
+  private def capabilitySdk(sinks: ArrayList[Sink], listed: Boolean,
+      cleanopts: JMap[String, Object]): VoxgigSolardemoSDK = {
+    val feature = diagnostics(sinks)
+    feature.put("binary", om("active" -> B(false),
+      "hosts" -> (if (listed) SdkTestSupport.jl(CAP_HOST) else SdkTestSupport.jl())))
+    // Live, a signing scheme is refused without its feature.
+    if (signs) feature.put("hmac", om("active" -> B(true)))
+    val clean = new LinkedHashMap[String, Object]()
+    clean.put("values", VALUES)
+    if (cleanopts != null) clean.putAll(cleanopts)
+    SdkTestSupport.extendedClient(SdkTestSupport.merge(SdkTestSupport.credential(CANARY_CREDENTIAL, CANARY_SECRET), om(
+      "base" -> "https://api.example.test",
+      "feature" -> feature,
+      "extend" -> SdkTestSupport.jl(new CaptureFeature(sinks)),
+      "clean" -> clean)))
+  }
+
+  private def transfer(sdk: VoxgigSolardemoSDK, slot: Slot, ctrl: JMap[String, Object], sinks: ArrayList[Sink]): Throwable = {
+    val held = ctrl.get("explain")
+    var ent: SdkEntity = null
+    var out: Object = null
+    var err: Throwable = null
+    try {
+      ent = entityOf(sdk, slot.accessor)
+      ent.data(new LinkedHashMap[String, Object](slot.matchArgs))
+      ent.matchArgs(new LinkedHashMap[String, Object](slot.matchArgs))
+      // Reached by reflection: an SDK with no slot has no handle class.
+      val named = ent.getClass.getMethods.find(m => "binary" == m.getName && 1 == m.getParameterCount)
+      val handle = named match {
+        case Some(m) => m.invoke(ent, slot.slot)
+        case None => ent.getClass.getMethod("binary").invoke(ent)
+      }
+      val maps = classOf[JMap[_, _]]
+      out =
+        if ("read" == slot.way) handle.getClass.getMethod("bytes", maps, maps).invoke(handle, null, ctrl)
+        else handle.getClass.getMethod("put", classOf[Object], maps, maps)
+          .invoke(handle, CONTENT_BYTES.clone(), null, ctrl)
+    }
+    catch {
+      case e: InvocationTargetException => err = if (e.getCause == null) e else e.getCause
+      case e: Throwable => err = e
+    }
+    if (err != null) collect(sinks, "error", err)
+    if (out != null) collect(sinks, "result", out)
+    if (ent != null) collect(sinks, "match", ent.matchArgs())
+    val explain = ctrl.get("explain")
+    if (explain != null) collect(sinks, "explain", explain)
+    if (held != null && !(held eq explain)) collect(sinks, "explain:held", held)
+    collect(sinks, "sdk", sdk)
+    err
+  }
+
+  // No slot is a visible skip, said once, with the capability line at zero.
+  private def slotsOrSkip(): List[Slot] = {
+    val slots = binarySlots()
+    if (slots.isEmpty && !slotSkipSaid) {
+      slotSkipSaid = true
+      println("clean: capability skipped, " + NO_SLOT)
+      println("clean: capability swept 0 surface(s), 0 leak(s)")
+    }
+    slots
+  }
+
+  private def capabilitySweep(rep: SdkTestReport): Unit = {
+    val slots = slotsOrSkip()
+    if (slots.isEmpty) return
+
+    val sinks = new ArrayList[Sink]()
+    val hops = new ArrayList[String]()
+    val errors = new LinkedHashMap[String, Throwable]()
+
+    for (slot <- slots) {
+      // A write follows to another origin only where its host is listed.
+      for (listed <- if ("write" == slot.way) List(true, false) else List(false)) {
+        for (answer <- FAR) {
+          for (variant <- List("throw", "explain", "nothrow")) {
+            val ctrl = new LinkedHashMap[String, Object]()
+            if ("throw" != variant) ctrl.put("explain", new LinkedHashMap[String, Object]())
+            if ("nothrow" == variant) ctrl.put("throw", B(false))
+            val key = slot.way + "/" + slot.slot + "/" + (if (listed) "listed" else "unlisted") +
+              "/" + answer.name + "/" + variant
+            val err = withClient(new StubClient(answer, slot, hops)) {
+              transfer(capabilitySdk(sinks, listed, null), slot, ctrl, sinks)
+            }
+            if (err != null) errors.put(key, err)
+          }
+        }
+      }
+    }
+
+    val all = sinks.toArray(new Array[Sink](0)).toList
+    val leaked = all.map(s => (s.name, capabilityLeaks(s.text))).filter(l => l._2.nonEmpty)
+
+    println("clean: capability swept " + all.size + " surface(s), " + leaked.size + " leak(s)")
+
+    rep.check("clean.capability.no-leak", leaked.isEmpty, "a capability URL leaked through: " +
+      leaked.map(l => l._1 + " [" + l._2.mkString(", ") + "]").mkString("; "))
+
+    // The positive half: the redirect was followed, and what was refused says so.
+    rep.check("clean.capability.followed", hops.contains(CAPABILITY),
+      "no transfer reached the other origin: the sweep followed nothing")
+    for (slot <- slots.filter(s => "write" == s.way)) {
+      val refused = errors.get("write/" + slot.slot + "/unlisted/ok/throw")
+      rep.check("clean.capability.refused." + slot.slot, refused match {
+        case e: SdkError => "binary_redirect_refused" == e.code
+        case _ => false
+      }, "an unlisted write must refuse the redirect: " + refused)
+    }
+  }
+
+  private def capabilitySensitivity(rep: SdkTestReport): Unit = {
+    val slots = slotsOrSkip()
+    if (slots.isEmpty) return
+
+    val sinks = new ArrayList[Sink]()
+    val err = withClient(new StubClient(FAR(2), slots.head, new ArrayList[String]())) {
+      transfer(capabilitySdk(sinks, true, om("active" -> B(false))), slots.head,
+        om("explain" -> new LinkedHashMap[String, Object]()), sinks)
+    }
+    rep.check("clean.capability.off.throws", err != null,
+      "a transport failure at the other origin must fail the transfer")
+    val leaked = sinks.toArray(new Array[Sink](0)).toList.filter(s => capabilityLeaks(s.text).nonEmpty)
+    rep.check("clean.capability.off.shows-url", leaked.nonEmpty,
+      "with clean off, nothing showed the capability URL: the sweep is blind")
+  }
+
   // A feature's name is not a field name: only the sensitive names inside its
-  // settings register. An entity block, of per-entity settings or seeded
-  // records keyed by entity name and id, is not read at all, and nor are
-  // rbac's rules, keyed by entity and operation names.
+  // settings register. The test feature's entity block, of seeded records
+  // keyed by entity name and id, is not read at all, and nor are rbac's
+  // rules, keyed by entity and operation names.
   private def featureNames(rep: SdkTestReport): Unit = {
-    val sdk = construct(om(
-      "apikey" -> CANARY_APIKEY,
+    val sdk = construct(SdkTestSupport.merge(SdkTestSupport.credential(CANARY_CREDENTIAL), om(
       "feature" -> om(
         "zzsecrets" -> om("active" -> B(false), "kind" -> "PLAINSETTING-q8w2e4r6"),
         "zzfeat" -> om("active" -> B(false), "apitoken" -> "FEATTOKEN-z9y8x7w6"),
         "rbac" -> om("active" -> B(false), "rules" -> om("zztoken.load" -> "PLAINRULE-k7j5h3g1")),
         "test" -> om("active" -> B(false), "entity" -> om(
-          "zztoken" -> om("ZZTOKEN01" -> om("note" -> "PLAINRECORD-t5r3e1w9"))))),
-      "entity" -> om("zztoken" -> om("alias" -> om("zzkey" -> "PLAINALIAS-m2n4b6v8")))))
+          "zztoken" -> om("ZZTOKEN01" -> om("note" -> "PLAINRECORD-t5r3e1w9"))))))))
     def clean(s: String): Object = sdk.getUtility().clean(sdk.getRootCtx(), s)
 
     rep.eq("clean.feature.setting", "kind PLAINSETTING-q8w2e4r6", clean("kind PLAINSETTING-q8w2e4r6"))
     rep.eq("clean.feature.token", "token " + MASK, clean("token FEATTOKEN-z9y8x7w6"))
     rep.eq("clean.entity.record", "record PLAINRECORD-t5r3e1w9", clean("record PLAINRECORD-t5r3e1w9"))
-    rep.eq("clean.entity.alias", "alias PLAINALIAS-m2n4b6v8", clean("alias PLAINALIAS-m2n4b6v8"))
     rep.eq("clean.rbac.rule", "rule PLAINRULE-k7j5h3g1", clean("rule PLAINRULE-k7j5h3g1"))
   }
 
   private def configBlock(rep: SdkTestReport): Unit = {
     val utility = construct(om()).getUtility()
-    val config = om("options" -> om("clean" -> om("keys" -> "zzsens", "values" -> "CONFIG-SEEDED-1")))
+    val config = om("options" -> SdkTestSupport.atPath(om("clean" -> om(
+      "keys" -> SdkTestSupport.jl("zzsens"), "values" -> SdkTestSupport.jl("CONFIG-SEEDED-1")))))
     val ctx = utility.makeContext(om("utility" -> utility, "config" -> config,
-      "options" -> om("clean" -> om("values" -> "CALLER-SEEDED-2"))), null)
+      "options" -> SdkTestSupport.atPath(om("clean" -> om("values" -> SdkTestSupport.jl("CALLER-SEEDED-2"))))), null)
     ctx.options = utility.makeOptions(ctx)
 
     rep.eq("clean.config.values", "a " + MASK + " b " + MASK,
       utility.clean(ctx, "a CONFIG-SEEDED-1 b CALLER-SEEDED-2"))
     val masked = Helpers.toMapAny(utility.clean(ctx, om("my_zzsens" -> "x", "other" -> "y")))
     rep.eq("clean.config.keys", om("my_zzsens" -> MASK, "other" -> "y"), masked)
-    rep.eq("clean.config.unchanged", "CONFIG-SEEDED-1",
-      Struct.getpath(config, java.util.List.of("options", "clean", "values")))
+    rep.eq("clean.config.unchanged", SdkTestSupport.jl("CONFIG-SEEDED-1"),
+      Struct.getpath(config, "options." + SdkTestSupport.pathOf("clean.values")))
+  }
+
+  // A clean setting is no credential, wherever the model places it.
+  private def cleanSetting(rep: SdkTestReport): Unit = {
+    val utility = construct(om()).getUtility()
+    val ctx = utility.makeContext(om("utility" -> utility, "config" -> om("options" -> om()),
+      "options" -> SdkTestSupport.atPath(om("clean" -> om("keys" -> SdkTestSupport.jl("key", "pass"))))), null)
+    ctx.options = utility.makeOptions(ctx)
+
+    rep.eq("clean.setting.values", "a key pass b", utility.clean(ctx, "a key pass b"))
+    rep.eq("clean.setting.keys", om("pass" -> MASK), Helpers.toMapAny(utility.clean(ctx, om("pass" -> "v"))))
   }
 
   private def noBlock(rep: SdkTestReport): Unit = {
     val utility = construct(om()).getUtility()
     val ctx = utility.makeContext(om("utility" -> utility,
-      "options" -> om("apikey" -> "NOBLOCK-APIKEY-k3j5h7")), null)
+      "options" -> SdkTestSupport.atPath(SdkTestSupport.credential("NOBLOCK-APIKEY-k3j5h7"))), null)
     ctx.options = utility.makeOptions(ctx)
 
-    rep.eq("clean.no-block.values", "failed with " + MASK,
+    if (KEYS.nonEmpty) rep.eq("clean.no-block.values", "failed with " + MASK,
       utility.clean(ctx, "failed with NOBLOCK-APIKEY-k3j5h7"))
     val masked = Helpers.toMapAny(utility.clean(ctx, om("x-session-token" -> "RESP-TOKEN-a1b2c3d4e5")))
     rep.eq("clean.no-block.keys", om("x-session-token" -> MASK), masked)
@@ -873,8 +1262,11 @@ object SdkCleanTestMain {
     rep.scope("clean-the-sweep-can-see-a-body") { contentSensitivity(rep) }
     rep.scope("clean-no-response-of-bytes-leaves-the-sdk") { responseSweep(rep) }
     rep.scope("clean-the-sweep-can-see-a-response") { responseSensitivity(rep) }
+    rep.scope("clean-no-capability-url-leaves-the-sdk") { capabilitySweep(rep) }
+    rep.scope("clean-the-sweep-can-see-a-capability-url") { capabilitySensitivity(rep) }
     rep.scope("clean-a-feature-name-does-not-make-its-settings-secret") { featureNames(rep) }
     rep.scope("clean-the-config-clean-block-is-honoured") { configBlock(rep) }
+    rep.scope("clean-a-clean-setting-registers-nothing-where-the-model-places-it") { cleanSetting(rep) }
     rep.scope("clean-with-no-clean-block-the-schema-defaults-apply") { noBlock(rep) }
 
     rep.finish("CLEAN")

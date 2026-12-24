@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, canonKey, canonScalarKey, entityIdField, entityOps, matchExampleItems, requestExampleItems, fact } from '@voxgig/sdkgen'
+import { cmp, each, Content, canonKey, canonScalarKey, entityIdField, entityOps, matchExampleItems, requestExampleItems, fact, entityListVar, entitySlots, ReadmeEntityFiles } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,6 +7,9 @@ import {
 } from '@voxgig/apidef'
 
 import { perlListArgs, perlStringLiteral } from './utility_perl'
+import { fileLang } from './fileexample_perl'
+
+import { LANG } from './Language_perl'
 
 
 // A type-correct, executable Perl literal for a field's canonical type. The
@@ -57,6 +60,9 @@ const ReadmeEntity = cmp(function ReadmeEntity(props: any) {
   if (0 === publishedEntities.length) {
     return
   }
+
+  // The README shows one entity's files: the first that has a slot.
+  const filer = publishedEntities.find((e: any) => 0 < entitySlots(e).length)
 
   Content(`
 
@@ -146,8 +152,8 @@ my $${eVar} = $client->${entity.Name}->load(${loadArg});
 
 \`\`\`perl
 # an arrayref of entities, one per record; data_get reads each record
-my $${eVar}s = $client->${entity.Name}->list${perlListArgs(entity)};
-print $_->data_get->{id}, "\\n" for @$${eVar}s;
+my $${entityListVar(eVar, LANG)} = $client->${entity.Name}->list${perlListArgs(entity)};
+print $_->data_get->{id}, "\\n" for @$${entityListVar(eVar, LANG)};
 \`\`\`
 
 `)
@@ -173,6 +179,10 @@ my $${eVar} = $client->${entity.Name}->create({
 \`\`\`
 
 `)
+    }
+
+    if (entity === filer) {
+      ReadmeEntityFiles({ target, entity, lang: fileLang(model, entity, target) })
     }
   })
 })

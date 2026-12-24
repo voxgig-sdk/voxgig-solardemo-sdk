@@ -4,9 +4,9 @@ import {
   entityCollection, entityOps, entityIdField, entityDataIdField, entityClassName,
   entityActions,
   opRequestShape, opParams, ownPoint, entityPath,
-  collectDeps, repoInfo, packageName, packageVersion, apiName, envName,
-  authorInfo, contributorList, isAuthActive, isHttpBasicAuth, jsKey, jsProp,
-  resolveAuthIn, resolveAuthName, resolveAuthPrefix,
+  collectDeps, repoInfo, packageVersion, apiName, envName,
+  authorInfo, contributorList, isAuthActive, fact,
+  resolveAuthIn, resolveAuthName, resolveAuthPrefix, optionPath,
   SdkGenError,
   PUBLISHER, PUBLISHER_URL,
   pointSegments,
@@ -18,9 +18,10 @@ import {
 
 import {
   Tests, Scripts, Workflow, Readme, Docs, SdkPin, SDK_SRC_DIR,
-  saveRefuses, saveRefusedOp,
+  saveRefuses, saveRefusedOp, placeOption, canonSplit,
 } from './Extras_seneca-provider'
 import { Gitignore } from './Gitignore_seneca-provider'
+import { jsKey, jsProp, jsQuote } from './Language_seneca-provider'
 import { Makefile } from './Makefile_seneca-provider'
 import {
   standaloneBuilder, sdkIdentity, checkSdkSource,
@@ -40,10 +41,10 @@ const CMD_OPS: Record<string, string[]> = {
 function cmdActions(ent: any, cmd: string): Record<string, string> {
   const ops = CMD_OPS[cmd] || []
 
-  // ACTIVE ops only, for the same reason `parentKeys` uses `entityOps`: an op
+  // ACTIVE ops only, for the same reason `parentKeys` uses `activeOps`: an op
   // the model marks `active: false` generates no SDK method, so an action
   // folded into it is not reachable and must not be advertised as if it were.
-  const live = entityOps(ent)
+  const live = activeOps(ent)
   const out: Record<string, string> = {}
 
   // `null == out[a.action]` on a plain object reads Object's PROTOTYPE for a
@@ -63,8 +64,29 @@ function cmdActions(ent: any, cmd: string): Record<string, string> {
 }
 
 
+const OP_ORDER = ['list', 'load', 'create', 'update', 'patch', 'remove']
+
+
+function onlyActionPoints(op: any): boolean {
+  const points: any[] = (op && op.points) || []
+  return 0 < points.length &&
+    points.every((pt: any) => null != (pt && pt.q && pt.q['$action']))
+}
+
+
+// The ops a cmd can reach. From sdkgen 4.45.0 `entityOps` leaves out an op
+// whose every route is an action, which a cmd still reaches with `action$`.
+function activeOps(ent: any): string[] {
+  const ops = (ent && ent.op) || {}
+  const plain: string[] = entityOps(ent)
+  return OP_ORDER.filter((opname: string) => plain.includes(opname) ||
+    (null != ops[opname] && false !== ops[opname].active && onlyActionPoints(ops[opname])))
+    .concat(plain.filter((opname: string) => !OP_ORDER.includes(opname)))
+}
+
+
 function canonicalOps(ent: any): string[] {
-  return entityOps(ent).filter((opname: string) => {
+  return activeOps(ent).filter((opname: string) => {
     const op = (ent.op || {})[opname]
     const points: any[] = (op && op.points) || []
 
@@ -76,11 +98,7 @@ function canonicalOps(ent: any): string[] {
 
 // The SDK sends an action-only op's action for the plain call.
 function actionOnlyOps(ent: any): string[] {
-  return entityOps(ent).filter((opname: string) => {
-    const points: any[] = ((ent.op || {})[opname] || {}).points || []
-    return 0 < points.length &&
-      points.every((pt: any) => null != (pt && pt.q && pt.q['$action']))
-  })
+  return activeOps(ent).filter((opname: string) => onlyActionPoints((ent.op || {})[opname]))
 }
 
 
@@ -284,7 +302,7 @@ function opParentKeys(ent: any, opname: string): string[] {
 function parentKeys(ent: any): string[] {
   const seen = new Set<string>()
 
-  for (const opname of entityOps(ent)) {
+  for (const opname of activeOps(ent)) {
     for (const key of opParentKeys(ent, opname)) {
       seen.add(key)
     }
@@ -400,7 +418,7 @@ const Main = cmp(function Main(props: any) {
       }
 
       const opParents: Record<string, string[]> = {}
-      for (const opname of entityOps(ent)) {
+      for (const opname of activeOps(ent)) {
         opParents[opname] = opParentKeys(ent, opname)
       }
 
@@ -411,7 +429,7 @@ const Main = cmp(function Main(props: any) {
         path: entityPath(ent),
         cls: entityClassName(ent, entityColl),
         // An action-only op is absent here; its actions stay reachable.
-        ops: entityOps(ent).filter((op: string) => !actiononly.includes(op)),
+        ops: activeOps(ent).filter((op: string) => !actiononly.includes(op)),
         actiononly,
         idf: entityIdField(ent),
         rk: recordKey(ent),
@@ -543,9 +561,13 @@ const Main = cmp(function Main(props: any) {
     sdkPkg, sdkVersion, sdkRepoUrl: repoInfo(model).repoUrl,
   })
 
+  const authFact = fact(model.main[KIT], 'auth')
+  const [keySlot, secretSlot] = Object.values(authFact.slot ?? {}).map(String)
+
   const provider = {
     Name, lower, ENV, sdkClass, pluginName, fileBase,
     sdkPkg, sdkVersion, entities,
+    canonSplit: canonSplit([lower, ...entities.map((e: any) => e.name)]),
     sdkDep,
     standalone,
     // Whether that dependency comes from outside a registry. The generated
@@ -583,12 +605,29 @@ const Main = cmp(function Main(props: any) {
     // model and strips the authorization header regardless of options, so
     // plumbing one anyway produces a credential path that cannot work.
     authActive: isAuthActive(model),
-    authBasic: isAuthActive(model) && isHttpBasicAuth(model),
     // Where the credential goes, resolved as the SDK's auth stage does.
+    authKind: authFact.kind,
     authIn: resolveAuthIn(model),
     authName: 'header' === resolveAuthIn(model) ?
       resolveAuthName(model).toLowerCase() : resolveAuthName(model),
     authPrefix: resolveAuthPrefix(model),
+    authSign: String(fact(model.main[KIT], 'schemes')
+      .find((s: any) => s.primary)?.hmac?.header ?? ''),
+    // The options the keymap's `apikey` and `secret` fill, by the primary
+    // scheme's slots; null where it lacks one or the model retires it.
+    credential: {
+      key: null == keySlot ? null : optionPath(model, keySlot),
+      secret: null == secretSlot ? null : optionPath(model, secretSlot),
+    },
+    // Where the client takes each other option the plugin sets or its
+    // documents name; null for one the model retires.
+    option: {
+      base: optionPath(model, 'base'),
+      headers: optionPath(model, 'headers'),
+      prefix: optionPath(model, 'path.prefix'),
+      suffix: optionPath(model, 'path.suffix'),
+      fetch: optionPath(model, 'system.fetch'),
+    },
   }
 
   if (standalone) {
@@ -776,8 +815,8 @@ const SdkPkg = require('${provider.sdkPkg}/package.json')
 
 
 type ${provider.pluginName}Options = {
-  // Options passed straight to the ${provider.sdkClass} constructor,
-  // most usefully \`base\` to point at a server.
+  // Options passed straight to the ${provider.sdkClass} constructor${null == provider.option.base ? '.' : `,
+  // most usefully \`${provider.option.base}\` to point at a server.`}
   sdk?: Record<string, any>
 
   // Run the SDK in offline test mode (in-memory mock transport).
@@ -1433,7 +1472,23 @@ ${actionBranch('remove',
         }
       })
 
-      Content(`
+      Content(`${!provider.canonSplit ? '' : `
+  // @seneca/provider makes each result from its canon written as one string,
+  // which seneca-entity cannot read while a part of it holds a character
+  // other than a letter, digit or underscore. Made from the parts, a result
+  // keeps the canon its message was sent to, so a save$ on it comes back here.
+  for (const entname of Object.keys(entity)) {
+    for (const cmd of Object.keys(entity[entname].cmd)) {
+      const action = entity[entname].cmd[cmd].action
+      entity[entname].cmd[cmd].action =
+        function(this: any, _entize: any, msg: any, meta: any) {
+          const entize = (data: any) =>
+            this.entity('provider', ${jsQuote(provider.lower)}, entname).data$(data)
+          return action.call(this, entize, msg, meta)
+        }
+    }
+  }
+`}
   entityBuilder(this, {
     provider: {
       name: '${provider.lower}',
@@ -1444,7 +1499,7 @@ ${actionBranch('remove',
 
   seneca.prepare(async function(this: any) {
     const sdkopts: any = Object.assign({}, options.sdk)
-${provider.authActive ? `
+${provider.authActive && null != provider.credential.key ? `
     // The provider convention carries credentials, so honour an \`apikey\`
     // when one is configured.
     const res = await this.post('sys:provider,get:keymap,provider:${provider.lower}')
@@ -1462,16 +1517,16 @@ ${provider.authActive ? `
     const apikey = [res?.keymap?.apikey?.value, res?.keymap?.api?.value]
       .find((value: any) => null != value && '' !== value)
 
-    // Hand the credential to the SDK as \`apikey\`, NOT as an authorization
-    // HEADER. The SDK's own auth stage owns that header: it reads
-    // \`options.apikey\`, and on every path where it finds none it DELETES
-    // \`authorization\` before the request goes out. A provider that set the
-    // header itself was therefore never authenticated — the SDK stripped the
-    // very thing it had just written, on every call, silently. The SDK also
-    // owns the scheme prefix, which is resolved from the API definition
-    // rather than assumed to be \`Bearer\`.
+    // Hand the credential to the SDK as \`${provider.credential.key}\`, the option its security
+    // scheme reads, NOT as an authorization HEADER. The SDK owns that header:
+    // it writes it from its options, and DELETES \`authorization\` before the
+    // request goes out on every path where it writes none. A provider that
+    // set the header itself was therefore never authenticated — the SDK
+    // stripped the very thing it had just written, on every call, silently.
+    // The SDK also owns the scheme prefix, which is resolved from the API
+    // definition rather than assumed to be \`Bearer\`.
     if (null != apikey && '' !== apikey) {
-      sdkopts.apikey = apikey
+      ${placeOption('sdkopts', provider.credential.key, 'apikey')}
     }
 
     // AN UNRESOLVED CREDENTIAL IS SAID OUT LOUD. This API declares
@@ -1490,17 +1545,21 @@ ${provider.authActive ? `
           'unauthenticated and will fail on anything non-public',
       })
     }
-${provider.authBasic ? `
-    // Genuine HTTP Basic Auth needs a SECOND credential (the SDK sends
-    // \`Authorization: Basic base64(apikey:secret)\`) — without it the SDK's
-    // auth stage treats the pair as incomplete and deletes the header, same
-    // as a missing apikey.
+${null != provider.credential.secret ? `
+    // ${'hmac' === provider.authKind ? `The signing scheme takes a SECOND credential: the SDK signs each request
+    // with \`${provider.credential.secret}\` as the secret of the key \`${provider.credential.key}\` names.` :
+    `HTTP Basic sends a SECOND credential with the first: the SDK sends
+    // \`Authorization: Basic base64(${provider.credential.key}:${provider.credential.secret})\`, with an empty password where
+    // none is set.`}
     const secret = res?.keymap?.secret?.value
 
     if (null != secret && '' !== secret) {
-      sdkopts.secret = secret
+      ${placeOption('sdkopts', provider.credential.secret, 'secret')}
     }
-` : ''}` : `
+` : ''}` : provider.authActive ? `
+    // This API authenticates, but its SDK takes no credential option, so none
+    // is read from the keymap.
+` : `
     // This API declares no authentication, so no credential is plumbed. The
     // SDK's auth stage emits nothing for an auth-inactive model and deletes
     // any \`authorization\` header regardless of options, so a keymap lookup

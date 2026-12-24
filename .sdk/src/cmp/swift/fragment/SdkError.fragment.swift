@@ -14,13 +14,23 @@ public final class ProjectNameError: Error {
 
   // Reachable for a debugger, out of every printer and mirror: the context
   // holds the live spec and options, and an error is what gets logged.
-  public var ctx: Context?
+  // Weak, so an error never keeps a finished operation, or its client, alive.
+  public weak var ctx: Context?
 
   // The HTTP status, -1 when there was no response.
   public var status: Int = -1
 
   public var resultVal: Value = .noval
   public var specVal: Value = .noval
+
+  // A file transfer's lapsed limit: { kind: connect | idle, ms }.
+  public var timeout: VMap? = nil
+
+  // What failed beneath this error: an error or a response.
+  public var cause: Any? = nil
+
+  // A failed download's resume token, where it kept its partial file.
+  public var resume: VMap? = nil
 
   public init(_ code: String, _ message: String, _ ctx: Context?) {
     self.code = code
@@ -40,6 +50,9 @@ public final class ProjectNameError: Error {
     out.entries["status"] = .int(Int64(status))
     out.entries["result"] = resultVal
     out.entries["spec"] = specVal
+    if let resume = resume {
+      out.entries["resume"] = .map(resume)
+    }
     return out
   }
 }

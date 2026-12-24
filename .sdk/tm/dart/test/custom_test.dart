@@ -3,14 +3,15 @@
 // (via byName, Dart's analogue of dynamic property access).
 
 import 'harness.dart';
+import 'utility.dart' show atPath, credential;
 
 import '../lib/VoxgigSolardemoSDK.dart';
 
 void tests() {
   describe('Custom', () {
     test('basic', (t) async {
-      final client = VoxgigSolardemoSDK.test({}, {
-        'apikey': 'APIKEY01',
+      final client = VoxgigSolardemoSDK.test({}, atPath({
+        ...credential('APIKEY01'),
 
         // NOTE: original utility members must remain in place.
         'utility': {
@@ -34,7 +35,7 @@ void tests() {
           'result': () => {'util': 'RESULT'},
           'spec': () => {'util': 'SPEC'},
         }
-      });
+      }));
 
       final u = client.utility();
 

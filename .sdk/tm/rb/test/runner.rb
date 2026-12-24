@@ -1,9 +1,18 @@
 # VoxgigSolardemo SDK test runner
 
 require 'json'
+require_relative '../VoxgigSolardemo_sdk'
 
 module VoxgigSolardemoTestRunner
   @env = {}
+
+  # The content a file flow moves, by the rule apidef's content fixture pins.
+  def self.file_content(content, size, seed)
+    n = content == "text" ? 96 : 256
+    ks = (0...size).map { |i| (seed + 7 * (i / 2)) % n }
+    return ks.map { |k| k == 95 ? "\n" : (32 + k).chr }.join if content == "text"
+    ks.pack("C*")
+  end
 
   def self.load_env_local
     env_file = File.join(File.dirname(__FILE__), '..', 'SDKREL', '.env.local')
@@ -117,7 +126,7 @@ module VoxgigSolardemoTestRunner
   # generated hash only names a field when the model calls for one, so a
   # "base" in this block would face no competing value and would silently
   # redirect the whole suite - credential included - to another host.
-  LIVE_RESERVED = %w[base prefix suffix server apikey secret].freeze
+  LIVE_RESERVED = %w[base path server apikey token username password key prefix suffix secret].freeze
 
   def self.live_client_options
     ctrl = load_test_control
@@ -208,9 +217,360 @@ module VoxgigSolardemoTestRunner
     raise error if strict || !setup.is_a?(Hash) || !setup[:live] || error.is_a?(Minitest::Skip)
     raise Minitest::Skip, "live run, main.kit.test.live.strict is false: #{error.message}"
   end
+
+  # Each option the model sets elsewhere than the generator: from where, to where.
+  MOVED = VoxgigSolardemoUtilities::OPTION.values.reject { |entry| entry["home"].nil? }.freeze
+  DEEPEST = ->(moves) {
+    moves.each_with_index.sort_by { |move, i| [-move[0].split(".").length, i] }.map(&:first).freeze
+  }
+  TO_PATH = DEEPEST.call(MOVED.map { |entry| [entry["home"], entry["path"]] })
+  TO_HOME = DEEPEST.call(MOVED.map { |entry| [entry["path"], entry["home"]] })
+
+  # Options a test writes at the generator's paths, at this SDK's model paths.
+  def self.at_path(opts)
+    moved(opts, TO_PATH)
+  end
+
+  # Options this SDK hands back, where the generator sets them.
+  def self.at_home(opts)
+    moved(opts, TO_HOME)
+  end
+
+  # The option ids a scheme binds, a key or user slot before a secret.
+  SLOTS = %w[key token user id pass secret].freeze
+
+  # A scheme's options by slot, the credential's slot first.
+  def self.slot_ids(scheme)
+    slots = scheme.is_a?(Hash) ? scheme["slot"] : nil
+    return [] unless slots.is_a?(Hash)
+    slots.sort_by { |slot, _| SLOTS.index(slot) || -1 }.map { |_, id| id }
+  end
+
+  # Each option by its id, and each active one by each path it was set at: a
+  # former path several options list names the one the first scheme binds,
+  # else the first. Built on first use, as the config is.
+  class Names
+    attr_reader :entries, :byname, :names, :quoted, :bykey
+
+    def initialize
+      bound = VoxgigSolardemoTestRunner.slot_ids((VoxgigSolardemoConfig.shared_config["schemes"] || [])[0])
+      @entries = VoxgigSolardemoUtilities::OPTION.map { |id, entry| entry.merge("id" => id) }
+      @byname = @entries.to_h { |entry| [entry["id"], entry] }
+      claimed = @entries.sort_by { |entry| [bound.include?(entry["id"]) ? 0 : 1, entry["slot"].to_i] }
+      claimed.each do |entry|
+        next unless entry["active"] == true
+        (entry["was"] || []).each do |was|
+          @byname[was] = entry unless (@byname[was] || {})["active"] == true
+        end
+      end
+      @names = @byname.keys
+      # The earlier names a message can quote: camel-cased or dotted, never a word.
+      @quoted = @names.select { |name| name != @byname[name]["id"] && name.match?(/[A-Z.]/) }
+        .sort_by { |name| [-name.length, name] }
+      # A feature's option by the key its source reads, where no id or former path names it.
+      @bykey = {}
+      @entries.each do |entry|
+        next unless entry["active"] == true && !entry["feature"].nil?
+        key = "feature.#{entry["feature"]}.#{entry["key"]}"
+        @bykey[key] = entry["id"] unless @byname.key?(key)
+      end
+    end
+  end
+
+  def self.names
+    @names ||= Names.new
+  end
+
+  # Where this SDK sets an option a test names by its id or by a path it was
+  # set at. A name no option has, beneath one that has, follows it.
+  def self.path_of(name)
+    head = names.names.select { |n| name == n || name.start_with?(n + ".") }.max_by(&:length)
+    head.nil? ? renamed(name, TO_PATH) : names.byname[head]["path"] + name[head.length..]
+  end
+
+  def self.home_of(path)
+    renamed(path, TO_HOME)
+  end
+
+  def self.renamed(path, moves)
+    move = moves.select { |from, _| path == from || path.start_with?(from + ".") }
+      .max_by { |from, _| from.length }
+    move.nil? ? path : move[1] + path[move[0].length..]
+  end
+
+  # Deepest first, each value leaves the maps it emptied and merges into a map
+  # already at its new path. A feature list is moved as the map it names.
+  def self.moved(opts, moves)
+    return opts if moves.empty? || !opts.is_a?(Hash)
+    out = copy(opts)
+    list = out["feature"].is_a?(Array) ? out["feature"] : nil
+    named = ->(item) { item.is_a?(Hash) && item["name"].is_a?(String) }
+    unless list.nil?
+      out["feature"] = list.select(&named).to_h { |item| [item["name"], copy(item.reject { |k, _| k == "name" })] }
+    end
+    moves.each do |from, to|
+      found, val = take(out, from.split("."))
+      put(out, to.split("."), val) if found
+    end
+    unless list.nil?
+      fmap = out["feature"].is_a?(Hash) ? out["feature"] : {}
+      out["feature"] = list.map { |item| named.call(item) ? { "name" => item["name"] }.merge(fmap[item["name"]] || {}) : item } +
+        fmap.reject { |name, _| list.any? { |item| named.call(item) && name == item["name"] } }
+          .map { |name, val| { "name" => name }.merge(val) }
+    end
+    out
+  end
+
+  def self.copy(val)
+    val.is_a?(Hash) ? val.to_h { |k, v| [k, copy(v)] } : val
+  end
+
+  # Whether the value was there, even as nil, and the value.
+  def self.take(node, keys)
+    chain = [node]
+    keys[0...-1].each do |key|
+      node = node[key]
+      return [false, nil] unless node.is_a?(Hash)
+      chain << node
+    end
+    return [false, nil] unless node.key?(keys[-1])
+    val = node.delete(keys[-1])
+    i = chain.length - 1
+    while i.positive? && chain[i].empty?
+      chain[i - 1].delete(keys[i - 1])
+      i -= 1
+    end
+    [true, val]
+  end
+
+  def self.put(node, keys, val)
+    keys[0...-1].each do |key|
+      node[key] = {} unless node[key].is_a?(Hash)
+      node = node[key]
+    end
+    last = keys[-1]
+    node[last] = node[last].is_a?(Hash) && val.is_a?(Hash) ? val.merge(node[last]) : val
+  end
+
+  # A value at a dotted path, merged with a map already there unless it replaces it.
+  def self.place(node, path, value, replace = false)
+    keys = path.split(".")
+    keys[0...-1].each do |key|
+      node[key] = {} unless node[key].is_a?(Hash)
+      node = node[key]
+    end
+    here = node[keys[-1]]
+    node[keys[-1]] = !replace && here.is_a?(Hash) && value.is_a?(Hash) ? here.merge(value) : value
+  end
+
+  def self.walk(node, path)
+    path.split(".").each do |key|
+      return nil unless node.is_a?(Hash)
+      node = node[key]
+    end
+    node
+  end
+
+  # The options giving a scheme (the first by default) `value` and `second` by slot.
+  def self.credential(value, second = nil, scheme = nil)
+    ids = slot_ids(scheme.nil? ? (VoxgigSolardemoConfig.shared_config["schemes"] || [])[0] : scheme)
+    opts = {}
+    ids.first(2).each_with_index do |id, i|
+      val = i.zero? ? value : second
+      place(opts, id, val) unless val.nil?
+    end
+    opts
+  end
+
+  def self.kind(val)
+    case val
+    when nil then "null"
+    when Array then "list"
+    when Hash then "map"
+    when true, false then "boolean"
+    when Numeric then "number"
+    when String then "string"
+    else "other"
+    end
+  end
+
+  def self.number(val)
+    num = Float(val.to_s, exception: false)
+    return val if num.nil?
+    num == num.floor && num.finite? ? num.to_i : num
+  end
+
+  # A corpus value in a former form, given to `into` in today's; true where
+  # it was one. A map holding keys no option has replaced a scalar: a number
+  # sets each leaf; a string sets a list of its comma-separated parts, or a
+  # number; nil switches it off.
+  def self.former(name, value, into)
+    table = names
+    vkind = kind(value)
+    mapped = vkind != "map" || value.keys.any? do |key|
+      table.names.none? { |n| n == "#{name}.#{key}" || n.start_with?("#{name}.#{key}.") }
+    end
+    entry = table.entries.find do |e|
+      e["earlier"].is_a?(Hash) && [name, path_of(name)].include?(e["earlier"]["at"]) &&
+        vkind == e["earlier"]["from"] && mapped
+    end
+    return false if entry.nil?
+    if entry["earlier"]["code"] == "option_moved"
+      into.call(entry["id"], value)
+    elsif vkind == "null"
+      into.call("#{name}.active", false)
+    elsif entry["id"] != name
+      table.entries.each do |e|
+        into.call(e["id"], value) if e["active"] == true && e["id"].start_with?("#{name}.")
+      end
+    else
+      into.call(entry["id"], entry["default"].is_a?(Array) ?
+        value.to_s.split(",").map(&:strip).reject(&:empty?) : number(value))
+    end
+    true
+  end
+
+  # The options a corpus case writes, where this SDK sets them: by id or
+  # former path, in today's form, less any it does not take, a retired one
+  # among them. A feature's options in the array form of `feature` stay in its
+  # entry.
+  def self.translated(opts)
+    table = names
+    out = {}
+    visit = lambda do |node, prefix, into|
+      node.each do |key, value|
+        name = prefix.empty? ? key : "#{prefix}.#{key}"
+        next if former(name, value, into)
+        if value.is_a?(Hash) && !value.empty? && table.names.any? { |n| n.start_with?(name + ".") }
+          visit.call(value, name, into)
+        elsif (table.byname[name] || {})["active"] != false
+          into.call(name, value)
+        end
+      end
+    end
+    at = ->(name) { path_of(table.bykey.fetch(name, name)) }
+    opts = {} unless opts.is_a?(Hash)
+    feature = opts["feature"].is_a?(Array) ? opts["feature"] : nil
+    visit.call(opts.reject { |k, _| !feature.nil? && k == "feature" }, "",
+      ->(name, value) { place(out, at.call(name), value) })
+    unless feature.nil?
+      block = path_of("feature") + "."
+      entries = feature.map do |item|
+        next item unless item.is_a?(Hash) && item["name"].is_a?(String)
+        fentry = { "name" => item["name"] }
+        own = "#{block}#{item["name"]}."
+        into = lambda do |key, value|
+          path = at.call(key)
+          path.start_with?(own) ? place(fentry, path[own.length..], value) : place(out, path, value)
+        end
+        visit.call(item.reject { |k, _| k == "name" }, "feature.#{item["name"]}", into)
+        fentry
+      end
+      place(out, path_of("feature"), entries, true)
+    end
+    out
+  end
+
+  # A message naming an option by a former name, renamed as this SDK sets it.
+  def self.renamed_text(text)
+    table = names
+    table.quoted.reduce(text) do |out, name|
+      path = table.byname[name]["path"]
+      out.gsub(/(?<![\w.$])#{Regexp.escape(name)}(?![\w$])/) { path }
+    end
+  end
+
+  # A client with features of a test's own, given as `extend`. Where this SDK
+  # retires that option, each active one joins the client after construction,
+  # at the end of its features, as the constructor would have added it.
+  def self.extended_client(opts)
+    placed = at_path(opts)
+    extend = placed.is_a?(Hash) ? placed["extend"] : nil
+    if (VoxgigSolardemoUtilities::OPTION["extend"] || {})["retired"].nil? || !extend.is_a?(Array)
+      return VoxgigSolardemoSDK.new(placed)
+    end
+    client = VoxgigSolardemoSDK.new(placed.reject { |k, _| k == "extend" })
+    extend.each do |f|
+      active = f.respond_to?(:get_active) ? f.get_active : nil
+      client.get_utility.feature_add.call(client.get_root_ctx, f) if active == true
+    end
+    client
+  end
+
+  # The scheme a client of these options (at their paths) uses.
+  def self.scheme_of(opts = nil)
+    opts = {} unless opts.is_a?(Hash)
+    scope = {}
+    %w[auth.active auth.scheme server.name base].each do |id|
+      path = path_of(id)
+      place(scope, path, walk(opts, path)) if present?(opts, path)
+    end
+    name = walk(VoxgigSolardemoSDK.test(nil, scope).options, path_of("auth.scheme"))
+    (VoxgigSolardemoConfig.shared_config["schemes"] || []).find { |s| name == s["name"] }
+  end
+
+  def self.present?(node, path)
+    path.split(".").each do |key|
+      return false unless node.is_a?(Hash) && node.key?(key)
+      node = node[key]
+    end
+    true
+  end
+
+  # Whether a client of these options would sign.
+  def self.signs(opts = nil)
+    "hmac" == (scheme_of(opts) || {})["kind"]
+  end
+
+  # The kinds of scheme that place a credential, and those that send it as given.
+  PLACING = %w[apikey bearer basic].freeze
+  RAW = %w[apikey bearer].freeze
+
+  # A test of where the credential goes needs a scheme of one of `kinds`:
+  # options whose client would use another are pinned to the first such scheme
+  # placing it where the primary does, each credential at the option of its
+  # slot; nil where there is none.
+  def self.keyed(opts = nil, kinds = PLACING)
+    opts = {} unless opts.is_a?(Hash)
+    schemes = VoxgigSolardemoConfig.shared_config["schemes"] || []
+    chosen = scheme_of(opts)
+    return opts if chosen.nil? || kinds.include?(chosen["kind"])
+
+    where = ->(s) { ((s || {})["auth"] || {})["in"] || "header" }
+    scheme = schemes.find { |s| kinds.include?(s["kind"]) && where.call(s) == where.call(schemes[0]) }
+    return nil if scheme.nil?
+
+    out = copy(opts)
+    to = slot_ids(scheme)
+    values = slot_ids(chosen).map { |id| take(out, VoxgigSolardemoUtilities::OPTION[id]["path"].split(".")) }
+    place(out, path_of("auth.scheme"), scheme["name"])
+    values.each_with_index do |(found, value), i|
+      place(out, VoxgigSolardemoUtilities::OPTION[to[i]]["path"], value) if found && i < to.length
+    end
+    out
+  end
+
+  # Why a test of where the credential goes skips: no scheme places one where
+  # the client signs, or each that does encodes the key a raw case sends as given.
+  UNKEYED = "a client of these options signs, and this SDK declares no scheme " \
+    "placing a credential where its primary does"
+  UNRAW = "this SDK declares no scheme sending a key as given where its primary " \
+    "places one"
+
+  # A client that would sign is refused while the signer is off, so where this
+  # SDK carries the signer these options switch it on, as a caller would.
+  def self.signed(opts = nil)
+    opts = {} unless opts.is_a?(Hash)
+    carried = VoxgigSolardemoConfig.shared_config["feature"]
+    return opts unless carried.is_a?(Hash) && carried.key?("hmac") && signs(opts)
+
+    feature = opts["feature"].is_a?(Hash) ? opts["feature"] : {}
+    hmac = feature["hmac"].is_a?(Hash) ? feature["hmac"] : {}
+    opts.merge("feature" => feature.merge("hmac" => hmac.merge("active" => true)))
+  end
 end
 
 # Module-level aliases for test convenience.
 Runner = VoxgigSolardemoTestRunner
 Helpers = VoxgigSolardemoHelpers
-Vs = VoxgigStruct
+Vs = VoxgigSolardemoStruct

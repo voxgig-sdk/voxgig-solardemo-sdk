@@ -3,10 +3,11 @@ package voxgig.voxgigsolardemosdk.sdktest
 // Behavioural tests for the secrets feature (vendored @voxgig/sekreto) -
 // the kotlin port of tm/ts/test/feature/secrets/Secrets.test.ts.
 //
-// The contract under test: the `apikey` OPTION keeps its exact old meaning
-// and always wins, because SecretsFeature places it FIRST in the provider
-// chain (a `memory` store named `options`) - explicit-beats-lookup falls
-// out of sekreto's first-hit rule rather than from special-case logic.
+// The contract under test: the credential OPTION the client's scheme binds
+// keeps its exact meaning and always wins, because SecretsFeature places it
+// FIRST in the provider chain (a `memory` store named `options`) -
+// explicit-beats-lookup falls out of sekreto's first-hit rule rather than
+// from special-case logic.
 // With the feature inactive nothing changes at all. With it active and the
 // option unset, the chain (a memory store, a custom provider, a vault)
 // supplies the credential instead.
@@ -38,6 +39,7 @@ package voxgig.voxgigsolardemosdk.sdktest
 // answers when the option does not - is identical either way.
 
 import java.lang.reflect.Method
+import java.net.URLDecoder
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -62,6 +64,8 @@ import voxgig.voxgigsolardemosdk.core.SdkEntity
 import voxgig.voxgigsolardemosdk.feature.SecretsFeature
 import voxgig.voxgigsolardemosdk.feature.secrets.sekreto.Provider
 import voxgig.voxgigsolardemosdk.feature.secrets.sekreto.ProviderSpec
+import voxgig.voxgigsolardemosdk.feature.secrets.sekreto.envkey
+import voxgig.voxgigsolardemosdk.utility.Option
 
 @Suppress("UNCHECKED_CAST")
 class SecretsTest {
@@ -78,6 +82,8 @@ class SecretsTest {
     val body: String,
     val redirect: Any? = null,
     val values: String = "",
+    val ctype: String = "",
+    val authz: String = "",
   )
 
   class Wire {
@@ -93,6 +99,9 @@ class SecretsTest {
     // purchases (0 refuses the first).
     var tokenok: Int = Int.MAX_VALUE
 
+    // The expires_in each token answer states, when set.
+    var expires: Int? = null
+
     private var issued = 0
     private var apicalls = 0
 
@@ -104,25 +113,22 @@ class SecretsTest {
 
     private fun serve(url: String, fetchdef: MutableMap<String, Any?>): Any? {
       synchronized(lock) {
-        // The header value is SNAPSHOT here, not referenced: the retry path
+        // The credential is SNAPSHOT here, not referenced: the retry path
         // rewrites the same headers map in place, so a stored reference
         // would make every earlier record show the newest token.
-        var auth = ""
-        var hasAuth = false
         val values = mutableListOf<String>()
         val headers = fetchdef["headers"]
         if (headers is Map<*, *>) {
           for (e in headers.entries) {
-            if (CREDHEADER.equals(e.key.toString(), ignoreCase = true)) {
-              hasAuth = true
-              auth = e.value?.toString() ?: ""
-            }
             values.add(e.value?.toString() ?: "")
           }
         }
         val body = fetchdef["body"]
-        recorded.add(Call(url, auth, hasAuth, if (body is String) body else "", fetchdef["redirect"],
-          values.joinToString("\n")))
+        val named = headers as? Map<*, *>
+        val auth = placed(url, named)
+        recorded.add(Call(url, auth ?: "", null != auth, if (body is String) body else "", fetchdef["redirect"],
+          values.joinToString("\n"), named?.get("content-type") as? String ?: "",
+          named?.get("authorization") as? String ?: ""))
 
         if (url.endsWith("/$tokenpath")) {
           if (issued >= tokenok) {
@@ -131,7 +137,11 @@ class SecretsTest {
           }
           val token = tokens[minOf(issued, tokens.size - 1)]
           issued++
-          return response(200, linkedMapOf<String, Any?>(respfield to token))
+          val answer = linkedMapOf<String, Any?>(respfield to token)
+          if (null != expires) {
+            answer["expires_in"] = expires
+          }
+          return response(200, answer)
         }
 
         val status = apistatus[minOf(apicalls, apistatus.size - 1)]
@@ -165,21 +175,130 @@ class SecretsTest {
   companion object {
     const val BASE = "http://secrets.test/api"
 
-    // The header the credential travels in: the DEFAULT client's auth.name,
-    // lower-cased as prepareAuth sends it. Read from a default client
-    // because a test's `auth: null` leaves no name to read.
-    val CREDHEADER: String by lazy {
-      val auth = VoxgigSolardemoSDK.testSDK(null, null).optionsMap()["auth"]
-      val name = if (auth is Map<*, *>) auth["name"] else null
-      if (name is String && "" != name) name.lowercase() else "authorization"
+    // The scheme a default client places its credential with. Its credential
+    // slot names the option, and the secret the chain is asked for.
+    val SCHEME: Map<String, Any?>? by lazy {
+      Option.authScheme(VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(keyed(null))).getRootCtx())
     }
 
+    val KEY: String by lazy { Option.slotId(SCHEME) ?: "apikey" }
+
+    // The options giving the scheme its credential, and Basic its password.
+    fun cred(value: Any?, pass: Any? = null): MutableMap<String, Any?> =
+      RunnerSupport.credential(value, pass, SCHEME)
+
+    // Where the credential travels, as the scheme places it, and under the
+    // DEFAULT client's auth.name, a header's lower-cased. Read from a default
+    // client because a test switching auth off leaves no name to read.
+    val CREDIN: String by lazy {
+      (SCHEME?.get("auth") as? Map<*, *>)?.get("in") as? String ?: "header"
+    }
+
+    val CREDNAME: String by lazy {
+      val auth = RunnerSupport.atHome(
+        VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(keyed(null))).options())["auth"]
+      val name = if (auth is Map<*, *>) auth["name"] else null
+      if (name !is String || "" == name) "authorization"
+      else if ("header" == CREDIN) name.lowercase() else name
+    }
+
+    // The credential a request carries where the scheme places it. A request
+    // carrying it more than once reads as every copy, joined, so one still
+    // holding the refused credential fails.
+    fun placed(url: String?, headers: Map<*, *>?): String? {
+      val found = mutableListOf<String>()
+      if ("query" == CREDIN) {
+        val at = url?.indexOf('?') ?: -1
+        for (pair in if (null == url || at < 0) listOf<String>() else url.substring(at + 1).split("&")) {
+          if (CREDNAME == URLDecoder.decode(pair.substringBefore("="), Charsets.UTF_8)) {
+            found.add(URLDecoder.decode(pair.substringAfter("=", ""), Charsets.UTF_8))
+          }
+        }
+      } else if ("cookie" == CREDIN) {
+        for (piece in (headers?.get("cookie")?.toString() ?: "").split(";")) {
+          val cookie = piece.trim()
+          if (CREDNAME == cookie.substringBefore("=")) {
+            found.add(cookie.substringAfter("=", ""))
+          }
+        }
+      } else {
+        for (e in headers?.entries.orEmpty()) {
+          if (CREDNAME.equals(e.key.toString(), ignoreCase = true)) {
+            found.add(e.value?.toString() ?: "")
+          }
+        }
+      }
+      return if (found.isEmpty()) null else found.joinToString(", ")
+    }
+
+    fun credentialOf(fetchdef: Map<String, Any?>): String? =
+      placed(fetchdef["url"] as? String, fetchdef["headers"] as? Map<*, *>)
+
     // The form prepareAuth writes, from the DEFAULT client's auth: under
-    // Basic the token is the key half of the encoded pair, and a prefix is
-    // space-joined.
+    // Basic the token is the user half of the encoded pair, and a prefix is
+    // space-joined. The query and the cookie take the key as it is.
     val CREDFORM: Pair<String, Boolean> by lazy {
-      val auth = VoxgigSolardemoSDK.testSDK(null, null).optionsMap()["auth"] as? Map<*, *>
-      Pair(auth?.get("prefix") as? String ?: "", true == auth?.get("basic"))
+      val auth = if ("header" == CREDIN)
+        RunnerSupport.atHome(
+          VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(keyed(null))).options())["auth"] as? Map<*, *>
+      else null
+      Pair(auth?.get("prefix") as? String ?: "", "basic" == SCHEME?.get("kind"))
+    }
+
+    // Where the API's scheme signs, each client is pinned to one placing a key.
+    fun keyed(opts: Map<String, Any?>?): MutableMap<String, Any?> =
+      RunnerSupport.keyed(opts) ?: LinkedHashMap(opts ?: mapOf())
+
+    const val CLIENTID = "CLIENT01"
+
+    // Each half is form-encoded before the pair is joined: the colon, the
+    // slash and the space must not reach the Basic value as they are.
+    const val CLIENTSECRET = "S3CR:ET/01 x"
+    const val CLIENTPAIR = "CLIENT01:S3CR%3AET%2F01+x"
+    const val GRANTFORM = "grant_type=client_credentials"
+
+    // A store of its own, so the options the caller set do not carry the pair.
+    fun clientStore(): Provider = TestProvider({ name ->
+      when (name) {
+        "client.id" -> CLIENTID
+        "client.secret" -> CLIENTSECRET
+        else -> null
+      }
+    }, "client:test")
+
+    fun grantOpts(xextra: Map<String, Any?>, store: Any?): MutableMap<String, Any?> {
+      val x = linkedMapOf<String, Any?>("active" to true, "grant" to "client_credentials")
+      x.putAll(xextra)
+      return linkedMapOf(
+        "secrets" to linkedMapOf<String, Any?>(
+          "active" to true,
+          "providers" to mutableListOf(store),
+          "exchange" to x,
+        ),
+      )
+    }
+
+    // A JVM cannot set its own environment, so the GET-only case runs this
+    // in a child JVM.
+    @JvmStatic
+    fun main(args: Array<String>) {
+      print(getOnlyGrantProbe())
+    }
+
+    // A grant client with no system.fetch, asked once: the refusal it gets.
+    fun getOnlyGrantProbe(): String {
+      val opts = keyed(linkedMapOf<String, Any?>(
+        "base" to "http://127.0.0.1:9/api",
+        "allow" to linkedMapOf<String, Any?>("op" to listOf("direct", "graphql")),
+        "feature" to grantOpts(linkedMapOf(), clientStore()),
+      ))
+      var client = VoxgigSolardemoSDK(RunnerSupport.atPath(opts))
+      if (client.features.none { it is SecretsFeature }) {
+        opts["extend"] = mutableListOf<Any?>(SecretsFeature())
+        client = RunnerSupport.extendedClient(opts)
+      }
+      val err = client.direct(linkedMapOf<String, Any?>("path" to "/thing"))["err"] as? Throwable
+      return err?.message ?: "sent"
     }
   }
 
@@ -202,7 +321,7 @@ class SecretsTest {
 
   private fun credentialIs(header: String?, token: String, secret: String = "") {
     assertEquals(credential(token, secret), header,
-      "expected the $CREDHEADER header to carry $token")
+      "expected the $CREDIN $CREDNAME to carry $token")
   }
 
   private fun map(vararg pairs: Pair<String, Any?>): MutableMap<String, Any?> =
@@ -232,13 +351,14 @@ class SecretsTest {
       "system" to map("fetch" to w.fetch),
     )
     opts.putAll(sdkopts)
+    val pinned = keyed(opts)
 
     return withSecrets { extend ->
-      val use = LinkedHashMap(opts)
+      val use = LinkedHashMap(pinned)
       if (extend) {
         use["extend"] = mutableListOf<Any?>(SecretsFeature())
       }
-      VoxgigSolardemoSDK(use)
+      RunnerSupport.extendedClient(use)
     }
   }
 
@@ -262,7 +382,7 @@ class SecretsTest {
     { throw RuntimeException("vault unreachable") }, "broken:test")
 
   private fun working(value: String) =
-    TestProvider({ name -> if ("apikey" == name) value else null }, "working:test")
+    TestProvider({ name -> if (KEY == name) value else null }, "working:test")
 
   // -------------------------------------------------------------------
   // Driving real entity operations - which is what runs the whole pipeline
@@ -341,20 +461,21 @@ class SecretsTest {
       return
     }
     Assumptions.assumeTrue(
-      true == Helpers.toMapAny(Config.sharedConfig()["options"])?.containsKey("auth"),
+      RunnerSupport.atHome(Helpers.toMapAny(Config.sharedConfig()["options"]) ?: linkedMapOf())
+        .containsKey("auth"),
       "this SDK's config declares no auth, so it places no credential",
     )
+    Assumptions.assumeTrue(null != RunnerSupport.keyed(null), RunnerSupport.UNKEYED)
   }
 
   // ===================================================================
   // The feature-inactive baseline: bit-identical behaviour.
 
   @Test
-  fun inactiveApikeyOptionBehavesExactlyAsBefore() {
-    val client = VoxgigSolardemoSDK.testSDK(null, map("apikey" to "OPTKEY01"))
+  fun inactiveCredentialOptionBehavesExactlyAsBefore() {
+    val client = VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(keyed(cred("OPTKEY01"))))
     val fetchdef = client.prepare(map("path" to "/"))
-    val headers = fetchdef["headers"] as MutableMap<String, Any?>
-    credentialIs(headers[CREDHEADER] as? String, "OPTKEY01")
+    credentialIs(credentialOf(fetchdef), "OPTKEY01")
 
     // No runtime activation, no extend: the feature must not be installed,
     // whatever this project's model says.
@@ -363,24 +484,22 @@ class SecretsTest {
   }
 
   @Test
-  fun inactiveNoApikeyMeansNoCredentialHeader() {
-    val client = VoxgigSolardemoSDK.testSDK(null, null)
+  fun inactiveNoCredentialMeansNoCredentialHeader() {
+    val client = VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(keyed(null)))
     val fetchdef = client.prepare(map("path" to "/"))
-    val headers = fetchdef["headers"] as MutableMap<String, Any?>
-    assertFalse(headers.containsKey(CREDHEADER),
-      "unexpected $CREDHEADER header: " + headers[CREDHEADER])
+    val found = credentialOf(fetchdef)
+    assertNull(found, "unexpected $CREDIN $CREDNAME: $found")
   }
 
   // ===================================================================
   // Active: the provider chain, driven through real entity operations.
 
   @Test
-  fun apikeyOptionStillWinsOverTheChain() {
+  fun theCredentialOptionStillWinsOverTheChain() {
     val w = Wire()
-    val client = secretsClient(w, map(
-      "apikey" to "OPTKEY01",
-      "feature" to chainOpts(working("CHAINKEY01")),
-    ))
+    val client = secretsClient(w, cred("OPTKEY01").apply {
+      put("feature", chainOpts(working("CHAINKEY01")))
+    })
 
     driveEntityOp(client, w)
     credentialIs(w.api()[0].auth, "OPTKEY01")
@@ -389,11 +508,11 @@ class SecretsTest {
     // read names it like any other.
     val sf = secretsFeatureOf(client)
     assertNotNull(sf, "the extend seam did not install the feature")
-    assertEquals("OPTKEY01", sf!!.sekreto()!!.getfrom("options", "apikey"))
+    assertEquals("OPTKEY01", sf!!.sekreto()!!.getfrom("options", KEY))
   }
 
   @Test
-  fun anOmittedApikeyDefersToTheChainAtTheTransportSeam() {
+  fun anOmittedCredentialDefersToTheChainAtTheTransportSeam() {
     val w = Wire()
     val client = secretsClient(w, map(
       "feature" to chainOpts(working("CHAINKEY02")),
@@ -413,29 +532,27 @@ class SecretsTest {
     // And the shared options map stays FROZEN: prepareAuth clones it on
     // every request, so a feature writing to it would race every concurrent
     // operation.
-    assertEquals("", client.optionsMap()["apikey"],
+    assertEquals("", Option.walk(RunnerSupport.atHome(client.options()), KEY),
       "the options map must stay unwritten after construction")
   }
 
   @Test
-  fun anExplicitlyEmptyApikeyAlsoDefersToTheChain() {
+  fun anExplicitlyEmptyCredentialAlsoDefersToTheChain() {
     val w = Wire()
-    val client = secretsClient(w, map(
-      "apikey" to "",
-      "feature" to chainOpts(working("CHAINKEY03")),
-    ))
+    val client = secretsClient(w, cred("").apply {
+      put("feature", chainOpts(working("CHAINKEY03")))
+    })
 
     driveEntityOp(client, w)
     credentialIs(w.api()[0].auth, "CHAINKEY03")
   }
 
   @Test
-  fun aResolvedKeyIsPlacedAsPrepareAuthPlacesItTheSecretKept() {
+  fun aResolvedKeyIsPlacedAsPrepareAuthPlacesItThePasswordKept() {
     val w = Wire()
-    val client = secretsClient(w, map(
-      "secret" to "PASS01",
-      "feature" to chainOpts(working("CHAINKEY05")),
-    ))
+    val client = secretsClient(w, cred(null, "PASS01").apply {
+      put("feature", chainOpts(working("CHAINKEY05")))
+    })
 
     driveEntityOp(client, w)
     credentialIs(w.api()[0].auth, "CHAINKEY05", "PASS01")
@@ -454,8 +571,8 @@ class SecretsTest {
 
     driveEntityOp(client, w)
     credentialIs(w.api()[0].auth, "CUSTOM01")
-    assertTrue(asked.contains("apikey"),
-      "the custom provider was asked $asked, want it to include apikey")
+    assertTrue(asked.contains(KEY),
+      "the custom provider was asked $asked, want it to include $KEY")
   }
 
   @Test
@@ -466,7 +583,7 @@ class SecretsTest {
     val client = secretsClient(w, map(
       "feature" to chainOpts(ProviderSpec(
         kind = "memory",
-        values = mapOf("APIKEY" to "SPECKEY01"),
+        values = mapOf(envkey(KEY) to "SPECKEY01"),
       )),
     ))
 
@@ -482,7 +599,7 @@ class SecretsTest {
     val client = secretsClient(w, map(
       "feature" to chainOpts(map(
         "kind" to "memory",
-        "values" to map("APIKEY" to "MAPKEY01"),
+        "values" to map(envkey(KEY) to "MAPKEY01"),
       )),
     ))
 
@@ -567,26 +684,24 @@ class SecretsTest {
   }
 
   @Test
-  fun authNullSuppressesTheCredentialChainOrNoChain() {
+  fun authSwitchedOffSuppressesTheCredentialChainOrNoChain() {
     val w = Wire()
-    val client = secretsClient(w, map(
-      "auth" to null,
-      "apikey" to "OPTKEY01",
-      "feature" to chainOpts(working("CHAINKEY04")),
-    ))
+    val client = secretsClient(w, cred("OPTKEY01").apply {
+      put("auth", mapOf("active" to false))
+      put("feature", chainOpts(working("CHAINKEY04")))
+    })
 
     driveEntityOp(client, w)
 
     // Nothing on the wire, even though the chain would have resolved AND an
-    // explicit apikey was given.
+    // explicit credential was given.
     assertFalse(w.api()[0].hasAuth,
-      "auth null must suppress the credential, got \"" + w.api()[0].auth + "\"")
+      "auth switched off must suppress the credential, got \"" + w.api()[0].auth + "\"")
 
-    // The suppression survives option validation rather than being replaced
-    // by the optspec's default auth map.
-    val opts = client.optionsMap()
-    assertTrue(opts.containsKey("auth"), "options.auth must stay present")
-    assertNull(opts["auth"], "options.auth must stay a null")
+    // The switch survives option validation rather than being replaced by
+    // the spec's default.
+    assertEquals(false, Option.walk(RunnerSupport.atHome(client.options()), "auth.active"),
+      "options auth.active must stay false")
   }
 
   @Test
@@ -638,7 +753,7 @@ class SecretsTest {
     val w = Wire()
     val client = secretsClient(w, map(
       "feature" to chainOpts(map(
-        "kind" to "memory", "values" to map("APIKEY" to "VOCAB01"))),
+        "kind" to "memory", "values" to map(envkey(KEY) to "VOCAB01"))),
     ))
 
     val catalog = secretsFeatureOf(client)!!.sekreto()!!.catalog
@@ -705,7 +820,7 @@ class SecretsTest {
   fun directCarriesTheChainCredentialAndFailsClosed() {
     val w = Wire()
     val client = secretsClient(w, map(
-      "allow" to map("op" to "direct,graphql"),
+      "allow" to map("op" to listOf("direct", "graphql")),
       "feature" to chainOpts(working("DIRECTKEY01")),
     ))
 
@@ -718,7 +833,7 @@ class SecretsTest {
     // direct call before anything reaches the wire, IN BAND.
     val broken = Wire()
     val bclient = secretsClient(broken, map(
-      "allow" to map("op" to "direct,graphql"),
+      "allow" to map("op" to listOf("direct", "graphql")),
       "feature" to chainOpts(BROKEN),
     ))
 
@@ -735,7 +850,7 @@ class SecretsTest {
   fun graphqlCarriesTheChainCredentialAndFailsClosed() {
     val w = Wire()
     val client = secretsClient(w, map(
-      "allow" to map("op" to "direct,graphql"),
+      "allow" to map("op" to listOf("direct", "graphql")),
       "feature" to chainOpts(working("GQLKEY01")),
     ))
 
@@ -746,7 +861,7 @@ class SecretsTest {
 
     val broken = Wire()
     val bclient = secretsClient(broken, map(
-      "allow" to map("op" to "direct,graphql"),
+      "allow" to map("op" to listOf("direct", "graphql")),
       "feature" to chainOpts(BROKEN),
     ))
 
@@ -828,7 +943,7 @@ class SecretsTest {
     // CONTROL FIRST.
     val control = Wire()
     val res = secretsClient(control, map(
-      "allow" to map("op" to "direct,graphql"),
+      "allow" to map("op" to listOf("direct", "graphql")),
       "feature" to chainOpts(working("INITKEY01")),
     )).direct(map("path" to "/thing"))
     assertEquals(true, res["ok"], "the control request failed: " + res["err"])
@@ -841,7 +956,7 @@ class SecretsTest {
     // that can refuse it is the transport gate.
     val w = Wire()
     val out = secretsClient(w, map(
-      "allow" to map("op" to "direct,graphql"),
+      "allow" to map("op" to listOf("direct", "graphql")),
       "feature" to chainOpts(MALFORMED),
     )).direct(map("path" to "/thing"))
 
@@ -860,7 +975,7 @@ class SecretsTest {
     // CONTROL FIRST.
     val control = Wire()
     val res = secretsClient(control, map(
-      "allow" to map("op" to "direct,graphql"),
+      "allow" to map("op" to listOf("direct", "graphql")),
       "feature" to chainOpts(working("INITKEY01")),
     )).graphql("{ thing }", null, null)
     assertEquals(true, res["ok"], "the control request failed: " + res["err"])
@@ -872,7 +987,7 @@ class SecretsTest {
     // THE RULE.
     val w = Wire()
     val out = secretsClient(w, map(
-      "allow" to map("op" to "direct,graphql"),
+      "allow" to map("op" to listOf("direct", "graphql")),
       "feature" to chainOpts(MALFORMED),
     )).graphql("{ thing }", null, null)
 
@@ -1015,7 +1130,7 @@ class SecretsTest {
       "exchange" to x,
     )
 
-    val opts = map("allow" to map("op" to "direct,graphql"), "feature" to map("secrets" to fopts))
+    val opts = map("allow" to map("op" to listOf("direct", "graphql")), "feature" to map("secrets" to fopts))
     if (extra != null) {
       opts.putAll(extra)
     }
@@ -1049,7 +1164,7 @@ class SecretsTest {
     // that literal value, not as malformed JSON.
     val tricky = "re\"fresh\\to\nken"
     val w = Wire()
-    val client = exchangeClient(w, "", map("refresh" to tricky), null)
+    val client = exchangeClient(w, "", null, map("refresh" to tricky))
 
     client.direct(map("path" to "/thing"))
 
@@ -1059,9 +1174,9 @@ class SecretsTest {
   }
 
   @Test
-  fun anExplicitExchangeRefreshWinsOverTheChain() {
+  fun anExplicitRefreshWinsOverTheChain() {
     val w = Wire()
-    val client = exchangeClient(w, "FROMCHAIN", map("refresh" to "EXPLICIT01"), null)
+    val client = exchangeClient(w, "FROMCHAIN", null, map("refresh" to "EXPLICIT01"))
 
     client.direct(map("path" to "/thing"))
     assertEquals("EXPLICIT01", bodyField(w.token()[0].body, "refresh_token"))
@@ -1116,13 +1231,104 @@ class SecretsTest {
   fun aTokenBoughtOnARefusalIsPlacedAsPrepareAuthPlacesIt() {
     val w = Wire()
     w.apistatus = listOf(401, 200)
-    val client = exchangeClient(w, "REFRESH01", null, map("secret" to "PASS01"))
+    val client = exchangeClient(w, "REFRESH01", null, cred(null, "PASS01"))
 
     client.direct(map("path" to "/thing"))
 
     assertEquals(2, w.api().size, "expected the request to be retried")
     credentialIs(w.api()[0].auth, "ACCESS01", "PASS01")
     credentialIs(w.api()[1].auth, "ACCESS02", "PASS01")
+  }
+
+  // Whichever scheme placing a key where the primary does the client chose,
+  // the re-placed token is what prepareAuth places with it as the credential.
+  @Test
+  fun aTokenBoughtOnARefusalIsRePlacedAsPrepareAuthPlacesItForTheSameOptions() {
+    val schemes = (Config.sharedConfig()["schemes"] as? List<*>).orEmpty()
+      .mapNotNull { it as? Map<String, Any?> }
+    val placing = schemes.filter {
+      "hmac" != it["kind"] && CREDIN == ((it["auth"] as? Map<*, *>)?.get("in") ?: "header")
+    }
+    for (scheme in placing) {
+      val chosen = { opts: MutableMap<String, Any?> ->
+        if (scheme !== schemes[0]) opts["auth"] = map("scheme" to scheme["name"])
+        opts
+      }
+      val w = Wire()
+      w.apistatus = listOf(401, 200)
+      exchangeClient(w, "REFRESH01", null, chosen(RunnerSupport.credential(null, "PASS01", scheme)))
+        .direct(map("path" to "/thing"))
+
+      val opts = chosen(RunnerSupport.credential("ACCESS02", "PASS01", scheme))
+      val fetchdef = VoxgigSolardemoSDK.testSDK(null, RunnerSupport.atPath(keyed(opts)))
+        .prepare(map("path" to "/"))
+
+      assertEquals(2, w.api().size, "expected the request to be retried")
+      assertEquals(credentialOf(fetchdef), w.api()[1].auth,
+        "scheme ${scheme["name"]}: the re-placed token differs from prepareAuth's")
+    }
+    println("secrets: re-placed " + placing.size + " bought token(s) in the " + CREDIN +
+      " as prepareAuth places one")
+  }
+
+  // The refresh grant renews a token past its expires_in before it is sent,
+  // as the client grant does, and keeps one still in its life.
+  @Test
+  fun aTokenPastItsExpiresInIsRenewedBeforeItIsSent() {
+    var w = Wire()
+    w.expires = 3600
+    var client = exchangeClient(w, "REFRESH01", null, null)
+    client.direct(map("path" to "/one"))
+    client.direct(map("path" to "/two"))
+    assertEquals(1, w.token().size, "a token still in its life was rebought")
+
+    w = Wire()
+    w.expires = 1
+    client = exchangeClient(w, "REFRESH01", null, null)
+    client.direct(map("path" to "/one"))
+    val before = w.token().size
+    Thread.sleep(1100)
+    client.direct(map("path" to "/two"))
+    val renewed = w.token().size - before
+    assertTrue(renewed > 0, "an expired token went out instead of a new one")
+    for (call in w.token()) {
+      assertEquals("REFRESH01", bodyField(call.body, "refresh_token"),
+        "the renewal sends the refresh token")
+    }
+    assertEquals(2, w.api().size, "the renewal waited for a refusal")
+    credentialIs(w.api()[1].auth, "ACCESS0" + w.token().size)
+    println("secrets: refresh grant renewed " + renewed + " token(s) on expiry")
+  }
+
+  // exchange.url is the token endpoint and path is not read, and a client
+  // cannot be built with a url that is not absolute http(s).
+  @Test
+  fun theExchangeUrlIsTheTokenEndpointAndOneNotAbsoluteHttpIsRefused() {
+    val url = "https://auth.example.com/auth/token"
+    val w = Wire()
+    val client = exchangeClient(w, "REFRESH01", map("url" to url, "path" to "not/here"), null)
+    client.direct(map("path" to "/thing"))
+
+    assertEquals(listOf(url), w.token().map { it.url }, "the purchase did not go to exchange.url")
+    assertEquals(1, w.api().size, "expected one API call")
+    assertTrue(w.api()[0].url.startsWith("$BASE/"), "the API left the base: " + w.api()[0].url)
+    credentialIs(w.api()[0].auth, "ACCESS01")
+
+    var refused = 0
+    for (bad in listOf("auth/token", "/auth/token", "ftp://auth.example.com/token", "https://",
+        "auth.example.com/token", "http://?x")) {
+      val message = try {
+        exchangeClient(Wire(), "REFRESH01", map("url" to bad), null)
+        ""
+      } catch (err: Exception) {
+        err.message ?: err.toString()
+      }
+      assertTrue(message.contains("feature.secrets") && message.contains("url:$bad"),
+        "exchange.url $bad was not refused at construction: $message")
+      refused++
+    }
+    println("secrets: exchange.url bought " + w.token().size +
+      " token(s) at its endpoint, and construction refused " + refused + " url(s)")
   }
 
   @Test
@@ -1181,9 +1387,9 @@ class SecretsTest {
   }
 
   @Test
-  fun anExplicitApikeyIsSpentBeforeAnythingIsBought() {
+  fun anExplicitCredentialIsSpentBeforeAnythingIsBought() {
     val w = Wire()
-    val client = exchangeClient(w, "REFRESH01", null, map("apikey" to "HELDTOKEN01"))
+    val client = exchangeClient(w, "REFRESH01", null, cred("HELDTOKEN01"))
 
     client.direct(map("path" to "/thing"))
 
@@ -1192,10 +1398,10 @@ class SecretsTest {
   }
 
   @Test
-  fun aHeldApikeyThatHasExpiredFallsThroughToTheExchange() {
+  fun aHeldCredentialThatHasExpiredFallsThroughToTheExchange() {
     val w = Wire()
     w.apistatus = listOf(401, 200)
-    val client = exchangeClient(w, "REFRESH01", null, map("apikey" to "STALETOKEN01"))
+    val client = exchangeClient(w, "REFRESH01", null, cred("STALETOKEN01"))
 
     client.direct(map("path" to "/thing"))
 
@@ -1235,10 +1441,10 @@ class SecretsTest {
   }
 
   @Test
-  fun authNullSuppressesTheCredentialRefusalOrNot() {
+  fun authSwitchedOffSuppressesTheCredentialRefusalOrNot() {
     val w = Wire()
     w.apistatus = listOf(401)
-    val client = exchangeClient(w, "REFRESH01", null, map("auth" to null))
+    val client = exchangeClient(w, "REFRESH01", null, map("auth" to mapOf("active" to false)))
 
     client.direct(map("path" to "/thing"))
 
@@ -1252,8 +1458,139 @@ class SecretsTest {
     // request body even here. Stopping the retry does not unsend it, and
     // only the token endpoint can see this.
     assertEquals(0, w.token().size,
-      "auth null suppressed the credential but the refresh token was still " +
-        "POSTed to the exchange endpoint")
+      "auth switched off suppressed the credential but the refresh token was " +
+        "still POSTed to the exchange endpoint")
+  }
+
+  // The client-credentials grant: a form body, the client's own Basic
+  // credentials, and the token renewed on a refusal or once its life is spent.
+  @Test
+  fun theClientCredentialsGrant() {
+    val probe = map("path" to "/thing")
+    var bought = 0
+
+    fun grant(w: Wire, client: Map<String, Any?> = mapOf(), store: Any? = clientStore()): VoxgigSolardemoSDK {
+      val opts = map("allow" to map("op" to listOf("direct", "graphql")), "feature" to grantOpts(mapOf(), store))
+      if (client.isNotEmpty()) opts["client"] = client
+      return secretsClient(w, opts)
+    }
+
+    // Every purchase was the grant: this form body, and the client's own
+    // Basic credentials.
+    fun granted(w: Wire, body: String, pair: String, what: String) {
+      for (t in w.token()) {
+        assertEquals("application/x-www-form-urlencoded", t.ctype, "$what: form-encoded")
+        assertEquals("Basic " + Base64.getEncoder().encodeToString(pair.toByteArray(Charsets.UTF_8)), t.authz,
+          "$what: the client's Basic credentials")
+        assertEquals(body, t.body, "$what: the form body")
+        assertEquals("manual", t.redirect, "$what: no redirect followed")
+      }
+      bought += w.token().size
+    }
+
+    var w = Wire()
+    var res = grant(w, mapOf("scope" to "payments:read accounts")).direct(probe)
+    assertEquals(true, res["ok"], messageOf(res["err"] as? Throwable))
+    assertEquals(1, w.token().size)
+    granted(w, "$GRANTFORM&scope=payments%3Aread+accounts", CLIENTPAIR, "with a scope")
+    credentialIs(w.api()[0].auth, "ACCESS01")
+
+    w = Wire()
+    w.expires = 3600
+    var client = grant(w)
+    client.direct(probe)
+    client.direct(probe)
+    assertEquals(1, w.token().size, "a token still in its life is not rebought")
+    granted(w, GRANTFORM, CLIENTPAIR, "without a scope")
+    credentialIs(w.api()[1].auth, "ACCESS01")
+
+    w = Wire()
+    client = grant(w, mapOf("id" to "EXPLICITID01", "secret" to "EXPLICITSECRET01"))
+    client.direct(probe)
+    granted(w, GRANTFORM, "EXPLICITID01:EXPLICITSECRET01", "explicit options")
+    assertEquals("EXPLICITID01", secretsFeatureOf(client)!!.sekreto()!!.getfrom("options", "client.id"))
+
+    w = Wire()
+    w.apistatus = listOf(401, 200)
+    res = grant(w).direct(probe)
+    assertEquals(true, res["ok"], messageOf(res["err"] as? Throwable))
+    assertEquals(2, w.token().size, "a refusal buys another token")
+    assertEquals(2, w.api().size, "the request is retried")
+    credentialIs(w.api()[1].auth, "ACCESS02")
+    granted(w, GRANTFORM, CLIENTPAIR, "on a refusal")
+    val refusal = w.token().size - 1
+
+    w = Wire()
+    w.expires = 1
+    client = grant(w)
+    client.direct(probe)
+    Thread.sleep(1100)
+    client.direct(probe)
+    assertEquals(2, w.token().size, "an expired token is renewed before it is sent")
+    assertEquals(2, w.api().size, "the renewal waits for no refusal")
+    credentialIs(w.api()[1].auth, "ACCESS02")
+    granted(w, GRANTFORM, CLIENTPAIR, "on expiry")
+    val expiry = w.token().size - 1
+
+    w = Wire()
+    res = grant(w, mapOf(), TestProvider({ null }, "empty:test")).direct(probe)
+    assertEquals(false, res["ok"])
+    assertTrue(messageOf(res["err"] as? Throwable).contains("no client credentials: the provider chain has no " +
+      "'client.id', and " + Option.path("client.id") + " is unset"), messageOf(res["err"] as? Throwable))
+    assertEquals(0, w.calls().size)
+
+    // No system.fetch: a supplied one is the caller's, and is not guarded.
+    // Nothing listens on port 9, so a purchase the guard let through fails
+    // there. The probe runs in a child JVM, with this JVM's heap ceiling.
+    val out = if ("TRUE" == System.getenv("VOXGIG_GETONLY_GUARD")) {
+      getOnlyGrantProbe()
+    } else {
+      val pb = ProcessBuilder(
+        ProcessHandle.current().info().command().orElse("java"),
+        "-Xmx${Runtime.getRuntime().maxMemory() / 1048576}m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1",
+        "-cp", System.getProperty("java.class.path"), SecretsTest::class.java.name,
+      )
+      pb.environment()["VOXGIG_GETONLY_GUARD"] = "TRUE"
+      pb.redirectError(ProcessBuilder.Redirect.INHERIT)
+      val proc = pb.start()
+      val text = proc.inputStream.readAllBytes().toString(Charsets.UTF_8)
+      assertEquals(0, proc.waitFor(), text)
+      text
+    }
+    assertTrue(out.contains("[GET-ONLY GUARD] blocked POST /api/auth/token"), out)
+    val getonly = 1
+
+    // Bought, refused, and the second purchase fails: the refusal is the
+    // answer. Then the first purchase fails.
+    w = Wire()
+    w.apistatus = listOf(401)
+    w.tokenok = 1
+    client = grant(w)
+    val failed = client.direct(probe)
+    assertEquals(2, w.token().size)
+    assertEquals(false, failed["ok"])
+    val wb = Wire()
+    wb.tokenok = 0
+    val broken = grant(wb).direct(probe)
+    assertTrue(messageOf(broken["err"] as? Throwable).contains("token exchange failed: 500"),
+      messageOf(broken["err"] as? Throwable))
+
+    val basic = Base64.getEncoder().encodeToString(CLIENTPAIR.toByteArray(Charsets.UTF_8))
+    val rootctx = client.getRootCtx()
+    val cleaned = rootctx.utility!!.clean.invoke(rootctx,
+      "id $CLIENTID, secret $CLIENTSECRET, basic $basic")
+    val surfaces = listOf(
+      client.options().toString(),
+      messageOf(failed["err"] as? Throwable),
+      messageOf(broken["err"] as? Throwable),
+      cleaned.toString(),
+    )
+    val leaks = surfaces.count { text -> listOf(CLIENTID, CLIENTSECRET, basic).any { text.contains(it) } }
+    assertEquals(0, leaks, "a client credential was carried out: $surfaces")
+
+    println("secrets: client credentials grant bought " + bought + " token(s), renewed " + refusal +
+      " on a refusal and " + expiry + " on expiry, refused " + getonly + " under GET-only, " +
+      leaks + " leak(s)")
   }
 
   @Test
@@ -1263,7 +1600,7 @@ class SecretsTest {
     val client = withSecrets { extend ->
       val opts = map(
         "base" to BASE,
-        "allow" to map("op" to "direct,graphql"),
+        "allow" to map("op" to listOf("direct", "graphql")),
         "system" to map("fetch" to w.fetch),
         "feature" to map("secrets" to map(
           "active" to true,
@@ -1276,7 +1613,7 @@ class SecretsTest {
       if (extend) {
         opts["extend"] = mutableListOf<Any?>(SecretsFeature())
       }
-      VoxgigSolardemoSDK.testSDK(null, opts)
+      RunnerSupport.extendedClient(keyed(opts)) { VoxgigSolardemoSDK.testSDK(null, it) }
     }
 
     client.direct(map("path" to "/thing"))
@@ -1351,11 +1688,12 @@ class SecretsTest {
 
   private fun redirectClient(o: Origins, exchange: Map<String, Any?> = mapOf()): VoxgigSolardemoSDK =
     withSecrets { extend ->
-      val x = map("active" to true, "refresh" to "REFRESH01")
+      val x = map("active" to true)
       x.putAll(exchange)
       val opts = map(
         "base" to o.base,
-        "allow" to map("op" to "direct,graphql"),
+        "refresh" to "REFRESH01",
+        "allow" to map("op" to listOf("direct", "graphql")),
         "feature" to map("secrets" to map(
           "active" to true,
           "name" to "refresh_token",
@@ -1365,7 +1703,7 @@ class SecretsTest {
       if (extend) {
         opts["extend"] = mutableListOf<Any?>(SecretsFeature())
       }
-      VoxgigSolardemoSDK(opts)
+      RunnerSupport.extendedClient(keyed(opts))
     }
 
   // The direct call's result, and its error message (the result when none).
@@ -1467,23 +1805,27 @@ class SecretsTest {
   }
 
   // -------------------------------------------------------------------
-  // Off by the config where it declares no auth, else by `auth: null`:
+  // Off by the config where it declares no auth, else by `auth.active: false`:
   // either way the feature places no credential, buys no token and retries
   // nothing.
 
   @Test
   fun authOffPlacesNoCredentialAndBuysNoToken() {
-    val declared = true == Helpers.toMapAny(Config.sharedConfig()["options"])?.containsKey("auth")
+    val declared = true ==
+      Helpers.toMapAny(Config.sharedConfig()["options"])?.let { RunnerSupport.atHome(it) }?.containsKey("auth")
     val secrets = listOf("OFFKEY01", "OFFKEY02", "OFFREFRESH01", "ACCESS01")
-    val carries = { call: Call -> call.hasAuth || secrets.any { call.values.contains(it) } }
+    val carries = { call: Call ->
+      call.hasAuth || secrets.any { call.values.contains(it) || call.url.contains(it) }
+    }
     val sent = mutableListOf<Call>()
     var bought = 0
 
     val refresh = TestProvider({ name -> if ("refresh_token" == name) "OFFREFRESH01" else null })
     val scenarios = listOf(
       Triple("a key the chain resolves", map("feature" to chainOpts(working("OFFKEY01"))), listOf(200)),
-      Triple("an explicit apikey", map("apikey" to "OFFKEY02",
-        "feature" to map("secrets" to map("active" to true))), listOf(200)),
+      Triple("an explicit credential", cred("OFFKEY02").apply {
+        put("feature", map("secrets" to map("active" to true)))
+      }, listOf(200)),
       Triple("a refusal", map("feature" to chainOpts(refresh, map(
         "name" to "refresh_token", "exchange" to map("active" to true)))), listOf(401)),
     )
@@ -1491,10 +1833,10 @@ class SecretsTest {
     for ((what, sdkopts, statuses) in scenarios) {
       val w = Wire()
       w.apistatus = statuses
-      val opts = map("allow" to map("op" to "direct,graphql"))
+      val opts = map("allow" to map("op" to listOf("direct", "graphql")))
       opts.putAll(sdkopts)
       if (declared) {
-        opts["auth"] = null
+        opts["auth"] = map("active" to false)
       }
       val client = secretsClient(w, opts)
 
@@ -1513,5 +1855,45 @@ class SecretsTest {
     println("secrets: auth off by " + (if (declared) "option" else "config") + ": " +
       sent.size + " request(s), " + sent.count(carries) + " credential(s), " +
       bought + " token(s)")
+  }
+
+  // With the feature active the auth step leaves no mark, since the
+  // credential is placed later, at the transport: a refusal reads as the
+  // server sent it.
+  @Test
+  fun aRefusalReadsBareWithTheFeatureActive() {
+    val bare = Regex("request: 401: [^:]*$")
+    fun refused(w: Wire, feature: MutableMap<String, Any?>) {
+      val err = driveEntityOp(secretsClient(w, map("feature" to feature)), w)
+      assertNotNull(err, "a 401 did not fail the operation")
+      assertTrue(bare.containsMatchIn(err?.message ?: ""),
+        "expected a bare message, got: " + err?.message)
+    }
+    val seen = IntArray(3)
+
+    var w = Wire()
+    w.apistatus = listOf(401)
+    refused(w, chainOpts(working("BAREKEY01")))
+    credentialIs(w.api()[0].auth, "BAREKEY01")
+    seen[0]++
+
+    w = Wire()
+    w.apistatus = listOf(401, 401)
+    refused(w, chainOpts(
+      TestProvider({ name -> if ("refresh_token" == name) "BAREREFRESH01" else null }, "refresh:test"),
+      map("name" to "refresh_token", "exchange" to map("active" to true))))
+    assertEquals(2, w.token().size, "expected the first purchase and one on the refusal")
+    assertEquals(2, w.api().size, "expected the request to be retried once")
+    credentialIs(w.api()[1].auth, "ACCESS02")
+    seen[1]++
+
+    w = Wire()
+    w.apistatus = listOf(401)
+    refused(w, chainOpts(TestProvider({ null }, "empty:test")))
+    assertFalse(w.api()[0].hasAuth, "nothing resolved, yet a credential went out")
+    seen[2]++
+
+    println("secrets: 401 bare with a resolved credential: " + seen[0] +
+      ", after a purchase: " + seen[1] + ", with none: " + seen[2])
   }
 }

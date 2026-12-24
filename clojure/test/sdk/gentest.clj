@@ -8,15 +8,36 @@
             [sdk.entity.moon :as e-moon]
             [sdk.entity.planet :as e-planet]))
 
-(defn run [rec]
+(defn- run-moon [rec]
   (t/run-check rec "gen-exists-moon"
     (fn [] (let [sdk (api/test-sdk nil nil)]
              (t/is-true (some? (api/moon sdk nil)) "moon accessor present"))))
   (t/run-check rec "gen-validate-moon"
-    (fn [] (when (vs/getpath (config/make-config) "feature.validate")
-             (let [client (api/test-sdk nil (vs/jm "feature" (vs/jm "validate" (vs/jm "active" true))))]
+    (fn [] (when (vs/getpath (config/shared-config) "feature.validate")
+             (let [client (api/test-sdk nil (t/at-path (vs/jm "feature" (vs/jm "validate" (vs/jm "active" true)))))]
                (t/is-throws (fn [] (e-moon/list (api/moon client nil) (vs/jm "planet_id" 1) nil))
                             "validate_failed" "validate refuses an invalid request")))))
+  (t/run-check rec "gen-prepare-moon"
+    (fn [] (let [client (api/make-sdk (t/at-path (vs/jm "auth" (vs/jm "active" false) "base" "http://example.test")))
+                 fetchdef (api/prepare client (vs/jm "path" "/api/moon" "method" "GET"))]
+             (t/is-true (vs/ismap fetchdef) "prepare returns a fetchdef map")
+             (t/is-some (vs/getprop fetchdef "url") "fetchdef carries a url")
+             (t/is-eq (vs/getprop fetchdef "method") "GET" "fetchdef preserves the method"))))
+  (t/run-check rec "gen-direct-moon"
+    (fn [] (let [body "{\"id\":\"d1\"}"
+                 fetch (fn [_url _fetchdef]
+                         [(vs/jm "status" 200 "statusText" "OK" "headers" (vs/jm)
+                                 "json" (fn [] (vs/jm "id" "d1")) "body" body) nil])
+                 client (api/make-sdk (t/at-path (vs/jm "auth" (vs/jm "active" false) "base" "http://example.test"
+                                                        "system" (vs/jm "fetch" fetch))))
+                 result (api/direct client (vs/jm "path" "/api/moon" "method" "GET"))]
+             (t/is-true (vs/ismap result) "direct returns a result map")
+             (t/is-true (vs/getprop result "ok") "direct 200 => ok true")
+             (t/is-eq (vs/getprop result "status") 200 "direct surfaces the status")
+             (t/is-eq (vs/getprop result "text") body "direct keeps the body as text"))))
+  nil)
+
+(defn- run-planet [rec]
   (t/run-check rec "gen-exists-planet"
     (fn [] (let [sdk (api/test-sdk nil nil)]
              (t/is-true (some? (api/planet sdk nil)) "planet accessor present"))))
@@ -56,13 +77,13 @@
                    items (vec (e-planet/stream (api/planet sdk nil) "list" (vs/jm) (vs/jm "signal" sig)))]
                (t/is-eq (count items) 1 "stream signal stops after first yield"))
              ;; Streaming feature active: yields from the streaming iterator.
-             (when (vs/getpath (config/make-config) "feature.streaming")
-               (let [ssdk (api/test-sdk (vs/jm "entity" seed) (vs/jm "feature" (vs/jm "streaming" (vs/jm "active" true))))]
+             (when (vs/getpath (config/shared-config) "feature.streaming")
+               (let [ssdk (api/test-sdk (vs/jm "entity" seed) (t/at-path (vs/jm "feature" (vs/jm "streaming" (vs/jm "active" true)))))]
                  (t/is-eq (count (vec (e-planet/stream (api/planet ssdk nil) "list" (vs/jm) nil))) 3
                           "stream (streaming active) yields all items"))
-               (let [csdk (api/test-sdk (vs/jm "entity" seed) (vs/jm "feature" (vs/jm "streaming" (vs/jm "active" true "chunkSize" 2))))
+               (let [csdk (api/test-sdk (vs/jm "entity" seed) (t/at-path (vs/jm "feature" (vs/jm "streaming" (vs/jm "active" true "chunk" (vs/jm "size" 2))))))
                      batches (vec (e-planet/stream (api/planet csdk nil) "list" (vs/jm) nil))]
-                 (t/is-eq (count batches) 2 "stream chunkSize groups items into 2 batches"))))))
+                 (t/is-eq (count batches) 2 "stream chunk.size groups items into 2 batches"))))))
   (t/run-check rec "gen-stream-error-planet"
     (fn [] (let [offline (vs/jm "net" (vs/jm "offline" true))
                  err (try (vec (e-planet/stream (api/planet (api/test-sdk offline nil) nil) "list" (vs/jm) nil)) nil
@@ -72,8 +93,8 @@
              (t/is-eq (count (vec (e-planet/stream (api/planet (api/test-sdk offline nil) nil) "list" (vs/jm)
                                                  (vs/jm "ctrl" (vs/jm "throw" false)))))
                       0 "throw false ends the stream quietly")
-             (when (vs/getpath (config/make-config) "feature.rbac")
-               (let [denied (api/test-sdk nil (vs/jm "feature" (vs/jm "rbac" (vs/jm "active" true "deny" true))))]
+             (when (vs/getpath (config/shared-config) "feature.rbac")
+               (let [denied (api/test-sdk nil (t/at-path (vs/jm "feature" (vs/jm "rbac" (vs/jm "active" true "deny" true)))))]
                  (t/is-throws (fn [] (vec (e-planet/stream (api/planet denied nil) "list" (vs/jm) nil)))
                               "rbac_denied" "the rbac denial raises from the stream"))))))
   (t/run-check rec "gen-stream-ctrl-planet"
@@ -89,7 +110,7 @@
                              "init" (fn [_ctx _opts] nil)
                              "PreSpec" (fn [_ctx] (throw (RuntimeException. "planet hook failed")))
                              "PreUnexpected" (fn [_ctx] (swap! seen inc))})
-                 ent (api/planet (api/make-sdk (vs/jm "feature" (vs/jm "test" (vs/jm "active" true)) "extend" [hook])) nil)
+                 ent (api/planet (t/extended-client (vs/jm "feature" (vs/jm "test" (vs/jm "active" true)) "extend" [hook])) nil)
                  err (try (e-planet/list ent (vs/jm) nil) nil (catch Throwable e e))]
              (t/is-true (and (some? err) (.contains (str (.getMessage ^Throwable err)) "hook failed"))
                         "the hook's failure is raised")
@@ -98,42 +119,33 @@
                (t/is-nil (e-planet/list ent (vs/jm) (vs/jm "throw" false)) "throw false should resolve to nothing")
                (t/is-true (> @seen fired) "PreUnexpected did not fire under throw false")))))
   (t/run-check rec "gen-validate-planet"
-    (fn [] (when (vs/getpath (config/make-config) "feature.validate")
-             (let [client (api/test-sdk nil (vs/jm "feature" (vs/jm "validate" (vs/jm "active" true))))]
+    (fn [] (when (vs/getpath (config/shared-config) "feature.validate")
+             (let [client (api/test-sdk nil (t/at-path (vs/jm "feature" (vs/jm "validate" (vs/jm "active" true)))))]
                (t/is-throws (fn [] (e-planet/list (api/planet client nil) (vs/jm "diameter" "x") nil))
                             "validate_failed" "validate refuses an invalid request")))))
-  (t/run-check rec "gen-prepare-moon"
-    (fn [] (let [client (api/make-sdk (vs/jm "base" "http://example.test"))
-                 fetchdef (api/prepare client (vs/jm "path" "/api/moon" "method" "GET"))]
-             (t/is-true (vs/ismap fetchdef) "prepare returns a fetchdef map")
-             (t/is-some (vs/getprop fetchdef "url") "fetchdef carries a url")
-             (t/is-eq (vs/getprop fetchdef "method") "GET" "fetchdef preserves the method"))))
-  (t/run-check rec "gen-direct-moon"
-    (fn [] (let [fetch (fn [_url _fetchdef]
-                         [(vs/jm "status" 200 "statusText" "OK" "headers" (vs/jm)
-                                 "json" (fn [] (vs/jm "id" "d1"))) nil])
-                 client (api/make-sdk (vs/jm "base" "http://example.test"
-                                             "system" (vs/jm "fetch" fetch)))
-                 result (api/direct client (vs/jm "path" "/api/moon" "method" "GET"))]
-             (t/is-true (vs/ismap result) "direct returns a result map")
-             (t/is-true (vs/getprop result "ok") "direct 200 => ok true")
-             (t/is-eq (vs/getprop result "status") 200 "direct surfaces the status"))))
   (t/run-check rec "gen-prepare-planet"
-    (fn [] (let [client (api/make-sdk (vs/jm "base" "http://example.test"))
+    (fn [] (let [client (api/make-sdk (t/at-path (vs/jm "auth" (vs/jm "active" false) "base" "http://example.test")))
                  fetchdef (api/prepare client (vs/jm "path" "/api/planet" "method" "GET"))]
              (t/is-true (vs/ismap fetchdef) "prepare returns a fetchdef map")
              (t/is-some (vs/getprop fetchdef "url") "fetchdef carries a url")
              (t/is-eq (vs/getprop fetchdef "method") "GET" "fetchdef preserves the method"))))
   (t/run-check rec "gen-direct-planet"
-    (fn [] (let [fetch (fn [_url _fetchdef]
+    (fn [] (let [body "{\"id\":\"d1\"}"
+                 fetch (fn [_url _fetchdef]
                          [(vs/jm "status" 200 "statusText" "OK" "headers" (vs/jm)
-                                 "json" (fn [] (vs/jm "id" "d1"))) nil])
-                 client (api/make-sdk (vs/jm "base" "http://example.test"
-                                             "system" (vs/jm "fetch" fetch)))
+                                 "json" (fn [] (vs/jm "id" "d1")) "body" body) nil])
+                 client (api/make-sdk (t/at-path (vs/jm "auth" (vs/jm "active" false) "base" "http://example.test"
+                                                        "system" (vs/jm "fetch" fetch))))
                  result (api/direct client (vs/jm "path" "/api/planet" "method" "GET"))]
              (t/is-true (vs/ismap result) "direct returns a result map")
              (t/is-true (vs/getprop result "ok") "direct 200 => ok true")
-             (t/is-eq (vs/getprop result "status") 200 "direct surfaces the status"))))
+             (t/is-eq (vs/getprop result "status") 200 "direct surfaces the status")
+             (t/is-eq (vs/getprop result "text") body "direct keeps the body as text"))))
+  nil)
+
+(defn run [rec]
+  (run-moon rec)
+  (run-planet rec)
   (letfn [(fence-pat [] (re-pattern (apply str (repeat 3 (char 96)))))
           (fence-count [text] (count (re-seq (fence-pat) text)))
           (clj-blocks [text]

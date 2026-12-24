@@ -110,7 +110,7 @@ let auth_basic = ${auth.basic}
 let _ = auth_basic
 
 let canary = [
-  ("apikey", "CANARY-APIKEY-k9x2m7q4p1");
+  ("credential", "CANARY-APIKEY-k9x2m7q4p1");
   ("secret", "CANARY-SECRET-w3e8r5t2y6");
   ("header", "CANARY-HEADER-z1x4c7v0b3");
   ("value", "CANARY-VALUE-n5m8b2v9c4") ]
@@ -121,7 +121,7 @@ let mask = "[redacted]"
 (* Every form a canary can travel in. *)
 let forms_all : string list =
   List.concat (List.map (fun (_, v) -> [v; base64_encode v; escurl_s v]) canary)
-  @ [base64_encode (canary_of "apikey" ^ ":" ^ canary_of "secret")]
+  @ [base64_encode (canary_of "credential" ^ ":" ^ canary_of "secret")]
 
 let leaks (text : string) : string list = List.filter (fun f -> substr_contains text f) forms_all
 
@@ -220,44 +220,77 @@ let scenarios : scenario list = [
             ("body", Str "<html>");
             ("json", Func (fun _ _ _ _ -> failwith "Unexpected token < in JSON"))]) } ]
 
-(* Offline, as every generated suite is: the test OPTION resolves a required
- * server variable to test-<name>, and installs no transport. *)
+(* Offline, as every generated suite is: test mode resolves a required server
+ * variable to test-<name>, and with the test feature off the scenario's own
+ * transport answers. *)
 let offline (opts : value) : value =
+  if Harness.has_feature "test" then begin
+    let feature = match getp opts "feature" with Map _ as f -> f | _ -> empty_map () in
+    let tfeat = match getp feature "test" with Map _ as t -> t | _ -> empty_map () in
+    (match getprop_raw tfeat "active" with Noval -> setp tfeat "active" (Bool false) | _ -> ());
+    setp feature "test" tfeat;
+    setp opts "feature" feature
+  end;
   setp opts "test" (jo [("active", Bool true)]);
   opts
+
+(* These options with the canary credential at the option the client's scheme
+ * binds it to, and, where \`secret\` is set, the canary secret at its second. *)
+let credential ?(secret = false) (opts : value) : value =
+  bound ~key:(canary_of "credential") ?pass:(if secret then Some (canary_of "secret") else None) opts
+
+(* The values a sweep's client registers. Where the client takes no
+ * credential, nothing else registers the credential canary the scenarios
+ * quote. *)
+let sweep_values () : value =
+  lst (Str (canary_of "value")
+       :: (match credential_id () with Some _ -> [] | None -> [Str (canary_of "credential")]))
 
 (* A client the sweep cannot build leaves nothing swept: a harness error, not
  * a leak. *)
 let construct (opts : value) : sdk_client =
-  try Sdk_client.make (offline opts)
+  try Sdk_client.make (at_path (offline opts))
   with e ->
     failwith ("clean harness: the client could not be constructed, so nothing was swept: "
               ^ Printexc.to_string e)
 
-let make_sdk ?(extra = []) ?(auth = Noval) (sc : scenario) (sinks : sinks)
-    (cleanopts : (string * value) list) : sdk_client =
+(* A signing scheme places no credential in the request: its signature is
+ * written on the transport's own copy, which no diagnostic reads. *)
+let signs () : bool =
+  let c = construct (credential ~secret:true (empty_map ())) in
+  let name = getpath_s (at_home (client_options c)) "auth.scheme" in
+  match getp (Sdk_config.make_config ()) "schemes" with
+  | List r -> List.exists (fun s -> getp s "kind" = Str "hmac" && veq (getp s "name") name) !r
+  | _ -> false
+
+(* Every diagnostic feature this SDK ships, on, each with a capturing sink. *)
+let diagnostics (sinks : sinks) : value =
   let capture name = vfunc1 (fun record -> value_forms sinks name record; Noval) in
   let feature = empty_map () in
   let on name kvs = if Harness.has_feature name then setp feature name (jo (("active", Bool true) :: kvs)) in
-  on "log" [("logger", capture "log")];
-  on "debug" [("onEntry", capture "debug")];
-  on "audit" [("sink", capture "audit")];
-  on "telemetry" [("exporter", capture "telemetry")];
-  on "cost" [("sink", capture "cost")];
+  on "log" [("logger", capture("log"))];
+  on "debug" [("sink", capture("debug")); ("trace", Bool true)];
+  on "audit" [("sink", capture("audit"))];
+  on "telemetry" [("exporter", capture("telemetry"))];
+  on "cost" [("sink", capture("cost"))];
   on "metrics" [];
   on "clienttrack" [];
-  let clean = jo [("values", Str (canary_of "value"))] in
+  feature
+
+let make_sdk ?(extra = []) ?(auth = Noval) (sc : scenario) (sinks : sinks)
+    (cleanopts : (string * value) list) : sdk_client =
+  let feature = diagnostics sinks in
+  let clean = jo [("values", sweep_values ())] in
   List.iter (fun (k, v) -> setp clean k v) cleanopts;
   let fetch = Func (fun _ args _ _ ->
       let url = match getelem args (Num 0.) with Str s -> s | _ -> "" in
       sc.s_respond url (getelem args (Num 1.))) in
   let opts = jo [
-      ("apikey", Str (canary_of "apikey")); ("secret", Str (canary_of "secret"));
       ("headers", jo [("X-Custom-Token", Str (canary_of "header"))]);
       ("clean", clean); ("feature", feature);
       ("system", jo [("fetch", fetch)])] in
   (match auth with Map _ -> setp opts "auth" auth | _ -> ());
-  let client = construct opts in
+  let client = construct (credential ~secret:true opts) in
   client.cl_features <- client.cl_features @ [capture_feature sinks] @ extra;
   client
 
@@ -275,7 +308,7 @@ let throw_feature ?(unexpected = false) () : feature =
         match name, unexpected with
         | "PreResponse", true ->
           raise (Sdk_error_exc { err_code = "throwhook"; err_msg = saw ctx;
-                                 err_result = Noval; err_spec = Noval })
+                                 err_result = Noval; err_spec = Noval; err_resume = None })
         | "PreResponse", false | "PreUnexpected", true -> failwith (saw ctx)
         | _ -> ()) }
 
@@ -302,7 +335,7 @@ let raise_feature () : feature =
     f_hook = (fun name _ ->
         if name = "PreResponse" then
           raise (Sdk_error_exc { err_code = "raised:" ^ canary_of "value"; err_msg = "raised";
-                                 err_result = Noval; err_spec = Noval })) }
+                                 err_result = Noval; err_spec = Noval; err_resume = None })) }
 
 (* A stream whose producer fails while the caller consumes it, quoting a
  * credential. *)
@@ -312,7 +345,7 @@ let stream_throw_feature () : feature =
     f_hook = (fun name ctx ->
         match name, ctx.c_result with
         | "PreDone", Some result ->
-          result.rt_stream <- Some (fun () -> failwith ("stream saw " ^ canary_of "apikey"))
+          result.rt_stream <- Some (fun () -> failwith ("stream saw " ^ canary_of "credential"))
         | _ -> ()) }
 
 (* A stream a feature supplies, which succeeds. *)
@@ -358,9 +391,8 @@ ${candidates(entity)}
 (* The first operation that completes against a plain 200: with no
  * arguments, else with every path parameter its points declare filled in. *)
 let usable_op () : target option =
-  let plain = construct (jo [
-      ("apikey", Str (canary_of "apikey"));
-      ("system", jo [("fetch", Func (fun _ _ _ _ -> response 200 (jo [("id", Str "i1")])))])]) in
+  let plain = construct (credential (jo [
+      ("system", jo [("fetch", Func (fun _ _ _ _ -> response 200 (jo [("id", Str "i1")])))])])) in
   first_some (fun c ->
       first_some (fun ps ->
           try ignore (c.c_run plain (args ps) (empty_map ()) (ref Noval)); Some { t_cand = c; t_params = ps }
@@ -370,7 +402,7 @@ let usable_op () : target option =
  * binary, with every path parameter of that point filled in; with it, the
  * action that selects the point and the media type it declares. *)
 let binary_op () : (target * value * value) option =
-  let plain = construct (jo [("apikey", Str (canary_of "apikey"))]) in
+  let plain = construct (credential (empty_map ())) in
   let config = match plain.cl_rootctx with Some ctx -> ctx.c_config | None -> Noval in
   first_some (fun c ->
       let entname, opname = match String.rindex_opt c.c_name '.' with
@@ -440,16 +472,18 @@ let () =
                 target (empty_map ()) sinks);
       (* A credential mistyped as a map is rejected by validation, whose
        * message quotes the value it rejected. *)
-      let rejected =
-        try
-          ignore (Sdk_client.make (offline (jo [
-              ("apikey", jo [("value", Str (canary_of "apikey"))]);
-              ("clean", jo [("values", Str (canary_of "value"))])])));
-          None
-        with e -> Some e in
-      (match rejected with
-       | Some e -> error_forms sinks "rejected" e
-       | None -> failwith "a credential mistyped as a map should be rejected");
+      (match credential_id () with
+       | None -> ()
+       | Some id ->
+         let mistyped = jo [("clean", jo [("values", lst [Str (canary_of "value")])])] in
+         Sdk_option.place mistyped (String.split_on_char '.' (id_home id))
+           (jo [("value", Str (canary_of "credential"))]);
+         let rejected =
+           try ignore (Sdk_client.make (at_path (offline mistyped))); None
+           with e -> Some e in
+         (match rejected with
+          | Some e -> error_forms sinks "rejected" e
+          | None -> failwith "a credential mistyped as a map should be rejected"));
       (* An error a feature hook raises, quoting the request, skips make_error,
        * and the explain record it interrupted leaves cleaned too. *)
       List.iter (fun unexpected ->
@@ -479,17 +513,34 @@ let () =
         [("stream", [stream_throw_feature ()]); ("stream-ok", [stream_ok_feature ()]);
          ("stream-plain", [])];
       (* A client given no clean block at all masks by the schema defaults. *)
-      let bare = construct (jo [
-          ("apikey", Str (canary_of "apikey")); ("secret", Str (canary_of "secret"));
+      let bare = construct (credential ~secret:true (jo [
           ("headers", jo [("X-Custom-Token", Str (canary_of "header"))]);
           ("system", jo [("fetch", Func (fun _ args _ _ ->
                let url = match getelem args (Num 0.) with Str s -> s | _ -> "" in
-               (List.nth scenarios 1).s_respond url (getelem args (Num 1.))))])]) in
+               (List.nth scenarios 1).s_respond url (getelem args (Num 1.))))])])) in
       let barerr = drive bare target (empty_map ()) sinks in
       (* The raw path returns its failure rather than raising it. *)
       let direct = Sdk_client.direct (make_sdk (List.nth scenarios 3) sinks []) (jo [("path", Str "raw")]) in
       check "a transport failure should fail direct()" (getp direct "ok" = Bool false);
       value_forms sinks "direct" direct;
+      (* The clean registry holds every credential in plain form, and is no option. *)
+      let key = canary_of "credential" in
+      let given = client_options (construct (credential (empty_map ()))) in
+      let held = at_home given in
+      let heldjson = jsonify given in
+      (match credential_id () with
+       | Some id ->
+         check_vstr "client_options keeps the caller's credential"
+           (Sdk_option.walk held (String.split_on_char '.' (id_home id))) key
+       | None -> ());
+      let heldrest =
+        let n = String.length key and m = String.length heldjson in
+        let rec find i = if i + n > m then None else if String.sub heldjson i n = key then Some i else find (i + 1) in
+        match find 0 with
+        | Some i -> String.sub heldjson 0 i ^ String.sub heldjson (i + n) (m - i - n)
+        | None -> heldjson in
+      if leaks heldrest <> [] then
+        failwith ("client_options carries a credential beyond the option the caller set: " ^ heldjson);
       let leaked = List.filter (fun (_, text) -> leaks text <> []) !sinks in
       Printf.printf "clean: swept %d surface(s), %d leak(s)\\n%!" (List.length !sinks) (List.length leaked);
       if leaked <> [] then
@@ -502,7 +553,7 @@ let () =
         | _ -> failwith "the 404 scenario must throw an SDK error" in
       check_vnum "status 404" (getp notfound.err_result "status") 404.;
       let spec = notfound.err_spec in
-      if not auth_suppressed then begin
+      if not auth_suppressed && not (signs ()) then begin
         if auth_where = "query" then
           check_vstr "query credential masked" (header (getp spec "query") auth_name) mask
         else if auth_where = "cookie" then
@@ -542,18 +593,18 @@ let () =
         (msg_of explained = msg_of err);
       match err with
       | Some (Sdk_error_exc e) ->
-        if not auth_suppressed then begin
+        if not auth_suppressed && not (signs ()) then begin
           let text = jsonify e.err_spec in
           check "the raw spec should carry the credential when clean is off"
-            (substr_contains text (canary_of "apikey")
-             || substr_contains text (base64_encode (canary_of "apikey" ^ ":" ^ canary_of "secret")))
+            (substr_contains text (canary_of "credential")
+             || substr_contains text (base64_encode (canary_of "credential" ^ ":" ^ canary_of "secret")))
         end
       | _ -> failwith "the 404 scenario must throw an SDK error")
 
 let clean_ctx () : value * ctx =
-  let cfg = make_clean_config (jo [("keys", Str "key,secret,token")]) in
+  let cfg = make_clean_config (jo [("keys", lst [Str "key"; Str "secret"; Str "token"])]) in
   let base = make_context_impl (default_ctxspec ()) None in
-  (cfg, { base with c_options = jo [("__derived__", jo [("clean", cfg)])] })
+  (cfg, { base with c_cleancfg = cfg })
 
 let () =
   test "clean.a_registered_value_used_as_a_property_name" (fun () ->
@@ -568,30 +619,26 @@ let () =
       check "the registered name is gone" (not (List.mem "ZZVAL-abc123" (keysof out))))
 
 (* A feature's name is not a field name: a feature called secrets does not
- * make its settings secret, though a sensitive field inside it still is. An
- * entity block, of per-entity settings or seeded records keyed by entity name
- * and id, is not read at all, and nor are rbac's rules, keyed by entity and
- * operation names. *)
+ * make its settings secret, though a sensitive field inside it still is.
+ * Seeded records keyed by entity name and id are not read at all, and nor are
+ * rbac's rules, keyed by entity and operation names. *)
 let () =
   test "clean.a_feature_name_is_read_as_a_name" (fun () ->
       let seeded = jo [("zztoken", jo [("ZZTOKEN01", jo [("note", Str "PLAINRECORD-t5r3e1w9")])])] in
-      let client = construct (jo [
-          ("apikey", Str (canary_of "apikey"));
+      let client = construct (credential (jo [
           ("feature", jo [
               ("secrets", jo [("active", Bool false); ("name", Str "ZZNAME-feat123");
-                              ("token", Str "ZZTOKEN-feat456")]);
+                              ("providers", ja [jo [("name", Str "static");
+                                                    ("token", Str "ZZTOKEN-feat456")]])]);
               ("rbac", jo [("active", Bool false);
                            ("rules", jo [("zztoken.load", Str "PLAINRULE-k7j5h3g1")])]);
-              ("test", jo [("active", Bool false); ("entity", seeded)])]);
-          ("entity", jo [("zztoken", jo [("alias", jo [("zzkey", Str "PLAINALIAS-m2n4b6v8")])])])]) in
+              ("test", jo [("active", Bool false); ("entity", seeded)])])])) in
       match client.cl_rootctx with
       | Some ctx ->
         check_vstr "only the sensitive field is masked"
           (clean_util ctx (Str "ZZNAME-feat123 ZZTOKEN-feat456")) ("ZZNAME-feat123 " ^ mask);
         check_vstr "a record seeded under an entity block is not registered"
           (clean_util ctx (Str "record PLAINRECORD-t5r3e1w9")) "record PLAINRECORD-t5r3e1w9";
-        check_vstr "an entity's own settings are not registered"
-          (clean_util ctx (Str "alias PLAINALIAS-m2n4b6v8")) "alias PLAINALIAS-m2n4b6v8";
         check_vstr "an rbac rule keyed by entity and operation is not registered"
           (clean_util ctx (Str "rule PLAINRULE-k7j5h3g1")) "rule PLAINRULE-k7j5h3g1"
       | None -> failwith "the client has no root context")
@@ -599,18 +646,32 @@ let () =
 let () =
   test "clean.the_generated_configs_own_clean_block_is_honoured" (fun () ->
       let base = make_context_impl (default_ctxspec ()) None in
-      let config = jo [("options", jo [("clean", jo [
-          ("keys", Str "zzsens"); ("values", Str "CONFIG-SEEDED-1")])])] in
-      let opts = make_options_util { base with c_config = config;
-                                               c_options = jo [("clean", jo [("values", Str "CALLER-SEEDED-2")])] } in
-      let ctx = { base with c_options = opts } in
+      let config = jo [("options", at_path (jo [("clean", jo [
+          ("keys", lst [Str "zzsens"]); ("values", lst [Str "CONFIG-SEEDED-1"])])]))] in
+      let cctx = { base with c_config = config;
+                             c_options = at_path (jo [("clean", jo [("values", lst [Str "CALLER-SEEDED-2"])])]) } in
+      let opts = make_options_util cctx in
+      let ctx = { cctx with c_options = opts } in
       check_vstr "both seeded values are masked"
         (clean_util ctx (Str "a CONFIG-SEEDED-1 b CALLER-SEEDED-2")) ("a " ^ mask ^ " b " ^ mask);
       let out = clean_util ctx (jo [("my_zzsens", Str "x"); ("other", Str "y")]) in
       check_vstr "the config's key name is sensitive" (getp out "my_zzsens") mask;
       check_vstr "an ordinary name is kept" (getp out "other") "y";
-      check_vstr "the config's keys are left alone" (getpath_s config "options.clean.keys") "zzsens";
-      check_vstr "the config's values are left alone" (getpath_s config "options.clean.values") "CONFIG-SEEDED-1")
+      check "the config's keys are left alone"
+        (veq (getpath_s config ("options." ^ path_of "clean.keys")) (lst [Str "zzsens"]));
+      check "the config's values are left alone"
+        (veq (getpath_s config ("options." ^ path_of "clean.values")) (lst [Str "CONFIG-SEEDED-1"])))
+
+(* A clean setting is never a secret, wherever the model places it: a moved
+ * list of key names is not registered, though a name it holds is masked. *)
+let () =
+  test "clean.a_clean_setting_registers_nothing_where_the_model_places_it" (fun () ->
+      let base = make_context_impl (default_ctxspec ()) None in
+      let ctx = { base with c_config = jo [("options", empty_map ())];
+                            c_options = at_path (jo [("clean", jo [("keys", lst [Str "key"; Str "pass"])])]) } in
+      ignore (make_options_util ctx);
+      check_vstr "the list of key names is kept" (clean_util ctx (Str "a key,pass b")) "a key,pass b";
+      check_vstr "a name the list holds is masked" (getp (clean_util ctx (jo [("pass", Str "v")])) "pass") mask)
 
 let () =
   test "clean.add_sensitive_registers_every_scalar_under_a_sensitive_name" (fun () ->
@@ -727,6 +788,192 @@ let () =
       check "a response of bytes must fail the operation" (err <> None);
       check "with clean off, nothing showed the response: the sweep is blind"
         (List.exists (fun (_, t) -> content_leaks ~marker:response_marker t <> []) !sinks))
+
+(* A capability URL: another origin's presigned address, with a marker in
+ * its path and in a query value. *)
+let cap_host = "files.example.net"
+let cap_path = "CANARY-CAPPATH-r6t1y8u3i5"
+let cap_sig = "CANARY-CAPSIG-o2p7a4s9d3"
+let capability = "https://" ^ cap_host ^ "/" ^ cap_path ^ "/object.bin?sig=" ^ cap_sig ^ "&x=1"
+
+let capability_leaks (text : string) : string list =
+  List.filter (fun f -> substr_contains text f)
+    (List.sort_uniq compare (List.concat_map (fun v -> [v; base64_encode v; escurl_s v]) [cap_path; cap_sig]))
+
+(* A slot's read or write, with the path parameters of its point. *)
+type slot = { sl_entity : string; sl_name : string; sl_way : string;
+              sl_params : string list; sl_media : value }
+
+(* A read is a load whose response is raw bytes; a write sends a raw body of bytes. *)
+let slot_way (op : string) (point : value) : string option =
+  let raw side = getp side "kind" = Str "raw" && getp side "binary" = Bool true in
+  if op = "load" && raw (getp point "response") then Some "read"
+  else if op <> "load" && raw (getp point "body") then Some "write"
+  else None
+
+(* Every transfer this SDK can make, from its config. The handle is reached
+ * through the entity record, since an SDK with no slot has no accessor. *)
+let binary_slots () : slot list =
+  let plain = construct (credential (empty_map ())) in
+  let config = match plain.cl_rootctx with Some ctx -> ctx.c_config | None -> Noval in
+  let entities = getp config "entity" in
+  let found = List.concat_map (fun entname ->
+      List.concat_map (fun op ->
+          match getp (getp (getp (getp entities entname) "op") op) "points" with
+          | List r ->
+            List.filter_map (fun point ->
+                match slot_way op point with
+                | None -> None
+                | Some way ->
+                  (* Each path parameter, and each field the point's selector requires. *)
+                  let named l = match l with
+                    | List ps -> List.filter_map (fun p -> match p with
+                        | Str n -> Some n | _ -> (match getp p "name" with Str n -> Some n | _ -> None)) !ps
+                    | _ -> [] in
+                  let params = List.sort_uniq compare
+                      (named (getp (getp point "args") "params") @ named (getp (getp point "select") "exist")) in
+                  let name = match getp (getp point "select") "$action" with Str a -> a | _ -> "" in
+                  Some { sl_entity = entname; sl_name = name; sl_way = way; sl_params = params;
+                         sl_media = getp (getp point (if way = "read" then "response" else "body")) "media" })
+              !r
+          | _ -> []) ["load"; "update"; "patch"; "create"]) (List.sort compare (keysof entities)) in
+  (* A raw point of bytes is a slot only where the entity's handle knows it. *)
+  let held s = match Sdk_client.entity plain s.sl_entity Noval with
+    | Some ent -> (try ignore ((ent.e_binary (Some s.sl_name)).bh_info ()); true with Sdk_error_exc _ -> false)
+    | None -> false in
+  List.fold_left (fun acc s ->
+      if not (held s)
+      || List.exists (fun t -> t.sl_entity = s.sl_entity && t.sl_name = s.sl_name && t.sl_way = s.sl_way) acc
+      then acc else acc @ [s]) [] found
+
+(* What the other origin answers once the redirect is followed, as the
+ * client's fetch hands it on; a request that gets no answer fails beneath it. *)
+let far_answers : (string * (string -> slot -> value)) list =
+  let whole status text data url =
+    jo [("status", vint_of status); ("statusText", Str (if status < 400 then "OK" else "Error"));
+        ("url", Str url);
+        ("headers", jo [("content-type", Str "application/json"); ("content-location", Str url)]);
+        ("body", Str text); ("json", json_thunk data)] in
+  [ ("ok", (fun url s ->
+        if s.sl_way = "read" then
+          jo [("status", Num 200.); ("statusText", Str "OK"); ("url", Str url);
+              ("headers", jo [("content-type", (match s.sl_media with Str _ as m -> m | _ -> Str "application/octet-stream"));
+                              ("content-location", Str url)]);
+              ("body", Str content); ("json", json_thunk Noval); ("unreadable", Bool true)]
+        else whole 200 "{\\"id\\":\\"p1\\"}" (jo [("id", Str "p1")]) url));
+    (* Written unescaped, so the URL appears in the body exactly as it is. *)
+    ("denied", (fun url _ ->
+         whole 403 ("{\\"error\\":\\"signature expired\\",\\"url\\":\\"" ^ url ^ "\\"}")
+           (jo [("error", Str "signature expired"); ("url", Str url)]) url));
+    ("transport", (fun url _ ->
+         jo [("__err__", Str ("connection refused (URL was: \\"" ^ url ^ "\\")"))])) ]
+
+(* The client's own fetch, beneath its redirect loop: the API redirects every
+ * request to the capability URL, and that origin answers as far does. *)
+let scripted_fetch (far : string -> slot -> value) (s : slot) (hops : string list ref) : value =
+  let prefix = "https://" ^ cap_host ^ "/" in
+  Func (fun _ args _ _ ->
+      let url = match getelem args (Num 0.) with Str u -> u | _ -> "" in
+      let fetchdef = getelem args (Num 1.) in
+      hops := url :: !hops;
+      let meth = String.uppercase_ascii (match getp fetchdef "method" with Str m -> m | _ -> "GET") in
+      if String.length url >= String.length prefix && String.sub url 0 (String.length prefix) = prefix
+      then far url s
+      else
+        jo [("status", vint_of (if meth = "GET" then 302 else 307)); ("statusText", Str "Found");
+            ("headers", jo [("location", Str capability)]);
+            ("body", Str ""); ("json", json_thunk Noval)])
+
+(* A live client, as a transfer's redirect is followed only live; the other
+ * origin is one a write may follow to when listed. *)
+let capability_sdk ?(cleanopts = []) (sinks : sinks) (listed : bool) (fetch : value) : sdk_client =
+  let feature = diagnostics sinks in
+  setp feature "binary" (jo [("active", Bool false);
+                             ("hosts", ja (if listed then [Str cap_host] else []))]);
+  if signs () then setp feature "hmac" (jo [("active", Bool true)]);
+  let clean = jo [("values", sweep_values ())] in
+  List.iter (fun (k, v) -> setp clean k v) cleanopts;
+  let client = Sdk_client.make (at_path (credential ~secret:true (jo [
+      ("base", Str "https://api.example.test");
+      ("feature", feature); ("clean", clean);
+      ("system", jo [("fetch", fetch)])]))) in
+  client.cl_features <- client.cl_features @ [capture_feature sinks];
+  client
+
+let transfer (sdk : sdk_client) (s : slot) (ctrl : value) (sinks : sinks) : exn option =
+  let held = getp ctrl "explain" in
+  let ent = match Sdk_client.entity sdk s.sl_entity Noval with
+    | Some e -> e
+    | None -> failwith ("clean harness: no entity " ^ s.sl_entity) in
+  ent.e_data_set (args s.sl_params);
+  ent.e_match_set (args s.sl_params);
+  let err =
+    try
+      let h = ent.e_binary (Some s.sl_name) in
+      if s.sl_way = "read" then (let got = h.bh_bytes ~ctrl () in push sinks "result" "bytes" (fun () -> got))
+      else value_forms sinks "result" ((h.bh_put ~ctrl (Sdk_binary.bytes content)).e_data_get ());
+      None
+    with e -> error_forms sinks "error" e; Some e in
+  value_forms sinks "match" (ent.e_match_get ());
+  (match getp ctrl "explain" with Map _ as ex -> value_forms sinks "explain" ex | _ -> ());
+  (match held, getp ctrl "explain" with
+   | Map h, Map now when h == now -> ()
+   | Map _, _ -> value_forms sinks "explain:held" held
+   | _ -> ());
+  value_forms sinks "sdk" (client_to_value sdk);
+  err
+
+let no_slot = "no slot of this SDK moves bytes; nothing to sweep"
+
+let () =
+  test "clean.no_capability_url_leaves_the_sdk" (fun () ->
+      match binary_slots () with
+      | [] ->
+        print_endline "clean: capability skipped, this SDK declares no binary slot";
+        print_endline "clean: capability swept 0 surface(s), 0 leak(s)";
+        Printf.printf "SKIP clean.no_capability_url_leaves_the_sdk: %s\\n%!" no_slot
+      | slots ->
+      let sinks : sinks = ref [] in
+      let hops = ref [] and errors = ref [] in
+      List.iter (fun s ->
+          (* A write follows to another origin only where its host is listed. *)
+          List.iter (fun listed ->
+              List.iter (fun (fname, far) ->
+                  List.iter (fun (vname, mkctrl) ->
+                      let key = String.concat "/" [s.sl_way; s.sl_name;
+                                                   (if listed then "listed" else "unlisted"); fname; vname] in
+                      let sdk = capability_sdk sinks listed (scripted_fetch far s hops) in
+                      match transfer sdk s (mkctrl ()) sinks with
+                      | Some e -> errors := (key, e) :: !errors
+                      | None -> ()) variants) far_answers)
+            (if s.sl_way = "write" then [true; false] else [false])) slots;
+      let leaked = List.filter (fun (_, text) -> capability_leaks text <> []) !sinks in
+      Printf.printf "clean: capability swept %d surface(s), %d leak(s)\\n%!" (List.length !sinks) (List.length leaked);
+      if leaked <> [] then
+        failwith ("a capability URL leaked through: "
+                  ^ String.concat "; " (List.map (fun (n, t) ->
+                      n ^ " [" ^ String.concat ", " (capability_leaks t) ^ "]") leaked));
+      (* The positive half: the redirect was followed, and what was refused says so. *)
+      check "no transfer reached the other origin: the sweep followed nothing" (List.mem capability !hops);
+      List.iter (fun s ->
+          if s.sl_way = "write" then begin
+            let refused = List.assoc_opt (String.concat "/" ["write"; s.sl_name; "unlisted"; "ok"; "throw"]) !errors in
+            check ("an unlisted write must refuse the redirect: " ^ code_of refused)
+              (code_of refused = "binary_redirect_refused")
+          end) slots)
+
+let () =
+  test "clean.the_sweep_can_see_a_capability_url" (fun () ->
+      match binary_slots () with
+      | [] -> Printf.printf "SKIP clean.the_sweep_can_see_a_capability_url: %s\\n%!" no_slot
+      | s :: _ ->
+      let sinks : sinks = ref [] in
+      let far = List.assoc "transport" far_answers in
+      let sdk = capability_sdk ~cleanopts:[("active", Bool false)] sinks true (scripted_fetch far s (ref [])) in
+      let err = transfer sdk s (jo [("explain", empty_map ())]) sinks in
+      check "a transport failure at the other origin must fail the transfer" (err <> None);
+      check "with clean off, nothing showed the capability URL: the sweep is blind"
+        (List.exists (fun (_, t) -> capability_leaks t <> []) !sinks))
 `
 }
 

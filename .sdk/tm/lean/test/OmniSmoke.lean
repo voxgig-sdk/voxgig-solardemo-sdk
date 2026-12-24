@@ -17,6 +17,8 @@ import OmniResolver
 open VoxgigStruct
 open OmniResolver
 
+namespace OmniSmoke
+
 -- ---------------- a tiny assertion harness ----------------
 
 initialize npass : IO.Ref Nat ← IO.mkRef 0
@@ -167,8 +169,17 @@ def main : IO UInt32 := do
   (runsetArgs r "ctx" (getset r ["ctx"]) ctxnowrite).run sctx
   onefailure "ctx-missing" r "match failed at args.0.b"
 
+  -- A group the engine reports as passed fails unless the subject ran once
+  -- for each case the group declares.
+  let r ← pack
+  settle r "short" 2 1 none
+  onefailure "short" r "short: ran 1 of 2 case(s)"
+  check "short: nothing counted" ((← r.pass.get) == 0)
+
   let p ← npass.get
   let f ← nfail.get
   IO.println ""
   IO.println s!"OMNI SMOKE: PASS {p}  FAIL {f}"
   if f > 0 then return 1 else return 0
+
+end OmniSmoke

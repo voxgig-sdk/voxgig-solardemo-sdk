@@ -16,6 +16,23 @@ func isJsonMedia(_ v: Value) -> Bool {
 
 // The declared JSON type alone, else every declared type in the model's
 // order; nil when no success response declares a body.
+// Every response type a point declares, in model order.
+func declaredMedia(_ point: VMap?) -> [String] {
+  let res = gp(point, "response")
+  var types: [String] = []
+  if let media = gp(res, "media").asString, media != "" { types.append(media) }
+  for alt in gp(res, "alternatives").asList?.items ?? [] {
+    if let m = gp(alt, "media").asString, m != "" { types.append(m) }
+  }
+  return types
+}
+
+// The declared type a call names with ctrl.accept, in its declared spelling.
+func chosenMedia(_ point: VMap?, _ accept: String) -> String? {
+  let want = accept.trimmingCharacters(in: .whitespaces).lowercased()
+  return declaredMedia(point).first { want == $0.lowercased() }
+}
+
 func acceptOf(_ point: VMap?) -> String? {
   let res = gp(point, "response")
   guard let media = gp(res, "media").asString, media != "" else { return nil }
@@ -70,7 +87,58 @@ func mediaHeaders(_ point: VMap?, _ headers: VMap) -> VMap {
   return headers
 }
 
-// A String, or Data or [UInt8] as a native value, sent as it is.
-func rawBodyOf(_ reqdata: VMap) -> Value {
-  reqdata.entries[rawBodyKey] ?? .noval
+// The bound on a body held in memory: the client's limit.buffer, else the schema's.
+private let rawMaxBuffer: Int64 = 16777216
+
+func maxBuffer(_ ctx: Context) -> Int64 {
+  for val in [option(ctx, OPTION["limit.buffer"]),
+              optionWalk(SdkSchema.optspec, optionPath("limit.buffer"))] {
+    let n = numericOption(val, -1)
+    if 0 <= n {
+      return n
+    }
+  }
+  return rawMaxBuffer
+}
+
+// A String, or Data or [UInt8] as a native value, sent as it is; a source as
+// its bytes. A caller's bare stream (a () throws -> Data? or an InputStream)
+// can be read once, so it is read here, within maxBuffer, before the first attempt, and a
+// retry sends the same bytes again. A source's stream is never buffered.
+func rawBodyOf(_ ctx: Context, _ sources: VMap) throws -> Value {
+  let body = sources.entries[rawBodyKey] ?? .noval
+  if let source = body.asNative as? BinarySource {
+    return .nat(source.data)
+  }
+  if let streamed = body.asNative as? BinarySourceBase {
+    return .nat(BodyPlan([streamed], streamed.type))
+  }
+  var next: (() throws -> Data?)? = body.asNative as? () throws -> Data?
+  if let input = body.asNative as? InputStream {
+    input.open()
+    next = {
+      var buf = [UInt8](repeating: 0, count: 65536)
+      let got = input.read(&buf, maxLength: buf.count)
+      if got < 0 {
+        throw input.streamError ?? ctx.makeError("binary_source_refused", "The stream given as the body failed.")
+      }
+      return 0 == got ? nil : Data(buf[0..<got])
+    }
+  }
+  guard let reader = next else {
+    return body
+  }
+  let max = maxBuffer(ctx)
+  var all = Data()
+  while let chunk = try reader() {
+    if max < Int64(all.count + chunk.count) {
+      (body.asNative as? InputStream)?.close()
+      throw ctx.makeError("binary_too_large", "A stream given as the body is read into memory before " +
+        "it is sent, and this one is longer than " + optionPath("limit.buffer") +
+        " (\(max) bytes): send it as BinarySource.stream(...), which the binary feature streams.")
+    }
+    all.append(chunk)
+  }
+  (body.asNative as? InputStream)?.close()
+  return .nat(all)
 }

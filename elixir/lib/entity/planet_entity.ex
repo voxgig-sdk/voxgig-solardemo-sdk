@@ -20,6 +20,10 @@ defmodule VoxgigSolardemo.Entity.Planet do
   def match_set(ent, args \\ nil), do: EntityBase.match_set(ent, args)
   def match_get(ent), do: EntityBase.match_get(ent)
 
+  
+
+  
+
   # Streaming operation (see EntityBase.stream): runs `action` through the
   # pipeline and returns a lazy Stream over result items.
   def stream(ent, action, args \\ nil, callopts \\ nil),
@@ -32,33 +36,35 @@ defmodule VoxgigSolardemo.Entity.Planet do
   # utility-configurable), hence term().
   @spec load(map(), VoxgigSolardemo.Types.planet_load_match() | nil, map() | nil) :: term()
   def load(ent, reqmatch \\ nil, ctrl \\ nil) do
-    reqmatch = if reqmatch == nil, do: S.jm([]), else: reqmatch
+    Pipeline.scoped(fn ->
+      reqmatch = if reqmatch == nil, do: S.jm([]), else: reqmatch
 
-    ctx =
-      Context.new(
-        S.jm([
-          "opname", "load",
-          "ctrl", ctrl,
-          "match", S.getprop(ent, "_match"),
-          "data", S.getprop(ent, "_data"),
-          "reqmatch", reqmatch
-        ]),
-        S.getprop(ent, "_entctx")
-      )
+      ctx =
+        Context.new(
+          S.jm([
+            "opname", "load",
+            "ctrl", ctrl,
+            "match", S.getprop(ent, "_match"),
+            "data", S.getprop(ent, "_data"),
+            "reqmatch", reqmatch
+          ]),
+          S.getprop(ent, "_entctx")
+        )
 
-    post_done = fn ->
-      result = S.getprop(ctx, "result")
+      post_done = fn ->
+        result = S.getprop(ctx, "result")
 
-      if result != nil do
-        rm = S.getprop(result, "resmatch")
-        if rm != nil, do: S.setprop(ent, "_match", rm)
-        rd = S.getprop(result, "resdata")
-        if rd != nil, do: S.setprop(ent, "_data", H.or_(H.to_map(S.clone(rd)), S.jm([])))
+        if result != nil do
+          rm = S.getprop(result, "resmatch")
+          if rm != nil, do: S.setprop(ent, "_match", rm)
+          rd = S.getprop(result, "resdata")
+          if rd != nil, do: S.setprop(ent, "_data", H.or_(H.to_map(S.clone(rd)), S.jm([])))
+        end
       end
-    end
 
-    out = Pipeline.run_op(ctx, post_done)
-    EntityBase.op_return(ent, ctx, out)
+      out = Pipeline.run_op(ctx, post_done)
+      EntityBase.op_return(ent, ctx, out)
+    end)
   end
 
 
@@ -70,31 +76,33 @@ defmodule VoxgigSolardemo.Entity.Planet do
   # utility-configurable), hence term().
   @spec list(map(), VoxgigSolardemo.Types.planet_list_match() | nil, map() | nil) :: term()
   def list(ent, reqmatch \\ nil, ctrl \\ nil) do
-    reqmatch = if reqmatch == nil, do: S.jm([]), else: reqmatch
+    Pipeline.scoped(fn ->
+      reqmatch = if reqmatch == nil, do: S.jm([]), else: reqmatch
 
-    ctx =
-      Context.new(
-        S.jm([
-          "opname", "list",
-          "ctrl", ctrl,
-          "match", S.getprop(ent, "_match"),
-          "data", S.getprop(ent, "_data"),
-          "reqmatch", reqmatch
-        ]),
-        S.getprop(ent, "_entctx")
-      )
+      ctx =
+        Context.new(
+          S.jm([
+            "opname", "list",
+            "ctrl", ctrl,
+            "match", S.getprop(ent, "_match"),
+            "data", S.getprop(ent, "_data"),
+            "reqmatch", reqmatch
+          ]),
+          S.getprop(ent, "_entctx")
+        )
 
-    post_done = fn ->
-      result = S.getprop(ctx, "result")
+      post_done = fn ->
+        result = S.getprop(ctx, "result")
 
-      if result != nil do
-        rm = S.getprop(result, "resmatch")
-        if rm != nil, do: S.setprop(ent, "_match", rm)
+        if result != nil do
+          rm = S.getprop(result, "resmatch")
+          if rm != nil, do: S.setprop(ent, "_match", rm)
+        end
       end
-    end
 
-    # `list` resolves to one ENTITY per record — make_result builds them.
-    Pipeline.run_op(ctx, post_done)
+      # `list` resolves to one ENTITY per record — make_result builds them.
+      Pipeline.run_op(ctx, post_done)
+    end)
   end
 
 
@@ -106,29 +114,31 @@ defmodule VoxgigSolardemo.Entity.Planet do
   # utility-configurable), hence term().
   @spec create(map(), VoxgigSolardemo.Types.planet_create_data() | nil, map() | nil) :: term()
   def create(ent, reqdata, ctrl \\ nil) do
-    ctx =
-      Context.new(
-        S.jm([
-          "opname", "create",
-          "ctrl", ctrl,
-          "match", S.getprop(ent, "_match"),
-          "data", S.getprop(ent, "_data"),
-          "reqdata", reqdata
-        ]),
-        S.getprop(ent, "_entctx")
-      )
+    Pipeline.scoped(fn ->
+      ctx =
+        Context.new(
+          S.jm([
+            "opname", "create",
+            "ctrl", ctrl,
+            "match", S.getprop(ent, "_match"),
+            "data", S.getprop(ent, "_data"),
+            "reqdata", reqdata
+          ]),
+          S.getprop(ent, "_entctx")
+        )
 
-    post_done = fn ->
-      result = S.getprop(ctx, "result")
+      post_done = fn ->
+        result = S.getprop(ctx, "result")
 
-      if result != nil do
-        rd = S.getprop(result, "resdata")
-        if rd != nil, do: S.setprop(ent, "_data", H.or_(H.to_map(S.clone(rd)), S.jm([])))
+        if result != nil do
+          rd = S.getprop(result, "resdata")
+          if rd != nil, do: S.setprop(ent, "_data", H.or_(H.to_map(S.clone(rd)), S.jm([])))
+        end
       end
-    end
 
-    out = Pipeline.run_op(ctx, post_done)
-    EntityBase.op_return(ent, ctx, out)
+      out = Pipeline.run_op(ctx, post_done)
+      EntityBase.op_return(ent, ctx, out)
+    end)
   end
 
 
@@ -140,31 +150,33 @@ defmodule VoxgigSolardemo.Entity.Planet do
   # utility-configurable), hence term().
   @spec update(map(), VoxgigSolardemo.Types.planet_update_data() | nil, map() | nil) :: term()
   def update(ent, reqdata, ctrl \\ nil) do
-    ctx =
-      Context.new(
-        S.jm([
-          "opname", "update",
-          "ctrl", ctrl,
-          "match", S.getprop(ent, "_match"),
-          "data", S.getprop(ent, "_data"),
-          "reqdata", reqdata
-        ]),
-        S.getprop(ent, "_entctx")
-      )
+    Pipeline.scoped(fn ->
+      ctx =
+        Context.new(
+          S.jm([
+            "opname", "update",
+            "ctrl", ctrl,
+            "match", S.getprop(ent, "_match"),
+            "data", S.getprop(ent, "_data"),
+            "reqdata", reqdata
+          ]),
+          S.getprop(ent, "_entctx")
+        )
 
-    post_done = fn ->
-      result = S.getprop(ctx, "result")
+      post_done = fn ->
+        result = S.getprop(ctx, "result")
 
-      if result != nil do
-        rm = S.getprop(result, "resmatch")
-        if rm != nil, do: S.setprop(ent, "_match", rm)
-        rd = S.getprop(result, "resdata")
-        if rd != nil, do: S.setprop(ent, "_data", H.or_(H.to_map(S.clone(rd)), S.jm([])))
+        if result != nil do
+          rm = S.getprop(result, "resmatch")
+          if rm != nil, do: S.setprop(ent, "_match", rm)
+          rd = S.getprop(result, "resdata")
+          if rd != nil, do: S.setprop(ent, "_data", H.or_(H.to_map(S.clone(rd)), S.jm([])))
+        end
       end
-    end
 
-    out = Pipeline.run_op(ctx, post_done)
-    EntityBase.op_return(ent, ctx, out)
+      out = Pipeline.run_op(ctx, post_done)
+      EntityBase.op_return(ent, ctx, out)
+    end)
   end
 
 
@@ -178,35 +190,37 @@ defmodule VoxgigSolardemo.Entity.Planet do
   # (shape is utility-configurable), hence term().
   @spec remove(map(), VoxgigSolardemo.Types.planet_remove_match() | nil, map() | nil) :: term()
   def remove(ent, reqmatch \\ nil, ctrl \\ nil) do
-    reqmatch = if reqmatch == nil, do: S.jm([]), else: reqmatch
+    Pipeline.scoped(fn ->
+      reqmatch = if reqmatch == nil, do: S.jm([]), else: reqmatch
 
-    ctx =
-      Context.new(
-        S.jm([
-          "opname", "remove",
-          "ctrl", ctrl,
-          "match", S.getprop(ent, "_match"),
-          "data", S.getprop(ent, "_data"),
-          "reqmatch", reqmatch
-        ]),
-        S.getprop(ent, "_entctx")
-      )
+      ctx =
+        Context.new(
+          S.jm([
+            "opname", "remove",
+            "ctrl", ctrl,
+            "match", S.getprop(ent, "_match"),
+            "data", S.getprop(ent, "_data"),
+            "reqmatch", reqmatch
+          ]),
+          S.getprop(ent, "_entctx")
+        )
 
-    post_done = fn ->
-      result = S.getprop(ctx, "result")
+      post_done = fn ->
+        result = S.getprop(ctx, "result")
 
-      if result != nil do
-        rm = S.getprop(result, "resmatch")
-        if rm != nil, do: S.setprop(ent, "_match", rm)
-        rd = S.getprop(result, "resdata")
-        if rd != nil, do: S.setprop(ent, "_data", H.or_(H.to_map(S.clone(rd)), S.jm([])))
+        if result != nil do
+          rm = S.getprop(result, "resmatch")
+          if rm != nil, do: S.setprop(ent, "_match", rm)
+          rd = S.getprop(result, "resdata")
+          if rd != nil, do: S.setprop(ent, "_data", H.or_(H.to_map(S.clone(rd)), S.jm([])))
+        end
       end
-    end
 
-    out = Pipeline.run_op(ctx, post_done)
-    ent = EntityBase.op_return(ent, ctx, out)
-    # A removed entity keeps its data but is no longer a live record.
-    if ent == out, do: out, else: EntityBase.mark_deleted(ent)
+      out = Pipeline.run_op(ctx, post_done)
+      ent = EntityBase.op_return(ent, ctx, out)
+      # A removed entity keeps its data but is no longer a live record.
+      if ent == out, do: out, else: EntityBase.mark_deleted(ent)
+    end)
   end
 
 

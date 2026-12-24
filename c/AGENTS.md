@@ -50,13 +50,13 @@ listed here: customise that and regenerate.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | `.sdk/tm/c/feature/debug.c` | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | `.sdk/tm/c/feature/debug.c` | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | `.sdk/tm/c/feature/idempotency.c` | `PreRequest` |
 | **metrics** — Metrics | `.sdk/tm/c/feature/metrics.c` | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | `.sdk/tm/c/feature/paging.c` | `PreRequest`, `PreResult` |
 | **ratelimit** — Rate limiting | `.sdk/tm/c/feature/ratelimit.c` | — |
 | **retry** — Retry | `.sdk/tm/c/feature/retry.c` | — |
-| **secrets** — Secrets | `.sdk/tm/c/feature/secrets/` | `PreSpec` |
+| **secrets** — Secrets | `.sdk/tm/c/feature/secrets.c` | `PreSpec` |
 | **test** — Test transport | `.sdk/tm/c/feature/test.c` | `GetData`, `GetMatch`, `PostConstruct`, `PostConstructEntity`, `PrePoint`, `PreRequest`, `PreResponse`, `PreResult`, `PreSpec`, `SetData`, `SetMatch` |
 | **timeout** — Timeout | `.sdk/tm/c/feature/timeout.c` | — |
 

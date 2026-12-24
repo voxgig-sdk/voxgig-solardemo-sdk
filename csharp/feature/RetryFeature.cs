@@ -5,6 +5,8 @@
 // (default: 408, 425, 429, 500, 502, 503, 504). An HTTP 429/503 with a
 // `Retry-After` header overrides the computed backoff.
 
+using VoxgigSolardemoSdk.Util;
+
 using static VoxgigSolardemoSdk.Feature.FeatureOptions;
 
 namespace VoxgigSolardemoSdk.Feature;
@@ -13,6 +15,7 @@ public class RetryFeature : BaseFeature
 {
     private VoxgigSolardemoSDK? _client;
     private Dictionary<string, object?>? _options;
+    private readonly object _lock = new();
 
     // Activity tracking (mirrors the ts client._retry record).
     public int Attempts;
@@ -64,7 +67,7 @@ public class RetryFeature : BaseFeature
                 err = ex;
             }
 
-            if (!Retryable(res, err) || attempt >= max)
+            if (FSignal(fetchdef).IsCancellationRequested || !Retryable(res, err) || attempt >= max)
             {
                 // Out of attempts (or not retryable): return the last
                 // response as-is (or rethrow) to preserve pipeline semantics.
@@ -75,11 +78,45 @@ public class RetryFeature : BaseFeature
                 return res;
             }
 
+            // A stream body is sent again only from its reopen, and only where
+            // the method may be repeated; nothing buffers it to make it so.
+            var streamed = fetchdef.GetValueOrDefault("body") is Stream;
+            if (streamed && !SdkUtility.IsIdempotent(ctx, fetchdef))
+            {
+                if (err != null)
+                {
+                    throw err;
+                }
+                return res;
+            }
+            if (streamed && fetchdef.GetValueOrDefault("reopen") is not Func<Stream>)
+            {
+                throw Spent(ctx, res, err);
+            }
+
             var wait = Backoff(res, attempt, minDelay, maxDelay, factor);
             Track(attempt + 1, res, err, wait);
-            SleepMs(wait);
+            SleepMs(ctx, fetchdef, wait);
             attempt++;
+
+            if (streamed)
+            {
+                fetchdef = new Dictionary<string, object?>(fetchdef)
+                {
+                    ["body"] = SdkUtility.ResendBody(fetchdef).Body,
+                };
+            }
         }
+    }
+
+    private static VoxgigSolardemoError Spent(Context ctx, object? res, Exception? err)
+    {
+        var (status, _) = FresStatus(res);
+        var failed = err != null ? err.Message : "status " + status;
+        var spent = ctx.MakeError("binary_source_spent", "The request failed (" + failed +
+            ") and is not retried: its body is a stream, which cannot be sent again.");
+        spent.Cause = (object?)err ?? res;
+        return spent;
     }
 
     private bool Retryable(object? res, Exception? err)
@@ -97,8 +134,11 @@ public class RetryFeature : BaseFeature
         {
             return false;
         }
-        var statuses = FoptList(_options, "statuses")
-            ?? new List<object?> { 408, 425, 429, 500, 502, 503, 504 };
+        // Only an absent or null option is unset: an empty list retries no status.
+        var given = _options != null && _options.TryGetValue("statuses", out var raw) ? raw : null;
+        var statuses = given is System.Collections.IEnumerable list && given is not string
+            ? list
+            : new List<object?> { 408, 425, 429, 500, 502, 503, 504 };
         foreach (var s in statuses)
         {
             if (Helpers.ToInt(s) == status)
@@ -111,7 +151,7 @@ public class RetryFeature : BaseFeature
 
     private int Backoff(object? res, int attempt, int minDelay, int maxDelay, double factor)
     {
-        // Honour a server-provided Retry-After (seconds) when present.
+        // A server-provided Retry-After wins over the computed backoff.
         var (ra, has) = RetryAfter(res);
         if (has)
         {
@@ -134,27 +174,55 @@ public class RetryFeature : BaseFeature
         {
             return (0, false);
         }
-        var seconds = FparseInt(v, -1);
-        if (seconds < 0)
-        {
-            return (0, false);
-        }
-        return (seconds * 1000, true);
+        var ms = RetryAfterMs(v, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        return ms < 0 ? (0, false) : (ms, true);
     }
 
-    private void SleepMs(int ms)
+    private static readonly System.Text.RegularExpressions.Regex ImfFixdate = new(
+        "^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), ([0-9]{2}) ([A-Z][a-z]{2}) ([0-9]{4}) "
+        + "([0-9]{2}):([0-9]{2}):([0-9]{2}) GMT\\z");
+
+    private const string Months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+
+    // RFC 9110 Retry-After: delay-seconds or an IMF-fixdate, else -1.
+    internal static int RetryAfterMs(string value, long now)
     {
-        if (ms <= 0)
+        var s = value.Trim(' ', '\t');
+        if (s.Length > 0 && s.All(c => c >= '0' && c <= '9'))
         {
-            return;
+            return s.Length > 6 ? int.MaxValue : int.Parse(s) * 1000;
         }
-        FoptSleep(_options)(ms);
+        var m = ImfFixdate.Match(s);
+        var month = m.Success ? Months.IndexOf(m.Groups[2].Value, StringComparison.Ordinal) : -1;
+        if (month < 0 || month % 3 != 0)
+        {
+            return -1;
+        }
+        var sec = int.Parse(m.Groups[6].Value);
+        try
+        {
+            var at = new DateTimeOffset(int.Parse(m.Groups[3].Value), month / 3 + 1,
+                int.Parse(m.Groups[1].Value), int.Parse(m.Groups[4].Value),
+                int.Parse(m.Groups[5].Value), Math.Min(sec, 59), TimeSpan.Zero)
+                .ToUnixTimeMilliseconds() + (sec > 59 ? 1000 : 0);
+            return (int)Math.Min(int.MaxValue, Math.Max(0, at - now));
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return -1;
+        }
+    }
+
+    private void SleepMs(Context ctx, Dictionary<string, object?> fetchdef, int ms)
+    {
+        if (FWait(_options, fetchdef, ms))
+        {
+            throw ctx.MakeError("request_aborted", "request aborted");
+        }
     }
 
     private void Track(int attempt, object? res, Exception? err, int wait)
     {
-        Attempts++;
-
         var entry = new Dictionary<string, object?>
         {
             ["attempt"] = attempt,
@@ -169,6 +237,11 @@ public class RetryFeature : BaseFeature
         {
             entry["error"] = err.Message;
         }
-        Retries.Add(entry);
+
+        lock (_lock)
+        {
+            Attempts++;
+            Retries.Add(entry);
+        }
     }
 }

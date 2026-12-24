@@ -404,6 +404,22 @@ function VoxgigSolardemoProvider(this: any, options: VoxgigSolardemoProviderOpti
     }
 
 
+  // @seneca/provider makes each result from its canon written as one string,
+  // which seneca-entity cannot read while a part of it holds a character
+  // other than a letter, digit or underscore. Made from the parts, a result
+  // keeps the canon its message was sent to, so a save$ on it comes back here.
+  for (const entname of Object.keys(entity)) {
+    for (const cmd of Object.keys(entity[entname].cmd)) {
+      const action = entity[entname].cmd[cmd].action
+      entity[entname].cmd[cmd].action =
+        function(this: any, _entize: any, msg: any, meta: any) {
+          const entize = (data: any) =>
+            this.entity('provider', 'voxgig-solardemo', entname).data$(data)
+          return action.call(this, entize, msg, meta)
+        }
+    }
+  }
+
   entityBuilder(this, {
     provider: {
       name: 'voxgig-solardemo',

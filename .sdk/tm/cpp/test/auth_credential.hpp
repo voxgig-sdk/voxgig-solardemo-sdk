@@ -24,11 +24,21 @@ inline Value authBag(SpecPtr spec, const AuthCredential& cred) {
   return cred.bag == "query" ? spec->query : spec->headers;
 }
 
-// An empty name is a public API, a legitimate shape.
-inline AuthCredential authProbe(bool basic) {
-  auto client = VoxgigSolardemoSDK::testSDK(Value::undef(), fhMap({
-    {"apikey", Value("K")}, {"secret", Value(basic ? "S" : "")},
-    {"auth", fhMap({{"prefix", Value("Bearer")}, {"basic", Value(basic)}})}}));
+// An empty name is a public API, a legitimate shape. A `scheme` given pins
+// the probe's client to it; each slot that scheme binds is set, the second
+// only where asked.
+inline AuthCredential authProbe(bool second, const Value& scheme = Value::undef()) {
+  Value auth = fhMap({{"prefix", Value("Bearer")}});
+  Value chosen = Value::undef();
+  if (scheme.is_string()) {
+    setp(auth, "scheme", scheme);
+    for (const auto& s : sdktest::schemes()) {
+      if (as_str(getp(s, "name")) == scheme.as_string()) chosen = s;
+    }
+  }
+  Value opts = sdktest::credential("K", second ? "S" : nullptr, chosen);
+  map_put(opts, "auth", auth);
+  auto client = VoxgigSolardemoSDK::testSDK(Value::undef(), sdktest::atPath(opts));
   auto utility = client->getUtility();
   CtxSpec cs;
   cs.client = client.get();
@@ -53,12 +63,18 @@ inline AuthCredential authProbe(bool basic) {
   return {};
 }
 
-// The second probe switches Basic on: an HTTP Basic API's config carries
-// `auth.basic: true`, whose branch writes nothing without a secret, so a
-// probe left on that branch would read an auth-active SDK as public.
-inline AuthCredential authCredential() {
-  auto cred = authProbe(false);
-  ASSERT_EQ(cred.name.empty(), authProbe(true).name.empty(), "credential probe missed Basic auth");
+// The second probe sets every slot, so a scheme needing more than its first
+// cannot read as public.
+inline AuthCredential authCredential(const Value& scheme = Value::undef()) {
+  auto cred = authProbe(false, scheme);
+  ASSERT_EQ(cred.name.empty(), authProbe(true, scheme).name.empty(), "credential probe missed Basic auth");
+  // A static scheme that does not sign places a credential, so the probe finds one.
+  Value chosen = sdktest::primary();
+  for (const auto& s : sdktest::schemes()) {
+    if (scheme.is_string() && as_str(getp(s, "name")) == scheme.as_string()) chosen = s;
+  }
+  ASSERT_TRUE(!sdktest::kinded(chosen, sdktest::PLACING) || !cred.name.empty(),
+              "the probe found no credential, where the scheme places one");
   return cred;
 }
 

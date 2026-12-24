@@ -50,13 +50,13 @@ listed here: customise that and regenerate.
 
 | Feature | Template | Active hooks |
 | --- | --- | --- |
-| **debug** — Debug capture | `.sdk/tm/zig/feature/debug.zig` | `PreDone`, `PreRequest`, `PreResponse`, `PreUnexpected` |
+| **debug** — Debug capture | `.sdk/tm/zig/feature/debug.zig` | `PreDone`, `PrePoint`, `PreRequest`, `PreResponse`, `PreUnexpected` |
 | **idempotency** — Idempotency | `.sdk/tm/zig/feature/idempotency.zig` | `PreRequest` |
 | **metrics** — Metrics | `.sdk/tm/zig/feature/metrics.zig` | `PreDone`, `PrePoint`, `PreUnexpected` |
 | **paging** — Paging | `.sdk/tm/zig/feature/paging.zig` | `PreRequest`, `PreResult` |
 | **ratelimit** — Rate limiting | `.sdk/tm/zig/feature/ratelimit.zig` | — |
 | **retry** — Retry | `.sdk/tm/zig/feature/retry.zig` | — |
-| **secrets** — Secrets | `.sdk/tm/zig/feature/secrets/` | `PreSpec` |
+| **secrets** — Secrets | `.sdk/tm/zig/feature/secrets.zig` | `PreSpec` |
 | **test** — Test transport | `.sdk/tm/zig/feature/test.zig` | `GetData`, `GetMatch`, `PostConstruct`, `PostConstructEntity`, `PrePoint`, `PreRequest`, `PreResponse`, `PreResult`, `PreSpec`, `SetData`, `SetMatch` |
 | **timeout** — Timeout | `.sdk/tm/zig/feature/timeout.zig` | — |
 

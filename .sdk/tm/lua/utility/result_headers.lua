@@ -1,5 +1,7 @@
 -- VoxgigSolardemo SDK utility: result_headers
 
+---@param ctx VoxgigSolardemoContext
+---@return VoxgigSolardemoResult?
 local function result_headers_util(ctx)
   local response = ctx.response
   local result = ctx.result

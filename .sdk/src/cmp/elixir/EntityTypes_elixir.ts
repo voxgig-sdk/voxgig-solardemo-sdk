@@ -8,7 +8,7 @@ import {
 
 import { elixirApp } from './app_elixir'
 
-import { opRequestShape, OP_SUFFIX, warnEntityTypeCollisions, deriveEntityNames, elixirTypeName, entityCollection } from '@voxgig/sdkgen'
+import { opTypeShape, OP_SUFFIX, warnEntityTypeCollisions, deriveEntityNames, entityCollection } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -16,6 +16,8 @@ import {
 } from '@voxgig/apidef'
 
 import { elixirType } from './utility_elixir'
+
+import { LANG, elixirTypeName } from './Language_elixir'
 
 
 function elixirOpTypeName(ename: string, opname: string): string {
@@ -26,14 +28,15 @@ function elixirOpTypeName(ename: string, opname: string): string {
 function emitType(
   typeName: string,
   doc: string,
-  members: Array<{ name: string, type: unknown, optional: boolean }>,
+  members: Array<{ name: string, type: unknown, optional: boolean, requiredBy?: string[] }>,
 ): void {
   let block = `  @typedoc """\n  ${doc}\n`
 
   if (0 < members.length) {
     block += `\n  Members:\n`
     members.forEach((m) => {
-      const req = m.optional ? ' (optional)' : ' (required)'
+      const req = !m.optional ? ' (required)' : null == m.requiredBy ? ' (optional)' :
+        ' (optional; required by ' + m.requiredBy.join(', ') + ')'
       block += `    * \`"${m.name}"\` — ${elixirType(m.type)}${req}\n`
     })
   }
@@ -42,9 +45,6 @@ function emitType(
 
   Content(block)
 }
-
-
-const LANG = 'elixir'
 
 
 const EntityTypes = cmp(function EntityTypes(props: any) {
@@ -106,7 +106,7 @@ defmodule ${Name}.Types do
           }
 
           const typeName = elixirOpTypeName(ename, opname)
-          const { items } = opRequestShape(ent, opname)
+          const { items } = opTypeShape(ent, opname)
 
           emitType(
             typeName,

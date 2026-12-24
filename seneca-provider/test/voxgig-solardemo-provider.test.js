@@ -3,6 +3,8 @@
 
 const { describe, it, before } = require('node:test')
 const assert = require('node:assert')
+const Fs = require('node:fs')
+const Path = require('node:path')
 
 const Seneca = require('seneca')
 
@@ -57,7 +59,7 @@ describe('voxgig-solardemo-provider', () => {
 
   it('planet-list', async () => {
     const seneca = await makeSeneca()
-    const list = await seneca.entity('provider/voxgig-solardemo/planet').list$()
+    const list = await seneca.entity('provider', 'voxgig-solardemo', 'planet').list$()
 
     assert.equal(list.length, 2)
 
@@ -74,7 +76,7 @@ describe('voxgig-solardemo-provider', () => {
   it('planet-load', async () => {
     const seneca = await makeSeneca()
     const found = await seneca
-      .entity('provider/voxgig-solardemo/planet')
+      .entity('provider', 'voxgig-solardemo', 'planet')
       .load$('planet0')
 
     assert.equal(found.id, 'planet0')
@@ -91,7 +93,7 @@ describe('voxgig-solardemo-provider', () => {
   it('planet-load-missing', async () => {
     const seneca = await makeSeneca()
     const missing = await seneca
-      .entity('provider/voxgig-solardemo/planet')
+      .entity('provider', 'voxgig-solardemo', 'planet')
       .load$('planet-nosuch')
 
     assert.equal(missing, null)
@@ -102,7 +104,7 @@ describe('voxgig-solardemo-provider', () => {
     const seneca = await makeSeneca()
 
     await assert.rejects(
-      () => seneca.entity('provider/voxgig-solardemo/moon').list$({}),
+      () => seneca.entity('provider', 'voxgig-solardemo', 'moon').list$({}),
       /planet_id is required/,
     )
   })
@@ -111,7 +113,7 @@ describe('voxgig-solardemo-provider', () => {
   it('moon-list', async () => {
     const seneca = await makeSeneca()
     const list = await seneca
-      .entity('provider/voxgig-solardemo/moon')
+      .entity('provider', 'voxgig-solardemo', 'moon')
       .list$({ planet_id: 'planet0' })
 
     assert.equal(list.length, 2)
@@ -126,7 +128,7 @@ describe('voxgig-solardemo-provider', () => {
   it('moon-load', async () => {
     const seneca = await makeSeneca()
     const found = await seneca
-      .entity('provider/voxgig-solardemo/moon')
+      .entity('provider', 'voxgig-solardemo', 'moon')
       .load$({ planet_id: 'planet0', id: 'moon0' })
 
     assert.equal(found.id, 'moon0')
@@ -140,7 +142,7 @@ describe('voxgig-solardemo-provider', () => {
   it('moon-load-missing', async () => {
     const seneca = await makeSeneca()
     const missing = await seneca
-      .entity('provider/voxgig-solardemo/moon')
+      .entity('provider', 'voxgig-solardemo', 'moon')
       .load$({ planet_id: 'planet0', id: 'moon-nosuch' })
 
     assert.equal(missing, null)
@@ -149,7 +151,7 @@ describe('voxgig-solardemo-provider', () => {
 
   it('moon-crud', async () => {
     const seneca = await makeSeneca()
-    const ent = seneca.entity('provider/voxgig-solardemo/moon')
+    const ent = seneca.entity('provider', 'voxgig-solardemo', 'moon')
 
     // Seneca's convention: an entity WITHOUT an id is a create. The API
     // assigns the id itself, so the saved record comes back with one it chose.
@@ -191,7 +193,7 @@ describe('voxgig-solardemo-provider', () => {
 
   it('planet-crud', async () => {
     const seneca = await makeSeneca()
-    const ent = seneca.entity('provider/voxgig-solardemo/planet')
+    const ent = seneca.entity('provider', 'voxgig-solardemo', 'planet')
 
     // Seneca's convention: an entity WITHOUT an id is a create. The API
     // assigns the id itself, so the saved record comes back with one it chose.
@@ -235,7 +237,7 @@ describe('voxgig-solardemo-provider', () => {
     const seneca = await makeSeneca()
 
     await assert.rejects(
-      () => seneca.entity('provider/voxgig-solardemo/moon')
+      () => seneca.entity('provider', 'voxgig-solardemo', 'moon')
         .make$({ planet_id: 'planet0', id: 'moon0' })
         .directive$({ action$: 'no_such_action' })
         .save$(),
@@ -248,7 +250,7 @@ describe('voxgig-solardemo-provider', () => {
     const seneca = await makeSeneca()
 
     await assert.rejects(
-      () => seneca.entity('provider/voxgig-solardemo/moon')
+      () => seneca.entity('provider', 'voxgig-solardemo', 'moon')
         .list$({ planet_id: 'planet0', action$: 'no_such_action' }),
       /action\$ "no_such_action" is not an action/,
     )
@@ -259,7 +261,7 @@ describe('voxgig-solardemo-provider', () => {
     const seneca = await makeSeneca()
 
     await assert.rejects(
-      () => seneca.entity('provider/voxgig-solardemo/planet')
+      () => seneca.entity('provider', 'voxgig-solardemo', 'planet')
         .make$({ id: 'planet0' })
         .directive$({ action$: 'no_such_action' })
         .save$(),
@@ -272,7 +274,7 @@ describe('voxgig-solardemo-provider', () => {
     const seneca = await makeSeneca()
 
     await assert.rejects(
-      () => seneca.entity('provider/voxgig-solardemo/planet')
+      () => seneca.entity('provider', 'voxgig-solardemo', 'planet')
         .list$({ action$: 'no_such_action' }),
       /action\$ "no_such_action" is not an action/,
     )
@@ -283,7 +285,7 @@ describe('voxgig-solardemo-provider', () => {
   // not run on a call that did not ask for it.
   it('planet-save-without-action', async () => {
     const seneca = await makeSeneca()
-    const ent = seneca.entity('provider/voxgig-solardemo/planet')
+    const ent = seneca.entity('provider', 'voxgig-solardemo', 'planet')
 
     const loaded = await ent.load$({ id: 'planet0' })
     loaded.kind = 'plain-kind'
@@ -303,7 +305,7 @@ describe('voxgig-solardemo-provider', () => {
     let err = null
 
     try {
-      await seneca.entity('provider/voxgig-solardemo/planet')
+      await seneca.entity('provider', 'voxgig-solardemo', 'planet')
         .make$({ id: 'planet0' })
         .directive$({ action$: 'forbid' })
         .save$()
@@ -328,7 +330,7 @@ describe('voxgig-solardemo-provider', () => {
       if (!live) return t.skip(noServer())
       const seneca = await makeSeneca(liveOpts())
 
-      const list = await seneca.entity('provider/voxgig-solardemo/planet').list$()
+      const list = await seneca.entity('provider', 'voxgig-solardemo', 'planet').list$()
 
       assert.ok(Array.isArray(list))
       if (0 < list.length) {
@@ -347,7 +349,7 @@ describe('voxgig-solardemo-provider', () => {
 
       assert.equal(
         await seneca
-          .entity('provider/voxgig-solardemo/planet')
+          .entity('provider', 'voxgig-solardemo', 'planet')
           .load$('nosuchplanet'),
         null,
       )
@@ -356,12 +358,12 @@ describe('voxgig-solardemo-provider', () => {
     it('moon-crud', async (t) => {
       if (!live) return t.skip(noServer())
       const seneca = await makeSeneca(liveOpts())
-      const ent = seneca.entity('provider/voxgig-solardemo/moon')
+      const ent = seneca.entity('provider', 'voxgig-solardemo', 'moon')
 
       // moon records hang off planet records, so the planet_id has to
       // come FROM THE SERVER. This database is not ours to seed.
       const planetRecords = await seneca
-        .entity('provider/voxgig-solardemo/planet')
+        .entity('provider', 'voxgig-solardemo', 'planet')
         .list$()
 
       if (0 === planetRecords.length) return t.skip('no planet to attach a moon to')
@@ -408,7 +410,7 @@ describe('voxgig-solardemo-provider', () => {
     it('planet-crud', async (t) => {
       if (!live) return t.skip(noServer())
       const seneca = await makeSeneca(liveOpts())
-      const ent = seneca.entity('provider/voxgig-solardemo/planet')
+      const ent = seneca.entity('provider', 'voxgig-solardemo', 'planet')
 
       // Seneca's convention: an entity WITHOUT an id is a create. The API
       // assigns the id itself, so the saved record comes back with one it chose.
@@ -458,8 +460,14 @@ describe('voxgig-solardemo-provider', () => {
     // section: a pull_request build checks out the merge ref, and the
     // publish build checks out a tag as a detached HEAD. Neither says
     // anything about what the default branch is, so skip rather than fail.
+    //
+    // Only a repository root has a .git/config. Maintain reads it unless
+    // check_default is excluded, and throws before any check runs when it is
+    // missing, as it is for a provider generated into a folder of a larger
+    // repository: the branch there is that repository's, not this package's.
     if ('pull_request' === process.env.GITHUB_EVENT_NAME ||
-        'tag' === process.env.GITHUB_REF_TYPE) {
+        'tag' === process.env.GITHUB_REF_TYPE ||
+        !Fs.existsSync(Path.join(process.cwd(), '.git', 'config'))) {
       exclude.push('check_default')
     }
 
@@ -518,7 +526,7 @@ async function makeSeneca(pluginopts) {
     })
     .use('provider', {
       provider: {
-        voxgig-solardemo: {
+        'voxgig-solardemo': {
           keys: {
             apikey: { value: '$VOXGIG_SOLARDEMO_APIKEY' },
           },

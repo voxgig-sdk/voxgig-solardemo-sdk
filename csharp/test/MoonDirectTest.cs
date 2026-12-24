@@ -90,6 +90,7 @@ public class MoonDirectTest
             var dataList = result["data"] as List<object?>;
             Assert.True(dataList != null, "expected data to be a list");
             Assert.Equal(2, dataList!.Count);
+            Assert.Equal(setup.Body, result.GetValueOrDefault("text") as string);
 
             Assert.True(setup.Calls.Count == 1,
                 $"expected 1 call, got {setup.Calls.Count}");
@@ -208,6 +209,7 @@ public class MoonDirectTest
                 Assert.True(Equals(dataMap["id"], "direct01"),
                     $"expected data.id to be direct01, got {dataMap["id"]}");
             }
+            Assert.Equal(setup.Body, result.GetValueOrDefault("text") as string);
 
             Assert.True(setup.Calls.Count == 1,
                 $"expected 1 call, got {setup.Calls.Count}");
@@ -226,6 +228,7 @@ public class MoonDirectTest
         public List<Dictionary<string, object?>> Calls = new();
         public bool Live;
         public Dictionary<string, object?> Idmap = new();
+        public string Body = "";
     }
 
     private static MoonDirectSetupResult MoonDirectSetup(object? mockres)
@@ -248,13 +251,7 @@ public class MoonDirectTest
             // generated fields: it adds to the live client, it does not
             // redirect it, so the generated entries overwrite it here.
             var liveOpts = TestRunner.LiveClientOptions();
-            foreach (var _kv in new Dictionary<string, object?>
-            {
-            })
-            {
-                liveOpts[_kv.Key] = _kv.Value;
-            }
-            var liveClient = new VoxgigSolardemoSDK(liveOpts);
+            var liveClient = new VoxgigSolardemoSDK(TestRunner.AtPath(liveOpts));
 
             var idmap = new Dictionary<string, object?>();
             var entidRaw = env["VOXGIG_SOLARDEMO_TEST_MOON_ENTID"];
@@ -284,6 +281,9 @@ public class MoonDirectTest
             };
         }
 
+        var mockdata = mockres ?? new Dictionary<string, object?> { ["id"] = "direct01" };
+        var body = JsonSerializer.Serialize(mockdata);
+
         Func<string, Dictionary<string, object?>, Dictionary<string, object?>> mockFetch =
             (url, init) =>
             {
@@ -297,19 +297,20 @@ public class MoonDirectTest
                     ["status"] = 200,
                     ["statusText"] = "OK",
                     ["headers"] = new Dictionary<string, object?>(),
-                    ["json"] = (Func<object?>)(() =>
-                        mockres ?? new Dictionary<string, object?> { ["id"] = "direct01" }),
+                    ["json"] = (Func<object?>)(() => mockdata),
+                    ["body"] = body,
                 };
             };
 
-        var client = new VoxgigSolardemoSDK(new Dictionary<string, object?>
+        var client = new VoxgigSolardemoSDK(TestRunner.AtPath(new Dictionary<string, object?>
         {
+            ["auth"] = new Dictionary<string, object?> { ["active"] = false },
             ["base"] = "http://localhost:8080",
             ["system"] = new Dictionary<string, object?>
             {
                 ["fetch"] = mockFetch,
             },
-        });
+        }));
 
         return new MoonDirectSetupResult
         {
@@ -317,6 +318,7 @@ public class MoonDirectTest
             Calls = calls,
             Live = false,
             Idmap = new Dictionary<string, object?>(),
+            Body = body,
         };
     }
 }

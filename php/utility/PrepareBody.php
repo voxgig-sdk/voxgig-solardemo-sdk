@@ -4,16 +4,31 @@ declare(strict_types=1);
 // VoxgigSolardemo SDK utility: prepare_body
 
 require_once __DIR__ . '/Media.php';
+require_once __DIR__ . '/Binary.php';
+require_once __DIR__ . '/Option.php';
 
 class VoxgigSolardemoPrepareBody
 {
+    // A refusal is answered as the body; make_spec raises it.
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @return mixed
+     */
     public static function call(VoxgigSolardemoContext $ctx): mixed
     {
         if ($ctx->op->input === 'data') {
+            $refused = VoxgigSolardemoBinaryUtility::liftSources($ctx);
+            if (null !== $refused) {
+                return $refused;
+            }
             if (VoxgigSolardemoMedia::isRawRequest($ctx->point)) {
-                return VoxgigSolardemoMedia::rawBody($ctx->reqdata);
+                return self::rawSource($ctx);
             }
             $body = ($ctx->utility->transform_request)($ctx);
+            $kind = \Voxgig\Struct\Struct::getpath($ctx->point, 'body.kind');
+            if ('form' === $kind || 'multipart' === $kind) {
+                return self::encode($ctx, $kind, \Voxgig\Struct\Struct::undef() === $body ? null : $body);
+            }
             // A reference that resolves to nothing transforms to struct's
             // no-value sentinel, and an empty array is no body either: php
             // cannot tell an empty map from an empty list. The shared corpus
@@ -28,6 +43,88 @@ class VoxgigSolardemoPrepareBody
             return self::matchBody($ctx, $fields);
         }
         return null;
+    }
+
+    // A source is sent as its bytes. A bare stream can be read once, so it is
+    // read here, before the first attempt and within maxBuffer, and a retry
+    // sends the same bytes.
+    private static function rawSource(VoxgigSolardemoContext $ctx): mixed
+    {
+        $raw = ($ctx->sources ?? [])[VoxgigSolardemoMedia::RAW_BODY] ?? null;
+        if ($raw instanceof VoxgigSolardemoBinarySource) {
+            return $raw->data;
+        }
+        if (VoxgigSolardemoBinaryUtility::isSource($raw)) {
+            return new VoxgigSolardemoBodyPlan([$raw], $raw->type);
+        }
+        if (is_resource($raw) || $raw instanceof \Traversable) {
+            return self::bareStream($ctx, $raw);
+        }
+        return $raw;
+    }
+
+    private const MAX_BUFFER = 16777216;
+
+    private static function bareStream(VoxgigSolardemoContext $ctx, mixed $raw): mixed
+    {
+        $val = VoxgigSolardemoOption::option($ctx, VoxgigSolardemoOption::entry('limit.buffer'));
+        $max = is_numeric($val) && 0 <= (float)$val ? (int)floor((float)$val) : self::MAX_BUFFER;
+        $out = '';
+        $over = false;
+        if (is_resource($raw)) {
+            while (!$over && !feof($raw)) {
+                $piece = fread($raw, 65536);
+                if (false === $piece || '' === $piece) {
+                    break;
+                }
+                $out .= $piece;
+                $over = $max < strlen($out);
+            }
+            if ($over) {
+                @fclose($raw);
+            }
+        } else {
+            foreach ($raw as $chunk) {
+                $out .= VoxgigSolardemoBinaryUtility::toBytes($chunk);
+                if ($max < strlen($out)) {
+                    $over = true;
+                    break;
+                }
+            }
+        }
+        if ($over) {
+            return $ctx->make_error('binary_too_large', 'A stream given as the body is read into memory ' .
+                'before it is sent, and this one is longer than ' . VoxgigSolardemoOption::path('limit.buffer') .
+                " ({$max} bytes): send it as " .
+                '$client->binary()->stream(...), which the binary feature streams.');
+        }
+        return $out;
+    }
+
+    // The encoded body, with its content type replacing any the headers
+    // carry: a multipart boundary is the encoder's alone to choose.
+    private static function encode(VoxgigSolardemoContext $ctx, string $kind, mixed $data): mixed
+    {
+        $codec = is_array($ctx->utility->codec) ? $ctx->utility->codec : [];
+        $encode = $codec[$kind] ?? null;
+        if (!is_callable($encode)) {
+            return $ctx->make_error('body_codec_missing', "This SDK was generated without a {$kind} encoder.");
+        }
+
+        $encoded = $encode($ctx, $data, $ctx->sources ?? []);
+        if ($encoded instanceof VoxgigSolardemoError) {
+            return $encoded;
+        }
+
+        if (null !== $ctx->spec) {
+            foreach (array_keys($ctx->spec->headers) as $key) {
+                if ('content-type' === strtolower((string)$key)) {
+                    unset($ctx->spec->headers[$key]);
+                }
+            }
+            $ctx->spec->headers['content-type'] = $encoded['type'];
+        }
+        return $encoded['body'];
     }
 
     // A list, load or remove routed to a method with a body sends the match

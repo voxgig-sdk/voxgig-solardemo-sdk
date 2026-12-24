@@ -1,5 +1,10 @@
 
-import { cmp, Content, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, directRoute, stringLiteral } from '@voxgig/sdkgen'
+
+import { LANG } from './Language_kotlin'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
+
 
 
 const ReadmeTopHowto = cmp(function ReadmeTopHowto(props: any) {
@@ -9,9 +14,9 @@ const ReadmeTopHowto = cmp(function ReadmeTopHowto(props: any) {
   Content(`**Kotlin:**
 \`\`\`kotlin
 val result = client.direct(mutableMapOf<String, Any?>(
-    "path" to "${dx.path}",
+    "path" to ${lit(dx.path)},
     "method" to "${dx.method}",
-    "params" to mapOf("${dx.param}" to "example")))
+    "params" to mapOf(${lit(dx.param)} to "example")))
 \`\`\`
 
 `)

@@ -7,6 +7,7 @@ import {
   each,
   targetFeatures,
   templateSafe,
+  JSON_LANG,
 } from '@voxgig/sdkgen'
 
 
@@ -32,7 +33,7 @@ const Config = cmp(async function Config(props: any) {
 
   const { json } = configDefinition(model, target.name)
 
-  const configJson = templateSafe('json', json).replace(/ProjectName/g, model.const.Name)
+  const configJson = templateSafe(JSON_LANG, json).replace(/ProjectName/g, model.const.Name)
 
   const featurePlugins: Record<string, string[]> = {}
   each(feature, (f: any) => {
@@ -48,7 +49,9 @@ const Config = cmp(async function Config(props: any) {
     }
   })
 
-  const pluginImport = 0 === Object.keys(featurePlugins).length ? '' :
+  // The secrets plugins are a module of their own; the binary feature's are
+  // in the SDK's.
+  const pluginImport = null == featurePlugins.secrets ? '' :
     '\nimport SekretoPlugins\n'
 
   const featurePluginsBlock = 0 === Object.keys(featurePlugins).length ?
@@ -70,7 +73,12 @@ public enum SdkConfig {
     let json = #"""
 ${configJson}
 """#
-    return (try? JSON.parse(json))?.asMap ?? VMap()
+    // A config that did not parse would build every client without its defaults.
+    do {
+      return try JSON.parse(json).asMap ?? VMap()
+    } catch {
+      fatalError("SdkConfig: the generated JSON does not parse: \\(error)")
+    }
   }
 
   // SHARED CONFIG (sdkgen rung L2).

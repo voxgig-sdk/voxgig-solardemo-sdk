@@ -28,7 +28,11 @@ func main() {
 	}
 	client, err := sdk.NewVoxgigSolardemoSDK(opts)
 	if err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		if line := unsetLine(err); "" != line {
+			log.Print(line)
+		}
+		os.Exit(1)
 	}
 	server := mcp.NewServer(
 		&mcp.Implementation{

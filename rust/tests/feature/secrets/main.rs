@@ -9,6 +9,11 @@ use voxgig_solardemo_sdk::core::helpers::{
 use voxgig_solardemo_sdk::core::spec::Spec;
 use voxgig_solardemo_sdk::{VoxgigSolardemoSDK, Value};
 
+#[path = "../../common/mod.rs"]
+mod common;
+use common::{at_home, at_path, credential as bound, keyed, path_of, place, scheme_of, schemes, slot_ids, PLACING, UNKEYED};
+use voxgig_solardemo_sdk::utility::option::walk;
+
 const BASE: &str = "http://secrets.test/api";
 
 // Read from the config, never from a probe: an SDK whose config declares no
@@ -16,6 +21,10 @@ const BASE: &str = "http://secrets.test/api";
 // The test harness has no skip of its own at run time, so the skip is a
 // printed reason.
 fn skipped_without_auth() -> bool {
+    if declares_auth() && keyed(&Value::empty_map(), &PLACING).is_none() {
+        println!("SKIP secrets: {}", UNKEYED);
+        return true;
+    }
     if declares_auth() {
         return false;
     }
@@ -24,7 +33,50 @@ fn skipped_without_auth() -> bool {
 }
 
 fn declares_auth() -> bool {
-    matches!(getp(&getp(&voxgig_solardemo_sdk::make_config(), "options"), "auth"), Value::Map(_))
+    matches!(getp(&at_home(&getp(&voxgig_solardemo_sdk::make_config(), "options")), "auth"), Value::Map(_))
+}
+
+// Where the API's scheme signs, each client is pinned to one placing a key,
+// and the options go where this SDK's model sets them.
+fn keyed_or(opts: Value) -> Value {
+    let opts = at_path(&opts);
+    keyed(&opts, &PLACING).unwrap_or(opts)
+}
+
+// The scheme these clients use, the option it reads its credential from, and
+// the name a memory provider holds it under.
+fn scheme() -> Value {
+    thread_local! {
+        static SCHEME: Value = keyed(&Value::empty_map(), &PLACING).map_or(Value::Noval, |opts| scheme_of(&opts));
+    }
+    SCHEME.with(|scheme| scheme.clone())
+}
+
+fn cred_id() -> String {
+    slot_ids(&scheme()).into_iter().next().unwrap_or_else(|| "apikey".to_string())
+}
+
+fn cred_env() -> String {
+    cred_id().split('.').collect::<Vec<&str>>().join("_").to_uppercase()
+}
+
+// The credential at its option, for the scheme these clients use.
+fn cred(value: Value, second: Value) -> Value {
+    bound(value, second, Some(&scheme()))
+}
+
+// Client options: the credential at the options its scheme binds, and the rest.
+fn with_cred(cred: Value, rest: Value) -> Value {
+    if let Value::Map(m) = &rest {
+        for (k, v) in m.borrow().iter() {
+            place(&cred, k, v.clone(), false);
+        }
+    }
+    cred
+}
+
+fn ops(names: &[&str]) -> Value {
+    Value::list(names.iter().map(|name| Value::str(*name)).collect())
 }
 
 // ---- the counted transport ---------------------------------------------
@@ -36,6 +88,8 @@ struct Call {
     values: String,
     body: Option<String>,
     redirect: Option<String>,
+    ctype: Option<String>,
+    authz: Option<String>,
 }
 
 /// A `system.fetch` that records every call it is handed, so "sent" is a
@@ -54,6 +108,8 @@ struct Wire {
     tokenfield: String,
     /// Statuses for the token endpoint itself (the last repeating).
     tokenstatus: Rc<Vec<i64>>,
+    /// The expires_in each token states, when set.
+    expires: Option<f64>,
     issued: Rc<RefCell<usize>>,
     apicalls: Rc<RefCell<usize>>,
 }
@@ -71,9 +127,15 @@ impl Wire {
             tokenpath: "auth/token".to_string(),
             tokenfield: "access_token".to_string(),
             tokenstatus: Rc::new(vec![200]),
+            expires: None,
             issued: Rc::new(RefCell::new(0)),
             apicalls: Rc::new(RefCell::new(0)),
         }
+    }
+
+    fn expires(mut self, seconds: f64) -> Wire {
+        self.expires = Some(seconds);
+        self
     }
 
     fn apistatus(mut self, statuses: &[i64]) -> Wire {
@@ -119,10 +181,12 @@ impl Wire {
             };
             w.calls.borrow_mut().push(Call {
                 url: url.clone(),
-                auth: authof(&fetchdef),
+                auth: placed(&url, &getp(&fetchdef, "headers")),
                 values,
                 body: get_str(&fetchdef, "body"),
                 redirect: get_str(&fetchdef, "redirect"),
+                ctype: get_str(&getp(&fetchdef, "headers"), "content-type"),
+                authz: get_str(&getp(&fetchdef, "headers"), "authorization"),
             });
 
             if w.istoken(&url) {
@@ -130,10 +194,14 @@ impl Wire {
                 *w.issued.borrow_mut() = n + 1;
                 let status = pick(&w.tokenstatus, n);
                 let body = if (200..300).contains(&status) {
-                    jo(vec![(
+                    let body = jo(vec![(
                         w.tokenfield.as_str(),
                         Value::str(pickstr(&w.tokens, n)),
-                    )])
+                    )]);
+                    if let Some(seconds) = w.expires {
+                        voxgig_solardemo_sdk::core::helpers::setp(&body, "expires_in", Value::Num(seconds));
+                    }
+                    body
                 } else {
                     jo(vec![("error", Value::str("nope"))])
                 };
@@ -197,39 +265,102 @@ fn response(status: i64, body: Value) -> Value {
     ])
 }
 
-// The header the credential travels in: the DEFAULT client's auth.name,
-// lower-cased as prepare_auth sends it. Read from a default client because a
-// test's `auth: null` leaves no name to read.
-fn cred_header() -> &'static str {
+// Where the credential travels, as the config says prepare_auth places it,
+// and under the DEFAULT client's auth.name, a header's lower-cased. Read from
+// a default client because a test's auth switched off leaves no name to read.
+fn cred_in() -> &'static str {
+    static IN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    IN.get_or_init(|| {
+        match get_str(&getp(&scheme(), "auth"), "in") {
+            Some(s) if "query" == s || "cookie" == s => s,
+            _ => "header".to_string(),
+        }
+    })
+}
+
+fn cred_name() -> &'static str {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
-        let client = voxgig_solardemo_sdk::test_sdk(Value::Noval, Value::Noval);
-        match getpath(&["auth", "name"], &client.options_map()) {
-            Value::Str(s) if !s.is_empty() => s.to_ascii_lowercase(),
+        let client = voxgig_solardemo_sdk::test_sdk(Value::Noval, keyed_or(Value::Noval));
+        match getpath(&["auth", "name"], &at_home(&client.options())) {
+            Value::Str(s) if !s.is_empty() && "header" == cred_in() => s.to_ascii_lowercase(),
+            Value::Str(s) if !s.is_empty() => s,
             _ => "authorization".to_string(),
         }
     })
 }
 
-fn authof(fetchdef: &Value) -> Option<String> {
-    match getpath(&["headers", cred_header()], fetchdef) {
-        Value::Str(s) => Some(s),
-        _ => None,
+fn pct_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = text
+            .get(i + 1..i + 3)
+            .filter(|h| b'%' == bytes[i] && h.bytes().all(|c| c.is_ascii_hexdigit()));
+        match hex {
+            Some(h) => {
+                out.push(u8::from_str_radix(h, 16).unwrap_or(0));
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
     }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// The credential a request carries where the scheme places it. A request
+// carrying it more than once reads as every copy, joined, so one still
+// holding the refused credential fails.
+fn placed(url: &str, headers: &Value) -> Option<String> {
+    let mut found: Vec<String> = Vec::new();
+    if "query" == cred_in() {
+        let query = url.split_once('?').map_or("", |(_, query)| query);
+        for pair in query.split('&') {
+            let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
+            if cred_name() == pct_decode(key) {
+                found.push(pct_decode(val));
+            }
+        }
+    } else if "cookie" == cred_in() {
+        for piece in get_str(headers, "cookie").unwrap_or_default().split(';') {
+            let (key, val) = piece.trim().split_once('=').unwrap_or((piece.trim(), ""));
+            if cred_name() == key {
+                found.push(val.to_string());
+            }
+        }
+    } else if let Some(value) = get_str(headers, cred_name()) {
+        found.push(value);
+    }
+    if found.is_empty() {
+        None
+    } else {
+        Some(found.join(", "))
+    }
+}
+
+fn authof(fetchdef: &Value) -> Option<String> {
+    placed(&get_str(fetchdef, "url").unwrap_or_default(), &getp(fetchdef, "headers"))
 }
 
 // The form prepare_auth writes, from the DEFAULT client's auth: under Basic
 // the token is the key half of the encoded pair, and a prefix is
-// space-joined.
+// space-joined. The query and the cookie take the key as it is.
 fn cred_form() -> &'static (String, bool) {
     static FORM: std::sync::OnceLock<(String, bool)> = std::sync::OnceLock::new();
     FORM.get_or_init(|| {
-        let auth = getp(&voxgig_solardemo_sdk::test_sdk(Value::Noval, Value::Noval).options_map(), "auth");
+        if "header" != cred_in() {
+            return (String::new(), false);
+        }
+        let auth = getp(&at_home(&voxgig_solardemo_sdk::test_sdk(Value::Noval, keyed_or(Value::Noval)).options()), "auth");
         let prefix = match getp(&auth, "prefix") {
             Value::Str(s) => s,
             _ => String::new(),
         };
-        (prefix, matches!(getp(&auth, "basic"), Value::Bool(true)))
+        (prefix, Some("basic") == get_str(&scheme(), "kind").as_deref())
     })
 }
 
@@ -256,8 +387,9 @@ fn paired_is(header: Option<String>, token: &str, secret: &str) {
     assert_eq!(
         header,
         Some(credential(token, secret)),
-        "expected the {} header to carry {}",
-        cred_header(),
+        "expected the {} {} to carry {}",
+        cred_in(),
+        cred_name(),
         token
     );
 }
@@ -274,6 +406,27 @@ fn sdk(wire: &Wire, secrets: Vec<(&str, Value)>) -> Rc<VoxgigSolardemoSDK> {
 
 // `extra` is client options beside the feature's own.
 fn sdk_with(wire: &Wire, secrets: Vec<(&str, Value)>, extra: Vec<(&str, Value)>) -> Rc<VoxgigSolardemoSDK> {
+    try_sdk_with(wire, secrets, extra).unwrap()
+}
+
+fn try_sdk_with(
+    wire: &Wire,
+    secrets: Vec<(&str, Value)>,
+    extra: Vec<(&str, Value)>,
+) -> Result<Rc<VoxgigSolardemoSDK>, voxgig_solardemo_sdk::VoxgigSolardemoError> {
+    try_sdk_opts(wire, secrets, jo(extra))
+}
+
+// `given` is client options at their ids, the credential's among them.
+fn sdk_opts(wire: &Wire, secrets: Vec<(&str, Value)>, given: Value) -> Rc<VoxgigSolardemoSDK> {
+    try_sdk_opts(wire, secrets, given).unwrap()
+}
+
+fn try_sdk_opts(
+    wire: &Wire,
+    secrets: Vec<(&str, Value)>,
+    given: Value,
+) -> Result<Rc<VoxgigSolardemoSDK>, voxgig_solardemo_sdk::VoxgigSolardemoError> {
     let fopts = jo(vec![("active", Value::Bool(true))]);
     for (k, v) in secrets {
         voxgig_solardemo_sdk::core::helpers::setp(&fopts, k, v);
@@ -281,15 +434,11 @@ fn sdk_with(wire: &Wire, secrets: Vec<(&str, Value)>, extra: Vec<(&str, Value)>)
 
     let opts = jo(vec![
         ("base", Value::str(BASE)),
-        ("allow", jo(vec![("op", Value::str("direct,graphql"))])),
+        ("allow", jo(vec![("op", ops(&["direct", "graphql"]))])),
         ("system", jo(vec![("fetch", wire.fetch())])),
         ("feature", jo(vec![("secrets", fopts)])),
     ]);
-    for (k, v) in extra {
-        voxgig_solardemo_sdk::core::helpers::setp(&opts, k, v);
-    }
-
-    VoxgigSolardemoSDK::new(opts).unwrap()
+    VoxgigSolardemoSDK::new(keyed_or(with_cred(given, opts)))
 }
 
 fn providers(list: Vec<Value>) -> (&'static str, Value) {
@@ -319,7 +468,7 @@ where
 
 fn working() -> Value {
     callable(|name| {
-        if "apikey" == name {
+        if cred_id() == name {
             Value::str("RAWKEY01")
         } else {
             Value::Noval
@@ -386,10 +535,9 @@ fn inactive_leaves_the_apikey_option_exactly_as_it_was() {
     let wire = Wire::new();
 
     // Not `sdk()`: the point is a client with the feature OFF.
-    let client = VoxgigSolardemoSDK::new(jo(vec![
+    let client = VoxgigSolardemoSDK::new(keyed_or(with_cred(cred(Value::str("OPTKEY01"), Value::str("PASS01")), jo(vec![
         ("base", Value::str(BASE)),
-        ("apikey", Value::str("OPTKEY01")),
-        ("allow", jo(vec![("op", Value::str("direct,graphql"))])),
+        ("allow", jo(vec![("op", ops(&["direct", "graphql"]))])),
         ("system", jo(vec![("fetch", wire.fetch())])),
         (
             "feature",
@@ -397,18 +545,18 @@ fn inactive_leaves_the_apikey_option_exactly_as_it_was() {
                 "secrets",
                 jo(vec![
                     ("active", Value::Bool(false)),
-                    providers(vec![memory("APIKEY", "CHAINKEY01")]),
+                    providers(vec![memory(&cred_env(), "CHAINKEY01")]),
                 ]),
             )]),
         ),
-    ])).unwrap();
+    ])))).unwrap();
 
     client
         .direct(jo(vec![("path", Value::str("/thing"))]))
         .expect("direct");
 
     assert_eq!(wire.sent(), 1);
-    credential_is(call_auth(&wire.api(), 0), "OPTKEY01");
+    paired_is(call_auth(&wire.api(), 0), "OPTKEY01", "PASS01");
 
     // No feature, no accessor.
     let shared = client.get_root_ctx().shared.borrow().clone();
@@ -428,10 +576,9 @@ fn apikey_option_still_wins_over_the_chain() {
     // The explicit credential is a CLIENT option, not a feature option -
     // that is the whole point: `apikey` keeps its old meaning and the
     // feature seats it first in the chain.
-    let client = VoxgigSolardemoSDK::new(jo(vec![
+    let client = VoxgigSolardemoSDK::new(keyed_or(with_cred(cred(Value::str("OPTKEY01"), Value::Noval), jo(vec![
         ("base", Value::str(BASE)),
-        ("apikey", Value::str("OPTKEY01")),
-        ("allow", jo(vec![("op", Value::str("direct,graphql"))])),
+        ("allow", jo(vec![("op", ops(&["direct", "graphql"]))])),
         ("system", jo(vec![("fetch", wire.fetch())])),
         (
             "feature",
@@ -439,11 +586,11 @@ fn apikey_option_still_wins_over_the_chain() {
                 "secrets",
                 jo(vec![
                     ("active", Value::Bool(true)),
-                    providers(vec![memory("APIKEY", "CHAINKEY01")]),
+                    providers(vec![memory(&cred_env(), "CHAINKEY01")]),
                 ]),
             )]),
         ),
-    ])).unwrap();
+    ])))).unwrap();
 
     client
         .direct(jo(vec![("path", Value::str("/thing"))]))
@@ -458,13 +605,13 @@ fn apikey_option_still_wins_over_the_chain() {
         vec![
             Value::str("getfrom"),
             Value::str("options"),
-            Value::str("apikey"),
+            Value::str(cred_id()),
         ],
     );
     assert_eq!(
         got,
         Value::str("OPTKEY01"),
-        "the explicit apikey is not seated as the `options` memory store"
+        "the explicit credential is not seated as the `options` memory store"
     );
 }
 
@@ -474,7 +621,7 @@ fn an_omitted_apikey_defers_to_the_chain() {
         return;
     }
     let wire = Wire::new();
-    let client = sdk(&wire, vec![providers(vec![memory("APIKEY", "CHAINKEY01")])]);
+    let client = sdk(&wire, vec![providers(vec![memory(&cred_env(), "CHAINKEY01")])]);
 
     client
         .direct(jo(vec![("path", Value::str("/thing"))]))
@@ -484,10 +631,11 @@ fn an_omitted_apikey_defers_to_the_chain() {
 
     // The options map is FROZEN: the credential lives in feature state, and
     // a feature that wrote the shared options would be visible everywhere.
-    assert_eq!(
-        getp(&client.options_map(), "apikey"),
-        Value::str(""),
-        "the feature must not write the shared options map"
+    let held = walk(&client.options(), &path_of(&cred_id()));
+    assert!(
+        matches!(&held, Value::Noval | Value::Null) || Value::str("") == held,
+        "the feature must not write the shared options map: {:?}",
+        held
     );
     assert_eq!(
         secrets_call(&client, vec![Value::str("credential")]),
@@ -501,10 +649,10 @@ fn a_resolved_key_is_placed_as_prepare_auth_places_it_the_secret_kept() {
         return;
     }
     let wire = Wire::new();
-    let client = sdk_with(
+    let client = sdk_opts(
         &wire,
-        vec![providers(vec![memory("APIKEY", "CHAINKEY05")])],
-        vec![("secret", Value::str("PASS01"))],
+        vec![providers(vec![memory(&cred_env(), "CHAINKEY05")])],
+        cred(Value::Noval, Value::str("PASS01")),
     );
 
     client
@@ -520,10 +668,9 @@ fn an_explicitly_empty_apikey_also_defers_to_the_chain() {
         return;
     }
     let wire = Wire::new();
-    let client = VoxgigSolardemoSDK::new(jo(vec![
+    let client = VoxgigSolardemoSDK::new(keyed_or(with_cred(cred(Value::str(""), Value::Noval), jo(vec![
         ("base", Value::str(BASE)),
-        ("apikey", Value::str("")),
-        ("allow", jo(vec![("op", Value::str("direct,graphql"))])),
+        ("allow", jo(vec![("op", ops(&["direct", "graphql"]))])),
         ("system", jo(vec![("fetch", wire.fetch())])),
         (
             "feature",
@@ -531,11 +678,11 @@ fn an_explicitly_empty_apikey_also_defers_to_the_chain() {
                 "secrets",
                 jo(vec![
                     ("active", Value::Bool(true)),
-                    providers(vec![memory("APIKEY", "CHAINKEY01")]),
+                    providers(vec![memory(&cred_env(), "CHAINKEY01")]),
                 ]),
             )]),
         ),
-    ])).unwrap();
+    ])))).unwrap();
 
     client
         .direct(jo(vec![("path", Value::str("/thing"))]))
@@ -544,19 +691,18 @@ fn an_explicitly_empty_apikey_also_defers_to_the_chain() {
     credential_is(call_auth(&wire.api(), 0), "CHAINKEY01");
 }
 
-// `auth: null` - the documented way to disable auth outright, which
-// prepare_auth honours before it ever reads the apikey, and which the
-// transport injection must honour too.
+// Auth switched off, which prepare_auth honours before it ever reads the
+// credential, and which the transport injection must honour too.
 #[test]
-fn auth_null_suppresses_the_credential_chain_or_no_chain() {
+fn auth_switched_off_suppresses_the_credential_chain_or_no_chain() {
     if skipped_without_auth() {
         return;
     }
     let wire = Wire::new();
-    let client = VoxgigSolardemoSDK::new(jo(vec![
+    let client = VoxgigSolardemoSDK::new(keyed_or(jo(vec![
         ("base", Value::str(BASE)),
-        ("auth", Value::Null),
-        ("allow", jo(vec![("op", Value::str("direct,graphql"))])),
+        ("auth", jo(vec![("active", Value::Bool(false))])),
+        ("allow", jo(vec![("op", ops(&["direct", "graphql"]))])),
         ("system", jo(vec![("fetch", wire.fetch())])),
         (
             "feature",
@@ -564,11 +710,11 @@ fn auth_null_suppresses_the_credential_chain_or_no_chain() {
                 "secrets",
                 jo(vec![
                     ("active", Value::Bool(true)),
-                    providers(vec![memory("APIKEY", "CHAINKEY01")]),
+                    providers(vec![memory(&cred_env(), "CHAINKEY01")]),
                 ]),
             )]),
         ),
-    ])).unwrap();
+    ]))).unwrap();
 
     client
         .direct(jo(vec![("path", Value::str("/thing"))]))
@@ -582,25 +728,20 @@ fn auth_null_suppresses_the_credential_chain_or_no_chain() {
         wire.trace()
     );
 
-    let opts = client.options_map();
-    let suppressed = match &opts {
-        Value::Map(m) => matches!(m.borrow().get("auth"), Some(Value::Null)),
-        _ => false,
-    };
-    assert!(suppressed, "auth: null did not survive make_options");
+    // The switch survives option validation.
+    assert_eq!(walk(&client.options(), &path_of("auth.active")), Value::Bool(false));
 }
 
 #[test]
-fn auth_null_suppresses_an_explicit_apikey_too() {
+fn auth_switched_off_suppresses_an_explicit_credential_too() {
     if skipped_without_auth() {
         return;
     }
     let wire = Wire::new();
-    let client = VoxgigSolardemoSDK::new(jo(vec![
+    let client = VoxgigSolardemoSDK::new(keyed_or(with_cred(cred(Value::str("OPTKEY01"), Value::Noval), jo(vec![
         ("base", Value::str(BASE)),
-        ("apikey", Value::str("OPTKEY01")),
-        ("auth", Value::Null),
-        ("allow", jo(vec![("op", Value::str("direct,graphql"))])),
+        ("auth", jo(vec![("active", Value::Bool(false))])),
+        ("allow", jo(vec![("op", ops(&["direct", "graphql"]))])),
         ("system", jo(vec![("fetch", wire.fetch())])),
         (
             "feature",
@@ -608,11 +749,11 @@ fn auth_null_suppresses_an_explicit_apikey_too() {
                 "secrets",
                 jo(vec![
                     ("active", Value::Bool(true)),
-                    providers(vec![memory("APIKEY", "CHAINKEY01")]),
+                    providers(vec![memory(&cred_env(), "CHAINKEY01")]),
                 ]),
             )]),
         ),
-    ])).unwrap();
+    ])))).unwrap();
 
     client
         .direct(jo(vec![("path", Value::str("/thing"))]))
@@ -660,7 +801,7 @@ fn a_miss_falls_through_to_the_next_provider() {
                 *n.borrow_mut() += 1;
                 Value::Noval
             }),
-            memory("APIKEY", "SECOND01"),
+            memory(&cred_env(), "SECOND01"),
         ])],
     );
 
@@ -695,7 +836,7 @@ fn a_callable_provider_is_accepted_verbatim() {
         .expect("direct");
 
     credential_is(call_auth(&wire.api(), 0), "CUSTOM01");
-    assert_eq!(asked.borrow().clone(), vec!["apikey".to_string()]);
+    assert_eq!(asked.borrow().clone(), vec![cred_id()]);
 }
 
 // ---- FAIL-CLOSED: a provider ERROR is not a miss -------------------------
@@ -979,7 +1120,7 @@ fn a_selected_plugin_kind_is_in_the_sdk_vocabulary() {
     let client = sdk(
         &wire,
         vec![providers(vec![
-            memory("APIKEY", "VOCAB01"),
+            memory(&cred_env(), "VOCAB01"),
             jo(vec![
                 ("kind", Value::str("hashicorp")),
                 ("addr", Value::str("https://vault.test")),
@@ -1262,12 +1403,17 @@ fn exchange(extra: Vec<(&str, Value)>) -> (&'static str, Value) {
 }
 
 fn exchange_sdk(wire: &Wire, extra: Vec<(&str, Value)>) -> Rc<VoxgigSolardemoSDK> {
+    exchange_sdk_with(wire, extra, Value::empty_map())
+}
+
+// `sdkopts` is client options beside the feature's own.
+fn exchange_sdk_with(wire: &Wire, extra: Vec<(&str, Value)>, sdkopts: Value) -> Rc<VoxgigSolardemoSDK> {
     let mut opts: Vec<(&str, Value)> = vec![
         ("name", Value::str("refresh_token")),
         providers(vec![memory("REFRESH_TOKEN", REFRESH)]),
     ];
     opts.extend(extra);
-    sdk(wire, opts)
+    sdk_opts(wire, opts, sdkopts)
 }
 
 fn bodyof(call: &Call) -> Value {
@@ -1303,14 +1449,15 @@ fn the_refresh_token_buys_an_access_token_and_the_request_carries_it() {
 }
 
 #[test]
-fn an_explicit_exchange_refresh_wins_over_the_chain() {
+fn an_explicit_refresh_option_wins_over_the_chain() {
     if skipped_without_auth() {
         return;
     }
     let wire = Wire::new();
-    let client = exchange_sdk(
+    let client = exchange_sdk_with(
         &wire,
-        vec![exchange(vec![("refresh", Value::str("EXPLICIT01"))])],
+        vec![exchange(vec![])],
+        jo(vec![("refresh", Value::str("EXPLICIT01"))]),
     );
 
     client
@@ -1374,14 +1521,14 @@ fn a_token_bought_on_a_refusal_is_placed_as_prepare_auth_places_it() {
         return;
     }
     let wire = Wire::new().apistatus(&[401, 200]);
-    let client = sdk_with(
+    let client = sdk_opts(
         &wire,
         vec![
             ("name", Value::str("refresh_token")),
             providers(vec![memory("REFRESH_TOKEN", REFRESH)]),
             exchange(vec![]),
         ],
-        vec![("secret", Value::str("PASS01"))],
+        cred(Value::Noval, Value::str("PASS01")),
     );
 
     client
@@ -1391,6 +1538,190 @@ fn a_token_bought_on_a_refusal_is_placed_as_prepare_auth_places_it() {
     assert_eq!(wire.api().len(), 2, "expected the request to be retried");
     paired_is(call_auth(&wire.api(), 0), "ACCESS01", "PASS01");
     paired_is(call_auth(&wire.api(), 1), "ACCESS02", "PASS01");
+
+    // Under Basic the secret's own encoded form masks the pair's tail and
+    // leaves the token's half in view, so half the pair is a leak.
+    let basic_on = cred_form().1;
+    let held = if basic_on { basic("ACCESS02:PASS01") } else { "ACCESS02".to_string() };
+    let pieces: Vec<&str> = if basic_on {
+        vec![&held[..held.len() / 2], &held[held.len() / 2..]]
+    } else {
+        vec![held.as_str()]
+    };
+    let rootctx = client.get_root_ctx();
+    let cleaned = client
+        .get_utility()
+        .clean(&rootctx, &Value::str(format!("credential {}", held)));
+    let surfaces = [
+        voxgig_solardemo_sdk::utility::voxgigstruct::stringify(&client.options(), None, false),
+        voxgig_solardemo_sdk::utility::voxgigstruct::stringify(&cleaned, None, false),
+    ];
+    let leaks = surfaces
+        .iter()
+        .filter(|s| pieces.iter().any(|piece| s.contains(piece)))
+        .count();
+    println!(
+        "secrets: the token bought on a refusal was placed {}, {} leak(s)",
+        if basic_on { "as a Basic pair" } else { "bare" },
+        leaks
+    );
+    assert_eq!(leaks, 0, "the placed credential was carried out: {:?}", surfaces);
+}
+
+// Whichever scheme the client chose, the re-placed token is what
+// prepare_auth places with it as the credential.
+#[test]
+fn a_token_bought_on_a_refusal_is_re_placed_as_prepare_auth_places_it_for_the_same_options() {
+    if skipped_without_auth() {
+        return;
+    }
+    let all = schemes();
+    let place_of = |s: &Value| {
+        get_str(&getp(s, "auth"), "in").filter(|at| !at.is_empty()).unwrap_or_else(|| "header".to_string())
+    };
+    let primary = all.first().map_or_else(|| "header".to_string(), place_of);
+    let ours = get_str(&scheme(), "name");
+    let mut auths = vec![Value::empty_map()];
+    for s in &all {
+        let name = get_str(s, "name").unwrap_or_default();
+        let placing = get_str(s, "kind").is_some_and(|kind| PLACING.contains(&kind.as_str()));
+        if !name.is_empty() && Some(&name) != ours.as_ref() && placing && place_of(s) == primary {
+            auths.push(jo(vec![("scheme", Value::str(name))]));
+        }
+    }
+    let count = auths.len();
+    for auth in auths {
+        let shown = voxgig_solardemo_sdk::utility::voxgigstruct::stringify(&auth, None, false);
+        let chosen = get_str(&auth, "scheme")
+            .and_then(|name| all.iter().find(|s| get_str(s, "name").as_deref() == Some(name.as_str())).cloned())
+            .unwrap_or_else(scheme);
+        let sdkopts = || with_cred(
+            bound(Value::Noval, Value::str("PASS01"), Some(&chosen)),
+            jo(vec![("auth", voxgig_solardemo_sdk::utility::voxgigstruct::clone(&auth))]),
+        );
+        let wire = Wire::new().apistatus(&[401, 200]);
+        let client = sdk_opts(
+            &wire,
+            vec![
+                ("name", Value::str("refresh_token")),
+                providers(vec![memory("REFRESH_TOKEN", REFRESH)]),
+                exchange(vec![]),
+            ],
+            sdkopts(),
+        );
+        client.direct(jo(vec![("path", Value::str("/thing"))])).expect("direct");
+
+        let fetchdef = voxgig_solardemo_sdk::test_sdk(
+            Value::Noval,
+            keyed_or(with_cred(bound(Value::str("ACCESS02"), Value::str("PASS01"), Some(&chosen)), sdkopts())),
+        )
+        .prepare(jo(vec![("path", Value::str("/"))]))
+        .expect("prepare");
+
+        assert_eq!(wire.api().len(), 2, "auth {}: expected the request to be retried", shown);
+        assert_eq!(
+            call_auth(&wire.api(), 1),
+            authof(&fetchdef),
+            "auth {}: the re-placed token differs from prepare_auth's",
+            shown
+        );
+    }
+    println!(
+        "secrets: re-placed {} bought token(s) in the {} as prepareAuth places one",
+        count,
+        cred_in()
+    );
+}
+
+// The refresh grant renews a token past its expires_in before it is sent, as
+// the client grant does, and keeps one still in its life.
+#[test]
+fn a_token_past_its_expires_in_is_renewed_before_it_is_sent() {
+    if skipped_without_auth() {
+        return;
+    }
+    let wire = Wire::new().expires(3600.0);
+    let client = exchange_sdk(&wire, vec![exchange(vec![])]);
+    client.direct(jo(vec![("path", Value::str("/one"))])).expect("direct");
+    client.direct(jo(vec![("path", Value::str("/two"))])).expect("direct");
+    assert_eq!(wire.token().len(), 1, "a token still in its life was rebought");
+
+    let wire = Wire::new().expires(1.0);
+    let client = exchange_sdk(&wire, vec![exchange(vec![])]);
+    client.direct(jo(vec![("path", Value::str("/one"))])).expect("direct");
+    let before = wire.token().len();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    client.direct(jo(vec![("path", Value::str("/two"))])).expect("direct");
+    let renewed = wire.token().len() - before;
+    assert!(renewed > 0, "an expired token went out instead of a new one");
+    for call in wire.token() {
+        assert_eq!(getp(&bodyof(&call), "refresh_token"), Value::str(REFRESH));
+    }
+    assert_eq!(wire.api().len(), 2, "the renewal waited for a refusal");
+    credential_is(call_auth(&wire.api(), 1), &format!("ACCESS0{}", wire.token().len()));
+    println!("secrets: refresh grant renewed {} token(s) on expiry", renewed);
+}
+
+// exchange.url is the token endpoint and path is not read, and a client cannot
+// be built with a url that is not absolute http(s).
+#[test]
+fn the_exchange_url_is_the_token_endpoint_and_one_not_absolute_http_is_refused() {
+    if skipped_without_auth() {
+        return;
+    }
+    let url = "https://auth.example.com/auth/token";
+    let wire = Wire::new();
+    let client = exchange_sdk(
+        &wire,
+        vec![exchange(vec![("url", Value::str(url)), ("path", Value::str("not/here"))])],
+    );
+    client.direct(jo(vec![("path", Value::str("/thing"))])).expect("direct");
+
+    let bought: Vec<String> = wire.token().iter().map(|c| c.url.clone()).collect();
+    assert_eq!(bought, vec![url.to_string()], "the purchase did not go to exchange.url");
+    assert_eq!(wire.api().len(), 1, "expected one API call");
+    assert!(
+        wire.api()[0].url.starts_with(&format!("{}/", BASE)),
+        "the API left the base: {}",
+        wire.api()[0].url
+    );
+    credential_is(call_auth(&wire.api(), 0), "ACCESS01");
+
+    let mut refused = 0;
+    for bad in [
+        "auth/token",
+        "/auth/token",
+        "ftp://auth.example.com/token",
+        "https://",
+        "auth.example.com/token",
+        "http://?x",
+    ] {
+        let built = try_sdk_with(
+            &Wire::new(),
+            vec![
+                ("name", Value::str("refresh_token")),
+                providers(vec![memory("REFRESH_TOKEN", REFRESH)]),
+                exchange(vec![("url", Value::str(bad))]),
+            ],
+            vec![],
+        );
+        let message = match built {
+            Ok(_) => String::new(),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            message.contains("feature.secrets") && message.contains(&format!("url:{}", bad)),
+            "exchange.url {} was not refused at construction: {}",
+            bad,
+            message
+        );
+        refused += 1;
+    }
+    println!(
+        "secrets: exchange.url bought {} token(s) at its endpoint, and construction refused {} url(s)",
+        wire.token().len(),
+        refused
+    );
 }
 
 #[test]
@@ -1495,10 +1826,9 @@ fn an_explicit_apikey_is_spent_before_anything_is_bought() {
         return;
     }
     let wire = Wire::new();
-    let client = VoxgigSolardemoSDK::new(jo(vec![
+    let client = VoxgigSolardemoSDK::new(keyed_or(with_cred(cred(Value::str("HELDTOKEN01"), Value::Noval), jo(vec![
         ("base", Value::str(BASE)),
-        ("apikey", Value::str("HELDTOKEN01")),
-        ("allow", jo(vec![("op", Value::str("direct,graphql"))])),
+        ("allow", jo(vec![("op", ops(&["direct", "graphql"]))])),
         ("system", jo(vec![("fetch", wire.fetch())])),
         (
             "feature",
@@ -1512,7 +1842,7 @@ fn an_explicit_apikey_is_spent_before_anything_is_bought() {
                 ]),
             )]),
         ),
-    ])).unwrap();
+    ])))).unwrap();
 
     client
         .direct(jo(vec![("path", Value::str("/thing"))]))
@@ -1528,10 +1858,9 @@ fn a_held_apikey_that_has_expired_falls_through_to_the_exchange() {
         return;
     }
     let wire = Wire::new().apistatus(&[401, 200]);
-    let client = VoxgigSolardemoSDK::new(jo(vec![
+    let client = VoxgigSolardemoSDK::new(keyed_or(with_cred(cred(Value::str("STALETOKEN01"), Value::Noval), jo(vec![
         ("base", Value::str(BASE)),
-        ("apikey", Value::str("STALETOKEN01")),
-        ("allow", jo(vec![("op", Value::str("direct,graphql"))])),
+        ("allow", jo(vec![("op", ops(&["direct", "graphql"]))])),
         ("system", jo(vec![("fetch", wire.fetch())])),
         (
             "feature",
@@ -1545,7 +1874,7 @@ fn a_held_apikey_that_has_expired_falls_through_to_the_exchange() {
                 ]),
             )]),
         ),
-    ])).unwrap();
+    ])))).unwrap();
 
     client
         .direct(jo(vec![("path", Value::str("/thing"))]))
@@ -1607,15 +1936,15 @@ fn a_failing_token_endpoint_surfaces_the_api_refusal_not_a_spin() {
 }
 
 #[test]
-fn exchange_auth_null_suppresses_and_is_never_retried() {
+fn exchange_auth_switched_off_suppresses_and_is_never_retried() {
     if skipped_without_auth() {
         return;
     }
     let wire = Wire::new().apistatus(&[401]);
-    let client = VoxgigSolardemoSDK::new(jo(vec![
+    let client = VoxgigSolardemoSDK::new(keyed_or(jo(vec![
         ("base", Value::str(BASE)),
-        ("auth", Value::Null),
-        ("allow", jo(vec![("op", Value::str("direct,graphql"))])),
+        ("auth", jo(vec![("active", Value::Bool(false))])),
+        ("allow", jo(vec![("op", ops(&["direct", "graphql"]))])),
         ("system", jo(vec![("fetch", wire.fetch())])),
         (
             "feature",
@@ -1629,7 +1958,7 @@ fn exchange_auth_null_suppresses_and_is_never_retried() {
                 ]),
             )]),
         ),
-    ])).unwrap();
+    ]))).unwrap();
 
     client
         .direct(jo(vec![("path", Value::str("/thing"))]))
@@ -1660,15 +1989,16 @@ fn exchange_auth_null_suppresses_and_is_never_retried() {
 }
 
 #[test]
-fn the_exchange_has_a_raw_transport_when_no_system_fetch_is_given() {
+fn the_exchange_goes_through_the_sdk_transport_when_no_system_fetch_is_given() {
     if skipped_without_auth() {
         return;
     }
+    let _env = GETONLY_ENV.lock().unwrap_or_else(|held| held.into_inner());
     // Port 1 is reserved and never listening, so the connection is refused
     // immediately rather than hanging on a timeout.
-    let client = VoxgigSolardemoSDK::new(jo(vec![
+    let client = VoxgigSolardemoSDK::new(keyed_or(jo(vec![
         ("base", Value::str("http://127.0.0.1:1/api")),
-        ("allow", jo(vec![("op", Value::str("direct,graphql"))])),
+        ("allow", jo(vec![("op", ops(&["direct", "graphql"]))])),
         (
             "feature",
             jo(vec![(
@@ -1681,7 +2011,7 @@ fn the_exchange_has_a_raw_transport_when_no_system_fetch_is_given() {
                 ]),
             )]),
         ),
-    ])).unwrap();
+    ]))).unwrap();
 
     let res = client
         .direct(jo(vec![("path", Value::str("/thing"))]))
@@ -1690,8 +2020,8 @@ fn the_exchange_has_a_raw_transport_when_no_system_fetch_is_given() {
     assert_eq!(getp(&res, "ok"), Value::Bool(false));
     let err = get_str(&res, "err").unwrap_or_default();
     assert!(
-        err.contains("token exchange"),
-        "expected the exchange's own refusal from the raw transport, got: {}",
+        err.contains("/api/auth/token"),
+        "expected the SDK transport's failure for the token endpoint, got: {}",
         err
     );
 }
@@ -1820,11 +2150,11 @@ impl Origins {
     }
 
     fn client(&self, extra: Vec<(&str, Value)>) -> Rc<VoxgigSolardemoSDK> {
-        let mut xopts = vec![("refresh", Value::str(REFRESH))];
-        xopts.extend(extra);
-        VoxgigSolardemoSDK::new(jo(vec![
+        let xopts = extra;
+        VoxgigSolardemoSDK::new(keyed_or(jo(vec![
             ("base", Value::str(self.base.clone())),
-            ("allow", jo(vec![("op", Value::str("direct,graphql"))])),
+            ("refresh", Value::str(REFRESH)),
+            ("allow", jo(vec![("op", ops(&["direct", "graphql"]))])),
             (
                 "feature",
                 jo(vec![(
@@ -1836,7 +2166,7 @@ impl Origins {
                     ]),
                 )]),
             ),
-        ]))
+        ])))
         .unwrap()
     }
 
@@ -1863,6 +2193,7 @@ fn a_redirect_answering_the_exchange_is_a_failure_and_nothing_follows_it() {
     if skipped_without_auth() {
         return;
     }
+    let _env = GETONLY_ENV.lock().unwrap_or_else(|held| held.into_inner());
     let o = Origins::start();
     let cases: Vec<(i64, String)> = vec![
         (307, o.away.clone()),
@@ -1910,6 +2241,7 @@ fn with_the_option_a_redirect_on_the_exchanges_own_origin_is_followed_and_no_oth
     if skipped_without_auth() {
         return;
     }
+    let _env = GETONLY_ENV.lock().unwrap_or_else(|held| held.into_inner());
     use std::sync::atomic::Ordering;
 
     let o = Origins::start();
@@ -1995,9 +2327,9 @@ fn test_mode_buys_nothing_and_needs_no_token_endpoint() {
     let wire = Wire::new();
     let client = voxgig_solardemo_sdk::test_sdk(
         Value::Noval,
-        jo(vec![
+        keyed_or(jo(vec![
             ("base", Value::str(BASE)),
-            ("allow", jo(vec![("op", Value::str("direct,graphql"))])),
+            ("allow", jo(vec![("op", ops(&["direct", "graphql"]))])),
             ("system", jo(vec![("fetch", wire.fetch())])),
             (
                 "feature",
@@ -2011,7 +2343,7 @@ fn test_mode_buys_nothing_and_needs_no_token_endpoint() {
                     ]),
                 )]),
             ),
-        ]),
+        ])),
     );
 
     client
@@ -2033,7 +2365,7 @@ fn exchange_off_leaves_the_feature_exactly_as_it_was() {
         return;
     }
     let wire = Wire::new();
-    let client = sdk(&wire, vec![providers(vec![memory("APIKEY", "PLAINKEY01")])]);
+    let client = sdk(&wire, vec![providers(vec![memory(&cred_env(), "PLAINKEY01")])]);
 
     client
         .direct(jo(vec![("path", Value::str("/thing"))]))
@@ -2055,20 +2387,231 @@ fn helpers_are_the_ones_the_seam_uses() {
     assert!(matches!(ja(vec![Value::Noval]), Value::List(_)));
 }
 
-// Off by the config where it declares no auth, else by `auth: null`: either
+// The GET-only guard is read from the environment, which every test thread
+// shares: held by the test that sets it and by each sending a POST over the
+// SDK's own transport.
+static GETONLY_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const CLIENTID: &str = "CLIENT01";
+// Each half is form-encoded before the pair is joined: the colon, the slash
+// and the space must not reach the Basic value as they are.
+const CLIENTSECRET: &str = "S3CR:ET/01 x";
+const GRANT: &str = "grant_type=client_credentials";
+
+fn basic(pair: &str) -> String {
+    voxgig_solardemo_sdk::utility::clean::base64_encode(pair.as_bytes())
+}
+
+// A callable store, so the options the caller set do not carry the pair.
+fn client_store() -> Value {
+    callable(|name| match name {
+        "client.id" => Value::str(CLIENTID),
+        "client.secret" => Value::str(CLIENTSECRET),
+        _ => Value::Noval,
+    })
+}
+
+fn grant(extra: Vec<(&str, Value)>) -> Vec<(&'static str, Value)> {
+    let mut x: Vec<(&str, Value)> = vec![("grant", Value::str("client_credentials"))];
+    x.extend(extra);
+    let (key, value) = exchange(x);
+    vec![providers(vec![client_store()]), (key, value)]
+}
+
+// Every purchase was the grant: this form body, and the client's own Basic
+// credentials.
+fn granted(wire: &Wire, body: &str, pair: &str) -> usize {
+    for call in wire.token() {
+        assert_eq!(call.ctype.as_deref(), Some("application/x-www-form-urlencoded"));
+        assert_eq!(call.authz, Some(format!("Basic {}", pair)));
+        assert_eq!(call.body.as_deref(), Some(body));
+        assert_eq!(call.redirect.as_deref(), Some("manual"));
+    }
+    wire.token().len()
+}
+
+// The client-credentials grant: a form body, the client's own Basic
+// credentials, and the token renewed on a refusal or once its life is spent.
+#[test]
+fn the_client_credentials_grant() {
+    if skipped_without_auth() {
+        return;
+    }
+    let pair = basic("CLIENT01:S3CR%3AET%2F01+x");
+    let thing = || jo(vec![("path", Value::str("/thing"))]);
+    let (mut bought, mut refusal, mut expiry, mut getonly) = (0, 0, 0, 0);
+
+    // The grant posts a form body with Basic client authentication, and the
+    // request carries the token.
+    let wire = Wire::new();
+    sdk_opts(&wire, grant(vec![]), jo(vec![("client", jo(vec![("scope", Value::str("payments:read accounts"))]))]))
+        .direct(thing())
+        .expect("direct");
+    assert_eq!(wire.token().len(), 1);
+    bought += granted(&wire, &format!("{}&scope=payments%3Aread+accounts", GRANT), &pair);
+    assert_eq!(wire.api().len(), 1);
+    credential_is(call_auth(&wire.api(), 0), "ACCESS01");
+
+    // Without a scope the body is the grant alone, and a token with a life
+    // serves the next request.
+    let wire = Wire::new().expires(3600.0);
+    let client = sdk(&wire, grant(vec![]));
+    client.direct(jo(vec![("path", Value::str("/one"))])).expect("direct");
+    client.direct(jo(vec![("path", Value::str("/two"))])).expect("direct");
+    assert_eq!(wire.token().len(), 1, "a token still in its life was rebought");
+    bought += granted(&wire, GRANT, &pair);
+    credential_is(call_auth(&wire.api(), 1), "ACCESS01");
+
+    // An explicit client.id and client.secret win over the chain.
+    let wire = Wire::new();
+    let client = sdk_opts(
+        &wire,
+        grant(vec![]),
+        jo(vec![("client", jo(vec![
+            ("id", Value::str("EXPLICITID01")),
+            ("secret", Value::str("EXPLICITSECRET01")),
+        ]))]),
+    );
+    client.direct(thing()).expect("direct");
+    bought += granted(&wire, GRANT, &basic("EXPLICITID01:EXPLICITSECRET01"));
+    assert_eq!(
+        secrets_call(
+            &client,
+            vec![Value::str("getfrom"), Value::str("options"), Value::str("client.id")]
+        ),
+        Value::str("EXPLICITID01")
+    );
+
+    // A refusal buys another token with the grant, and the request is retried.
+    let wire = Wire::new().apistatus(&[401, 200]);
+    let res = sdk(&wire, grant(vec![])).direct(thing()).expect("direct");
+    assert_eq!(wire.token().len(), 2, "expected a second purchase");
+    bought += granted(&wire, GRANT, &pair);
+    assert_eq!(wire.api().len(), 2, "expected the request to be retried");
+    credential_is(call_auth(&wire.api(), 1), "ACCESS02");
+    assert_eq!(getp(&res, "ok"), Value::Bool(true));
+    refusal += 1;
+
+    // A token past its expires_in is renewed before it is sent.
+    let wire = Wire::new().expires(1.0);
+    let client = sdk(&wire, grant(vec![]));
+    client.direct(jo(vec![("path", Value::str("/one"))])).expect("direct");
+    let before = wire.token().len();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    client.direct(jo(vec![("path", Value::str("/two"))])).expect("direct");
+    assert!(wire.token().len() > before, "an expired token went out instead of a new one");
+    bought += granted(&wire, GRANT, &pair);
+    assert_eq!(wire.api().len(), 2, "the renewal waited for a refusal");
+    credential_is(call_auth(&wire.api(), 1), &format!("ACCESS0{}", wire.token().len()));
+    expiry += 1;
+
+    // No client credentials anywhere is an error, not an unauthenticated call.
+    let wire = Wire::new();
+    let res = sdk(
+        &wire,
+        vec![providers(vec![]), exchange(vec![("grant", Value::str("client_credentials"))])],
+    )
+    .direct(thing())
+    .expect("direct");
+    assert_eq!(getp(&res, "ok"), Value::Bool(false));
+    let err = get_str(&res, "err").unwrap_or_default();
+    assert!(
+        err.contains("no client credentials: the provider chain has no 'client.id'"),
+        "expected the missing client id as the failure, got: {}",
+        err
+    );
+    assert_eq!(wire.sent(), 0, "a request went out without the client credentials");
+
+    // A GET-only run refuses the purchase before anything is sent. No
+    // system.fetch: a supplied one is the caller's, and is not guarded.
+    // Nothing listens on port 9, so a purchase the guard let through fails there.
+    {
+        let _env = GETONLY_ENV.lock().unwrap_or_else(|held| held.into_inner());
+        let fopts = jo(vec![("active", Value::Bool(true))]);
+        for (k, v) in grant(vec![]) {
+            voxgig_solardemo_sdk::core::helpers::setp(&fopts, k, v);
+        }
+        let client = VoxgigSolardemoSDK::new(keyed_or(jo(vec![
+            ("base", Value::str("http://127.0.0.1:9/api")),
+            ("allow", jo(vec![("op", ops(&["direct", "graphql"]))])),
+            ("feature", jo(vec![("secrets", fopts)])),
+        ])))
+        .unwrap();
+        let prior = std::env::var("VOXGIG_GETONLY_GUARD").ok();
+        std::env::set_var("VOXGIG_GETONLY_GUARD", "TRUE");
+        let res = client.direct(thing());
+        match prior {
+            Some(v) => std::env::set_var("VOXGIG_GETONLY_GUARD", v),
+            None => std::env::remove_var("VOXGIG_GETONLY_GUARD"),
+        }
+        let res = res.expect("direct");
+        assert_eq!(getp(&res, "ok"), Value::Bool(false));
+        let err = get_str(&res, "err").unwrap_or_default();
+        assert!(
+            err.contains("[GET-ONLY GUARD] blocked POST /api/auth/token"),
+            "expected the GET-only refusal of the purchase, got: {}",
+            err
+        );
+        getonly += 1;
+    }
+
+    // The client credentials stay in the feature: options() and an error
+    // hold none of them. Bought, refused, and the second purchase fails: the
+    // refusal is the answer. Then the first purchase fails.
+    let wire = Wire::new().apistatus(&[401]).tokenstatus(&[200, 500]);
+    let client = sdk(&wire, grant(vec![]));
+    let failed = client.direct(thing()).expect("direct");
+    assert_eq!(wire.token().len(), 2);
+    assert_eq!(getp(&failed, "ok"), Value::Bool(false));
+
+    let brokenwire = Wire::new().tokenstatus(&[500]);
+    let broken = sdk(&brokenwire, grant(vec![])).direct(thing()).expect("direct");
+    assert_eq!(getp(&broken, "ok"), Value::Bool(false));
+    let brokenerr = get_str(&broken, "err").unwrap_or_default();
+    assert!(brokenerr.contains("token exchange failed: 500"), "{}", brokenerr);
+
+    let rootctx = client.get_root_ctx();
+    let cleaned = client.get_utility().clean(
+        &rootctx,
+        &Value::str(format!("id {}, secret {}, basic {}", CLIENTID, CLIENTSECRET, pair)),
+    );
+    let surfaces = vec![
+        voxgig_solardemo_sdk::utility::voxgigstruct::stringify(&client.options(), None, false),
+        voxgig_solardemo_sdk::utility::voxgigstruct::stringify(&failed, None, false),
+        voxgig_solardemo_sdk::utility::voxgigstruct::stringify(&broken, None, false),
+        brokenerr,
+        voxgig_solardemo_sdk::utility::voxgigstruct::stringify(&cleaned, None, false),
+    ];
+    let leaked: Vec<&String> = surfaces
+        .iter()
+        .filter(|s| [CLIENTID, CLIENTSECRET, pair.as_str()].iter().any(|held| s.contains(held)))
+        .collect();
+    let leaks = leaked.len();
+    assert!(leaked.is_empty(), "a client credential was carried out: {:?}", leaked);
+
+    println!(
+        "secrets: client credentials grant bought {} token(s), renewed {} on a refusal and {} \
+         on expiry, refused {} under GET-only, {} leak(s)",
+        bought, refusal, expiry, getonly, leaks
+    );
+}
+
+// Off by the config where it declares no auth, else by switching auth off: either
 // way the feature places no credential, buys no token and retries nothing.
 #[test]
 fn auth_off_places_no_credential_and_buys_no_token() {
     let declared = declares_auth();
     let secrets = ["OFFKEY01", "OFFKEY02", "OFFREFRESH01", "ACCESS01"];
-    let carries =
-        |call: &Call| call.auth.is_some() || secrets.iter().any(|s| call.values.contains(s));
+    // The credential prepare_auth places, or a header or URL holding a secret.
+    let carries = |call: &Call| {
+        call.auth.is_some() || secrets.iter().any(|s| call.values.contains(s) || call.url.contains(s))
+    };
     let mut sent: Vec<Call> = Vec::new();
     let mut bought = 0;
 
-    let scenarios: Vec<(&str, Vec<(&str, Value)>, Vec<(&str, Value)>, i64)> = vec![
-        ("a key the chain resolves", vec![providers(vec![memory("APIKEY", "OFFKEY01")])], vec![], 200),
-        ("an explicit apikey", vec![], vec![("apikey", Value::str("OFFKEY02"))], 200),
+    let scenarios: Vec<(&str, Vec<(&str, Value)>, Value, i64)> = vec![
+        ("a key the chain resolves", vec![providers(vec![memory(&cred_env(), "OFFKEY01")])], Value::empty_map(), 200),
+        ("an explicit credential", vec![], cred(Value::str("OFFKEY02"), Value::Noval), 200),
         (
             "a refusal",
             vec![
@@ -2076,17 +2619,17 @@ fn auth_off_places_no_credential_and_buys_no_token() {
                 providers(vec![memory("REFRESH_TOKEN", "OFFREFRESH01")]),
                 exchange(vec![]),
             ],
-            vec![],
+            Value::empty_map(),
             401,
         ),
     ];
 
-    for (what, fopts, mut extra, status) in scenarios {
+    for (what, fopts, extra, status) in scenarios {
         if declared {
-            extra.push(("auth", Value::Null));
+            place(&extra, "auth.active", Value::Bool(false), false);
         }
         let wire = Wire::new().apistatus(&[status]);
-        let client = sdk_with(&wire, fopts, extra);
+        let client = sdk_opts(&wire, fopts, extra);
 
         let _ = client.direct(jo(vec![("path", Value::str("/thing"))]));
 
@@ -2111,4 +2654,75 @@ fn auth_off_places_no_credential_and_buys_no_token() {
         sent.iter().filter(|c| carries(c)).count(),
         bought
     );
+}
+
+// A list call through the whole pipeline: the auth step, the secrets transport
+// and the result step. Returns the message the call fails with.
+fn refusal(client: &Rc<VoxgigSolardemoSDK>) -> String {
+    let utility = client.get_utility();
+    let point = jo(vec![
+        ("parts", ja(vec![])),
+        ("args", jo(vec![("params", ja(vec![]))])),
+        ("params", ja(vec![])),
+        ("alias", jo(vec![])),
+        ("transform", jo(vec![])),
+    ]);
+    let ctx = utility.make_context(
+        CtxSpec { opname: Some("list".to_string()), point: Some(point), ..Default::default() },
+        Some(&client.get_root_ctx()),
+    );
+    utility.make_spec(&ctx).unwrap_or_else(|err| panic!("{}", err.msg));
+    if let Err(err) = utility.make_request(&ctx) {
+        return err.msg;
+    }
+    if let Err(err) = utility.make_response(&ctx) {
+        return err.msg;
+    }
+    let result = ctx.result.borrow().clone().expect("a result");
+    let msg = result.borrow().err.as_ref().map(|e| e.msg.clone()).unwrap_or_default();
+    msg
+}
+
+fn bare(msg: &str) -> bool {
+    let at = "request: 401: ";
+    msg.find(at).is_some_and(|i| !msg[i + at.len()..].contains(':'))
+}
+
+// With the feature active the auth step leaves no mark, since the
+// credential is placed later, at the transport: a refusal reads as the
+// server sent it.
+#[test]
+fn a_refusal_reads_bare_with_the_feature_active() {
+    if skipped_without_auth() {
+        return;
+    }
+    let allow = || vec![("allow", jo(vec![("op", ops(&["direct", "graphql", "list"]))]))];
+    let mut seen = [0, 0, 0];
+
+    let wire = Wire::new().apistatus(&[401]);
+    let msg = refusal(&sdk_with(&wire, vec![providers(vec![memory(&cred_env(), "BAREKEY01")])], allow()));
+    assert!(bare(&msg), "expected a bare message, got: {}", msg);
+    credential_is(call_auth(&wire.api(), 0), "BAREKEY01");
+    seen[0] += 1;
+
+    let wire = Wire::new().apistatus(&[401, 401]);
+    let msg = refusal(&sdk_with(&wire, vec![
+        ("name", Value::str("refresh_token")),
+        providers(vec![memory("REFRESH_TOKEN", "BAREREFRESH01")]),
+        exchange(vec![]),
+    ], allow()));
+    assert!(bare(&msg), "expected a bare message, got: {}", msg);
+    assert_eq!(wire.token().len(), 2, "expected the first purchase and one on the refusal");
+    assert_eq!(wire.api().len(), 2, "expected the request to be retried once");
+    credential_is(call_auth(&wire.api(), 1), "ACCESS02");
+    seen[1] += 1;
+
+    let wire = Wire::new().apistatus(&[401]);
+    let msg = refusal(&sdk_with(&wire, vec![providers(vec![callable(|_name| Value::Noval)])], allow()));
+    assert!(bare(&msg), "expected a bare message, got: {}", msg);
+    assert_eq!(call_auth(&wire.api(), 0), None, "nothing resolved, yet a credential went out");
+    seen[2] += 1;
+
+    println!("secrets: 401 bare with a resolved credential: {}, after a purchase: {}, with none: {}",
+        seen[0], seen[1], seen[2]);
 }

@@ -1,11 +1,14 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, entityIdField, opRequestShape, safeVarName, exampleVarName, luaKey, listMatchArg, matchExampleItems, litString, entityOps, fact } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, opRequestShape, safeVarName, exampleVarName, listMatchArg, matchExampleItems, litString, entityOps, fact, entityListVar, entityItemsPhrase } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
   nom,
 } from '@voxgig/apidef'
+
+import { LANG, luaKey } from './Language_lua'
+import { quickClient } from './utility_lua'
 
 
 // A type-correct, executable Lua literal for a param: numeric/boolean/table
@@ -17,7 +20,7 @@ function luaLit(type: any, placeholder: string = 'example'): string {
   if ('INTEGER' === k || 'NUMBER' === k) return '1'
   if ('BOOLEAN' === k) return 'true'
   if ('ARRAY' === k || 'OBJECT' === k) return '{}'
-  return litString('lua', placeholder)
+  return litString(LANG, placeholder)
 }
 
 
@@ -29,17 +32,9 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
 
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
-  const authActive = isAuthActive(model)
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`apikey = os.getenv("${envName(model)}_APIKEY"),`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`secret = os.getenv("${envName(model)}_SECRET"),`] : []),
-    ...(0 === svars.length ? [] : [`server = {` +
-      svars.map((v: any) => `\n    ["${v.name}"] = "<${v.name}>",`).join('') + `\n  },`]),
-  ]
-  const ctor = 0 === ctorFields.length
-    ? `sdk.new()`
-    : `sdk.new({${ctorFields.map((f: string) => '\n  ' + f).join('')}\n})`
+  const showKey = fact(model.main[KIT], 'quick').top.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
+  const ctor = quickClient(model, showKey, showSecret)
 
   const shown = null != exampleEntity &&
     ['list', 'load'].some((op: string) => entityOps(exampleEntity).includes(op))
@@ -55,17 +50,17 @@ local client = ${ctor}
     const eName = nom(exampleEntity, 'Name')
     // Sanitise the local variable name — an entity whose lowercased name is a
     // Lua keyword (e.g. `end`) would otherwise emit uncompilable code.
-    const eVar = exampleVarName(eName.toLowerCase(), 'lua')
+    const eVar = exampleVarName(eName.toLowerCase(), LANG)
     const opnames = entityOps(exampleEntity)
     const idF = entityIdField(exampleEntity)
 
     let hasCall = false
 
     if (opnames.includes('list')) {
-      Content(`-- List all ${eName.toLowerCase()}s (an array of entities, one per record; err on failure)
-local ${eVar}s, err = client:${eName}():list(${listMatchArg('lua', exampleEntity)})
+      Content(`-- List all ${entityItemsPhrase(eName)} (an array of entities, one per record; err on failure)
+local ${entityListVar(eVar, LANG)}, err = client:${eName}():list(${listMatchArg(LANG, exampleEntity)})
 if err then error(err) end
-for _, ${eVar} in ipairs(${eVar}s) do
+for _, ${eVar} in ipairs(${entityListVar(eVar, LANG)}) do
   print(json.encode(${eVar}:data_get()))
 end
 `)

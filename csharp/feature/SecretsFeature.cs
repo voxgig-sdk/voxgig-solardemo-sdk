@@ -14,17 +14,15 @@
 // are asked in order, and moving a credential from code to a vault becomes
 // a configuration change.
 //
-// WHY THE CREDENTIAL LIVES IN FEATURE STATE, not in the options map.
-// `_rootctx.Options = _options` (Main.fragment.cs) is ONE shared
-// Dictionary, and PrepareAuth reads it on every operation
-// (`ctx.Client.OptionsMap()`). A Dictionary<K,V> is no more thread-safe
-// than a Go map, so a feature that wrote the resolved value there would
-// race every concurrent operation - and readers would see a torn map, not
-// a stale value. So the resolved credential is held HERE and injected into
-// each request at the transport seam; the options map stays frozen after
-// construction and every raw read on it is safe. The header the wire sees
-// is identical, because the wrapper rebuilds it exactly the way PrepareAuth
-// does, from the same options.auth.prefix.
+// WHY THE CREDENTIAL LIVES IN FEATURE STATE, not in the options.
+// PrepareAuth reads the apikey option on every operation, from the table
+// MakeOptions builds (SdkOption). Nothing writes that table after
+// construction, which is what makes every concurrent read of it safe; a
+// feature that wrote the resolved value there would race every operation.
+// So the resolved credential is held HERE and injected into each request
+// at the transport seam. The credential the wire sees is identical,
+// because the wrapper places it exactly where and as PrepareAuth does,
+// from the same auth options.
 //
 // WHY RESOLUTION HAPPENS AT THE TRANSPORT, not in the PreSpec hook.
 // `Direct()` and `Graphql()` both funnel through RawRequest, and the
@@ -87,17 +85,16 @@ namespace VoxgigSolardemoSdk.Feature;
 public class SecretsFeature : BaseFeature
 {
     private VoxgigSolardemoSDK? _client;
+    private Context? _rootctx;
 
-    // The LIVE options map (root ctx options). READ ONLY: this feature
-    // never writes it (see the header).
-    private Dictionary<string, object?>? _liveopts;
-
-    // What PrepareAuth was generated from: the config declares auth only
-    // where it places a credential, and Basic only where it composes one.
+    // What PrepareAuth places: the config declares auth only where it places
+    // a credential, and the client's scheme gives its kind and placement.
     private bool _declared;
     private bool _basic;
+    private string _where = "header";
+    private string _credname = "Authorization";
 
-    private string _secretname = "apikey";
+    private string _secretname = "";
     private bool _cache = true;
     private Sekreto? _sek;
 
@@ -110,9 +107,19 @@ public class SecretsFeature : BaseFeature
 
     private SecretsExchange? _exchange;
     private string _refresh = "";
+    private string _clientid = "";
+    private string _clientsecret = "";
+    private long? _renewat;
 
-    // The state lock. It guards `_cred`, `_refresh`, `_resolving` and
-    // `_buying` - AND it serialises every call into Sekreto, which is not
+    private const string GrantClient = "client_credentials";
+
+    // An env store holds these as CLIENT_ID and CLIENT_SECRET.
+    private const string ClientIdName = "client.id";
+    private const string ClientSecretName = "client.secret";
+
+    // The state lock. It guards `_cred`, `_refresh`, the client credentials,
+    // `_renewat`, `_resolving` and `_buying` - AND it serialises every call
+    // into Sekreto, which is not
     // internally thread-safe (Resolve() appends to plain List<T> caches
     // with no lock of its own). Only the owner of an in-flight resolution
     // runs ResolveOnce, so at most one thread is ever inside the chain.
@@ -135,13 +142,16 @@ public class SecretsFeature : BaseFeature
     public override void Init(Context ctx, Dictionary<string, object?> options)
     {
         _client = ctx.Client;
-        _liveopts = ctx.Options;
+        _rootctx = ctx;
         Active = FoptBool(options, "active", false);
 
-        var declared = StructUtils.GetPath(ctx.Config, StructUtils.Jt("options", "auth"));
-        _declared = declared is Dictionary<string, object?>;
-        _basic = declared is Dictionary<string, object?> authdecl &&
-            authdecl.TryGetValue("basic", out var basic) && true.Equals(basic);
+        var scheme = SdkOption.AuthScheme(ctx);
+        _declared = SdkOption.ConfigOption(ctx, SdkOption.OPTION["auth"]) is Dictionary<string, object?>;
+        _basic = "basic".Equals(StructUtils.GetProp(scheme, "kind"));
+        var authin = StructUtils.GetProp(StructUtils.GetProp(scheme, "auth"), "in") as string;
+        _where = authin is "query" or "cookie" ? authin : "header";
+        var credname = SdkOption.ConfigOption(ctx, SdkOption.OPTION["auth.name"]) as string;
+        _credname = string.IsNullOrEmpty(credname) ? "Authorization" : credname;
 
         if (!Active)
         {
@@ -157,7 +167,12 @@ public class SecretsFeature : BaseFeature
         var inner = ctx.Utility!.Fetcher;
         ctx.Utility.Fetcher = (ctx2, url, fetchdef) => Transport(ctx2, url, fetchdef, inner);
 
-        _secretname = FoptStr(options, "name", "apikey");
+        // The provider chain is asked for the credential by its option's id.
+        _secretname = FoptStr(options, "name", "");
+        if ("" == _secretname)
+        {
+            _secretname = SdkOption.SlotId(scheme) ?? "";
+        }
         _cache = FoptBool(options, "cache", true);
 
         // Exchange config, normalised once. Null when off, so every later
@@ -176,10 +191,13 @@ public class SecretsFeature : BaseFeature
             }
             _exchange = new SecretsExchange
             {
+                Client = GrantClient == FoptStr(xopts, "grant", "refresh_token"),
                 Path = FoptStr(xopts, "path", "auth/token"),
+                Url = FoptStr(xopts, "url", ""),
                 Method = FoptStr(xopts, "method", "POST"),
                 Request = FoptStr(xopts, "request", "refresh_token"),
                 Response = FoptStr(xopts, "response", "access_token"),
+                Scope = FoptStr(xopts, "scope", ""),
                 Statuses = statuses,
                 Retries = FoptInt(xopts, "retries", 1),
                 SameOrigin = "same-origin" == FoptStr(xopts, "redirect", "refuse"),
@@ -191,25 +209,42 @@ public class SecretsFeature : BaseFeature
         //
         // WHICH option that is depends on the exchange. Without one, the
         // secret being resolved IS the credential the transport sends, so
-        // `apikey` is it. With one, the secret is a REFRESH token and
-        // `apikey` means the opposite thing - an access token the caller
-        // already holds - so the explicit seat belongs to
-        // `exchange.refresh`, and apikey is left alone to serve as the
-        // starting access token (see ResolveOnce).
-        var seat = null == _exchange
-            ? StructUtils.GetProp(_liveopts, "apikey") as string ?? ""
-            : FoptStr(xopts, "refresh", "");
+        // the scheme's credential option is it. With one, the secret is a
+        // REFRESH token, or the client's own id and secret, and the
+        // credential option means the opposite thing - an access token the
+        // caller already holds - so the explicit seats belong to the
+        // exchange's options, and the credential is left alone to serve as
+        // the starting access token (see Hold).
+        var seats = new List<(string Name, string Value)>();
+        if (null == _exchange)
+        {
+            seats.Add((_secretname, SdkOption.SlotOption(ctx, scheme) as string ?? ""));
+        }
+        else if (_exchange.Client)
+        {
+            seats.Add((ClientIdName, FoptStr(xopts, "clientid", "")));
+            seats.Add((ClientSecretName, FoptStr(xopts, "clientsecret", "")));
+        }
+        else
+        {
+            seats.Add((_secretname, FoptStr(xopts, "refresh", "")));
+        }
 
         var specs = new List<object>();
+        var seated = new Dictionary<string, object>();
 
-        if ("" != seat)
+        foreach (var (name, seat) in seats)
         {
+            if ("" == seat)
+            {
+                continue;
+            }
+
             Register(seat);
 
-            string key;
             try
             {
-                key = Names.EnvKey(_secretname);
+                seated[Names.EnvKey(name)] = seat;
             }
             catch (Exception ex)
             {
@@ -219,12 +254,15 @@ public class SecretsFeature : BaseFeature
                 _initerr = ex;
                 return;
             }
+        }
 
+        if (0 < seated.Count)
+        {
             specs.Add(new Dictionary<string, object>
             {
                 ["kind"] = "memory",
                 ["name"] = "options",
-                ["values"] = new Dictionary<string, object> { [key] = seat },
+                ["values"] = seated,
             });
         }
 
@@ -269,6 +307,8 @@ public class SecretsFeature : BaseFeature
                 Providers = specs,
                 Plugins = plugs,
                 Cache = _cache,
+                // A vault provider's own requests meet the GET-only guard too.
+                Refuse = (method, url) => SdkUtility.GetOnlyRefusal(url, method),
             });
         }
         catch (Exception ex)
@@ -326,9 +366,9 @@ public class SecretsFeature : BaseFeature
 
     // NO PreSpec OVERRIDE, deliberately, though the model declares the hook.
     //
-    // The hook is where ts and js resolve, because there they can write the
-    // resolved value into the live options and let the synchronous
-    // prepareAuth read it. csharp writes nothing (see the header), so a
+    // The hook is where ts and js resolve, because there the awaited value
+    // reaches the feature before their synchronous prepareAuth reads it.
+    // csharp's PrepareAuth reads only the options (see the header), so a
     // PreSpec resolution would buy nothing the transport does not already
     // do - and it would COST. A C# hook is `void` and cannot fail an
     // operation, so its failure would have to be swallowed; the transport
@@ -423,9 +463,21 @@ public class SecretsFeature : BaseFeature
     // from a miss it must not keep.
     private bool ResolveOnce()
     {
-        if (null == _sek || AuthSuppressed())
+        if (null == _sek || !AuthOn())
         {
             return false;
+        }
+
+        if (null != _exchange && _exchange.Client)
+        {
+            var id = Secret(ClientIdName);
+            var secret = Secret(ClientSecretName);
+            lock (_mu)
+            {
+                _clientid = id;
+                _clientsecret = secret;
+            }
+            return Hold();
         }
 
         // TryGet returns null on a MISS and THROWS on a provider error -
@@ -453,18 +505,34 @@ public class SecretsFeature : BaseFeature
         // for every later purchase. A miss is not fatal here - an explicit
         // `apikey` may already hold a usable access token, and the API is
         // what gets to say whether it does.
-        string apikey;
         lock (_mu)
         {
             _refresh = found ?? "";
+        }
+
+        return Hold();
+    }
+
+    private string Secret(string name)
+    {
+        var found = _sek!.TryGet(name);
+        Register(found);
+        return found ?? "";
+    }
+
+    private bool Hold()
+    {
+        string apikey;
+        lock (_mu)
+        {
             apikey = _cred;
         }
 
         if ("" == apikey)
         {
             // A starting access token supplied as the OPTION: read from
-            // the frozen options map (no feature ever writes it).
-            apikey = StructUtils.GetProp(_liveopts, "apikey") as string ?? "";
+            // the option table (nothing writes it).
+            apikey = SdkOption.SlotOption(_rootctx, SdkOption.AuthScheme(_rootctx)) as string ?? "";
             lock (_mu)
             {
                 _cred = apikey;
@@ -499,16 +567,17 @@ public class SecretsFeature : BaseFeature
         // option's meaning. A provider ERROR refuses the request with the
         // PROVIDER'S OWN error - never an unauthenticated send.
         Resolve();
+        Renew();
 
-        // Inject the resolved credential into THIS request's header. The
-        // header was built by PrepareAuth from the options apikey; the
-        // chain-resolved value lives in feature state instead, so the
-        // wrapper writes it here - same construction, same suppression
-        // rules - and the shared options map stays untouched.
+        // Inject the resolved credential into THIS request, where
+        // PrepareAuth placed the options apikey; the chain-resolved value
+        // lives in feature state instead, so the wrapper writes it here -
+        // same construction, same suppression rules - and the shared options
+        // map stays untouched.
         var token = Credential();
         if ("" != token)
         {
-            Reauth(fetchdef, token);
+            url = Reauth(url, fetchdef, token);
         }
 
         if (null == _exchange)
@@ -519,20 +588,43 @@ public class SecretsFeature : BaseFeature
         return WithRefresh(ctx, url, fetchdef, inner);
     }
 
+    // Replaces a token past the life its purchase stated. A failed purchase
+    // leaves the token held for the API to judge, as a failed purchase on a
+    // refusal does.
+    private void Renew()
+    {
+        bool expired;
+        lock (_mu)
+        {
+            expired = null != _renewat && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= _renewat;
+        }
+
+        if (expired)
+        {
+            try
+            {
+                Buy();
+            }
+            catch (Exception)
+            {
+            }
+        }
+    }
+
     // Buy a token and try the request again when the API says the current
     // one is spent.
     //
-    // The retry rewrites the credential header IN PLACE on the fetchdef,
-    // because the header was built by the synchronous PrepareAuth before
-    // this request left and carries the token that just failed. Rebuilt the
-    // way PrepareAuth builds it, from the same options auth name and prefix,
-    // so the two cannot drift.
+    // The retry rewrites the credential where the synchronous PrepareAuth
+    // placed it before this request left, holding the token that just
+    // failed: a header or the cookie IN PLACE on the fetchdef, or the query
+    // of the URL sent again. Rebuilt the way PrepareAuth builds it, from the
+    // same options auth name and prefix, so the two cannot drift.
     private object? WithRefresh(Context ctx, string url,
         Dictionary<string, object?> fetchdef, FetcherFunc inner)
     {
         // A refusal of an unauthenticated request is not an expired token,
         // and retrying would transmit the credential that auth off withholds.
-        if (AuthSuppressed())
+        if (!AuthOn())
         {
             return inner(ctx, url, fetchdef);
         }
@@ -584,7 +676,7 @@ public class SecretsFeature : BaseFeature
                 }
             }
 
-            Reauth(fetchdef, token);
+            url = Reauth(url, fetchdef, token);
 
             attempt++;
         }
@@ -607,56 +699,103 @@ public class SecretsFeature : BaseFeature
         return false;
     }
 
-    // PrepareAuth's decision: suppressed where the config declares no auth,
-    // and where `auth` is absent or a present null. MakeOptions.cs restores
-    // a supplied `auth: null` after validate, so absence alone misses it.
-    private bool AuthSuppressed()
+    // PrepareAuth's decision: auth the config declares, not switched off by the caller.
+    private bool AuthOn()
     {
-        var opts = _liveopts;
-        if (!_declared || null == opts)
-        {
-            return true;
-        }
-        return !opts.TryGetValue("auth", out var auth) || null == auth;
+        return _declared && SdkOption.Option(_rootctx, SdkOption.OPTION["auth.active"]) is not false;
     }
 
-    private void Reauth(Dictionary<string, object?>? fetchdef, string token)
+    // Where PrepareAuth placed the credential the API refused: a header, the
+    // query of the URL sent again, or the cookie.
+    private string Reauth(string url, Dictionary<string, object?>? fetchdef, string token)
     {
+        // Auth off means NO credential, the same answer PrepareAuth gives.
+        // Reached defensively - WithRefresh does not retry at all with auth
+        // off - but this is the function that writes the credential, so it
+        // is where the rule has to hold.
+        var on = AuthOn();
+        var given = SdkOption.Option(_rootctx, SdkOption.OPTION["auth.name"]) as string;
+        var name = string.IsNullOrEmpty(given) ? _credname : given;
+
+        if ("query" == _where)
+        {
+            return Requery(url, name, on ? token : null);
+        }
+
         if (null == fetchdef ||
             !fetchdef.TryGetValue("headers", out var hraw) ||
             hraw is not Dictionary<string, object?> headers)
         {
-            return;
+            return url;
+        }
+
+        if ("cookie" == _where)
+        {
+            Recookie(headers, name, on ? token : null);
+            return url;
         }
 
         // The header PrepareAuth writes: auth.name, lower-cased.
-        var name = StructUtils.GetPath(_liveopts, StructUtils.Jt("auth", "name"))
-            is string n && "" != n ? n.ToLowerInvariant() : "authorization";
+        var header = string.IsNullOrEmpty(given) ? "authorization" : given.ToLowerInvariant();
 
-        // Suppressed auth means NO header, the same answer PrepareAuth
-        // gives. Reached defensively - WithRefresh does not retry at all
-        // when auth is suppressed - but this is the function that writes
-        // the credential, so it is where the rule has to hold.
-        if (AuthSuppressed())
+        if (!on)
         {
-            headers.Remove(name);
-            return;
+            headers.Remove(header);
+            return url;
         }
 
-        var value = _basic && true.Equals(StructUtils.GetPath(_liveopts, StructUtils.Jt("auth", "basic")))
-            ? Pair(token) : token;
+        var value = _basic ? Pair(token) : token;
 
-        var prefix = StructUtils.GetPath(_liveopts, StructUtils.Jt("auth", "prefix"))
-            as string ?? "";
+        var prefix = SdkOption.Option(_rootctx, SdkOption.OPTION["auth.prefix"]) as string ?? "";
 
-        headers[name] = "" == prefix ? value : prefix + " " + value;
+        headers[header] = "" == prefix ? value : prefix + " " + value;
+        return url;
     }
 
-    // Under Basic the token is the key half, as apikey is: PrepareAuth's pair.
+    // The URL with the credential's pair in its query, as MakeUrl writes one,
+    // holding the token in place of the one the API refused; without a
+    // token, the URL with no such pair.
+    private static string Requery(string url, string name, string? token)
+    {
+        var key = StructUtils.EscUrl(name);
+        var at = url.IndexOf('?');
+        var pairs = at < 0 ? new List<string>() : url.Substring(at + 1).Split('&').ToList();
+        var first = pairs.FindIndex(pair => key == pair.Split('=')[0]);
+        var kept = pairs.FindAll(pair => key != pair.Split('=')[0]);
+        if (null != token)
+        {
+            kept.Insert(first < 0 ? kept.Count : first, key + "=" + StructUtils.EscUrl(token));
+        }
+        var bare = at < 0 ? url : url.Substring(0, at);
+        return 0 == kept.Count ? bare : bare + "?" + string.Join("&", kept);
+    }
+
+    // The cookie header as PrepareAuth's cookie helper writes it: the other
+    // cookies kept in order, the credential's replaced, and no header when
+    // none is left.
+    private static void Recookie(Dictionary<string, object?> headers, string name, string? token)
+    {
+        var kept = SdkUtility.CookieKeep(headers.GetValueOrDefault("cookie") as string ?? "",
+            new List<string> { name });
+        if (null != token)
+        {
+            kept.Add(name + "=" + token);
+        }
+        if (0 == kept.Count)
+        {
+            headers.Remove("cookie");
+        }
+        else
+        {
+            headers["cookie"] = string.Join("; ", kept);
+        }
+    }
+
+    // Under Basic the token is the user half: PrepareAuth's pair.
     private string Pair(string token)
     {
-        var secret = StructUtils.GetProp(_liveopts, "secret") as string ?? "";
-        var pair = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(token + ":" + secret));
+        var pass = SdkOption.SlotOption(_rootctx, SdkOption.AuthScheme(_rootctx), "pass") as string ?? "";
+        var pair = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(token + ":" + pass));
         Register(pair);
         return pair;
     }
@@ -750,70 +889,75 @@ public class SecretsFeature : BaseFeature
         var x = _exchange!;
 
         string refresh;
+        string clientid;
+        string clientsecret;
         lock (_mu)
         {
             refresh = _refresh;
+            clientid = _clientid;
+            clientsecret = _clientsecret;
         }
 
-        if ("" == refresh)
+        if (x.Client)
+        {
+            foreach (var (held, name, key) in new[]
+            {
+                (clientid, ClientIdName, "exchange.clientid"),
+                (clientsecret, ClientSecretName, "exchange.clientsecret"),
+            })
+            {
+                if ("" == held)
+                {
+                    throw new SekretoError(
+                        "secrets: no client credentials: the provider chain has no '" + name +
+                        "', and " + SdkOption.FeaturePath("secrets", key) + " is unset");
+                }
+            }
+        }
+        else if ("" == refresh)
         {
             throw new SekretoError(
                 "secrets: no refresh token: the provider chain has no '" +
-                _secretname + "', and feature.secrets.exchange.refresh is unset");
+                _secretname + "', and " + SdkOption.FeaturePath("secrets", "exchange.refresh") + " is unset");
         }
 
-        var options = _client!.OptionsMap();
-
-        // The token endpoint is RELATIVE to the base, which already carries
-        // whatever account or tenant segment the server URL declares.
-        var basev = (StructUtils.GetProp(options, "base") as string ?? "").TrimEnd('/');
-        var url = basev + "/" + x.Path.TrimStart('/');
+        // Without exchange.url the token endpoint is RELATIVE to the base, which
+        // already carries whatever account or tenant segment the server URL declares.
+        var basev = (SdkOption.Option(_rootctx, SdkOption.OPTION["base"]) as string ?? "").TrimEnd('/');
+        var url = "" != x.Url ? x.Url : basev + "/" + x.Path.TrimStart('/');
 
         // The body is SERIALISED, never concatenated: a refresh token (or a
         // configured request-field name) carrying a quote, backslash or
         // newline must arrive as that literal value, not as malformed JSON.
-        var body = JsonSerializer.Serialize(
-            new Dictionary<string, string> { [x.Request] = refresh });
+        var body = x.Client
+            ? GrantBody(x)
+            : JsonSerializer.Serialize(new Dictionary<string, string> { [x.Request] = refresh });
 
         var fetchdef = new Dictionary<string, object?>
         {
             ["method"] = x.Method,
-            ["headers"] = new Dictionary<string, object?>
-            {
-                ["content-type"] = "application/json",
-            },
+            ["headers"] = x.Client
+                ? new Dictionary<string, object?>
+                {
+                    ["content-type"] = "application/x-www-form-urlencoded",
+                    ["authorization"] = "Basic " + ClientPair(clientid, clientsecret),
+                }
+                : new Dictionary<string, object?>
+                {
+                    ["content-type"] = "application/json",
+                },
             ["body"] = body,
             // Never followed by the client: a redirect would carry the refresh token on.
             ["redirect"] = "manual",
+            // Its own bound, in milliseconds: the timeout feature's wrapper is above it.
+            ["timeout"] = 30000,
         };
 
-        // Deliberately NOT the SDK transport. The transport is what this
-        // feature wraps, and sending the token request back through it
-        // would recurse on the first expiry - and would route the exchange
-        // through the test mock, which knows nothing about it.
-        //
-        // system.fetch when the caller supplied one, else SdkUtility's own
-        // raw HttpClient fetch. The fallback matters: MakeOptions leaves
-        // system.fetch unset in the ORDINARY case, and requiring a custom
-        // transport there would reject every live token purchase before a
-        // request was made. DefaultHttpFetch is `internal` in this
-        // assembly, is not the SDK transport (no feature wrapping, no
-        // mode/test block) and returns the same { status, json } shape the
-        // system.fetch seam promises.
-        var sysfetch = StructUtils.GetPath(options, StructUtils.Jt("system", "fetch"));
-
-        object? Fetch(string at)
-        {
-            if (sysfetch is Func<string, Dictionary<string, object?>, Dictionary<string, object?>> ff)
-            {
-                return ff(at, fetchdef);
-            }
-            if (sysfetch is Func<string, Dictionary<string, object?>, object?> ffa)
-            {
-                return ffa(at, fetchdef);
-            }
-            return SdkUtility.DefaultHttpFetch(at, fetchdef);
-        }
+        // The SDK's own transport, beneath every feature's wrapper: it holds
+        // the test feature's block and the GET-only guard, and the wrapped
+        // one would recurse on the first expiry.
+        var rootctx = _rootctx!;
+        object? Fetch(string at) => SdkUtility.FetcherUtil(rootctx, at, fetchdef);
 
         var res = Fetch(url);
 
@@ -848,22 +992,7 @@ public class SecretsFeature : BaseFeature
             payload = StructUtils.GetProp(res, "body");
         }
 
-        // Read BOTH closed generics. The SDK's own fetchers hand back the
-        // loose model, but a caller-supplied system.fetch is free to build
-        // its body with Dictionary<string, object> - and StructUtils.GetProp
-        // matches only Dictionary<string, object?>, so it would answer
-        // "no token" for a perfectly good response.
-        object? raw = null;
-        if (payload is Dictionary<string, object?> loosebody)
-        {
-            loosebody.TryGetValue(x.Response, out raw);
-        }
-        else if (payload is Dictionary<string, object> tightbody)
-        {
-            tightbody.TryGetValue(x.Response, out raw);
-        }
-
-        var token = raw as string ?? "";
+        var token = BodyField(payload, x.Response) as string ?? "";
 
         if ("" == token)
         {
@@ -874,7 +1003,92 @@ public class SecretsFeature : BaseFeature
 
         Register(token);
 
+        var renewal = Expiry(BodyField(payload, "expires_in"));
+        lock (_mu)
+        {
+            _renewat = renewal;
+        }
+
         return token;
+    }
+
+    // Read BOTH closed generics. The SDK's own fetchers hand back the loose
+    // model, but a caller-supplied system.fetch is free to build its body
+    // with Dictionary<string, object> - and StructUtils.GetProp matches only
+    // Dictionary<string, object?>, so it would answer "no token" for a
+    // perfectly good response.
+    private static object? BodyField(object? payload, string name)
+    {
+        object? raw = null;
+        if (payload is Dictionary<string, object?> loosebody)
+        {
+            loosebody.TryGetValue(name, out raw);
+        }
+        else if (payload is Dictionary<string, object> tightbody)
+        {
+            tightbody.TryGetValue(name, out raw);
+        }
+        return raw;
+    }
+
+    // RFC 6749 §2.3.1: each half form-encoded before the pair is joined.
+    private string ClientPair(string clientid, string clientsecret)
+    {
+        var pair = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(
+            FormPart(clientid) + ":" + FormPart(clientsecret)));
+        Register(pair);
+        return pair;
+    }
+
+    private static string GrantBody(SecretsExchange x)
+    {
+        return "grant_type=" + GrantClient + ("" == x.Scope ? "" : "&scope=" + FormPart(x.Scope));
+    }
+
+    // The form codec ships only with a model whose points send a form body,
+    // and the grant is chosen at run time, so its serialisation is repeated
+    // here.
+    private static string FormPart(string value)
+    {
+        var sb = new System.Text.StringBuilder();
+        foreach (var b in System.Text.Encoding.UTF8.GetBytes(value))
+        {
+            if (('0' <= b && b <= '9') || ('A' <= b && b <= 'Z') || ('a' <= b && b <= 'z') ||
+                '*' == b || '-' == b || '.' == b || '_' == b)
+            {
+                sb.Append((char)b);
+            }
+            else if (' ' == b)
+            {
+                sb.Append('+');
+            }
+            else
+            {
+                sb.Append('%').Append(b.ToString("X2"));
+            }
+        }
+        return sb.ToString();
+    }
+
+    // Renewed a minute early, as sekreto renews its own tokens, and never
+    // within a second of the purchase. A response without expires_in sets
+    // no expiry.
+    private static long? Expiry(object? expires)
+    {
+        double seconds = expires switch
+        {
+            int n => n,
+            long n => n,
+            double n => n,
+            float n => n,
+            decimal n => (double)n,
+            string text => double.TryParse(text.Trim(), System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var parsed) ? parsed : 0,
+            _ => 0,
+        };
+        return 0 < seconds
+            ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (long)(Math.Max(seconds - 60, 1) * 1000)
+            : null;
     }
 
     private const int RedirectMax = 5;
@@ -950,10 +1164,13 @@ public class SecretsFeature : BaseFeature
 // is off, so every later decision is a null check.
 internal sealed class SecretsExchange
 {
+    public bool Client;
     public string Path = "auth/token";
+    public string Url = "";
     public string Method = "POST";
     public string Request = "refresh_token";
     public string Response = "access_token";
+    public string Scope = "";
     public List<int> Statuses = new() { 401 };
     public int Retries = 1;
     public bool SameOrigin;

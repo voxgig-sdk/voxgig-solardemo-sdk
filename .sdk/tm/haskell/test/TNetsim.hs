@@ -3,11 +3,12 @@
 -- failing and offline conditions without a live server. These drive the
 -- transport through direct(), which needs no entity.
 
+{-# LANGUAGE PatternSynonyms #-}
 module TNetsim (tests) where
 
 import Data.IORef (readIORef)
 
-import VoxgigStruct (Value (..))
+import VoxgigStruct (Value (..), pattern Str)
 import SdkTypes
 import SdkHelpers
 import qualified SdkFeatures as F
@@ -20,26 +21,28 @@ tests c = do
     net <- jo [("offline", VBool True)]
     opt <- jo [("net", net)]
     sdk <- C.testSdk opt VNoval
-    args <- jo [("path", VStr "/ping")]
+    args <- jo [("path", Str "/ping")]
     res <- F.direct sdk args
     ok <- getp res "ok"
     pure (not (isTrueV ok))
 
   runTest c "netsim.failstatus_surfaces_status" $ do
-    net <- jo [("failTimes", VNum 1), ("failStatus", VNum 503)]
+    failing <- jo [("times", VNum 1), ("status", VNum 503)]
+    net <- jo [("fail", failing)]
     opt <- jo [("net", net)]
     sdk <- C.testSdk opt VNoval
-    args <- jo [("path", VStr "/ping")]
+    args <- jo [("path", Str "/ping")]
     res <- F.direct sdk args
     ok <- getp res "ok"
     st <- getp res "status"
     pure (not (isTrueV ok) && toInt st == 503)
 
   runTest c "netsim.errortimes_conn_error" $ do
-    net <- jo [("errorTimes", VNum 1)]
+    erring <- jo [("times", VNum 1)]
+    net <- jo [("error", erring)]
     opt <- jo [("net", net)]
     sdk <- C.testSdk opt VNoval
-    args <- jo [("path", VStr "/ping")]
+    args <- jo [("path", Str "/ping")]
     res <- F.direct sdk args
     ok <- getp res "ok"
     pure (not (isTrueV ok))

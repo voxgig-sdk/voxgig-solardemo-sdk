@@ -1,5 +1,6 @@
 -- VoxgigSolardemo SDK spec
 
+---@class VoxgigSolardemoSpec
 local Spec = {}
 Spec.__index = Spec
 
@@ -24,6 +25,8 @@ function Spec.new(specmap)
   -- The query parameters prepare_auth placed: the credential, which the
   -- request sends and the entity's match leaves out.
   self.authquery = specmap.authquery or {}
+  -- Whether the path is a followed link's, not the route's.
+  self.followed = specmap.followed or false
 
   return self
 end

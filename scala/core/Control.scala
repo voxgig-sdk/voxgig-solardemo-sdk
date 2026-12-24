@@ -15,4 +15,28 @@ class Control {
   var actor: String = ""
 
   var paging: JMap[String, Object] = null
+
+  // Set by an entity's binary handle: the slot, the direction its bytes
+  // move, and the bytes a read leaves.
+  var transfer: JMap[String, Object] = null
+
+  // Called as a binary transfer moves, at most every 100 ms and once at the
+  // end: a Scala function or a java Consumer of the progress map.
+  var progress: Object = null
+
+  // Cancels the request: done, by cancel or completion, cancels the call,
+  // and a binary transfer between its chunks.
+  var signal: java.util.concurrent.Future[_] = null
+
+  def cancelled: Boolean = signal != null && signal.isDone
+  // One of the point's declared response types, sent as Accept.
+  var accept: String = null
+
+  // Headers for this call alone, over the client's headers option.
+  var headers: JMap[String, Object] = null
+}
+
+object Control {
+  def abortedError(ctx: Context): SdkError =
+    ctx.makeError("request_aborted", "The request was cancelled by its signal.")
 }

@@ -3,7 +3,7 @@
 #
 # Behavioural tests for the secrets feature (vendored @voxgig/sekreto).
 #
-# The contract under test: the `apikey` OPTION keeps its exact old meaning
+# The contract under test: the credential OPTION keeps its exact old meaning
 # and always wins, because the feature places it FIRST in the provider
 # chain (a `memory` store named `options`) - explicit-beats-lookup falls
 # out of sekreto's first-hit rule rather than from special-case logic.
@@ -39,8 +39,12 @@ use FindBin;
 use lib "$FindBin::Bin/../../../lib";
 use MIME::Base64 ();
 use Scalar::Util ();
+use Time::HiRes ();
+use Cwd ();
 
 use VoxgigSolardemoSDK;
+
+require(Cwd::abs_path("$FindBin::Bin/../../runner.pm"));
 
 my $ENVPREFIX = 'PROJECTENV_TEST_SECRETS_';
 
@@ -80,9 +84,11 @@ sub counting_fetch {
       'url' => $url,
       'method' => $fetchdef->{method},
       'body' => $fetchdef->{body},
-      'auth' => $headers->{'authorization'},
+      'auth' => placed($url, $headers),
+      'authorization' => $headers->{'authorization'},
       'values' => join("\n", map { defined $_ ? "$_" : '' } values %$headers),
       'redirect' => $fetchdef->{redirect},
+      'ctype' => $headers->{'content-type'},
     };
 
     if ($stub->{istoken}->($url)) {
@@ -91,10 +97,17 @@ sub counting_fetch {
         'json' => sub { { 'error' => 'nope' } }, 'body' => '{}',
       }, undef) if $opt{tokenfails};
 
+      # Past `tokenok` purchases the token endpoint answers 500.
+      return ({
+        'status' => 500, 'statusText' => 'ERR', 'headers' => {},
+        'json' => sub { {} }, 'body' => '{}',
+      }, undef) if defined $opt{tokenok} && $opt{tokenok} <= $stub->{issued};
+
       my $i = $stub->{issued};
       $i = $#tokens if $i > $#tokens;
       $stub->{issued}++;
       my $body = { $respfield => $tokens[$i] };
+      $body->{expires_in} = $opt{expires} if defined $opt{expires};
       return ({
         'status' => 200, 'statusText' => 'OK', 'headers' => {},
         'json' => sub { $body }, 'body' => '{}',
@@ -140,15 +153,102 @@ sub wire {
 }
 
 
+# Options at this SDK's paths. Where the API's scheme signs, each client is
+# pinned to one placing a key.
+sub keyed {
+  my ($opts) = @_;
+  my $placed = VoxgigSolardemoTestRunner::at_path($opts);
+  return VoxgigSolardemoTestRunner::keyed($placed) // $placed;
+}
+
+my $KEYLESS = !defined VoxgigSolardemoTestRunner::keyed({});
+
+
+# The scheme these clients use, the option it reads its credential from, and
+# the variable an env provider finds it in.
+my $SCHEME = $KEYLESS ? undef : VoxgigSolardemoTestRunner::scheme_of(keyed({}));
+my $CREDID = (VoxgigSolardemoTestRunner::slot_ids($SCHEME))[0] // 'apikey';
+my $CREDKEY = uc join('_', split /\./, $CREDID);
+my $CREDENV = $ENVPREFIX . $CREDKEY;
+
+# The credential at its option, for the scheme these clients use.
+sub cred {
+  my ($value, $second) = @_;
+  return VoxgigSolardemoTestRunner::credential($value, $second, $SCHEME);
+}
+
+sub cred_option {
+  my ($sdk) = @_;
+  return VoxgigSolardemoTestRunner::walk($sdk->options, VoxgigSolardemoTestRunner::path_of($CREDID));
+}
+
+
+# Where the credential travels, as the scheme places it.
+my $CREDIN = do {
+  my $in = 'HASH' eq ref $SCHEME && 'HASH' eq ref $SCHEME->{auth} ? $SCHEME->{auth}{in} : undef;
+  defined $in && !ref $in && '' ne $in ? "$in" : 'header';
+};
+
+
+# The name it travels under: the DEFAULT client's auth.name, a header's
+# lower-cased as prepare_auth sends it. Read from a default client because a
+# test's auth switched off leaves no name to read.
+my $CREDNAME = do {
+  my $auth = VoxgigSolardemoTestRunner::at_home(
+    VoxgigSolardemoSDK->test(undef, keyed({}))->options)->{auth};
+  my $name = 'HASH' eq ref $auth ? $auth->{name} : undef;
+  !defined $name || ref $name || '' eq $name ? 'authorization'
+    : 'header' eq $CREDIN ? lc $name : "$name";
+};
+
+my $CREDPLACE = 'header' eq $CREDIN ? 'Authorization header' : "$CREDIN $CREDNAME";
+
+
+sub unescape {
+  my ($s) = @_;
+  $s =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/ge;
+  return $s;
+}
+
+
+# The credential a request carries where the scheme places it, undef where it
+# carries none. A second copy reads as both, joined, so a request still
+# holding the refused one fails.
+sub placed {
+  my ($url, $headers) = @_;
+  $headers = {} unless 'HASH' eq ref $headers;
+  my @found;
+  if ('query' eq $CREDIN) {
+    my (undef, $query) = split /\?/, (defined $url ? "$url" : ''), 2;
+    for my $pair (split /&/, $query // '') {
+      my ($key, $val) = split /=/, $pair, 2;
+      push @found, unescape($val // '') if $CREDNAME eq unescape($key // '');
+    }
+  }
+  elsif ('cookie' eq $CREDIN) {
+    for my $piece (split /;/, $headers->{cookie} // '') {
+      (my $cookie = $piece) =~ s/^\s+|\s+$//g;
+      my ($key, $val) = split /=/, $cookie, 2;
+      push @found, $val // '' if $CREDNAME eq ($key // '');
+    }
+  }
+  elsif (defined $headers->{$CREDNAME}) {
+    push @found, $headers->{$CREDNAME};
+  }
+  return @found ? join(', ', @found) : undef;
+}
+
+
 # The form prepare_auth writes, from the DEFAULT client's auth: under Basic
 # the token is the key half of the encoded pair, and a prefix is
-# space-joined.
+# space-joined. The query and the cookie take the key as it is.
 my $CREDFORM = do {
-  my $auth = VoxgigSolardemoSDK->test(undef, undef)->options_map->{auth};
+  my $auth = 'header' eq $CREDIN ? VoxgigSolardemoTestRunner::at_home(
+    VoxgigSolardemoSDK->test(undef, keyed({}))->options)->{auth} : {};
   $auth = {} unless 'HASH' eq ref $auth;
   my $prefix = $auth->{prefix};
   { 'prefix' => (defined $prefix && !ref $prefix ? "$prefix" : ''),
-    'basic' => VoxgigSolardemoHelpers::is_true($auth->{basic}) ? 1 : 0 };
+    'basic' => 'HASH' eq ref $SCHEME && 'basic' eq ($SCHEME->{kind} // '') ? 1 : 0 };
 };
 
 
@@ -165,14 +265,14 @@ sub credential {
 sub credential_is {
   my ($header, $token, $label, $secret) = @_;
   is($header, credential($token, $secret),
-    ($label || 'credential') . ": expected the Authorization header to carry $token");
+    ($label || 'credential') . ": expected the $CREDPLACE to carry $token");
 }
 
 
 sub no_credential {
   my ($header, $label) = @_;
   ok(!defined $header,
-    ($label || 'credential') . ': expected NO Authorization header, got: '
+    ($label || 'credential') . ": expected NO $CREDPLACE, got: "
       . (defined $header ? "'$header'" : '(none)'));
 }
 
@@ -185,10 +285,10 @@ sub live_sdk {
   my ($stub, $opts) = @_;
   my %o = %{ $opts || {} };
   $o{base} = $RAWBASE unless exists $o{base};
-  $o{allow} = { 'op' => 'direct,graphql,list,load,create,update,remove' }
+  $o{allow} = { 'op' => [qw(direct graphql list load create update remove)] }
     unless exists $o{allow};
   $o{system} = { 'fetch' => $stub->{fetch} };
-  return VoxgigSolardemoSDK->new(\%o);
+  return VoxgigSolardemoTestRunner::extended_client(keyed(\%o));
 }
 
 
@@ -213,7 +313,7 @@ my $BROKEN = {
 };
 
 my $WORKING = {
-  'lookup' => sub { my ($n) = @_; return 'apikey' eq $n ? 'RAWKEY01' : undef },
+  'lookup' => sub { my ($n) = @_; return $CREDID eq $n ? 'RAWKEY01' : undef },
   'describe' => sub { 'working:test' },
 };
 
@@ -224,9 +324,8 @@ my $WORKING = {
 # an API's first entity by name need not have a list.
 sub listable_op {
   my ($sdk) = @_;
-  my $entities = VoxgigSolardemoHelpers::to_map(
-    VoxgigSolardemoHelpers::gp($sdk->options_map, 'entity')) || {};
   my $config = VoxgigSolardemoConfig::make_config();
+  my $entities = VoxgigSolardemoHelpers::to_map($config->{entity}) || {};
   for my $name (sort keys %$entities) {
     # A list called with no match can take only a route naming no path
     # parameter.
@@ -246,7 +345,7 @@ sub listable_op {
 
 
 sub clear_env {
-  delete $ENV{$ENVPREFIX . 'APIKEY'};
+  delete $ENV{$CREDENV};
   delete $ENV{$ENVPREFIX . 'API_TOKEN'};
   delete $ENV{$ENVPREFIX . 'REFRESH_TOKEN'};
 }
@@ -254,7 +353,7 @@ sub clear_env {
 
 # --- Auth off ---------------------------------------------------------------
 
-# Off by the config where it declares no auth, else by `auth => undef`:
+# Off by the config where it declares no auth, else by the auth.active option:
 # either way the feature places no credential, buys no token and retries
 # nothing.
 sub auth_off {
@@ -263,14 +362,14 @@ sub auth_off {
   my $carries = sub {
     my ($call) = @_;
     return 1 if defined $call->{auth};
-    return scalar grep { 0 <= index($call->{values}, $_) } @secrets;
+    return scalar grep { 0 <= index("$call->{url}\n$call->{values}", $_) } @secrets;
   };
   my @sent;
   my $bought = 0;
 
   my @scenarios = (
-    ['a key the chain resolves', { 'APIKEY' => 'OFFKEY01' }, {}, envchain(), [200]],
-    ['an explicit apikey', {}, { 'apikey' => 'OFFKEY02' }, envchain(), [200]],
+    ['a key the chain resolves', { $CREDKEY => 'OFFKEY01' }, {}, envchain(), [200]],
+    ['an explicit credential', {}, VoxgigSolardemoTestRunner::credential('OFFKEY02'), envchain(), [200]],
     ['a refusal', { 'REFRESH_TOKEN' => 'OFFREFRESH01' }, {},
       envchain('name' => 'refresh_token', 'exchange' => { 'active' => 1 }), [401]],
   );
@@ -302,10 +401,19 @@ sub auth_off {
 
 # Read from the config, never from a probe: an SDK whose config declares no
 # auth places no credential, and the tests below assert on the one it places.
-if (!exists VoxgigSolardemoConfig::make_config()->{options}{auth}) {
+if (!exists VoxgigSolardemoTestRunner::at_home(VoxgigSolardemoConfig::make_config()->{options} // {})->{auth}) {
   auth_off('config');
   SKIP: {
     skip("this SDK's config declares no auth, so it places no credential", 1);
+  }
+  done_testing;
+  exit 0;
+}
+
+if ($KEYLESS) {
+  auth_off('option', 'auth' => { 'active' => 0 });
+  SKIP: {
+    skip(VoxgigSolardemoTestRunner::UNKEYED(), 1);
   }
   done_testing;
   exit 0;
@@ -318,12 +426,12 @@ if (!exists VoxgigSolardemoConfig::make_config()->{options}{auth}) {
   clear_env();
 
   my $stub = counting_fetch();
-  my $sdk = live_sdk($stub, { 'apikey' => 'OPTKEY01' });
+  my $sdk = live_sdk($stub, cred('OPTKEY01', 'PASS01'));
   $sdk->direct({ 'path' => '/thing' });
 
   is($stub->{sent}, 1, 'inactive: the request went out');
   credential_is($stub->{calls}[0]{auth}, 'OPTKEY01',
-    'inactive: apikey option behaves exactly as before');
+    'inactive: the credential option behaves exactly as before', 'PASS01');
 
   # No feature, no instance: the accessor is the only way in.
   is($sdk->secrets, undef, 'inactive: no live sekreto');
@@ -331,11 +439,11 @@ if (!exists VoxgigSolardemoConfig::make_config()->{options}{auth}) {
 
 {
   my $stub = counting_fetch();
-  my $sdk = live_sdk($stub, {});
+  my $sdk = live_sdk($stub, { 'auth' => { 'active' => 0 } });
   $sdk->direct({ 'path' => '/thing' });
 
   is($stub->{sent}, 1, 'inactive: the request went out');
-  no_credential($stub->{calls}[0]{auth}, 'inactive: no apikey, no header');
+  no_credential($stub->{calls}[0]{auth}, 'inactive: no credential option, no header');
 }
 
 
@@ -343,47 +451,45 @@ if (!exists VoxgigSolardemoConfig::make_config()->{options}{auth}) {
 
 {
   clear_env();
-  $ENV{$ENVPREFIX . 'APIKEY'} = 'ENVKEY01';
+  $ENV{$CREDENV} = 'ENVKEY01';
 
   my $stub = counting_fetch();
-  my $sdk = secrets_sdk($stub, envchain(), { 'apikey' => 'OPTKEY01' });
+  my $sdk = secrets_sdk($stub, envchain(), cred('OPTKEY01'));
   $sdk->direct({ 'path' => '/thing' });
 
   credential_is($stub->{calls}[0]{auth}, 'OPTKEY01',
-    'active: an explicit apikey still wins over the chain');
+    'active: the credential option still wins over the chain');
 
   # The explicit option is a real store, not a special case: a directed
   # read names it like any other.
-  is($sdk->secrets->getfrom('options', 'apikey'), 'OPTKEY01',
-    'active: the explicit apikey is the `options` memory store');
+  is($sdk->secrets->getfrom('options', $CREDID), 'OPTKEY01',
+    'active: the explicit credential is the `options` memory store');
 }
 
-# The three ways an apikey can be "not given", pinned together because
-# they are easy to conflate and only one of them is a suppression.
-# make_options normalises an omitted apikey to '' before features
-# initialise, so by init time omitted and explicit-empty are
-# indistinguishable - both defer to the chain, deliberately.
+# The three ways a credential can be "not given", pinned together because
+# they are easy to conflate and only one of them is a suppression. Omitted
+# and explicit-empty both defer to the chain, deliberately.
 {
   clear_env();
-  $ENV{$ENVPREFIX . 'APIKEY'} = 'ENVKEY01';
+  $ENV{$CREDENV} = 'ENVKEY01';
 
   my $stub = counting_fetch();
   secrets_sdk($stub, envchain())->direct({ 'path' => '/thing' });
   credential_is($stub->{calls}[0]{auth}, 'ENVKEY01',
-    'active: an OMITTED apikey defers to the chain');
+    'active: an OMITTED credential defers to the chain');
 
   my $stub2 = counting_fetch();
-  secrets_sdk($stub2, envchain(), { 'apikey' => '' })->direct({ 'path' => '/thing' });
+  secrets_sdk($stub2, envchain(), cred(''))->direct({ 'path' => '/thing' });
   credential_is($stub2->{calls}[0]{auth}, 'ENVKEY01',
-    'active: an explicitly EMPTY apikey also defers to the chain');
+    'active: an explicitly EMPTY credential also defers to the chain');
 }
 
 {
   clear_env();
-  $ENV{$ENVPREFIX . 'APIKEY'} = 'ENVKEY03';
+  $ENV{$CREDENV} = 'ENVKEY03';
 
   my $stub = counting_fetch();
-  secrets_sdk($stub, envchain(), { 'secret' => 'PASS01' })->direct({ 'path' => '/thing' });
+  secrets_sdk($stub, envchain(), cred(undef, 'PASS01'))->direct({ 'path' => '/thing' });
   credential_is($stub->{calls}[0]{auth}, 'ENVKEY03',
     'active: a resolved key is placed as prepare_auth places it, the secret kept', 'PASS01');
 }
@@ -410,7 +516,7 @@ if (!exists VoxgigSolardemoConfig::make_config()->{options}{auth}) {
 
   credential_is($stub->{calls}[0]{auth}, 'CUSTOM01',
     'active: a map of callables is a provider');
-  is_deeply(\@asked, ['apikey'], 'active: the custom provider was asked once');
+  is_deeply(\@asked, [$CREDID], 'active: the custom provider was asked once');
 }
 
 # ...and a map that is NEITHER a spec NOR a provider is refused by name,
@@ -443,6 +549,9 @@ if (!exists VoxgigSolardemoConfig::make_config()->{options}{auth}) {
   no_credential($stub->{calls}[0]{auth},
     'active: a miss everywhere leaves the header off');
   is($res->{ok}, 1, 'active: the request succeeded unauthenticated');
+  my $given = cred_option($sdk);
+  ok(!defined $given || '' eq $given,
+    'active: nothing was written into the credential option: ' . ($given // '(none)'));
 }
 
 
@@ -567,39 +676,39 @@ SKIP: {
 }
 
 
-# --- auth: null suppresses -------------------------------------------------
+# --- auth switched off suppresses -----------------------------------------
 #
-# `auth => undef` is the documented way to disable auth outright, and
-# prepare_auth honours it before it ever reads the apikey. The transport
+# `auth.active` false is the documented way to disable auth outright, and
+# prepare_auth honours it before it ever reads the credential. The transport
 # seam has to honour it too, or the feature would put back exactly the
 # credential the caller withheld.
 
 {
   clear_env();
-  $ENV{$ENVPREFIX . 'APIKEY'} = 'ENVKEY01';
+  $ENV{$CREDENV} = 'ENVKEY01';
 
   my $stub = counting_fetch();
-  my $sdk = secrets_sdk($stub, envchain(), { 'auth' => undef });
+  my $sdk = secrets_sdk($stub, envchain(), { 'auth' => { 'active' => 0 } });
   $sdk->direct({ 'path' => '/thing' });
 
-  is($stub->{sent}, 1, 'auth null: the request still goes out');
+  is($stub->{sent}, 1, 'auth off: the request still goes out');
   no_credential($stub->{calls}[0]{auth},
-    'auth null suppresses the credential, chain or no chain');
+    'auth switched off suppresses the credential, chain or no chain');
 
-  # The suppression survives option validation rather than being replaced
-  # by the optspec default auth map.
-  ok(!defined $sdk->options_map->{auth}, 'auth null survives validate');
+  # The switch survives option validation.
+  ok(VoxgigSolardemoHelpers::is_false(VoxgigSolardemoTestRunner::at_home($sdk->options)->{auth}{active}),
+    'auth off survives validate');
 }
 
 {
   clear_env();
 
   my $stub = counting_fetch();
-  secrets_sdk($stub, envchain(), { 'apikey' => 'OPTKEY01', 'auth' => undef })
+  secrets_sdk($stub, envchain(), { %{ cred('OPTKEY01') }, 'auth' => { 'active' => 0 } })
     ->direct({ 'path' => '/thing' });
 
   no_credential($stub->{calls}[0]{auth},
-    'auth null suppresses an EXPLICIT apikey too');
+    'auth switched off suppresses an EXPLICIT credential too');
 }
 
 
@@ -704,7 +813,7 @@ SKIP: {
     'an uncached miss after a hit RETRACTS the credential');
 }
 
-# ...and an explicit apikey OPTION is never lost that way: it seats FIRST
+# ...and an explicit credential OPTION is never lost that way: it seats FIRST
 # in the chain as a memory provider, so the chain HITS while one is set.
 {
   clear_env();
@@ -713,12 +822,12 @@ SKIP: {
   my $sdk = secrets_sdk($stub,
     { 'cache' => 0, 'providers' => [{
       'lookup' => sub { undef }, 'describe' => sub { 'empty:test' } }] },
-    { 'apikey' => 'OPTKEY01' });
+    cred('OPTKEY01'));
   $sdk->direct({ 'path' => '/one' });
   $sdk->direct({ 'path' => '/two' });
 
   credential_is($stub->{calls}[1]{auth}, 'OPTKEY01',
-    'an explicit apikey is never retracted by an uncached miss');
+    'an explicit credential is never retracted by an uncached miss');
 }
 
 
@@ -772,7 +881,7 @@ SKIP: {
   my $stub = counting_fetch();
   my $sdk = secrets_sdk($stub, {
     'providers' => [
-      { 'kind' => 'memory', 'values' => { 'APIKEY' => 'VOCAB01' } },
+      { 'kind' => 'memory', 'values' => { $CREDKEY => 'VOCAB01' } },
       { 'kind' => 'hashicorp', 'addr' => 'https://vault.test', 'token' => 'x' },
     ],
   });
@@ -782,8 +891,8 @@ SKIP: {
   credential_is($stub->{calls}[0]{auth}, 'VOCAB01', 'vocabulary');
 }
 
-# FEATURE ORDER decides wrapper nesting. Main adds features in
-# __derived__.featureorder - test first, then sorted - so `secrets` lands
+# FEATURE ORDER decides wrapper nesting. Main adds features in the
+# table's featureorder - test first, then sorted - so `secrets` lands
 # after retry/cache/ratelimit and sits OUTERMOST: one credential
 # injection, retried underneath. That is correct, but it is an emergent
 # property of alphabetical ordering rather than a declaration, so pin it.
@@ -792,8 +901,8 @@ SKIP: {
 
   my $stub = counting_fetch();
   my $sdk = secrets_sdk($stub, { 'providers' => [$WORKING] });
-  my $order = VoxgigSolardemoHelpers::gpath($sdk->options_map,
-    '__derived__.featureorder');
+  my $order = VoxgigSolardemoOption::option($sdk->{_rootctx},
+    $VoxgigSolardemoOption::DERIVED{featureorder});
   $order = [] unless Voxgig::Struct::islist($order);
 
   my ($si) = grep { 'secrets' eq $order->[$_] } 0 .. $#$order;
@@ -840,6 +949,8 @@ sub exchange_sdk {
   is_deeply(Voxgig::Struct::parse_json(token_calls($stub)->[0]{body}),
     { 'refresh_token' => 'REFRESH01' },
     'exchange: the refresh token is sent in the request field');
+  is(token_calls($stub)->[0]{body}, '{"refresh_token":"REFRESH01"}',
+    'exchange: the body has no indentation');
   is(token_calls($stub)->[0]{redirect}, 'manual',
     'exchange: system.fetch is asked to follow no redirect');
   is(scalar @{ api_calls($stub) }, 1, 'exchange: one API call');
@@ -868,11 +979,11 @@ sub exchange_sdk {
   $ENV{$ENVPREFIX . 'REFRESH_TOKEN'} = 'FROMCHAIN';
 
   my $stub = counting_fetch();
-  exchange_sdk($stub, { 'refresh' => 'EXPLICIT01' })->direct({ 'path' => '/thing' });
+  exchange_sdk($stub, {}, { 'refresh' => 'EXPLICIT01' })->direct({ 'path' => '/thing' });
 
   is_deeply(Voxgig::Struct::parse_json(token_calls($stub)->[0]{body}),
     { 'refresh_token' => 'EXPLICIT01' },
-    'exchange: an explicit exchange.refresh wins over the chain');
+    'exchange: an explicit refresh option wins over the chain');
 }
 
 {
@@ -888,6 +999,72 @@ sub exchange_sdk {
   is(scalar @{ token_calls($stub) }, 1,
     'exchange: a token still working must not be re-bought');
   is(scalar @{ api_calls($stub) }, 3, 'exchange: one purchase serves many');
+}
+
+# The refresh grant renews a token past its expires_in before it is sent, as
+# the client grant does, and keeps one still in its life.
+{
+  clear_env();
+  $ENV{$ENVPREFIX . 'REFRESH_TOKEN'} = 'REFRESH01';
+
+  my $stub = counting_fetch('expires' => 3600);
+  my $sdk = exchange_sdk($stub);
+  $sdk->direct({ 'path' => '/one' });
+  $sdk->direct({ 'path' => '/two' });
+  is(scalar @{ token_calls($stub) }, 1,
+    'exchange: a token still in its life is not rebought');
+
+  $stub = counting_fetch('expires' => 1);
+  $sdk = exchange_sdk($stub);
+  $sdk->direct({ 'path' => '/one' });
+  my $before = scalar @{ token_calls($stub) };
+  Time::HiRes::sleep(1.1);
+  $sdk->direct({ 'path' => '/two' });
+  my $bought = scalar @{ token_calls($stub) };
+  my $renewed = $bought - $before;
+  ok($renewed > 0, 'exchange: a token past its expires_in is renewed before it is sent');
+  for my $call (@{ token_calls($stub) }) {
+    is_deeply(Voxgig::Struct::parse_json($call->{body}), { 'refresh_token' => 'REFRESH01' },
+      'exchange: the renewal is bought with the refresh token');
+  }
+  is(scalar @{ api_calls($stub) }, 2, 'exchange: the renewal waited for no refusal');
+  credential_is(api_calls($stub)->[1]{auth}, "ACCESS0$bought",
+    'exchange: the renewed token is sent');
+  print STDERR "secrets: refresh grant renewed $renewed token(s) on expiry\n";
+  clear_env();
+}
+
+# exchange.url is the token endpoint and path is not read, and a client cannot
+# be built with a url that is not absolute http(s).
+{
+  clear_env();
+  $ENV{$ENVPREFIX . 'REFRESH_TOKEN'} = 'REFRESH01';
+
+  my $url = 'https://auth.example.com/auth/token';
+  my $stub = counting_fetch();
+  exchange_sdk($stub, { 'url' => $url, 'path' => 'not/here' })->direct({ 'path' => '/thing' });
+
+  is_deeply([map { $_->{url} } @{ token_calls($stub) }], [$url],
+    'exchange: exchange.url is the token endpoint');
+  is(scalar @{ api_calls($stub) }, 1, 'exchange: one API call under exchange.url');
+  like(api_calls($stub)->[0]{url}, qr{\A\Q$XBASE\E/}, 'exchange: the API stays on the base');
+  credential_is(api_calls($stub)->[0]{auth}, 'ACCESS01',
+    'exchange: the token bought at exchange.url is sent');
+
+  my $refused = 0;
+  for my $bad ('auth/token', '/auth/token', 'ftp://auth.example.com/token', 'https://',
+    'auth.example.com/token', 'http://?x') {
+    my $built = eval { exchange_sdk(counting_fetch(), { 'url' => $bad }); 1 };
+    my $message = $built ? '' : "$@";
+    ok(0 <= index($message, 'feature.secrets') && 0 <= index($message, "url:$bad"),
+      "exchange: construction refuses exchange.url $bad")
+      or diag($message);
+    $refused++;
+  }
+
+  print STDERR 'secrets: exchange.url bought ' . scalar(@{ token_calls($stub) })
+    . " token(s) at its endpoint, and construction refused $refused url(s)\n";
+  clear_env();
 }
 
 {
@@ -911,13 +1088,51 @@ sub exchange_sdk {
   $ENV{$ENVPREFIX . 'REFRESH_TOKEN'} = 'REFRESH01';
 
   my $stub = counting_fetch('apistatus' => [401, 200]);
-  exchange_sdk($stub, {}, { 'secret' => 'PASS01' })->direct({ 'path' => '/thing' });
+  exchange_sdk($stub, {}, cred(undef, 'PASS01'))->direct({ 'path' => '/thing' });
 
   is(scalar @{ api_calls($stub) }, 2, 'exchange: the request was retried');
   credential_is(api_calls($stub)->[0]{auth}, 'ACCESS01', 'exchange: first try, the secret kept',
     'PASS01');
   credential_is(api_calls($stub)->[1]{auth}, 'ACCESS02',
     'exchange: a token bought on a refusal is placed as prepare_auth places it', 'PASS01');
+}
+
+# Whichever scheme the client chose, the re-placed token is what prepare_auth
+# places with it as the credential.
+{
+  my $where = sub {
+    my ($s) = @_;
+    ('HASH' eq ref $s && 'HASH' eq ref $s->{auth} ? $s->{auth}{in} : undef) // 'header';
+  };
+  my $schemes = VoxgigSolardemoConfig::make_config()->{schemes} // [];
+  my %placing = map { ($_ => 1) } @{ VoxgigSolardemoTestRunner::PLACING() };
+  my $used = 'HASH' eq ref $SCHEME ? $SCHEME->{name} // '' : '';
+  my @auths = ({}, map { +{ 'scheme' => $_->{name} } } grep {
+    '' ne ($_->{name} // '') && ($_->{name} // '') ne $used
+      && $placing{ $_->{kind} // '' } && $where->($_) eq $where->($schemes->[0])
+  } @$schemes);
+  my $replaced = 0;
+  for my $auth (@auths) {
+    clear_env();
+    $ENV{$ENVPREFIX . 'REFRESH_TOKEN'} = 'REFRESH01';
+
+    my ($chosen) = grep { ($auth->{scheme} // '') eq ($_->{name} // '') } @$schemes;
+    $chosen //= $SCHEME;
+    my %sdkopts = (%{ VoxgigSolardemoTestRunner::credential(undef, 'PASS01', $chosen) }, 'auth' => $auth);
+    my $stub = counting_fetch('apistatus' => [401, 200]);
+    exchange_sdk($stub, {}, { %sdkopts })->direct({ 'path' => '/thing' });
+
+    my $fetchdef = VoxgigSolardemoSDK->test(undef, keyed({ %sdkopts,
+      %{ VoxgigSolardemoTestRunner::credential('ACCESS02', 'PASS01', $chosen) } }))
+      ->prepare({ 'path' => '/' });
+
+    my $what = 'exchange: auth ' . join(',', %$auth);
+    is(scalar @{ api_calls($stub) }, 2, "$what: the request was retried");
+    $replaced++ if is(api_calls($stub)->[1]{auth}, placed($fetchdef->{url}, $fetchdef->{headers}),
+      "$what: the re-placed token is what prepare_auth places for the same options");
+  }
+  print STDERR 'secrets: re-placed ' . scalar(@auths)
+    . " bought token(s) in the $CREDIN as prepareAuth places one\n" if @auths == $replaced;
 }
 
 {
@@ -980,12 +1195,12 @@ sub exchange_sdk {
   # A caller who already holds an access token should use it; expiry is
   # what moves them onto the exchange, and the API is what says so.
   my $stub = counting_fetch();
-  exchange_sdk($stub, {}, { 'apikey' => 'HELDTOKEN01' })
+  exchange_sdk($stub, {}, cred('HELDTOKEN01'))
     ->direct({ 'path' => '/thing' });
 
   is(scalar @{ token_calls($stub) }, 0, 'exchange: nothing needed buying');
   credential_is(api_calls($stub)->[0]{auth}, 'HELDTOKEN01',
-    'exchange: an explicit apikey is spent before anything is bought');
+    'exchange: an explicit credential is spent before anything is bought');
 }
 
 {
@@ -993,12 +1208,12 @@ sub exchange_sdk {
   $ENV{$ENVPREFIX . 'REFRESH_TOKEN'} = 'REFRESH01';
 
   my $stub = counting_fetch('apistatus' => [401, 200]);
-  exchange_sdk($stub, {}, { 'apikey' => 'STALETOKEN01' })
+  exchange_sdk($stub, {}, cred('STALETOKEN01'))
     ->direct({ 'path' => '/thing' });
 
   credential_is(api_calls($stub)->[0]{auth}, 'STALETOKEN01', 'exchange: stale');
   credential_is(api_calls($stub)->[1]{auth}, 'ACCESS01',
-    'exchange: a spent apikey falls through to the exchange');
+    'exchange: a spent credential falls through to the exchange');
 }
 
 {
@@ -1046,12 +1261,12 @@ sub exchange_sdk {
   clear_env();
   $ENV{$ENVPREFIX . 'REFRESH_TOKEN'} = 'REFRESH01';
 
-  # `auth => undef` is the documented way to send no credential at all. A
+  # `auth.active` false is the documented way to send no credential at all. A
   # refusal of a deliberately unauthenticated request is not an expired
   # token: buying one and retrying would transmit exactly the credential
   # the caller suppressed.
   my $stub = counting_fetch('apistatus' => [401]);
-  exchange_sdk($stub, {}, { 'auth' => undef })->direct({ 'path' => '/thing' });
+  exchange_sdk($stub, {}, { 'auth' => { 'active' => 0 } })->direct({ 'path' => '/thing' });
 
   is(scalar @{ api_calls($stub) }, 1,
     'exchange: a suppressed request must not be retried');
@@ -1063,13 +1278,13 @@ sub exchange_sdk {
   # even here. Stopping the retry does not unsend it, and only the token
   # endpoint can see this.
   is(scalar @{ token_calls($stub) }, 0,
-    'exchange: auth undef suppressed the credential but the refresh token '
+    'exchange: auth off suppressed the credential but the refresh token '
       . 'was still POSTed to the exchange endpoint');
 }
 
 {
   clear_env();
-  $ENV{$ENVPREFIX . 'APIKEY'} = 'PLAINKEY01';
+  $ENV{$CREDENV} = 'PLAINKEY01';
 
   my $stub = counting_fetch();
   secrets_sdk($stub, envchain())->direct({ 'path' => '/thing' });
@@ -1087,7 +1302,7 @@ sub exchange_sdk {
   $ENV{$ENVPREFIX . 'REFRESH_TOKEN'} = 'REFRESH01';
 
   my $stub = counting_fetch();
-  my $sdk = VoxgigSolardemoSDK->test({}, {
+  my $sdk = VoxgigSolardemoSDK->test({}, keyed({
     'base' => $XBASE,
     'system' => { 'fetch' => $stub->{fetch} },
     'feature' => {
@@ -1098,7 +1313,7 @@ sub exchange_sdk {
         'exchange' => { 'active' => 1 },
       },
     },
-  });
+  }));
 
   my $f = $sdk->{_secrets};
   ok(defined $f, 'test mode: the feature initialised');
@@ -1111,8 +1326,8 @@ sub exchange_sdk {
 }
 
 # Real listeners and the SDK's raw HTTP fetch: a stub follows nothing. One
-# child per case serves both origins, printing each request it records,
-# until it is told to stop. The exchange itself is only counted.
+# child per case serves both origins, recording each request, until it is
+# told to stop. The exchange itself is only counted.
 sub redirect_exchange {
   my ($status, $location, $exchange) = @_;
   require IO::Socket::INET;
@@ -1131,6 +1346,7 @@ sub redirect_exchange {
     close $seen_r;
     $seen_w->autoflush(1);
     my $select = IO::Select->new($api, $other);
+    my @records;
     SERVE: while (my @ready = $select->can_read(20)) {
       for my $srv (@ready) {
         my $sock = $srv->accept or next;
@@ -1144,8 +1360,8 @@ sub redirect_exchange {
         read($sock, $sent, $length) if $length;
         $sent =~ s/\r?\n/ /g;
         my $hop = $srv == $api && '/api/auth/token' eq $rpath;
-        print {$seen_w} join("\t", $hop ? 'exchange' : $srv == $api ? 'origin' : 'other',
-          $method, $rpath, $sent), "\n";
+        push @records, join("\t", $hop ? 'exchange' : $srv == $api ? 'origin' : 'other',
+          $method, $rpath, $sent);
         my $body = $srv == $api ? '{"access_token":"MOVED01"}' : '{"access_token":"ELSEWHERE01"}';
         $body = '' if $hop;
         print {$sock} 'HTTP/1.1 ' . ($hop ? $status : 200) . " X\r\n"
@@ -1154,21 +1370,27 @@ sub redirect_exchange {
         close $sock;
       }
     }
+    # Written once told to stop: perl's Windows pipe holds 512 bytes, and a
+    # record written before the answer blocks the child until the parent
+    # reads, which it does only after the stop.
+    print {$seen_w} "$_\n" for @records;
+    close $seen_w;
     # Windows forks a thread, where _exit ends the whole test process.
     $^O eq 'MSWin32' ? exit(0) : POSIX::_exit(0);
   }
   close $_ for $seen_w, $api, $other;
 
   my $base = "http://127.0.0.1:$apiport/api";
-  my $sdk = VoxgigSolardemoSDK->new({
+  my $sdk = VoxgigSolardemoSDK->new(keyed({
     'base' => $base,
-    'allow' => { 'op' => 'direct,graphql,list,load,create,update,remove' },
+    'refresh' => 'REFRESH01',
+    'allow' => { 'op' => [qw(direct graphql list load create update remove)] },
     'feature' => { 'secrets' => {
       'active' => 1,
       'name' => 'refresh_token',
-      'exchange' => { 'active' => 1, 'refresh' => 'REFRESH01', %{ $exchange // {} } },
+      'exchange' => { 'active' => 1, %{ $exchange // {} } },
     } },
-  });
+  }));
   my $res = eval { $sdk->direct({ 'path' => '/thing' }) };
   my $message = defined $res ? (defined $res->{err} ? "$res->{err}" : 'ok') : "$@";
 
@@ -1263,8 +1485,209 @@ SKIP: {
   is($looped, 6, 'exchange opt-in: the loop asked the exchange six times');
 }
 
+# --- The client-credentials grant ------------------------------------------
+#
+# A form body, the client's own Basic credentials, and the token renewed on
+# a refusal or once its life is spent.
+
+{
+  clear_env();
+  my $clientid = 'CLIENT01';
+  # Each half is form-encoded before the pair is joined: the colon, the
+  # slash and the space must not reach the Basic value as they are.
+  my $clientsecret = 'S3CR:ET/01 x';
+  my $pair = MIME::Base64::encode_base64('CLIENT01:S3CR%3AET%2F01+x', '');
+  my $grant = 'grant_type=client_credentials';
+  $ENV{$ENVPREFIX . 'CLIENT_ID'} = $clientid;
+  $ENV{$ENVPREFIX . 'CLIENT_SECRET'} = $clientsecret;
+  my %seen = ('bought' => 0, 'refusal' => 0, 'expiry' => 0, 'getonly' => 0, 'leaks' => 0);
+
+  my $grant_sdk = sub {
+    my ($stub, $x, $extra) = @_;
+    return secrets_sdk($stub, {
+      'providers' => [{ 'kind' => 'env', 'prefix' => $ENVPREFIX }],
+      'exchange' => { 'active' => 1, 'grant' => 'client_credentials', %{ $x || {} } },
+    }, { %{ $extra || {} }, 'base' => 'http://grant.test/api' });
+  };
+
+  # Every purchase was the grant: this form body, and the client's own Basic
+  # credentials.
+  my $granted = sub {
+    my ($stub, $body, $basic, $what) = @_;
+    for my $call (@{ token_calls($stub) }) {
+      is($call->{ctype}, 'application/x-www-form-urlencoded', "grant: $what: form-encoded");
+      is($call->{authorization}, 'Basic ' . (defined $basic ? $basic : $pair),
+        "grant: $what: the client's Basic credentials");
+      is($call->{body}, $body, "grant: $what: the form body");
+      is($call->{redirect}, 'manual', "grant: $what: no redirect followed");
+    }
+    $seen{bought} += scalar @{ token_calls($stub) };
+  };
+
+  my $stub = counting_fetch();
+  $grant_sdk->($stub, {}, { 'client' => { 'scope' => 'payments:read accounts' } })
+    ->direct({ 'path' => '/thing' });
+  is(scalar @{ token_calls($stub) }, 1, 'grant: one purchase');
+  $granted->($stub, $grant . '&scope=payments%3Aread+accounts', undef, 'with a scope');
+  is(scalar @{ api_calls($stub) }, 1, 'grant: one API call');
+  credential_is(api_calls($stub)->[0]{auth}, 'ACCESS01', 'grant: the request carries the token');
+
+  $stub = counting_fetch('expires' => 3600);
+  my $sdk = $grant_sdk->($stub);
+  $sdk->direct({ 'path' => '/one' });
+  $sdk->direct({ 'path' => '/two' });
+  is(scalar @{ token_calls($stub) }, 1, 'grant: a token still in its life is not rebought');
+  $granted->($stub, $grant, undef, 'without a scope');
+  credential_is(api_calls($stub)->[1]{auth}, 'ACCESS01', 'grant: the token serves the next request');
+
+  $stub = counting_fetch();
+  $sdk = $grant_sdk->($stub, {},
+    { 'client' => { 'id' => 'EXPLICITID01', 'secret' => 'EXPLICITSECRET01' } });
+  $sdk->direct({ 'path' => '/thing' });
+  $granted->($stub, $grant, MIME::Base64::encode_base64('EXPLICITID01:EXPLICITSECRET01', ''),
+    'explicit client credentials');
+  is($sdk->{_secrets}->sekreto->getfrom('options', 'client.id'), 'EXPLICITID01',
+    'grant: an explicit client id is the options store\'s');
+
+  $stub = counting_fetch('apistatus' => [401, 200]);
+  my $res = $grant_sdk->($stub)->direct({ 'path' => '/thing' });
+  is(scalar @{ token_calls($stub) }, 2, 'grant: a 401 buys another token');
+  $granted->($stub, $grant, undef, 'on a refusal');
+  is(scalar @{ api_calls($stub) }, 2, 'grant: the request is retried');
+  credential_is(api_calls($stub)->[1]{auth}, 'ACCESS02', 'grant: the retry carries the new token');
+  ok($res->{ok}, 'grant: the caller sees the successful retry');
+  $seen{refusal}++;
+
+  $stub = counting_fetch('expires' => 1);
+  $sdk = $grant_sdk->($stub);
+  $sdk->direct({ 'path' => '/one' });
+  my $before = scalar @{ token_calls($stub) };
+  Time::HiRes::sleep(1.1);
+  $sdk->direct({ 'path' => '/two' });
+  my $bought = scalar @{ token_calls($stub) };
+  ok($bought > $before, 'grant: a token past its expires_in is renewed before it is sent');
+  $granted->($stub, $grant, undef, 'on expiry');
+  is(scalar @{ api_calls($stub) }, 2, 'grant: the renewal waited for no refusal');
+  credential_is(api_calls($stub)->[1]{auth}, "ACCESS0$bought", 'grant: the renewed token is sent');
+  $seen{expiry}++;
+
+  delete $ENV{$ENVPREFIX . 'CLIENT_SECRET'};
+  $stub = counting_fetch();
+  $res = $grant_sdk->($stub)->direct({ 'path' => '/thing' });
+  my $msg = ref $res->{err} ? $res->{err}->msg : "$res->{err}";
+  ok(!$res->{ok} && 0 <= index($msg,
+    "no client credentials: the provider chain has no 'client.secret'"),
+    "grant: no client credentials is an error: $msg");
+  is($stub->{sent}, 0, 'grant: nothing went out without the client credentials');
+  $ENV{$ENVPREFIX . 'CLIENT_SECRET'} = $clientsecret;
+
+  # No system.fetch: a supplied one is the caller's, and is not guarded.
+  # Nothing listens on port 9, so a purchase the guard let through fails there.
+  {
+    local $ENV{'VOXGIG_GETONLY_GUARD'} = 'TRUE';
+    my $guarded = VoxgigSolardemoSDK->new(keyed({
+      'base' => 'http://127.0.0.1:9/api',
+      'allow' => { 'op' => [qw(direct graphql list load create update remove)] },
+      'feature' => { 'secrets' => {
+        'active' => 1,
+        'providers' => [{ 'kind' => 'env', 'prefix' => $ENVPREFIX }],
+        'exchange' => { 'active' => 1, 'grant' => 'client_credentials' },
+      } },
+    }));
+    $res = $guarded->direct({ 'path' => '/thing' });
+  }
+  my $refusal = $res->{err};
+  ok(!$res->{ok} && Scalar::Util::blessed($refusal) && 'fetch_getonly_block' eq $refusal->code
+    && 0 <= index($refusal->msg, 'blocked POST /api/auth/token'),
+    'grant: a GET-only run refuses the purchase before anything is sent');
+  $seen{getonly}++;
+
+  # Bought, refused, and the second purchase fails: the refusal is the
+  # answer. Then the first purchase fails.
+  $stub = counting_fetch('apistatus' => [401], 'tokenok' => 1);
+  $sdk = $grant_sdk->($stub);
+  my $failed = $sdk->direct({ 'path' => '/thing' });
+  is(scalar @{ token_calls($stub) }, 2, 'grant: bought, then the second purchase failed');
+  ok(!$failed->{ok}, 'grant: the refusal is the answer');
+
+  my $broken = $grant_sdk->(counting_fetch('tokenok' => 0))->direct({ 'path' => '/thing' });
+  my $brokenmsg = ref $broken->{err} ? $broken->{err}->msg : "$broken->{err}";
+  ok(!$broken->{ok} && 0 <= index($brokenmsg, 'token exchange failed: 500'),
+    "grant: a failed first purchase is the error: $brokenmsg");
+
+  my $plain = sub {
+    my ($v) = @_;
+    my $out = eval { Voxgig::Struct::jsonify($v) };
+    return defined $out ? $out : '';
+  };
+  my $rootctx = $sdk->get_root_ctx;
+  my @surfaces = (
+    $plain->($sdk->options),
+    $plain->($failed),
+    $plain->($broken),
+    $brokenmsg,
+    '' . $sdk->get_utility->{clean}->($rootctx,
+      "id $clientid, secret $clientsecret, basic $pair"),
+  );
+  my @leaked = grep {
+    my $surface = $_;
+    grep { 0 <= index($surface, $_) } ($clientid, $clientsecret, $pair)
+  } @surfaces;
+  $seen{leaks} += scalar @leaked;
+  is_deeply(\@leaked, [], 'grant: no client credential is carried out');
+
+  print STDERR 'secrets: client credentials grant bought ' . $seen{bought}
+    . ' token(s), renewed ' . $seen{refusal} . ' on a refusal and ' . $seen{expiry}
+    . ' on expiry, refused ' . $seen{getonly} . ' under GET-only, ' . $seen{leaks}
+    . " leak(s)\n";
+
+  delete $ENV{$ENVPREFIX . 'CLIENT_ID'};
+  delete $ENV{$ENVPREFIX . 'CLIENT_SECRET'};
+}
+
+# With the feature active the auth step leaves no mark, since the credential
+# is placed later, at the transport: a refusal reads as the server sent it.
+SKIP: {
+  my %seen = ('resolved' => 0, 'purchased' => 0, 'none' => 0);
+
+  my $refused = sub {
+    my ($stub, $sopts, $what) = @_;
+    my $op = listable_op(secrets_sdk($stub, $sopts));
+    return 0 unless defined $op;
+    my $out = eval { $op->(); 1 };
+    my $msg = "$@";
+    ok(!$out, "bare: $what: a 401 fails the operation");
+    like($msg, qr/request: 401: [^:]*\z/, "bare: $what: the refusal reads bare");
+    return 1;
+  };
+
+  clear_env();
+  $ENV{$CREDENV} = 'BAREKEY01';
+  my $stub = counting_fetch('apistatus' => [401]);
+  skip('this SDK has no listable entity', 1) unless $refused->($stub, envchain(), 'resolved');
+  credential_is(api_calls($stub)->[0]{auth}, 'BAREKEY01', 'bare: the chain resolved');
+  $seen{resolved}++;
+
+  clear_env();
+  $ENV{$ENVPREFIX . 'REFRESH_TOKEN'} = 'BAREREFRESH01';
+  $stub = counting_fetch('apistatus' => [401, 401]);
+  $refused->($stub, envchain('name' => 'refresh_token', 'exchange' => { 'active' => 1 }), 'bought');
+  is(scalar @{ api_calls($stub) }, 2, 'bare: the refusal was retried with a bought token');
+  credential_is(api_calls($stub)->[1]{auth}, 'ACCESS02', 'bare: the retry');
+  $seen{purchased}++;
+
+  clear_env();
+  $stub = counting_fetch('apistatus' => [401]);
+  $refused->($stub, envchain(), 'none');
+  no_credential(api_calls($stub)->[0]{auth}, 'bare: nothing resolved');
+  $seen{none}++;
+
+  print STDERR "secrets: 401 bare with a resolved credential: $seen{resolved}, after a purchase: "
+    . "$seen{purchased}, with none: $seen{none}\n";
+}
+
 clear_env();
 
-auth_off('option', 'auth' => undef);
+auth_off('option', 'auth' => { 'active' => 0 });
 
 done_testing;

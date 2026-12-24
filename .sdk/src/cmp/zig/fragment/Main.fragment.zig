@@ -9,6 +9,8 @@ const ctxmod = @import("context.zig");
 const utility_mod = @import("utility.zig");
 const spec_mod = @import("spec.zig");
 const config = @import("config.zig");
+const binary = @import("binary.zig");
+const option = @import("../utility/option.zig");
 
 const Value = h.Value;
 const E = errmod.E;
@@ -28,7 +30,11 @@ pub const NewResult = union(enum) {
 
 pub const ProjectNameSDK = struct {
     mode: []const u8 = "live",
-    options: Value = .{ .null = {} },
+    // The options as make_options resolved them, whose maps the option table
+    // shares, and which options() copies. zig has no private field, so
+    // nothing stops a write here: the uppercase letter keeps it out of every
+    // entity accessor's reach, as with sdkUtility.
+    sdkOptions: Value = .{ .null = {} },
     // NOT named `utility`, and NOT a name `zigVarName` can produce.
     //
     // Entity accessors are generated as methods on this same struct
@@ -45,9 +51,15 @@ pub const ProjectNameSDK = struct {
     sdkUtility: *Utility,
     features: std.ArrayList(Feature),
     rootctx: ?*Context = null,
+    // The active binary feature, set by its init: an uppercase letter, so no
+    // entity accessor can be spelled this way.
+    binaryExt: ?*const binary.BinaryExt = null,
+    // The hmac feature's signer, set by its init, for a redirect hop the SDK
+    // follows itself.
+    hopSigner: ?types.Fetcher = null,
 
-    pub fn new(options: Value) NewResult {
-        return new_with(options, &.{});
+    pub fn new(options_in: Value) NewResult {
+        return new_with(options_in, &.{});
     }
 
     // The `extend` seam, in zig's spelling. go/ts/py read live Feature
@@ -62,11 +74,10 @@ pub const ProjectNameSDK = struct {
     // purchases) by probing the config first; here the seam itself keeps the
     // set to one feature per name, so a suite can always hand in the feature
     // it needs and hold in any generated tree.
-    pub fn new_with(options: Value, extend: []const Feature) NewResult {
+    pub fn new_with(options_in: Value, extend: []const Feature) NewResult {
         const sdk = h.A().create(ProjectNameSDK) catch unreachable;
         sdk.* = .{
             .mode = "live",
-            .options = h.vnull(),
             .sdkUtility = Utility.new(),
             .features = .empty,
             .rootctx = null,
@@ -80,18 +91,25 @@ pub const ProjectNameSDK = struct {
             .client = sdk,
             .utility = sdk.sdkUtility,
             .config = cfg,
-            .options = options,
+            .options = options_in,
             .shared = h.omap(),
         }, null);
 
-        const opts = sdk.sdkUtility.make_options(rootctx) catch return .{ .err = rootctx.take_err().? };
-        sdk.options = opts;
+        // make_options refuses an active feature the config lacks unless an
+        // extension carries its name, so it reads the names from here.
+        const extended = h.omap();
+        for (extend) |f| h.setp(extended, f.name(), h.vbool(true));
+        h.setp(rootctx.shared, "extend$", extended);
 
-        if (h.veq(h.getpath(&.{ "feature", "test", "active" }, opts), h.vbool(true))) {
+        const opts = sdk.sdkUtility.make_options(rootctx) catch return .{ .err = rootctx.take_err().? };
+        sdk.sdkOptions = opts;
+
+        if (h.veq(option.feature_option(rootctx, "test", "active"), h.vbool(true))) {
             sdk.mode = "test";
         }
 
-        rootctx.options = opts;
+        // A copy, so a write into the context's options reaches no request.
+        rootctx.options = h.clone(opts);
         sdk.rootctx = rootctx;
 
         // Add features in the resolved order (make_options puts an explicit
@@ -100,33 +118,63 @@ pub const ProjectNameSDK = struct {
         // features whose model declares `transport: 'wrap'` wrap whatever is
         // current, so `test` must be added before them to sit at the base of
         // the transport wrapper chain.
-        const feature_opts = h.to_map(h.getp(opts, "feature"));
-        const feature_order = h.getpath(&.{ "__derived__", "featureorder" }, opts);
-        if (feature_opts == .object and feature_order == .array) {
+        const feature_order = option.held(rootctx, &option.DERIVED.featureorder);
+        var placed: std.ArrayList([]const u8) = .empty;
+        if (feature_order == .array) {
             for (feature_order.array.data.items) |fname_v| {
                 if (fname_v != .string) continue;
                 const fname = fname_v.string;
-                const fopts = h.getp(feature_opts, fname);
-                if (fopts == .object) {
-                    if (h.get_bool(fopts, "active") orelse false) {
-                        sdk.sdkUtility.feature_add(rootctx, config.make_feature(fname));
+                if (!featureActive(rootctx, fname)) continue;
+                const gen = config.make_feature(fname);
+                // An active name with no generated class is legal when an
+                // extend-supplied instance carries that name (station's adopt
+                // path): the instance takes the slot the order gives its name.
+                var carried: ?Feature = null;
+                if (!std.mem.eql(u8, gen.name(), fname)) {
+                    for (extend) |f| {
+                        if (std.mem.eql(u8, f.name(), fname)) {
+                            carried = f;
+                            break;
+                        }
                     }
+                }
+                if (carried) |f| {
+                    placed.append(h.A(), fname) catch {};
+                    sdk.sdkUtility.feature_add(rootctx, f);
+                } else {
+                    sdk.sdkUtility.feature_add(rootctx, gen);
                 }
             }
         }
 
-        // Add extension features (see new_with).
+        // Add extension features (see new_with). An extend feature is
+        // active by its option, else by its own flag.
         for (extend) |f| {
             var present = false;
+            for (placed.items) |name| {
+                if (std.mem.eql(u8, name, f.name())) present = true;
+            }
             for (sdk.features.items) |have| {
                 if (std.mem.eql(u8, have.name(), f.name())) present = true;
             }
-            if (!present) sdk.sdkUtility.feature_add(rootctx, f);
+            if (!present and extActive(rootctx, f)) sdk.sdkUtility.feature_add(rootctx, f);
         }
 
-        // Initialize features.
+        // A signer wraps the base transport wherever it sits in the order: it
+        // inits after the last base feature and before every wrapping one.
         var snap: std.ArrayList(Feature) = .empty;
-        for (sdk.features.items) |f| snap.append(h.A(), f) catch {};
+        var signers: std.ArrayList(Feature) = .empty;
+        var at: usize = 0;
+        for (sdk.features.items) |f| {
+            const role = h.getpath(&.{ "feature", f.name(), "transport" }, cfg);
+            if (role == .string and std.mem.eql(u8, role.string, "sign")) {
+                signers.append(h.A(), f) catch {};
+                continue;
+            }
+            snap.append(h.A(), f) catch {};
+            if (role == .string and std.mem.eql(u8, role.string, "base")) at = snap.items.len;
+        }
+        snap.insertSlice(h.A(), at, signers.items) catch {};
         for (snap.items) |f| sdk.sdkUtility.feature_init(rootctx, f);
 
         sdk.sdkUtility.feature_hook(rootctx, "PostConstruct");
@@ -134,8 +182,24 @@ pub const ProjectNameSDK = struct {
         return .{ .ok = sdk };
     }
 
-    pub fn options_map(self: *ProjectNameSDK) Value {
-        return h.clone(self.options);
+    fn featureActive(rootctx: *Context, fname: []const u8) bool {
+        return h.veq(option.feature_option(rootctx, fname, "active"), h.vbool(true));
+    }
+
+    fn extActive(rootctx: *Context, f: Feature) bool {
+        const active = option.feature_option(rootctx, f.name(), "active");
+        return if (active == .bool) active.bool else f.active();
+    }
+
+    pub fn options(self: *ProjectNameSDK) Value {
+        return h.clone(self.sdkOptions);
+    }
+
+    // The client's source constructors: `client.Binary().stream(...)` and
+    // `.path(...)` while the binary feature's plugins are; bytes are
+    // `BinarySource.bytes`.
+    pub fn Binary(self: *ProjectNameSDK) binary.Binary {
+        return .{ .ext = self.binaryExt };
     }
 
     pub fn get_utility(self: *ProjectNameSDK) *Utility {
@@ -147,7 +211,6 @@ pub const ProjectNameSDK = struct {
     }
 
     pub fn prepare(self: *ProjectNameSDK, fetchargs_in: Value) E!Value {
-
         const fetchargs: Value = switch (fetchargs_in) {
             .object => fetchargs_in,
             else => h.omap(),
@@ -163,8 +226,6 @@ pub const ProjectNameSDK = struct {
             .ctrl = ctrl,
         }, self.get_root_ctx());
 
-        const options = self.options;
-
         const path = h.get_str(fetchargs, "path") orelse "";
         const method: []const u8 = blk: {
             const m = h.get_str(fetchargs, "method");
@@ -173,21 +234,12 @@ pub const ProjectNameSDK = struct {
         };
 
         // The root context holds the failure, where direct() reads it.
-        const allow_method = h.getpath(&.{ "allow", "method" }, options);
-        if (!h.allow_list_has(allow_method, method)) {
-            const shown: []const u8 = switch (allow_method) {
-                .string => |text| text,
-                else => "",
-            };
-            return self.get_root_ctx().fail("spec_method_allow", std.fmt.allocPrint(h.A(),
-                "Method \"{s}\" not allowed by SDK option allow.method value: \"{s}\"",
-                .{ method, shown }) catch "");
+        if (!option.allows(option.held(ctx, &option.DERIVED.allowmethod), method)) {
+            const shown = option.listed(option.held(ctx, option.entry("allow.method")));
+            return self.get_root_ctx().fail("spec_method_allow", std.fmt.allocPrint(h.A(), "Method \"{s}\" not allowed by SDK option {s} value: \"{s}\"", .{ method, option.path("allow.method"), shown }) catch "");
         }
 
-        const params: Value = switch (h.to_map(h.getp(fetchargs, "params"))) {
-            .object => h.to_map(h.getp(fetchargs, "params")),
-            else => h.omap(),
-        };
+        const params: Value = utility_mod.direct_params(ctx, path, h.to_map(h.getp(fetchargs, "params")));
         const query: Value = switch (h.to_map(h.getp(fetchargs, "query"))) {
             .object => h.to_map(h.getp(fetchargs, "query")),
             else => h.omap(),
@@ -196,9 +248,9 @@ pub const ProjectNameSDK = struct {
         const headers = self.sdkUtility.prepare_headers(ctx);
 
         const specmap = h.jo(&.{
-            .{ "base", h.getp(options, "base") },
-            .{ "prefix", h.getp(options, "prefix") },
-            .{ "suffix", h.getp(options, "suffix") },
+            .{ "base", option.option(ctx, option.entry("base")) },
+            .{ "prefix", option.option(ctx, option.entry("path.prefix")) },
+            .{ "suffix", option.option(ctx, option.entry("path.suffix")) },
             .{ "path", h.vstr(path) },
             .{ "method", h.vstr(method) },
             .{ "params", params },
@@ -249,17 +301,13 @@ pub const ProjectNameSDK = struct {
 
     // Is this raw-access op permitted by the SDK's allow.op option?
     fn op_allowed(self: *ProjectNameSDK, op: []const u8) bool {
-        return h.allow_list_has(h.getpath(&.{ "allow", "op" }, self.options), op);
+        return option.allows(option.held(self.get_root_ctx(), &option.DERIVED.allowop), op);
     }
 
     fn op_denied(self: *ProjectNameSDK, op: []const u8) Value {
-        const allow: []const u8 = switch (h.getpath(&.{ "allow", "op" }, self.options)) {
-            .string => |s| s,
-            else => "",
-        };
-        const msg = std.fmt.allocPrint(h.A(),
-            "ProjectNameSDK: {s}: operation not allowed by" ++
-            " SDK option allow.op value: \"{s}\"", .{ op, allow }) catch "";
+        const allow = option.listed(option.held(self.get_root_ctx(), option.entry("allow.op")));
+        const msg = std.fmt.allocPrint(h.A(), "ProjectNameSDK: {s}: operation not allowed by" ++
+            " SDK option {s} value: \"{s}\"", .{ op, option.path("allow.op"), allow }) catch "";
         return h.jo(&.{
             .{ "ok", h.vbool(false) },
             .{ "err", h.vstr(msg) },
@@ -271,7 +319,6 @@ pub const ProjectNameSDK = struct {
     // a caller-supplied marker would let anyone opt straight back out of the
     // gate by passing it.
     fn raw_request(self: *ProjectNameSDK, fetchargs_in: Value) Value {
-
         const fetchdef = self.prepare(fetchargs_in) catch {
             return h.jo(&.{
                 .{ "ok", h.vbool(false) },
@@ -324,27 +371,42 @@ pub const ProjectNameSDK = struct {
                 break :blk if (jf == .function) h.call_json(jf) else h.vnull();
             };
 
+            // Bytes are not text: decoding them would invent characters.
+            const rawbody = h.getp(fetched, "body");
+            const rawtext: ?Value = if (utility_mod.is_binary_response(h.vnull(), utility_mod.body_header(headers, "content-type")))
+                null
+            else if (no_body)
+                h.vstr("")
+            else if (rawbody == .string)
+                rawbody
+            else
+                null;
+
             if (!no_body and (h.get_bool(fetched, "unreadable") orelse false)) {
                 const failed: ?*errmod.ProjectNameError = if (200 <= status and status < 300) null else ctx.make_error(
                     "request_status",
                     std.fmt.allocPrint(h.A(), "request: {d}: {s}", .{ status, h.get_str(fetched, "statusText") orelse "" }) catch "",
                 );
-                const body_err = utility_mod.unreadable_body(ctx, status, headers, h.getp(fetched, "body"), h.getp(fetchdef, "headers"), failed);
-                return h.jo(&.{
+                const body_err = utility_mod.unreadable_body(ctx, status, headers, rawbody, h.getp(fetchdef, "headers"), failed);
+                const unread = h.jo(&.{
                     .{ "ok", h.vbool(false) },
                     .{ "status", h.vnum(status) },
                     .{ "headers", headers },
                     .{ "data", json_data },
                     .{ "err", h.vstr(self.sdkUtility.clean_str(ctx, body_err.msg)) },
                 });
+                if (rawtext) |t| h.setp(unread, "text", t);
+                return unread;
             }
 
-            return h.jo(&.{
+            const answer = h.jo(&.{
                 .{ "ok", h.vbool(200 <= status and status < 300) },
                 .{ "status", h.vnum(status) },
                 .{ "headers", headers },
                 .{ "data", json_data },
             });
+            if (rawtext) |t| h.setp(answer, "text", t);
+            return answer;
         }
 
         return h.jo(&.{
@@ -366,7 +428,10 @@ pub const ProjectNameSDK = struct {
     // NOTE: like direct, this bypasses the feature pipeline: no feature
     // hook runs on this path.
     pub fn graphql(
-        self: *ProjectNameSDK, query: []const u8, variables: Value, ctrl: Value,
+        self: *ProjectNameSDK,
+        query: []const u8,
+        variables: Value,
+        ctrl: Value,
     ) Value {
         if (!self.op_allowed("graphql")) return self.op_denied("graphql");
 
@@ -402,8 +467,7 @@ pub const ProjectNameSDK = struct {
                 .string => |x| if (x.len == 0) "graphql error" else x,
                 else => "graphql error",
             };
-            const msg = std.fmt.allocPrint(h.A(),
-                "ProjectNameSDK: graphql: {s}", .{m}) catch "";
+            const msg = std.fmt.allocPrint(h.A(), "ProjectNameSDK: graphql: {s}", .{m}) catch "";
             h.setp(res, "ok", h.vbool(false));
             h.setp(res, "err", h.vstr(msg));
             h.setp(res, "graphql", errors);
@@ -427,9 +491,10 @@ pub fn test_sdk(testopts_in: Value, sdkopts_in: Value) *ProjectNameSDK {
     };
     h.setp(testopts, "active", h.vbool(true));
 
-    // set_path mutates `sdkopts` in place; keep the ROOT (do not rebind to
-    // the return of setpath).
-    h.setpath(sdkopts, &.{ "feature", "test" }, testopts);
+    // Each test option at its own path, wherever the model places it.
+    option.place(sdkopts, std.fmt.allocPrint(h.A(), "{s}.test", .{option.path("feature")}) catch "feature.test", h.omap());
+    var it = testopts.object.iterator();
+    while (it.next()) |kv| option.place(sdkopts, option.feature_path("test", kv.key_ptr.*), kv.value_ptr.*);
 
     // Test mode fills every server variable, so construction cannot refuse.
     const sdk = switch (ProjectNameSDK.new(sdkopts)) {

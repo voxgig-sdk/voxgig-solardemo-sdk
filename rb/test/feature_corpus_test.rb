@@ -15,7 +15,10 @@
 
 require "minitest/autorun"
 require "json"
+require "uri"
 require_relative "../VoxgigSolardemo_sdk"
+require_relative "omni"
+require_relative "runner"
 
 class FeatureCorpusTest < Minitest::Test
 
@@ -27,9 +30,10 @@ class FeatureCorpusTest < Minitest::Test
   # The standard operation names, in the order the runner prefers them.
   FEATURE_CORPUS_OPS = %w[load list create update patch remove].freeze
 
+  DIRECT = { "key" => "direct", "accessor" => "", "entity" => "", "op" => "direct" }.freeze
+
   def corpus
-    @corpus ||= JSON.parse(
-      File.read(File.join(__dir__, "..", "..", ".sdk", "test", "test.json"), encoding: "UTF-8"))
+    VoxgigSolardemoOmni.corpus(File.join(__dir__, "..", "..", ".sdk", "test", "test.json"))
   end
 
   # A scripted transport built from a case's `res` list. Responses are
@@ -39,21 +43,45 @@ class FeatureCorpusTest < Minitest::Test
   # Returns the shape the real fetcher returns: a [response, err] PAIR, with
   # the parsed body behind a `json` lambda and `body` as the raw string. A
   # script that only set `body` would look like an empty result, which reads
-  # as a feature defect rather than a mis-shaped script.
-  def scripted_fetcher(res)
+  # as a feature defect rather than a mis-shaped script. Each URL it is sent
+  # is kept in `sent`, when it arrived in `times`, and its headers and body in
+  # `got`; a `cut` response is one whose body stops before its end.
+  def scripted_fetcher(res, sent = [], times = [], got = [])
     n = -1
-    lambda do |_ctx, _fullurl, _fetchdef|
-      n += 1
+    lock = Mutex.new
+    lambda do |_ctx, fullurl, fetchdef|
+      at = lock.synchronize do
+        sent << fullurl
+        fetchdef = fetchdef.is_a?(Hash) ? fetchdef : {}
+        got << { "headers" => (fetchdef["headers"] || {}).dup, "body" => fetchdef["body"] }
+        times << Process.clock_gettime(Process::CLOCK_MONOTONIC, :millisecond)
+        n += 1
+      end
       spec = {}
       if res.is_a?(Array) && !res.empty?
-        i = n >= res.length ? res.length - 1 : n
+        i = at >= res.length ? res.length - 1 : at
         spec = res[i] || {}
       end
+
+      # A delay answers that many ms later: this transport cannot be stopped.
+      sleep(spec["delay"] / 1000.0) unless spec["delay"].nil?
 
       return [nil, RuntimeError.new("scripted transport failure")] if spec["throw"] == true
 
       status = spec["status"].nil? ? 200 : spec["status"].to_i
       body = spec["body"].nil? ? {} : spec["body"]
+
+      if spec["cut"] == true
+        raw = JSON.generate(body)
+        return [{
+          "status" => status,
+          "statusText" => status < 400 ? "OK" : "ERR",
+          "headers" => (spec["headers"] || {}).dup,
+          "json" => -> { nil },
+          "body" => raw[0, raw.length / 2],
+          "unreadable" => true,
+        }, nil]
+      end
 
       [{
         "status" => status,
@@ -65,22 +93,47 @@ class FeatureCorpusTest < Minitest::Test
     end
   end
 
+  def path_of(name)
+    VoxgigSolardemoTestRunner.path_of(name)
+  end
+
+  def place(node, path, value, replace = false)
+    VoxgigSolardemoTestRunner.place(node, path, value, replace)
+  end
+
+  # A case names an option by its id, or a path it was set at, and may give
+  # it in a former form: each is placed where this SDK sets it, before tokens
+  # are read, so a token stays as the case wrote it.
+  def translated(kase)
+    options = VoxgigSolardemoTestRunner.translated((kase["options"] || {}).merge("feature" => kase["feature"]))
+    keys = path_of("feature").split(".")
+    holder = keys[0...-1].reduce(options) { |node, key| node.is_a?(Hash) ? node[key] : nil }
+    feature = holder.is_a?(Hash) ? holder.delete(keys[-1]) : nil
+    kase.merge("options" => options, "feature" => feature)
+  end
+
+  # A case's features, with the mock transport off where the case names no
+  # test feature itself, so test mode answers from the case's script.
+  def scripted(feature)
+    carried = VoxgigSolardemoConfig.shared_config["feature"]
+    return feature unless carried.is_a?(Hash) && carried.key?("test")
+    return feature unless feature.nil? || feature.is_a?(Array)
+    return feature if (feature || []).any? { |item| item.is_a?(Hash) && item["name"] == "test" }
+    (feature || []) + [{ "name" => "test", "active" => false }]
+  end
+
   # Build a client the way a caller would.
   #
-  # VoxgigSolardemoSDK.new, not VoxgigSolardemoSDK.test: the `test` feature is
-  # transport: 'base' and REPLACES the transport, so a client in test mode
-  # would shadow the script.
-  def build_client(kase)
-    # "test" here is the OPTION, not the `test` FEATURE. It says "this
-    # client is not live", which is what makes a REQUIRED OpenAPI server
-    # variable resolve to a deterministic test-<name> rather than raise at
-    # construction (see make_options). It installs no transport, so the
-    # scripted fetcher still stands.
-    opts = {
-      "test" => { "active" => true },
-      "utility" => { "fetcher" => scripted_fetcher(kase["res"]) },
-    }
-    opts["feature"] = kase["feature"] unless kase["feature"].nil?
+  # A case's `options` are client options beside its features: a credential,
+  # a seam, even `test` itself. A key a token became is a dotted path.
+  def build_client(kase, sent = [], times = [], got = [])
+    opts = {}
+    place(opts, path_of("test.active"), true)
+    given = {}
+    (kase["options"] || {}).each { |key, val| place(given, key, val) }
+    opts.merge!(given)
+    place(opts, path_of("feature"), scripted(kase["feature"]), true)
+    place(opts, path_of("utility"), { "fetcher" => scripted_fetcher(kase["res"], sent, times, got) }, true)
     VoxgigSolardemoSDK.new(opts)
   end
 
@@ -125,17 +178,34 @@ class FeatureCorpusTest < Minitest::Test
     out.sort_by { |o| [safe.fetch(o["op"], 2), o["key"]] }
   end
 
-  def invoke(client, op, ctrl)
-    client.public_send(op["accessor"]).public_send(op["op"], {}, ctrl)
+  def invoke(client, op, ctrl, args = nil)
+    client.public_send(op["accessor"]).public_send(op["op"], (args || {}).dup, ctrl)
+  end
+
+  ITEM_ARGS = { "id" => "corpus-item" }.freeze
+
+  # A write of one entity (#ITEM) that completes when driven with ITEM_ARGS.
+  def usable_item(accessor)
+    candidates(build_client({})).each do |cand|
+      next unless cand["accessor"] == accessor && %w[update patch remove].include?(cand["op"])
+      begin
+        invoke(build_client({}), cand, {}, ITEM_ARGS)
+      rescue StandardError
+        next
+      end
+      return cand
+    end
+    nil
   end
 
   # Pick operations by DRIVING them: an op is usable when it completes
   # against a plain 200 with no feature active. Declared operations are not
   # all callable with no arguments, and a case failing for that reason would
   # read as a feature defect.
-  def usable_ops(want)
+  def usable_ops(want, acts = nil)
     picked = []
     candidates(build_client({})).each do |cand|
+      next unless acts.nil? || acts.include?(cand["op"])
       begin
         invoke(build_client({}), cand, {})
       rescue StandardError
@@ -145,6 +215,209 @@ class FeatureCorpusTest < Minitest::Test
       break if picked.length >= want
     end
     picked
+  end
+
+  READ_OPS = ["list", "load"].freeze
+  WRITE_OPS = ["create", "update", "patch", "remove"].freeze
+
+  # A read and a write of one entity (#READ, #WRITE), each driven as
+  # usable_ops drives an op.
+  def usable_pair
+    found = {}
+    candidates(build_client({})).each do |cand|
+      role = READ_OPS.include?(cand["op"]) ? "read" : (WRITE_OPS.include?(cand["op"]) ? "write" : nil)
+      seen = (found[cand["accessor"]] ||= {})
+      next if role.nil? || seen.key?(role)
+      begin
+        invoke(build_client({}), cand, {})
+      rescue StandardError
+        next
+      end
+      seen[role] = cand
+      return seen if seen.key?("read") && seen.key?("write")
+    end
+    nil
+  end
+
+  # An operation's endpoints, read from the client's config.
+  def points_of(client, op)
+    entity, opname = op["key"].split(".", 2)
+    node = client.get_root_ctx.config
+    ["entity", entity, "op", opname, "points"].each { |key| node = node.is_a?(Hash) ? node[key] : nil }
+    node.is_a?(Array) ? node : []
+  end
+
+  def action_of(point)
+    select = (point.is_a?(Hash) ? point["select"] : nil) || {}
+    [select["$action"], select["exist"] || []]
+  end
+
+  # #ACTION and #ACTNAME: an operation with an action every endpoint carrying
+  # it needs a field for, read from the config rather than driven.
+  def usable_action
+    probe = build_client({})
+    candidates(probe).each do |cand|
+      points = points_of(probe, cand)
+      points.each do |point|
+        name = action_of(point)[0]
+        next unless name.is_a?(String) && !name.empty?
+        return [cand, name] if points.all? { |other| action_of(other)[0] != name || !action_of(other)[1].empty? }
+      end
+    end
+    nil
+  end
+
+  # #ALT and #ACCEPT: an operation whose one endpoint declares a response type
+  # beside its first, driven as usable_ops drives an op.
+  def usable_alt
+    probe = build_client({})
+    candidates(probe).each do |cand|
+      points = points_of(probe, cand)
+      next unless points.length == 1
+      alts = ((points[0]["response"] || {})["alternatives"]) || []
+      accept = alts.empty? ? nil : (alts[0] || {})["media"]
+      next unless accept.is_a?(String) && !accept.empty?
+      begin
+        invoke(build_client({}), cand, {})
+      rescue StandardError
+        next
+      end
+      return [cand, accept]
+    end
+    nil
+  end
+
+  # Each option written #SINK or #FAILSINK becomes a lambda keeping what it is
+  # called with in `sunk`; #FAILSINK then raises.
+  def sinks(node, sunk)
+    case node
+    when "#SINK", "#FAILSINK"
+      lambda do |value|
+        sunk << value
+        raise "corpus sink failure" if node == "#FAILSINK"
+      end
+    when Array
+      node.map { |n| sinks(n, sunk) }
+    when Hash
+      node.each_with_object({}) { |(k, v), h| h[k] = sinks(v, sunk) }
+    else
+      node
+    end
+  end
+
+  # A `refused` case builds no client: construction fails, naming the text.
+  def refusal(kase, label)
+    begin
+      build_client({ "feature" => sinks(kase["feature"], []), "options" => kase["options"] })
+    rescue StandardError => e
+      assert e.message.include?(kase["refused"]),
+             "#{label}: refused with #{e.message.inspect}, which does not name #{kase['refused']}"
+      return
+    end
+    flunk "#{label}: the client was built, want it refused naming #{kase['refused']}"
+  end
+
+  # Read one operation through the entity's stream; how many it yields.
+  def stream_call(client, op, ctrl, args = nil)
+    client.public_send(op["accessor"]).stream(op["op"], (args || {}).dup, { "ctrl" => ctrl }).count
+  end
+
+  # #HMAC: a declared scheme that signs; where the case carries `format`, one
+  # that signs with exactly that compiled format.
+  def signing_scheme(client, format)
+    (client.get_root_ctx.config["schemes"] || []).find do |s|
+      "hmac" == s["kind"] && (format.nil? || s["hmac"] == format)
+    end
+  end
+
+  # Each request a case expects, in order: its path, its whole query, the
+  # headers it names, matched in any case and nil where one must be absent,
+  # and its body as the text sent. A path is compared without its leading
+  # slash, which an SDK with no base omits.
+  def check_sent(sent, got, expect, label)
+    assert_equal expect.length, sent.length, "#{label}: requests sent: #{sent.join(' | ')}"
+    expect.each_with_index do |want, i|
+      url = URI.parse(sent[i])
+      unless want["path"].nil?
+        assert_equal want["path"].sub(%r{\A/+}, ""), url.path.to_s.sub(%r{\A/+}, ""),
+                     "#{label}: request #{i} path"
+      end
+      unless want["query"].nil?
+        query = URI.decode_www_form(url.query || "").to_h
+        assert_equal want["query"], query, "#{label}: request #{i} query"
+      end
+      (want["headers"] || {}).each do |hname, hwant|
+        pair = got[i]["headers"].find { |k, _| k.to_s.downcase == hname.downcase }
+        have = pair.nil? ? nil : pair[1]
+        if hwant.nil?
+          assert_nil have, "#{label}: request #{i} header #{hname}"
+        else
+          assert_equal hwant, have, "#{label}: request #{i} header #{hname}"
+        end
+      end
+      unless want["body"].nil?
+        assert_equal want["body"], got[i]["body"], "#{label}: request #{i} body"
+      end
+    end
+  end
+
+  # One step: it may wait before its call, may add request headers for its
+  # call, may cancel its call `cancel` ms after it starts, and may pass `args`
+  # as the operation's first argument. A `stream` step reads the operation
+  # through stream, and `items` is how many it yields. The call must settle
+  # `within` ms of its start.
+  def step_call(client, op, step, ctrl)
+    sleep(step["wait"] / 1000.0) unless step["wait"].nil?
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    unless step["cancel"].nil?
+      deadline = started + step["cancel"] / 1000.0
+      ctrl = ctrl.merge("signal" => -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline })
+    end
+    begin
+      step_once(client, op, step, ctrl)
+    ensure
+      took = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
+      if !step["within"].nil? && took > step["within"]
+        raise "#{op['key']}: settled after #{took} ms, want within #{step['within']} ms"
+      end
+    end
+  end
+
+  def step_once(client, op, step, ctrl)
+    # A step's headers are its call's own, passed through the control.
+    unless step["headers"].nil?
+      ctrl = ctrl.merge("headers" => (ctrl["headers"] || {}).merge(step["headers"]))
+    end
+    # A `direct` step is a raw request, which fails unless it answers 2xx.
+    unless step["direct"].nil?
+      res = client.direct(step["direct"].merge("ctrl" => ctrl))
+      raise(res["err"] || "direct: #{res['status']}") unless res["ok"] == true
+      return res
+    end
+    if step["stream"] == true
+      items = stream_call(client, op, ctrl, step["args"])
+      assert_equal step["items"], items, "#{op['key']}: items streamed" unless step["items"].nil?
+      return items
+    end
+    invoke(client, op, ctrl, step["args"])
+  end
+
+  # Runs a step once, or with `together: N` as N overlapping calls, and
+  # returns each call's error or nil.
+  def calls(client, op, step, ctrl)
+    Array.new((step["together"] || 1).to_i) do
+      Thread.new do
+        step_call(client, op, step, ctrl)
+        nil
+      rescue StandardError => e
+        e
+      end
+    end.map(&:value)
+  end
+
+  # The most requests seen in any window of `ms`.
+  def busiest(sent, ms)
+    sent.map { |from| sent.count { |t| from <= t && t < from + ms } }.max || 0
   end
 
   # Replace #OPn throughout a case, keys included.
@@ -161,6 +434,32 @@ class FeatureCorpusTest < Minitest::Test
     else
       node
     end
+  end
+
+  # #WAS and #NOW: a former path of one option alone, and the path that
+  # option is set at now; #RETIRED: an option that is retired; #REQUIRED: one
+  # that is required. Each is one a case's options can hold: none is in the
+  # feature or utility map, which its client is given whole.
+  def option_tokens
+    whole = [path_of("feature"), path_of("utility")]
+    held = ->(path) { whole.none? { |at| path == at || path.start_with?(at + ".") } }
+    entries = VoxgigSolardemoUtilities::OPTION.keys.sort.map { |id| VoxgigSolardemoUtilities::OPTION[id] }
+    sole = lambda do |path|
+      held.call(path) && entries.count { |e| e["active"] == true && (e["was"] || []).include?(path) } == 1
+    end
+    tokens = {}
+    moved = entries.find do |e|
+      e["active"] == true && held.call(e["path"]) && (e["was"] || []).any? { |was| sole.call(was) }
+    end
+    unless moved.nil?
+      tokens["#WAS"] = moved["was"].find { |was| sole.call(was) }
+      tokens["#NOW"] = moved["path"]
+    end
+    retired = entries.find { |e| !e["retired"].nil? && held.call(e["path"]) }
+    tokens["#RETIRED"] = retired["path"] unless retired.nil?
+    required = entries.find { |e| e["active"] == true && e["required"] == true && held.call(e["path"]) }
+    tokens["#REQUIRED"] = required["path"] unless required.nil?
+    tokens
   end
 
   # The highest #OPn a case mentions.
@@ -188,6 +487,13 @@ class FeatureCorpusTest < Minitest::Test
       return
     end
 
+    if expect.is_a?(Array)
+      assert actual.is_a?(Array) && actual.length == expect.length,
+             "#{path}: want #{expect.length} item(s), got #{actual.inspect}"
+      expect.each_with_index { |want, i| subset(actual[i], want, "#{path}[#{i}]") }
+      return
+    end
+
     if expect.is_a?(Numeric)
       assert actual.is_a?(Numeric), "#{path}: expected a number, got #{actual.inspect}"
       # Money is float arithmetic; compare with a tolerance far below any
@@ -200,11 +506,17 @@ class FeatureCorpusTest < Minitest::Test
     assert_equal expect, actual, path
   end
 
-  # Whether the SDK built the feature at all. The activity record is the
-  # wrong probe: most features create theirs on first use, so an idle
-  # client has none and every section but the eager ones read as inert.
-  def present?(client, name)
-    (client.features || []).any? { |f| f.respond_to?(:name) && f.name == name }
+  # Whether this SDK was generated with the feature: a client switching on
+  # one it was not is refused at construction.
+  def generated?(name)
+    f = VoxgigSolardemoConfig.shared_config["feature"]
+    f.is_a?(Hash) && !f[name].nil?
+  end
+
+  # The operations a feature acts on, where its `ops` option names them.
+  def acts_on(name)
+    acts = VoxgigSolardemoConfig.shared_config["feature"][name].dig("options", "ops")
+    acts.is_a?(Array) ? acts : nil
   end
 
   def record(client, name)
@@ -218,9 +530,8 @@ class FeatureCorpusTest < Minitest::Test
     client.instance_variable_get(:"@_#{name}")
   end
 
-  # The first feature a case composes that this SDK does not generate,
-  # probed as a section's own feature is. Such a case is skipped rather than
-  # failed.
+  # The first feature a case composes that this SDK does not generate. Such
+  # a case is skipped rather than failed.
   def missing_feature(kase, have)
     spec = kase["feature"]
     names = if spec.is_a?(Array)
@@ -233,13 +544,217 @@ class FeatureCorpusTest < Minitest::Test
     names.each do |name|
       next unless name.is_a?(String)
 
-      unless have.key?(name)
-        probe = build_client({ "feature" => [{ "name" => name, "active" => true }] })
-        have[name] = present?(probe, name)
-      end
+      have[name] = generated?(name) unless have.key?(name)
       return name unless have[name]
     end
     nil
+  end
+
+  # A binary slot the corpus can drive: the first read slot, by entity then
+  # slot name, whose entity can also write one. `#SLOT1` names it, and
+  # `#MEDIA` is the media type its read declares.
+  def slot_for(client)
+    entities = VoxgigSolardemoConfig.shared_config["entity"] || {}
+    accessor = {}
+    candidates(client).each { |op| accessor[op["key"].split(".").first] = op["accessor"] }
+    slot_of = ->(pt) { act = (pt["select"] || {})["$action"]; act.nil? ? "" : act.to_s }
+    entities.keys.sort.each do |entity|
+      next if accessor[entity].nil?
+      ops = entities[entity]["op"] || {}
+      points = ->(name) { (ops[name] || {})["points"] || [] }
+      reads = points.call("load").select { |pt| (pt["response"] || {})["kind"] == "raw" && (pt["response"] || {})["binary"] == true }
+      writes = %w[update patch create].flat_map { |n| points.call(n) }
+        .select { |pt| (pt["body"] || {})["kind"] == "raw" && (pt["body"] || {})["binary"] == true }
+        .map { |pt| slot_of.call(pt) }
+      read = reads.sort_by { |pt| slot_of.call(pt) }.find { |pt| writes.include?(slot_of.call(pt)) }
+      next if read.nil?
+      params = {}
+      (read["parts"] || []).each do |part|
+        m = /\A\{(.+)\}\z/.match(part.to_s)
+        params[m[1]] = "p1" unless m.nil?
+      end
+      return { "accessor" => accessor[entity], "slot" => slot_of.call(read),
+               "media" => read["response"]["media"].to_s, "params" => params }
+    end
+    nil
+  end
+
+  # The text a case states as a string or as a repeat rule.
+  def case_text(body)
+    return body if body.is_a?(String)
+    return body["repeat"].to_s * body["times"].to_i if body.is_a?(Hash) && !body["repeat"].nil?
+    ""
+  end
+
+  # A scripted transport for byte bodies: each answer's body is the case's
+  # text as bytes, a download's as the stream the transport answers it with,
+  # and every request is kept as it was sent.
+  def bytes_fetcher(res, sent)
+    n = -1
+    lambda do |_ctx, _fullurl, fetchdef|
+      n += 1
+      headers = {}
+      (fetchdef["headers"] || {}).each { |k, v| headers[k.to_s.downcase] = v.to_s }
+      body = fetchdef["body"]
+      text = if body.nil?
+               ""
+             elsif body.is_a?(String)
+               body
+             elsif body.respond_to?(:read)
+               body.read.to_s
+             else
+               out = +""
+               body.each { |chunk| out << chunk.to_s }
+               out
+             end
+      sent << { "headers" => headers, "body" => text.dup.force_encoding("UTF-8") }
+      spec = res[n < res.length ? n : res.length - 1] || {}
+      answer = {}
+      (spec["headers"] || {}).each { |k, v| answer[k.to_s.downcase] = v.to_s }
+      status = spec["status"].nil? ? 200 : spec["status"].to_i
+      bytes = case_text(spec["body"]).b
+      json = begin
+        bytes.strip.empty? ? nil : JSON.parse(bytes)
+      rescue JSON::ParserError
+        nil
+      end
+      reply = { "status" => status, "statusText" => status < 400 ? "OK" : "ERR",
+                "headers" => answer, "json" => -> { json } }
+      transfer = fetchdef["transfer"]
+      if transfer.is_a?(Hash) && transfer["direction"] == "read" && (200..299).cover?(status)
+        reply["stream"] = [bytes].each
+      else
+        reply["body"] = bytes
+      end
+      [reply, nil]
+    end
+  end
+
+  # A feature.binary case: one handle call on #SLOT1, and what it resolved
+  # to, what it refused with, what the handle records, and what was sent.
+  def run_binary_case(kase, ref)
+    label = kase["name"].to_s
+    sent = []
+    opts = {}
+    (kase["options"] || {}).each { |key, val| place(opts, key, val) }
+    place(opts, path_of("test.active"), true)
+    place(opts, path_of("feature"), scripted(kase["feature"]), true)
+    place(opts, path_of("utility"),
+      { "fetcher" => bytes_fetcher(kase["res"] || [{ "status" => 200, "body" => "" }], sent) }, true)
+    client = VoxgigSolardemoSDK.new(opts)
+    ent = client.public_send(ref["accessor"])
+    ent.data_set(ref["params"])
+    ent.match_set(ref["params"])
+    handle = ref["slot"].empty? ? ent.binary : ent.binary(ref["slot"])
+    call = kase["slot"] || {}
+
+    got = nil
+    err = nil
+    begin
+      got = if call["call"] == "put"
+              handle.put(call["source"], call["opts"], call["ctrl"])
+            else
+              handle.bytes(call["opts"], call["ctrl"])
+            end
+    rescue StandardError => e
+      err = e
+    end
+
+    out = kase["out"] || {}
+    if out["err"].nil?
+      assert_nil err, "#{label}: failed unexpectedly: #{err.respond_to?(:code) ? err.code : ''} #{err}"
+    else
+      refute_nil err, "#{label}: was expected to fail, and did not"
+      status = /\Astatus:(\d+)\z/.match(out["err"].to_s)
+      if status.nil?
+        assert_equal out["err"], (err.respond_to?(:code) ? err.code : nil), "#{label}: wrong error code (#{err})"
+      else
+        assert_equal status[1].to_i, (err.respond_to?(:status) ? err.status : nil), "#{label}: wrong status (#{err})"
+      end
+    end
+    unless out["bytes"].nil?
+      assert_equal case_text(out["bytes"]), got.to_s.dup.force_encoding("UTF-8"), "#{label}: bytes"
+    end
+    subset(handle.info, out["info"], "#{label}: info") unless out["info"].nil?
+    if out["sent"].is_a?(Numeric)
+      assert_equal out["sent"], sent.length, "#{label}: requests sent"
+    elsif !out["sent"].nil?
+      refute_empty sent, "#{label}: nothing was sent"
+      subset(sent[-1], out["sent"], "#{label}: sent")
+    end
+  end
+
+  # The binary section drives a slot's handle rather than an operation.
+  def run_binary_section(cases, failed)
+    ref = slot_for(build_client({}))
+    if ref.nil?
+      puts "feature.binary: this SDK has no binary slot to drive"
+      return
+    end
+    ran = 0
+    cases.each do |raw|
+      kase = resolve(translated(raw), { "#SLOT1" => ref["slot"], "#MEDIA" => ref["media"] })
+      label = kase["name"].to_s
+      ran += 1
+      begin
+        run_binary_case(kase, ref)
+      rescue Minitest::Assertion, StandardError => e
+        failed << (e.message.start_with?(label) ? e.message : "#{label}: #{e.message}")
+      end
+    end
+    puts "feature.binary: ran #{ran} of #{cases.length} case(s) against slot #{JSON.generate(ref['slot'])}"
+    failed << "every feature.binary case was skipped" if ran.zero?
+  end
+
+  # One case: refused at construction, or its steps run against a client of
+  # its options, then what it expects of the requests, the sink and, for a
+  # feature section, the feature's own record.
+  def run_case(kase, by_key, feature = nil)
+    label = kase["name"].to_s
+    unless kase["refused"].nil?
+      refusal(kase, label)
+      return
+    end
+
+    sent = []
+    times = []
+    got = []
+    sunk = []
+    client = build_client(kase.merge("feature" => sinks(kase["feature"], sunk)), sent, times, got)
+
+    # A case-level ctrl is one control object every step shares.
+    shared = kase["ctrl"]
+    (kase["op"] || []).each do |step|
+      op = step["direct"].nil? ? by_key[step["op"]] : DIRECT
+      refute_nil op, "#{label}: no operation #{step['op']}"
+      ctrl = step["ctrl"] || shared || {}
+      wanterr = step["err"]
+
+      calls(client, op, step, ctrl).each do |e|
+        if e.nil?
+          assert_nil wanterr, "#{label}: #{op['key']} was expected to fail, and did not"
+          next
+        end
+        refute_nil wanterr, "#{label}: #{op['key']} failed unexpectedly: #{e}"
+        next unless wanterr.is_a?(String)
+        # The CODE, not the message: make_error prefixes and humanises
+        # the text, so matching it would pass on any error that
+        # happened to mention the word.
+        code = e.respond_to?(:code) ? e.code : nil
+        assert_equal wanterr, code, "#{label}: wrong error code (#{e})"
+      end
+    end
+
+    pace = kase["pace"]
+    unless pace.nil?
+      most = busiest(times, pace["ms"])
+      assert most <= pace["max"],
+             "#{label}: #{most} requests within #{pace['ms']} ms, want at most #{pace['max']}"
+    end
+
+    check_sent(sent, got, kase["sent"], label) unless kase["sent"].nil?
+    subset(sunk, kase["sink"], "#{label}: sink") unless kase["sink"].nil?
+    subset(record(client, feature), kase["out"], "#{label}: _#{feature}") unless feature.nil?
   end
 
   def test_corpus_carries_a_feature_section
@@ -275,23 +790,60 @@ class FeatureCorpusTest < Minitest::Test
                    "corpus section feature.#{name} ran ZERO cases - a renamed " \
                    "section or an emptied fixture must fail loudly"
 
-      # Probed by ACTIVATING it: the feature defaults to inactive, so an idle
-      # client never builds it and its absence says nothing.
-      probe = build_client({ "feature" => [{ "name" => name, "active" => true }] })
-      unless present?(probe, name)
+      unless generated?(name)
         # The one line every runner prints for an inert section.
         puts "feature.#{name}: inert (this SDK does not generate the feature)"
         next
       end
 
+      if name == "binary"
+        run_binary_section(cases, failed)
+        next
+      end
+
       ops = usable_ops(2)
       by_key = ops.each_with_object({}) { |o, h| h[o["key"]] = o }
+      pair = usable_pair
+      pair&.each_value { |o| by_key[o["key"]] = o }
+      item = pair && usable_item(pair["read"]["accessor"])
+      by_key[item["key"]] = item unless item.nil?
+      other = pair && ops.find { |o| o["accessor"] != pair["read"]["accessor"] }
+      action = usable_action
+      alt = usable_alt
+      [action, alt].compact.each { |found| by_key[found[0]["key"]] = found[0] }
 
+      acts = acts_on(name)
+      unless acts.nil?
+        ops = usable_ops(2, acts)
+        ops.each { |o| by_key[o["key"]] = o }
+        if ops.empty?
+          puts "feature.#{name}: inert (this SDK has no usable operation " \
+               "the feature acts on: #{acts.join(', ')})"
+          next
+        end
+      end
+
+      probe = build_client({})
       ran = 0
       cases.each do |raw|
         need = tokens_used(raw)
         if need > ops.length
           puts "skip \"#{raw['name']}\": needs #{need} operations, this SDK offers #{ops.length}"
+          next
+        end
+
+        paired = JSON.generate(raw).match?(/#(READ|WRITE|ITEM|OTHER)\b/)
+        if paired && pair.nil?
+          puts "skip \"#{raw['name']}\": needs a read and a write of one entity, this SDK offers none"
+          next
+        end
+        lacking = [["#ITEM", item], ["#OTHER", other], ["#ACTION", action], ["#ACTNAME", action],
+                   ["#ALT", alt], ["#ACCEPT", alt],
+                   ["#HMAC", signing_scheme(probe, raw["format"])]].find do |tok, op|
+          op.nil? && JSON.generate(raw).match?(/#{tok}\b/)
+        end
+        unless lacking.nil?
+          puts "skip \"#{raw['name']}\": needs #{lacking[0]}, which this SDK cannot drive"
           next
         end
 
@@ -304,42 +856,35 @@ class FeatureCorpusTest < Minitest::Test
 
         tokens = {}
         need.times { |i| tokens["#OP#{i + 1}"] = ops[i]["key"] }
-        kase = resolve(raw, tokens)
+        if paired
+          tokens["#READ"] = pair["read"]["key"]
+          tokens["#WRITE"] = pair["write"]["key"]
+          tokens["#ITEM"] = item["key"] unless item.nil?
+          tokens["#OTHER"] = other["key"] unless other.nil?
+        end
+        tokens["#ACTION"], tokens["#ACTNAME"] = action[0]["key"], action[1] unless action.nil?
+        tokens["#ALT"], tokens["#ACCEPT"] = alt[0]["key"], alt[1] unless alt.nil?
+        signing = signing_scheme(probe, raw["format"])
+        tokens["#HMAC"] = signing["name"] unless signing.nil?
+        kase = resolve(translated(raw), tokens)
         label = kase["name"].to_s
         ran += 1
 
         # Every failing case is reported, not only the first.
         begin
-          client = build_client(kase)
-
-          (kase["op"] || []).each do |step|
-            op = by_key[step["op"]]
-            refute_nil op, "#{label}: no operation #{step['op']}"
-            ctrl = step["ctrl"] || {}
-            wanterr = step["err"]
-
-            begin
-              invoke(client, op, ctrl)
-              assert_nil wanterr, "#{label}: #{step['op']} was expected to fail, and did not"
-            rescue Minitest::Assertion
-              raise
-            rescue StandardError => e
-              refute_nil wanterr, "#{label}: #{step['op']} failed unexpectedly: #{e}"
-              if wanterr.is_a?(String)
-                # The CODE, not the message: make_error prefixes and humanises
-                # the text, so matching it would pass on any error that
-                # happened to mention the word.
-                code = e.respond_to?(:code) ? e.code : nil
-                assert_equal wanterr, code,
-                             "#{label}: wrong error code (#{e})"
-              end
-            end
-          end
-
-          subset(record(client, name), kase["out"], "#{label}: _#{name}")
+          run_case(kase, by_key, name)
         rescue Minitest::Assertion, StandardError => e
           failed << (e.message.start_with?(label) ? e.message : "#{label}: #{e.message}")
         end
+      end
+
+      # A section whose every case composes a feature this SDK does not
+      # generate is inert, as one naming such a feature is.
+      absent = ran.zero? ? cases.map { |c| missing_feature(c, have) } : []
+      if !absent.empty? && absent.none?(&:nil?)
+        puts "feature.#{name}: inert (every case needs a feature this SDK does not generate: " \
+             "#{absent.uniq.sort.join(', ')})"
+        next
       end
 
       # Say how many ran. A partial run is legitimate (an SDK with one
@@ -352,5 +897,75 @@ class FeatureCorpusTest < Minitest::Test
 
     assert failed.empty?,
            "#{failed.length} feature corpus case(s) failed:\n  #{failed.join("\n  ")}"
+  end
+
+  def test_corpus_carries_an_option_section
+    if corpus["option"].nil?
+      skip("this project's test.json has no `option` section - recompile the " \
+           "corpus to run its cases")
+    end
+  end
+
+  # A case needing an option this SDK does not have (#WAS, #RETIRED,
+  # #REQUIRED) skips by name, and a section whose every case does is inert.
+  def test_option_corpus
+    sections = corpus["option"] || {}
+    return if sections.empty?
+
+    failed = []
+    options = option_tokens
+    ops = usable_ops(2)
+    by_key = ops.each_with_object({}) { |o, h| h[o["key"]] = o }
+    sections.keys.sort.each do |name|
+      section = sections[name] || {}
+      cases = ((section["basic"] || {})["set"]) || []
+      refute_empty cases, "corpus section option.#{name} ran ZERO cases"
+
+      ran = 0
+      lacking = []
+      have = {}
+      cases.each do |raw|
+        text = JSON.generate(raw)
+        need = tokens_used(raw)
+        absent = %w[#WAS #NOW #RETIRED #REQUIRED].find { |tok| !options.key?(tok) && text.match?(/#{tok}\b/) }
+        unless absent.nil?
+          puts "skip \"#{raw['name']}\": needs #{absent}, which this SDK does not have"
+          lacking << absent
+          next
+        end
+        if need > ops.length
+          puts "skip \"#{raw['name']}\": needs #{need} operations, this SDK offers #{ops.length}"
+          next
+        end
+        missing = missing_feature(raw, have)
+        unless missing.nil?
+          puts "skip \"#{raw['name']}\": needs the #{missing} feature, " \
+               "which this SDK does not generate"
+          next
+        end
+
+        tokens = options.dup
+        need.times { |i| tokens["#OP#{i + 1}"] = ops[i]["key"] }
+        kase = resolve(translated(raw), tokens)
+        label = kase["name"].to_s
+        ran += 1
+        begin
+          run_case(kase, by_key)
+        rescue Minitest::Assertion, StandardError => e
+          failed << (e.message.start_with?(label) ? e.message : "#{label}: #{e.message}")
+        end
+      end
+
+      if ran.zero? && lacking.length == cases.length
+        puts "option.#{name}: inert (every case needs an option this SDK does not have: " \
+             "#{lacking.uniq.sort.join(', ')})"
+        next
+      end
+      puts "option.#{name}: ran #{ran} of #{cases.length} case(s)"
+      failed << "every option.#{name} case was skipped" if ran.zero?
+    end
+
+    assert failed.empty?,
+           "#{failed.length} option corpus case(s) failed:\n  #{failed.join("\n  ")}"
   end
 end

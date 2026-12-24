@@ -1,8 +1,8 @@
 import { VoxgigSolardemoEntityBase } from '../VoxgigSolardemoEntityBase';
 import type { VoxgigSolardemoSDK } from '../VoxgigSolardemoSDK';
 import type { Control } from '../types';
-import type { Planet, PlanetLoadMatch, PlanetListMatch, PlanetCreateData, PlanetUpdateData, PlanetRemoveMatch } from '../VoxgigSolardemoTypes';
-declare class PlanetEntity extends VoxgigSolardemoEntityBase<Planet> {
+import type { Planet, PlanetMatch, PlanetLoadMatch, PlanetListMatch, PlanetCreateData, PlanetUpdateData, PlanetRemoveMatch } from '../VoxgigSolardemoTypes';
+declare class PlanetEntity extends VoxgigSolardemoEntityBase<Planet, PlanetMatch> {
     constructor(client: VoxgigSolardemoSDK, entopts: any);
     make(this: PlanetEntity): PlanetEntity;
     load(this: any, reqmatch?: PlanetLoadMatch, ctrl?: Control): Promise<PlanetEntity>;

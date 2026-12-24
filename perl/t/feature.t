@@ -15,8 +15,10 @@ use Test::More;
 use FindBin;
 use lib "$FindBin::Bin/../lib";
 use Scalar::Util ();
+use Cwd ();
 
 use VoxgigSolardemoSDK;
+require(Cwd::abs_path("$FindBin::Bin/runner.pm"));
 
 # --- Harness ---------------------------------------------------------------
 
@@ -99,7 +101,7 @@ sub recording_server {
     return bless { features => [], mode => 'test', options => $options }, $class;
   }
 
-  sub options_map {
+  sub options {
     my ($self) = @_;
     my $out = Voxgig::Struct::clone($self->{options});
     return Voxgig::Struct::ismap($out) ? $out : {};
@@ -129,9 +131,9 @@ sub recording_server {
     $self->{utility} = VoxgigSolardemoUtility->new;
     $self->{utility}{fetcher} = $opt{server} || main::default_server();
 
-    $self->{client} = HarnessFakeClient->new({
+    $self->{client} = HarnessFakeClient->new(VoxgigSolardemoTestRunner::at_path({
       'base' => $self->{base}, 'headers' => $self->{headers}, 'feature' => {},
-    });
+    }));
 
     $self->{rootctx} = $self->{utility}{make_context}->({
       'client' => $self->{client},
@@ -170,6 +172,22 @@ sub recording_server {
     return undef;
   }
 
+  # Registers a secret value with the SDK's own clean configuration, as
+  # make_options registers a credential.
+  sub register_secret {
+    my ($self, $value) = @_;
+    my $cfg = $self->clean_config;
+    $self->{utility}{clean_add}->($self->{rootctx}, $value);
+    return $cfg;
+  }
+
+  # The SDK's own clean configuration, installed as make_options does.
+  sub clean_config {
+    my ($self) = @_;
+    return $self->{rootctx}{cleancfg}
+      ||= VoxgigSolardemoCleanSupport::make_config(VoxgigSolardemoCleanSupport::clean_defaults());
+  }
+
   sub track {
     my ($self, $key) = @_;
     return $self->{client}{$key};
@@ -187,6 +205,8 @@ sub recording_server {
       'opname' => $opname,
       'entity' => HarnessFakeEntity->new($entity),
       'ctrl' => ($args{ctrl} || {}),
+      'reqmatch' => ($args{reqmatch} || {}),
+      'reqdata' => ($args{reqdata} || {}),
     }, $self->{rootctx});
 
     $self->fire($ctx, 'PostConstructEntity');
@@ -214,12 +234,17 @@ sub recording_server {
       my $url = $self->build_url($ctx->{spec});
       $ctx->{spec}{url} = $url;
 
+      my $body = $ctx->{spec}{body};
       my $fetchdef = {
         'url' => $url,
         'method' => $ctx->{spec}{method},
         'headers' => $ctx->{spec}{headers},
-        'body' => $ctx->{spec}{body},
+        # Serialised, as make_fetch_def serialises a structured body.
+        'body' => Voxgig::Struct::isnode($body) ? Voxgig::Struct::jsonify($body, { indent => 0 }) : $body,
       };
+      $fetchdef->{reopen} = $args{reopen} if ref $args{reopen} eq 'CODE';
+      $fetchdef->{transfer} = $ctx->{transfer} if ref $ctx->{transfer} eq 'HASH';
+      $ctx->{out}{fetchdef} = $fetchdef;
       my ($fetched, $fetch_err) = $self->{utility}{fetcher}->($ctx, $url, $fetchdef);
 
       $ctx->{response} = Voxgig::Struct::ismap($fetched)
@@ -396,6 +421,96 @@ if (has_feature('netsim')) {
   }
 }
 else { note('feature "netsim" not present in this SDK') }
+
+
+# === body faults ===
+
+# The body faults of netsim and of the test feature's net block, one
+# implementation behind both: each fetcher is driven on its own answers.
+sub body_fault_fetchers {
+  my ($net, %opt) = @_;
+  my $status = $opt{status} // 200;
+  my $inner = sub {
+    my @chunks = exists $opt{body} ? () : ('abcde', 'fghij');
+    my $res = make_response($status, undef);
+    $res->{body} = undef;
+    $res->{stream} = exists $opt{body} ? $opt{body} : sub { shift @chunks };
+    return ($res, undef);
+  };
+  my @out;
+  if (has_feature('netsim')) {
+    my $h = harness([fspec('netsim', %$net)], server => $inner);
+    push @out, ['netsim', $h->{rootctx}, $h->{utility}{fetcher}];
+  }
+  push @out, ['test', harness([])->{rootctx}, VoxgigSolardemoTestFeature->new->make_netsim($net, $inner)];
+  return @out;
+}
+
+my $MOVING = { transfer => { slot => '', direction => 'read' } };
+
+sub drained {
+  my ($res) = @_;
+  my $got = '';
+  my $ok = eval {
+    while (defined(my $chunk = $res->{stream}->())) { $got .= $chunk }
+    1;
+  };
+  my $err = $@;
+  return [$got, $ok ? undef : (Scalar::Util::blessed($err) && $err->can('code') ? $err->code : "$err")];
+}
+
+for my $f (body_fault_fetchers({ body => { cut => { after => 4, times => 1 } } })) {
+  my ($name, $ctx, $fetch) = @$f;
+  my ($res) = $fetch->($ctx, 'u', $MOVING);
+  is($res->{status}, 200, "$name: body cut: the answer arrived");
+  is_deeply(drained($res), ['abcd', 'netsim_cut'], "$name: body cut after its bytes");
+  is_deeply(drained(($fetch->($ctx, 'u', $MOVING))[0]), ['abcdefghij', undef],
+    "$name: body cut: the next answer whole");
+}
+
+for my $f (body_fault_fetchers({ body => { corrupt => { at => 6, times => 2 } } })) {
+  my ($name, $ctx, $fetch) = @$f;
+  my $flipped = 'abcdef' . chr(ord('g') ^ 0xff) . 'hij';
+  for my $n (1, 2) {
+    is_deeply(drained(($fetch->($ctx, 'u', $MOVING))[0]), [$flipped, undef],
+      "$name: body corrupt flips its byte, answer $n");
+  }
+  is_deeply(drained(($fetch->($ctx, 'u', $MOVING))[0]), ['abcdefghij', undef],
+    "$name: body corrupt: the third answer whole");
+}
+
+{
+  my @slept;
+  my $net = { sleep => sub { push @slept, $_[0] }, body => { stall => { after => 3, ms => 250 } } };
+  for my $f (body_fault_fetchers($net)) {
+    my ($name, $ctx, $fetch) = @$f;
+    @slept = ();
+    is_deeply(drained(($fetch->($ctx, 'u', $MOVING))[0]), ['abcdefghij', undef],
+      "$name: body stall: whole");
+    is_deeply(\@slept, [250], "$name: body stall waits through the injected sleep");
+  }
+}
+
+for my $f (body_fault_fetchers({ body => { cut => { after => 1 } } }, status => 404)) {
+  my ($name, $ctx, $fetch) = @$f;
+  is_deeply(drained(($fetch->($ctx, 'u', $MOVING))[0]), ['abcdefghij', undef],
+    "$name: body fault leaves an error answer untouched");
+}
+for my $f (body_fault_fetchers({ body => { cut => { after => 1 } } }, body => undef)) {
+  my ($name, $ctx, $fetch) = @$f;
+  my ($res) = $fetch->($ctx, 'u', $MOVING);
+  ok(!defined $res->{stream} && !defined $res->{body}, "$name: body fault leaves an empty answer untouched");
+}
+
+for my $f (body_fault_fetchers({ body => { cut => { after => 2, times => -1 } } })) {
+  my ($name, $ctx, $fetch) = @$f;
+  is_deeply(drained(($fetch->($ctx, 'u', {}))[0]), ['abcdefghij', undef],
+    "$name: body fault leaves an answer without a transfer untouched");
+  is_deeply(drained(($fetch->($ctx, 'u', $MOVING))[0]), ['ab', 'netsim_cut'],
+    "$name: body fault: times -1 counts as 1");
+  is_deeply(drained(($fetch->($ctx, 'u', $MOVING))[0]), ['abcdefghij', undef],
+    "$name: body fault spent");
+}
 
 
 # === retry ===
@@ -643,6 +758,51 @@ if (has_feature('cache')) {
     $h->op('path' => '/x');
     is(scalar @$calls, 2, 'cache inactive does not wrap');
   }
+
+  {
+    my ($server, $calls) = recording_server();
+    my $h = harness([fspec('cache', 'ttl' => 10000)], server => $server);
+    $h->op('path' => '/w/1', 'headers' => { 'x-tenant' => 'tenant-a' });
+    $h->op('path' => '/w/1', 'headers' => { 'X-Tenant' => 'tenant-b' });
+    is(scalar @$calls, 2, 'cache keys on the request headers');
+    $h->op('path' => '/w/1', 'headers' => { 'x-tenant' => 'tenant-b' });
+    is(scalar @$calls, 2, 'cache shares an entry between the same headers');
+  }
+
+  {
+    my ($server, $calls) = recording_server();
+    my $h = harness([fspec('cache', 'ttl' => 10000)], server => $server);
+    my @paths = ('/w/1', '/w', '/w/1/part', '/other/1', '/w/2');
+    $h->op('path' => $_) for @paths;
+    $h->op('opname' => 'update', 'method' => 'PUT', 'path' => '/w/1');
+    $h->op('path' => $_) for @paths;
+    is(scalar @$calls, 9, 'cache write drops its collection');
+    is($h->track('_cache')->{hit}, 2, 'cache write keeps another entity');
+  }
+
+  for my $control ('no-store', 'private', 'No-Cache', 'max-age=60, private') {
+    my ($server, $calls) = recording_server(sub {
+      (make_response(200, { 'ok' => 1 }, { 'Cache-Control' => $control }), undef) });
+    my $h = harness([fspec('cache', 'ttl' => 10000)], server => $server);
+    $h->op('path' => '/w');
+    $h->op('path' => '/w');
+    is(scalar @$calls, 2, "cache does not store $control");
+  }
+
+  {
+    my $clock = HarnessClock->new;
+    my ($server, $calls) = recording_server(sub {
+      (make_response(200, { 'ok' => 1 }, { 'cache-control' => 'max-age=1' }), undef) });
+    my $h = harness([fspec('cache', 'ttl' => 10000, 'now' => $clock->now)],
+      server => $server);
+    $h->op('path' => '/w');
+    $clock->advance(500);
+    $h->op('path' => '/w');
+    is(scalar @$calls, 1, 'cache serves inside max-age');
+    $clock->advance(600);
+    $h->op('path' => '/w');
+    is(scalar @$calls, 2, 'cache max-age caps the ttl');
+  }
 }
 else { note('feature "cache" not present in this SDK') }
 
@@ -689,6 +849,17 @@ if (has_feature('idempotency')) {
     $h->op('opname' => 'create', 'path' => '/w');
     is($calls->[0]{fetchdef}{headers}{'Idempotency-Key'}, 'K1',
       'idempotency injected keygen');
+  }
+
+  {
+    my ($server, $calls) = recording_server();
+    my $h = harness([fspec('idempotency', 'header' => '')], server => $server);
+    $h->op('opname' => 'create', 'path' => '/w');
+    ok(defined $calls->[0]{fetchdef}{headers}{'Idempotency-Key'},
+      'idempotency reads an empty header option as the default');
+    ok(VoxgigSolardemoUtilities::idempotent($h->{rootctx},
+      { 'method' => 'POST', 'headers' => { 'Idempotency-Key' => 'k1' } }),
+      'a transfer reads an empty header option as the default');
   }
 }
 else { note('feature "idempotency" not present in this SDK') }
@@ -763,6 +934,37 @@ if (has_feature('metrics')) {
 else { note('feature "metrics" not present in this SDK') }
 
 
+# === sensitive names ===
+# clean masks a value by the name of its field, and an operation or an actor
+# is no field: a name holding a sensitive word reaches the sink in full.
+
+if (has_feature('metrics')) {
+  my $seen = [];
+  my $h = harness([fspec('metrics', 'sink' => sub { push @$seen, $_[0] })]);
+  $h->op('entity' => 'api_key_scope', 'opname' => 'list');
+  $h->op('entity' => 'token');
+  is(scalar(@$seen), 2, 'sensitive names metrics: one sink call per operation');
+  is($seen->[1]{ops}{'api_key_scope.list'}{count}, 1,
+    'sensitive names metrics: an api_key_scope operation keeps its counters');
+  is($seen->[1]{ops}{'token.load'}{count}, 1,
+    'sensitive names metrics: a token operation keeps its counters');
+  is($seen->[1]{total}{count}, 2, 'sensitive names metrics: total');
+}
+
+if (has_feature('cost')) {
+  my $sink = [];
+  my $h = harness([fspec('cost', 'unit' => 1, 'sink' => sub { push @$sink, $_[0] })]);
+  $h->op('entity' => 'api_key_scope', 'opname' => 'list', 'ctrl' => { 'actor' => 'token-bot' });
+  is($sink->[0]{entity}, 'api_key_scope', 'sensitive names cost: the sink names the entity');
+  is($sink->[0]{actor}, 'token-bot', 'sensitive names cost: the sink names the actor');
+  my $cost = $h->track('_cost');
+  is_deeply($cost->{ops}{'api_key_scope.list'}, { 'calls' => 1, 'amount' => 1 },
+    'sensitive names cost: the operation');
+  is_deeply($cost->{actors}{'token-bot'}, { 'calls' => 1, 'amount' => 1 },
+    'sensitive names cost: the actor');
+}
+
+
 # === telemetry ===
 
 if (has_feature('telemetry')) {
@@ -809,12 +1011,12 @@ else { note('feature "telemetry" not present in this SDK') }
 if (has_feature('debug')) {
   {
     my $seen = [];
-    my $h = harness([fspec('debug', 'max' => 1, 'on_entry' => sub { push @$seen, $_[0] })]);
+    my $h = harness([fspec('debug', 'max' => 1, 'onEntry' => sub { push @$seen, $_[0] })]);
     $h->op('headers' => { 'authorization' => 'Bearer secret' });
     $h->op('opname' => 'list');
     my $entries = $h->track('_debug')->{entries};
     is(scalar @$entries, 1, 'debug ring buffer capped at max');
-    is(scalar @$seen, 2, 'debug on_entry saw each op');
+    is(scalar @$seen, 2, 'debug onEntry saw each op');
     # Masked by the SDK's own clean rule (authorization is a clean.keys
     # name), which the feature's redact list now sits on top of.
     is($seen->[0]{headers}{authorization}, '[redacted]', 'debug redacts authorization');
@@ -837,6 +1039,48 @@ if (has_feature('debug')) {
     my $entry = $h->track('_debug')->{entries}[0];
     is($entry->{headers}{'x-secret'}, '[redacted]', 'debug custom redact');
     is($entry->{headers}{'x-ok'}, 'show', 'debug leaves other headers');
+  }
+
+  {
+    my $off = harness([fspec('debug')]);
+    $off->op;
+    ok(!exists $off->track('_debug')->{entries}[0]{trace}, 'debug trace is off by default');
+
+    my $h = harness([fspec('debug', 'trace' => 1)]);
+    $h->op('opname' => 'create', 'reqdata' => { 'name' => 'w1' }, 'query' => { 'q' => 'x' },
+      'body' => { 'name' => 'w1' },
+      'headers' => { 'authorization' => 'Bearer secret', 'x-plain' => 'kept' });
+    my $trace = $h->track('_debug')->{entries}[0]{trace};
+    is($trace->{context}{op}, 'create', 'debug trace context op');
+    is_deeply($trace->{context}{reqdata}, ['name'], 'debug trace context reqdata keys');
+    is($trace->{spec}{method}, 'POST', 'debug trace spec method');
+    is_deeply($trace->{spec}{query}, { 'q' => 'x' }, 'debug trace spec query');
+    is_deeply($trace->{spec}{body}, { 'name' => 'w1' }, 'debug trace spec body');
+    is($trace->{spec}{headers}{authorization}, '[redacted]', 'debug trace spec headers redacted');
+    is($trace->{fetchdef}{method}, 'POST', 'debug trace fetchdef method');
+    like($trace->{fetchdef}{url}, qr/q=x/, 'debug trace fetchdef url');
+    is($trace->{fetchdef}{headers}{'x-plain'}, 'kept', 'debug trace fetchdef headers');
+  }
+
+  {
+    require Data::Dumper;
+    my $field = 'CANARY-PW-j4k8m2n6p0';
+    my $seen = [];
+    my ($server, $calls) = recording_server();
+    my $h = harness([fspec('debug', 'trace' => 1, 'onEntry' => sub { push @$seen, $_[0] })],
+      server => $server);
+    my $data = { 'name' => 'w1', 'password' => $field };
+    $h->op('opname' => 'create', 'reqdata' => $data, 'body' => $data);
+    my $sent = $calls->[0]{fetchdef}{body};
+    ok(defined $sent && !ref $sent && index($sent, $field) >= 0,
+      'debug trace: the transport was handed the field');
+    for my $out ($h->track('_debug')->{entries}, @$seen) {
+      unlike(Data::Dumper->new([$out])->Indent(0)->Terse(1)->Dump, qr/\Q$field\E/,
+        'debug trace: a field under a sensitive name never leaves');
+    }
+    my $fetchdef = $h->track('_debug')->{entries}[0]{trace}{fetchdef};
+    is($fetchdef->{bodySize}, length($sent), 'debug trace: the size of the body sent');
+    ok(!exists $fetchdef->{body}, 'debug trace: no body in the fetch definition');
   }
 }
 else { note('feature "debug" not present in this SDK') }
@@ -881,6 +1125,351 @@ if (has_feature('audit')) {
   }
 }
 else { note('feature "audit" not present in this SDK') }
+
+
+# === file transfers: retry, metrics, audit, validate ===
+
+# A body reader as the binary feature sends one: a coderef answering chunks.
+sub body_reader {
+  my ($text, $seen) = @_;
+  my @left = ($text);
+  return sub { my $c = shift @left; push @$seen, $c if defined $c && $seen; $c };
+}
+
+if (has_feature('retry')) {
+  my $retry = fspec('retry', 'retries' => 3, 'minDelay' => 0, 'jitter' => 0, 'sleep' => sub { });
+
+  {
+    my $reopened = 0;
+    my @sent;
+    my ($server, $calls) = recording_server(sub {
+      my ($n, $def) = @_;
+      my $body = '';
+      while (defined(my $c = $def->{body}->())) { $body .= $c }
+      push @sent, [$body, $def->{body}];
+      return ($n < 3 ? make_response(503) : make_response(200, { 'ok' => 1 }), undef);
+    });
+    my $h = harness([$retry], server => $server);
+    my $res = $h->op('opname' => 'update', 'method' => 'PUT', 'body' => body_reader('abc'),
+      'reopen' => sub { $reopened++; body_reader('abc') });
+    ok($res->{ok}, 'D1: a stream with reopen is retried to success');
+    is($reopened, 2, 'D1: reopen called for each further attempt');
+    is_deeply([map { $_->[0] } @sent], ['abc', 'abc', 'abc'], 'D1: each attempt sent the whole body');
+    my %distinct = map { (Scalar::Util::refaddr($_->[1]) => 1) } @sent;
+    is(scalar keys %distinct, 3, 'D1: each attempt a different stream');
+  }
+
+  {
+    my ($server, $calls) = recording_server(sub { (make_response(503), undef) });
+    my $h = harness([$retry], server => $server);
+    my $res = $h->op('opname' => 'update', 'method' => 'PUT', 'body' => body_reader('abc'));
+    is(scalar @$calls, 1, 'D2: a stream without reopen is sent once');
+    is($res->{error} && $res->{error}->code, 'binary_source_spent', 'D2: binary_source_spent');
+    like("$res->{error}", qr/status 503.*cannot be sent again/, 'D2: message');
+  }
+
+  {
+    my ($server, $calls) = recording_server(sub { (make_response(503), undef) });
+    my $h = harness([$retry], server => $server);
+    my $res = $h->op('opname' => 'create', 'method' => 'POST', 'body' => body_reader('abc'),
+      'reopen' => sub { body_reader('abc') });
+    is(scalar @$calls, 1, 'D3: a POST stream is not retried');
+    is($res->{result}{status}, 503, 'D3: the 503 returned');
+  }
+
+  {
+    my ($server, $calls) = recording_server(sub {
+      ($_[0] < 2 ? make_response(503) : make_response(200, { 'ok' => 1 }), undef);
+    });
+    my $h = harness([$retry], server => $server);
+    my $res = $h->op('opname' => 'create', 'method' => 'POST', 'body' => body_reader('abc'),
+      'reopen' => sub { body_reader('abc') }, 'headers' => { 'Idempotency-Key' => 'k1' });
+    is(scalar @$calls, 2, 'D4: a keyed POST stream is retried');
+    ok($res->{ok}, 'D4: 200');
+  }
+
+  {
+    my ($server, $calls) = recording_server(sub {
+      ($_[0] < 3 ? make_response(503) : make_response(200, { 'ok' => 1 }), undef);
+    });
+    my $h = harness([$retry], server => $server);
+    my $res = $h->op('opname' => 'create', 'method' => 'POST', 'body' => 'abc');
+    is(scalar @$calls, 3, 'D5: a POST of bytes keeps today\'s retry');
+    ok($res->{ok}, 'D5: 200');
+  }
+
+  {
+    my $half = 0;
+    my ($server, $calls) = recording_server(sub {
+      my $res = make_response(200, undef, { 'content-type' => 'audio/wav' });
+      $res->{stream} = sub { die "the body broke after half\n" if $half++; 'half' };
+      return ($res, undef);
+    });
+    my $h = harness([$retry], server => $server);
+    my $res = $h->op('transfer' => 1, 'ctrl' => { 'transfer' => { 'direction' => 'read' } });
+    is(scalar @$calls, 1, 'D6: a download answered 200 is not requested again');
+    my $stream = $res->{ctx}{response}{stream};
+    is($stream->(), 'half', 'D6: the body begins');
+    ok(!eval { $stream->(); 1 }, 'D6: reading the body fails');
+  }
+}
+
+if (has_feature('metrics') && has_feature('audit')) {
+  my $h = harness([fspec('metrics'), fspec('audit')]);
+  $h->op('ctrl' => { 'transfer' => { 'slot' => 'audio', 'direction' => 'read', 'count' => 5 } });
+  $h->op('ctrl' => { 'transfer' => { 'slot' => 'audio', 'direction' => 'read', 'bytes' => 'abc' } });
+  $h->op('opname' => 'update', 'body' => 'abcd',
+    'ctrl' => { 'transfer' => { 'slot' => 'audio', 'direction' => 'write' } });
+  $h->op('opname' => 'list');
+  my $m = $h->track('_metrics');
+  is_deeply($m->{total}{bytes}, { 'read' => 8, 'written' => 4 }, 'E1: total bytes');
+  is_deeply($m->{ops}{'widget.load'}{bytes}, { 'read' => 8, 'written' => 0 }, 'E1: load bytes');
+  ok(!exists $m->{ops}{'widget.list'}{bytes}, 'E1: a bucket that saw no transfer keeps its shape');
+  my $recs = $h->track('_audit')->{records};
+  is_deeply([map { [$_->{slot}, $_->{bytes}] } @$recs[0 .. 2]],
+    [['audio', 5], ['audio', 3], ['audio', 4]], 'E1: audit slot and bytes');
+  ok(!exists $recs->[3]{slot} && !exists $recs->[3]{bytes}, 'E1: a plain op has neither');
+  unlike(Voxgig::Struct::jsonify([$m, $recs]), qr/abcd?"/, 'E1: nothing holds the bytes');
+}
+
+if (has_feature('validate')) {
+  my $spec = { '`$OPEN`' => Voxgig::Struct::JTRUE(), 'title' => '`$STRING`', 'audio' => '`$STRING`' };
+  my $source = VoxgigSolardemoSDK->binary->bytes('RIFF-CANARY', { type => 'audio/wav' });
+  my $lift = ref(VoxgigSolardemoFeatures::make_feature('validate'))->can('_lifted_content');
+  my $lifted = sub {
+    my ($value) = @_;
+    my $payload = { 'title' => 't' };
+    my ($checked, $errs) = $lift->(
+      { 'sources' => { 'audio' => $value } }, $spec, $payload);
+    return ($checked, $errs, $payload);
+  };
+  {
+    my ($checked, $errs, $payload) = $lifted->($source);
+    is_deeply($errs, [], 'F1: a source is file content');
+    is($checked->{audio}, '`$ANY`', 'F1: the field is checked as any');
+    unlike(Voxgig::Struct::jsonify($payload), qr/RIFF-CANARY/, 'F5: the payload holds the description');
+  }
+  {
+    my (undef, $errs) = $lifted->([$source, "\x00\x01", 'text']);
+    is_deeply($errs, [], 'F2: a list of content');
+  }
+  {
+    my (undef, $errs) = $lifted->(7);
+    like(join(';', @$errs), qr/audio to be file content/, 'F3: a number is not content');
+  }
+  {
+    my ($checked, $errs) = $lift->({ 'sources' => {} }, $spec, {});
+    is($checked->{audio}, '`$STRING`', 'F4: nothing lifted keeps the spec');
+  }
+}
+
+
+# === action keys ===
+# A custom action is "$action" in the request argument, and its keys name
+# it: "<entity>.<op>:<action>", most specific first.
+
+{
+  my $AUDIO = { '$action' => 'audio', 'id' => 'e1' };
+  my $RECORD = { 'id' => 'e1' };
+  my $RULES = { 'episode.load' => 'read', 'episode.load:audio' => 'audio' };
+
+  if (has_feature('rbac')) {
+    {
+      my ($server, $calls) = recording_server();
+      my $h = harness([fspec('rbac', 'rules' => $RULES, 'permissions' => ['read'])],
+        server => $server);
+      ok($h->op('entity' => 'episode', 'reqmatch' => $RECORD)->{ok},
+        'action-keys rbac: the record is granted');
+      my $res = $h->op('entity' => 'episode', 'reqmatch' => $AUDIO);
+      is($res->{error}{code}, 'rbac_denied', 'action-keys rbac: the action is refused');
+      like($res->{error}{msg}, qr/operation "load:audio"/, 'action-keys rbac: the refusal names the action');
+      is(scalar @$calls, 1, 'action-keys rbac: the refused action sends nothing');
+      is($h->track('_rbac')->{last}{action}, 'audio', 'action-keys rbac: last names the action');
+    }
+
+    {
+      my $h = harness([fspec('rbac', 'rules' => $RULES, 'permissions' => ['audio'])]);
+      is($h->op('entity' => 'episode', 'reqmatch' => $RECORD)->{error}{code}, 'rbac_denied',
+        'action-keys rbac: the record is refused');
+      ok(!exists $h->track('_rbac')->{last}{action}, 'action-keys rbac: a plain last has no action');
+      ok($h->op('entity' => 'episode', 'reqmatch' => $AUDIO)->{ok},
+        'action-keys rbac: the action is granted');
+    }
+
+    {
+      my $h = harness([fspec('rbac', 'rules' => { 'episode.load' => 'read' }, 'permissions' => [])]);
+      is($h->op('entity' => 'episode', 'reqmatch' => $AUDIO)->{error}{code}, 'rbac_denied',
+        'action-keys rbac: with no action rule an action falls back to its operation');
+    }
+
+    {
+      my $h = harness([fspec('rbac', 'rules' => { 'episode.create:upload' => 'write' }, 'permissions' => [])]);
+      my $upload = { '$action' => 'upload' };
+      is($h->op('opname' => 'create', 'entity' => 'episode', 'reqdata' => $upload)->{error}{code},
+        'rbac_denied', 'action-keys rbac: a data op reads its action from reqdata');
+      ok($h->op('opname' => 'create', 'entity' => 'episode', 'reqmatch' => $upload)->{ok},
+        'action-keys rbac: a data op ignores reqmatch');
+    }
+  }
+
+  if (has_feature('metrics')) {
+    my $h = harness([fspec('metrics')]);
+    $h->op('entity' => 'episode', 'reqmatch' => $RECORD);
+    $h->op('entity' => 'episode', 'reqmatch' => $AUDIO);
+    $h->op('entity' => 'episode', 'reqmatch' => $AUDIO);
+    my $m = $h->track('_metrics');
+    is($m->{total}{count}, 3, 'action-keys metrics: total counts both');
+    is($m->{ops}{'episode.load'}{count}, 1, 'action-keys metrics: the operation');
+    is($m->{ops}{'episode.load:audio'}{count}, 2, 'action-keys metrics: the action apart');
+  }
+
+  if (has_feature('audit')) {
+    my $h = harness([fspec('audit')]);
+    $h->op('entity' => 'episode', 'reqmatch' => $RECORD);
+    $h->op('entity' => 'episode', 'reqmatch' => $AUDIO);
+    my $recs = $h->track('_audit')->{records};
+    ok(!exists $recs->[0]{action}, 'action-keys audit: a plain record has no action');
+    is($recs->[0]{op}, 'load', 'action-keys audit: plain op');
+    is($recs->[1]{action}, 'audio', 'action-keys audit: a record names its action');
+    is($recs->[1]{op}, 'load', 'action-keys audit: action op');
+  }
+
+  if (has_feature('cost')) {
+    {
+      my $sink = [];
+      my $h = harness([fspec('cost',
+        'rates' => { 'episode.load' => 1, 'episode.load:audio' => 5 },
+        'sink' => sub { push @$sink, $_[0] })]);
+      $h->op('entity' => 'episode', 'reqmatch' => $RECORD);
+      $h->op('entity' => 'episode', 'reqmatch' => $AUDIO);
+      my $cost = $h->track('_cost');
+      is($cost->{total}{amount}, 6, 'action-keys cost: total');
+      is_deeply($cost->{ops}{'episode.load'}, { 'calls' => 1, 'amount' => 1 },
+        'action-keys cost: the operation');
+      is_deeply($cost->{ops}{'episode.load:audio'}, { 'calls' => 1, 'amount' => 5 },
+        'action-keys cost: the action apart');
+      ok(!exists $sink->[0]{action}, 'action-keys cost: a plain record has no action');
+      is($sink->[1]{action}, 'audio', 'action-keys cost: a record names its action');
+      is($cost->{last}{action}, 'audio', 'action-keys cost: last names the action');
+    }
+
+    {
+      my $h = harness([fspec('cost', 'rates' => { 'episode.load' => 2, '*' => 9 })]);
+      $h->op('entity' => 'episode', 'reqmatch' => $AUDIO);
+      is_deeply($h->track('_cost')->{ops}{'episode.load:audio'}, { 'calls' => 1, 'amount' => 2 },
+        'action-keys cost: an action with no rate of its own takes its operation\'s');
+    }
+  }
+
+  # An action is the caller's own string, so what a consumer reads of it is
+  # cleaned; the rule or rate it names still matches the raw action.
+  my $SECRET = 'CANARY-ACTION-k9x2m7q4p1';
+  my $SECRET_REQ = { '$action' => $SECRET, 'id' => 'e1' };
+
+  if (has_feature('rbac')) {
+    my $h = harness([fspec('rbac', 'rules' => { "episode.load:$SECRET" => 'never' }, 'permissions' => [])]);
+    $h->register_secret($SECRET);
+    is($h->op('entity' => 'episode', 'reqmatch' => $SECRET_REQ)->{error}{code}, 'rbac_denied',
+      'action-keys rbac: a rule keyed on a secret action still decides');
+    my $last = $h->track('_rbac')->{last};
+    is($last->{action}, '[redacted]', 'action-keys rbac: a secret action is cleaned in its record');
+    ok(!grep({ defined $_ && !ref $_ && index($_, $SECRET) >= 0 } values %$last),
+      'action-keys rbac: the record holds no secret');
+  }
+
+  if (has_feature('metrics')) {
+    {
+      my $h = harness([fspec('metrics')]);
+      $h->register_secret($SECRET);
+      $h->op('entity' => 'episode', 'reqmatch' => $SECRET_REQ);
+      $h->op('entity' => 'episode', 'reqmatch' => $AUDIO);
+      my $ops = $h->track('_metrics')->{ops};
+      ok(!grep({ index($_, $SECRET) >= 0 } keys %$ops),
+        'action-keys metrics: no bucket name holds a secret action: ' . join(', ', sort keys %$ops));
+      is($ops->{'episode.load:[redacted]'}{count}, 1, 'action-keys metrics: the secret action is filed cleaned');
+      is($ops->{'episode.load:audio'}{count}, 1, 'action-keys metrics: a plain action is filed as before');
+    }
+
+    {
+      my $h = harness([fspec('metrics')]);
+      $h->register_secret($SECRET)->{active} = 0;
+      $h->op('entity' => 'episode', 'reqmatch' => $SECRET_REQ);
+      is($h->track('_metrics')->{ops}{"episode.load:$SECRET"}{count}, 1,
+        'action-keys metrics: with clean off the action stays raw');
+    }
+  }
+
+  if (has_feature('rbac') && has_feature('metrics') && has_feature('cost')) {
+    my $h = harness([
+      fspec('rbac', 'rules' => { 'episode.load:audio' => 'read' }, 'permissions' => ['read']),
+      fspec('metrics'),
+      fspec('cost', 'rates' => { 'episode.load:audio' => 3 }),
+    ]);
+    push @{ $h->clean_config->{keys} }, 'action';
+    ok($h->op('entity' => 'episode', 'reqmatch' => $AUDIO)->{ok},
+      'action-keys: a sensitive action key leaves the rule matching');
+    is($h->track('_rbac')->{last}{action}, '[redacted]', 'action-keys rbac: a sensitive action key masks the record');
+    is_deeply([keys %{ $h->track('_metrics')->{ops} }], ['episode.load:[redacted]'],
+      'action-keys metrics: a sensitive action key masks the bucket name');
+    is_deeply($h->track('_cost')->{ops}, { 'episode.load:[redacted]' => { 'calls' => 1, 'amount' => 3 } },
+      'action-keys cost: a sensitive action key masks the bucket name');
+  }
+
+  if (has_feature('cost')) {
+    my $h = harness([fspec('cost', 'rates' => { "episode.load:$SECRET" => 5, 'episode.load' => 1 })]);
+    $h->register_secret($SECRET);
+    $h->op('entity' => 'episode', 'reqmatch' => $SECRET_REQ);
+    $h->op('entity' => 'episode', 'reqmatch' => $AUDIO);
+    my $ops = $h->track('_cost')->{ops};
+    ok(!grep({ index($_, $SECRET) >= 0 } keys %$ops),
+      'action-keys cost: no bucket name holds a secret action: ' . join(', ', sort keys %$ops));
+    is_deeply($ops->{'episode.load:[redacted]'}, { 'calls' => 1, 'amount' => 5 },
+      'action-keys cost: a rate keyed on a secret action still prices it, filed cleaned');
+    is_deeply($ops->{'episode.load:audio'}, { 'calls' => 1, 'amount' => 1 },
+      'action-keys cost: a plain action is filed as before');
+  }
+}
+
+
+# === per-call state ===
+
+{
+  my @names = grep { has_feature($_) } qw(audit debug telemetry metrics cost);
+  if (has_feature('netsim') && @names) {
+    my $h = harness([fspec('netsim', 'failEvery' => 2, 'failStatus' => 500),
+      map { fspec($_) } @names]);
+    $h->op('path' => "/w/$_") for 1 .. 20;
+    for my $name (@names) {
+      my $f = $h->feature($name);
+      for my $table (qw(seen entries spans starts pending)) {
+        next unless ref($f->{$table}) eq 'HASH';
+        is(scalar(keys %{ $f->{$table} }), 0,
+          "$name $table holds no call after 20 calls");
+      }
+    }
+    is(scalar @{ $h->track('_audit')->{records} }, 20, 'audit records every one of 20 calls')
+      if grep { 'audit' eq $_ } @names;
+  }
+}
+
+# === one call, one id ===
+
+if (has_feature('telemetry') && has_feature('debug') && has_feature('audit')) {
+  my $h = harness([fspec('telemetry'), fspec('debug'), fspec('audit')]);
+  $h->op;
+  $h->op('opname' => 'list');
+  my $ids = sub { [map { $_->{correlationId} } @{ $_[0] }] };
+  my $calls = $ids->($h->track('_audit')->{records});
+  is(scalar @$calls, 2, 'telemetry, debug and audit: two calls audited');
+  is(scalar(grep { defined $_ && !ref $_ && '' ne $_ } @$calls), 2,
+    'telemetry, debug and audit: each call id is a non-empty string');
+  isnt($calls->[0], $calls->[1], 'telemetry, debug and audit: each call has its own id');
+  is_deeply($ids->($h->track('_telemetry')->{spans}), $calls,
+    'telemetry, debug and audit: spans carry the call ids');
+  is_deeply($ids->($h->track('_debug')->{entries}), $calls,
+    'telemetry, debug and audit: debug entries carry the call ids');
+}
+else { note('feature "telemetry", "debug" or "audit" not present in this SDK') }
 
 
 # === clienttrack ===

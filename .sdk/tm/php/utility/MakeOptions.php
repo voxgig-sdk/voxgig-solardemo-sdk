@@ -4,9 +4,22 @@ declare(strict_types=1);
 // VoxgigSolardemo SDK utility: make_options
 
 require_once __DIR__ . '/../core/Helpers.php';
+require_once __DIR__ . '/Option.php';
 
 class VoxgigSolardemoMakeOptions
 {
+    private const CLEAN = ['active', 'keys', 'values', 'mask', 'hint', 'min'];
+
+    // The auth options a scheme sets, by the key after `auth.` in each option's id.
+    private const SCHEME_AUTH = ['prefix', 'name'];
+
+    // The secrets feature supplies the credential at the transport, after the
+    // construction check and the auth step.
+    public static function secrets_active(mixed $options): bool
+    {
+        return VoxgigSolardemoOption::secretsActive((object)['options' => $options]);
+    }
+
     private static function to_array_deep(mixed $val): mixed
     {
         if ($val instanceof \Closure) {
@@ -25,156 +38,298 @@ class VoxgigSolardemoMakeOptions
         return $val;
     }
 
+    // The model's options for a feature sit beneath the caller's, key by key: a
+    // key the caller sets replaces the default whole, so a list is never merged.
+    private static function feature_defaults(mixed $cfgfeature, mixed $feature): ?array
+    {
+        if (null !== $feature && !is_array($feature)) {
+            return null;
+        }
+        $out = $feature ?? [];
+        foreach (is_array($cfgfeature) ? $cfgfeature : [] as $name => $fdef) {
+            $dflt = is_array($fdef) ? ($fdef['options'] ?? null) : null;
+            $given = $out[$name] ?? null;
+            if (!is_array($dflt) || (null === $given && true !== ($dflt['active'] ?? null))
+                || (null !== $given && !is_array($given))) {
+                continue;
+            }
+            $out[$name] = self::overlay(self::to_array_deep(\Voxgig\Struct\Struct::clone($dflt)), $given ?? []);
+        }
+        return $out;
+    }
+
+    // The over values on base: maps merge at every depth, and anything else, a
+    // list among them, replaces what is beneath it.
+    private static function overlay(mixed $base, mixed $over): mixed
+    {
+        // An empty array over a map is an empty map, which adds nothing.
+        if ([] === $over && self::is_map($base)) {
+            return $base;
+        }
+        if (!self::is_map($base) || !self::is_map($over)) {
+            return $over;
+        }
+        $base = $base instanceof \stdClass ? get_object_vars($base) : $base;
+        foreach ($over instanceof \stdClass ? get_object_vars($over) : $over as $key => $val) {
+            $base[$key] = self::overlay($base[$key] ?? null, $val);
+        }
+        return $base;
+    }
+
+    // An empty array is a list here: an empty map has already become an object.
+    private static function is_map(mixed $val): bool
+    {
+        return $val instanceof \stdClass || (is_array($val) && [] !== $val && !array_is_list($val));
+    }
+
+    // The caller's scheme, else the named server's, else the default server's
+    // where the caller gave no base, else the primary.
+    private static function auth_scheme(VoxgigSolardemoContext $ctx, VoxgigSolardemoContext $cleanctx,
+        array $config, mixed $given, string $sdkname): ?array
+    {
+        $maps = function (mixed $list): array {
+            $list = self::to_array_deep($list);
+            return array_values(array_filter(is_array($list) ? $list : [], 'is_array'));
+        };
+        $schemes = $maps($config['schemes'] ?? null);
+        if (false === self::read($given, 'auth.active') || empty($schemes)) {
+            return null;
+        }
+
+        $servers = $maps($config['servers'] ?? null);
+        $named = self::read($given, 'server.name');
+        $givenbase = self::read($given, 'base');
+        $server = null;
+        if (is_string($named)) {
+            foreach ($servers as $s) {
+                if ($named === ($s['name'] ?? null)) {
+                    $server = $s;
+                    break;
+                }
+            }
+        } elseif (!is_string($givenbase) || '' === $givenbase) {
+            $server = $servers[0] ?? null;
+        }
+        $asked = self::read($given, 'auth.scheme');
+        $name = is_string($asked) && '' !== $asked ? $asked : ($server['scheme'] ?? null);
+        if (!is_string($name) || '' === $name) {
+            return $schemes[0];
+        }
+
+        // A declared name, else a kind exactly one scheme has.
+        $found = null;
+        $kinded = [];
+        $names = [];
+        foreach ($schemes as $s) {
+            if (null === $found && $name === ($s['name'] ?? null)) {
+                $found = $s;
+            }
+            if ($name === ($s['kind'] ?? null)) {
+                $kinded[] = $s;
+            }
+            if ('' !== (string)($s['name'] ?? '')) {
+                $names[] = (string)$s['name'];
+            }
+        }
+        if (null === $found && 1 === count($kinded)) {
+            $found = $kinded[0];
+        }
+        if (null === $found && 1 < count($kinded)) {
+            throw VoxgigSolardemoClean::call($cleanctx, $ctx->make_error('scheme_ambiguous',
+                $sdkname . ': the API declares ' . count($kinded) . " '" . $name .
+                "' schemes: name one of " . implode(', ', array_map(
+                    fn ($s) => (string)($s['name'] ?? ''), $kinded))));
+        }
+        if (null === $found) {
+            throw VoxgigSolardemoClean::call($cleanctx, $ctx->make_error('scheme_unknown',
+                $sdkname . ": no auth scheme is named '" . $name . "': the API declares " .
+                (empty($names) ? 'none' : implode(', ', $names))));
+        }
+
+        // prepare_auth places a credential where the primary scheme does, and nowhere else.
+        $where = function (mixed $auth): string {
+            $in = is_array($auth) ? ($auth['in'] ?? null) : null;
+            return is_string($in) && '' !== $in ? $in : 'header';
+        };
+        $primary = $where($schemes[0]['auth'] ?? null);
+        if ('hmac' !== ($found['kind'] ?? null) && $where($found['auth'] ?? null) !== $primary) {
+            throw VoxgigSolardemoClean::call($cleanctx, $ctx->make_error('scheme_placement',
+                $sdkname . ": the auth scheme '" . $name . "' sends its credential in the " .
+                $where($found['auth'] ?? null) . ', and this client places one in the ' . $primary));
+        }
+
+        return $found;
+    }
+
+    // A copy of the config's options with the primary's auth options replaced by
+    // the scheme's, each at its option's path.
+    private static function scheme_auth(array $cfgopts, array $auth): array
+    {
+        foreach (self::SCHEME_AUTH as $key) {
+            $path = VoxgigSolardemoOption::path('auth.' . $key);
+            if (array_key_exists($key, $auth)) {
+                self::place($cfgopts, $path, $auth[$key]);
+            } else {
+                $cfgopts = self::without($cfgopts, $path);
+            }
+        }
+        return $cfgopts;
+    }
+
+    // The spec less the optional entries the options leave out, one per set:
+    // validating their alternatives is the bulk of a client's construction.
+    private static array $given_optspec = [];
+
+    private static function given_optspec(mixed $optspec, mixed $opts): mixed
+    {
+        $fpath = VoxgigSolardemoOption::path('feature');
+        $top = self::unused_optional($optspec, $opts);
+        $named = self::unused_optional(self::walk($optspec, $fpath), self::walk($opts, $fpath));
+        if ([] === $top && [] === $named) {
+            return $optspec;
+        }
+        $key = implode("\0", $top) . "\1" . implode("\0", $named);
+        if (!isset(self::$given_optspec[$key])) {
+            $spec = \Voxgig\Struct\Struct::clone($optspec);
+            foreach ($top as $name) {
+                $spec = \Voxgig\Struct\Struct::delprop($spec, $name);
+            }
+            if ([] !== $named) {
+                $feature = self::walk($spec, $fpath);
+                foreach ($named as $name) {
+                    $feature = \Voxgig\Struct\Struct::delprop($feature, $name);
+                }
+                // Not Struct::setprop: on an array it calls ctype_digit, which
+                // `php -n` lacks where ctype is a shared extension.
+                self::place($spec, $fpath, $feature);
+            }
+            self::$given_optspec[$key] = $spec;
+        }
+        return self::$given_optspec[$key];
+    }
+
+    // An absent value gives no keys. A map spec left with no named key validates
+    // as open, unless its `$CHILD` names every given key anyway.
+    private static function unused_optional(mixed $spec, mixed $given): array
+    {
+        $given = $given ?? new \stdClass();
+        if (!\Voxgig\Struct\Struct::ismap($spec) || !\Voxgig\Struct\Struct::ismap($given)) {
+            return [];
+        }
+        $names = \Voxgig\Struct\Struct::keysof($given);
+        $keys = \Voxgig\Struct\Struct::keysof($spec);
+        $drop = array_values(array_filter($keys, fn ($key) => !str_contains((string)$key, '$')
+            && !in_array($key, $names, true)
+            && self::optional_entry(\Voxgig\Struct\Struct::getprop($spec, $key))));
+        $named = [] !== array_filter($keys, fn ($key) => !str_contains((string)$key, '$')
+            && !in_array($key, $drop, true));
+        return $named || \Voxgig\Struct\Struct::haskey($spec, '`$CHILD`') ? $drop : [];
+    }
+
+    // [`$NOF`, {min: 1}, ..., `$NIL`]: an absent value passes it and stays absent.
+    private static function optional_entry(mixed $spec): bool
+    {
+        $count = \Voxgig\Struct\Struct::getelem($spec, 1);
+        $least = \Voxgig\Struct\Struct::getprop($count, 'min');
+        return \Voxgig\Struct\Struct::islist($spec)
+            && '`$NOF`' === \Voxgig\Struct\Struct::getelem($spec, 0)
+            && '`$NIL`' === \Voxgig\Struct\Struct::getelem($spec, -1)
+            && \Voxgig\Struct\Struct::ismap($count)
+            && 1 === count(\Voxgig\Struct\Struct::keysof($count))
+            && (1 === $least || 1.0 === $least);
+    }
+
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @return array<string, mixed>
+     */
     public static function call(VoxgigSolardemoContext $ctx): array
     {
-        $options = $ctx->options ?? [];
-
-        // THE OPTION SPEC IS GENERATED, NOT WRITTEN HERE.
-        //
-        // `VoxgigSolardemoSchema::optspec()` is built from the model:
-        // `main.kit.optspec` for the standard options, plus one entry per
-        // feature this target carries, taken from that feature's own
-        // `config.options` / `config.optspec`. Editing this file to add an
-        // option would put it back where it was — one of twenty
-        // hand-maintained copies of a schema nothing cross-checked — so add
-        // it to the model instead and every ported target validates it.
-        //
-        // Required explicitly rather than left to the classmap: the generated
-        // SDK is exercised (README examples, the compile checks) without a
-        // dumped composer autoload.
+        // Required here, not left to a classmap: the generated SDK also runs
+        // without a dumped composer autoload.
         require_once __DIR__ . '/../schema.php';
         require_once __DIR__ . '/../core/Context.php';
         require_once __DIR__ . '/Fetcher.php';
+
+        // The option spec is generated from the option records and each
+        // feature's own options: an option is added to the model, never here.
         $optspec = VoxgigSolardemoSchema::optspec();
 
+        $options = $ctx->options ?? [];
         $config = $ctx->config ?? [];
-        $cfgopts = isset($config['options']) && is_array($config['options']) ? $config['options'] : [];
+        $cfgopts = is_array($config['options'] ?? null) ? $config['options'] : [];
 
-        // The secret registry exists BEFORE validation, fed from the raw
-        // input, so the constructor's own rejection of a mistyped credential
-        // is clean too.
-        $block = function (mixed $clean): array {
-            return is_object($clean) ? get_object_vars($clean) : (is_array($clean) ? $clean : []);
-        };
-        $rawclean = $block($options['clean'] ?? null);
-        $cfgclean = $block($cfgopts['clean'] ?? null);
-        $specclean = $block(\Voxgig\Struct\Struct::getprop($optspec, 'clean'));
-        $cleancfg = VoxgigSolardemoClean::config(array_merge($specclean, $cfgclean, $rawclean));
-        $cleanctx = new VoxgigSolardemoContext([
-            'options' => ['__derived__' => ['clean' => $cleancfg]],
-        ], null);
-        $rawopts = is_object($options) ? get_object_vars($options)
-            : (is_array($options) ? $options : []);
-        unset($rawopts['clean']);
-        VoxgigSolardemoClean::add_options($cleanctx, $rawopts);
-        foreach ([$cfgclean, $rawclean] as $source) {
-            foreach (VoxgigSolardemoClean::splitvalues($source['values'] ?? null) as $raw) {
-                VoxgigSolardemoClean::add($cleanctx, $raw);
-            }
+        $sdkname = \Voxgig\Struct\Struct::getpath($config, 'main.name');
+        if (!is_string($sdkname) || $sdkname === '') {
+            $sdkname = 'SDK';
         }
-
-        // Merge custom utility overrides.
-        //
-        // A key naming a real utility member REPLACES it; anything else is
-        // attached as a custom extra. This mirrors ts, where the utility is an
-        // open object and one setprop does both.
-        //
-        // Without the replace half this was a no-op: every entry went to
-        // `utility->custom`, which nothing reads, so a caller passing
-        // `'utility' => ['fetcher' => $myTransport]` - the documented way to
-        // script the transport, and the seam the shared feature corpus runs
-        // on - was silently ignored while ts and js honoured it.
-        //
-        // Option keys are camelCase, as ts spells them; members here are
-        // snake_case. Converting rather than listing keeps the mapping to one
-        // rule, so a utility added later is overridable without touching this.
-        $custom_utils = \Voxgig\Struct\Struct::getprop($options, 'utility');
-        if ((is_array($custom_utils) || is_object($custom_utils)) && $ctx->utility) {
-            $utility = $ctx->utility;
-            foreach ((array)$custom_utils as $k => $v) {
-                // Public utility names are camelCase and carry no underscore,
-                // so an underscore means the caller named something of their
-                // own - possibly the INTERNAL spelling of a real member.
-                // `make_error` must stay an extension in `custom`; replacing
-                // the pipeline function with it (ts, js and go all keep it)
-                // would break the error path on the next request, silently.
-                $public_name = false === strpos((string)$k, '_');
-                $member = strtolower(preg_replace('/([A-Z])/', '_$1', (string)$k));
-                if ($public_name && 'custom' !== $member
-                    && property_exists($utility, $member)) {
-                    $utility->$member = $v;
-                } else {
-                    $utility->custom[$k] = $v;
-                }
-            }
-        }
-
-        // Preserve system.fetch before merge/validate.
-        $sys_fetch = VoxgigSolardemoFetcher::systemFetch($options);
 
         // Feature INSTANCES supplied at construction (the station adopt path)
-        // are consumed by the constructor's feature-add loop straight from the
-        // RAW construction options - extend is consumed exactly once, at
-        // construction. Strip it here so it never enters the cloned option
-        // map: Struct::clone flattens arbitrary objects, and options_map()
-        // re-clones $this->options on every request.
-        if (isset($options['extend'])) {
-            unset($options['extend']);
-        }
-
-        // The station feature's binding handle and caller opts are live
-        // values (connect/adopt/st->options() plant them): hold them aside so
-        // the clone below cannot flatten them, and reattach after validate.
-        $station_handle = null;
-        $station_caller = null;
-        $station_has_caller = false;
-        if (is_array($options['feature']['station'] ?? null)) {
-            if (is_object($options['feature']['station']['station'] ?? null)) {
-                $station_handle = $options['feature']['station']['station'];
-                unset($options['feature']['station']['station']);
+        // go to the table as given: Struct::clone flattens arbitrary objects.
+        // A retired extend stays, to be refused below.
+        $xentry = VoxgigSolardemoOption::entry('extend');
+        $extend = null;
+        if (null !== $xentry && true === $xentry['active']) {
+            $extend = self::walk($options, $xentry['path']);
+            if (null !== $extend) {
+                $options = self::without($options, $xentry['path']);
             }
-            if (array_key_exists('calleropts', $options['feature']['station'])) {
-                $station_caller = $options['feature']['station']['calleropts'];
-                $station_has_caller = true;
-                unset($options['feature']['station']['calleropts']);
+        }
+        $extended = [];
+        foreach (is_array($extend) ? $extend : [] as $ef) {
+            if (is_object($ef) && method_exists($ef, 'get_name')) {
+                $extended[] = $ef->get_name();
             }
         }
 
-        // `auth: null` is the documented way to disable auth outright, and
-        // prepareAuth honours it before it ever reads the apikey. It cannot
-        // survive validate: depending on the struct port a stored null is
-        // either REPLACED by the optspec default - transmitting the
-        // credential the caller withheld - or REJECTED outright. Withhold the
-        // key for validate, then put the null back. Same fix as ts/js/go
-        // makeOptions.
-        //
-        // Suppliedness cannot be recovered after validate, hence here, and it
-        // must tell an ABSENT auth from a present null: array_key_exists
-        // rather than isset, which is false for both.
-        $authsuppressed = is_array($options)
-            && array_key_exists('auth', $options)
-            && null === $options['auth'];
+        // The station feature's binding handle and caller opts are live values,
+        // held aside from the clone and validation, then put back.
+        $held = [];
+        foreach (['station', 'calleropts'] as $key) {
+            $path = VoxgigSolardemoOption::featurePath('station', $key);
+            if (self::present($options, $path)
+                && ('calleropts' === $key || is_object(self::walk($options, $path)))) {
+                $held[$path] = self::walk($options, $path);
+                $options = self::without($options, $path);
+            }
+        }
 
-        $opts = \Voxgig\Struct\Struct::clone($options);
-        $opts = self::to_array_deep($opts);
+        $given = $options;
+        $opts = self::to_array_deep(\Voxgig\Struct\Struct::clone($options));
         if (!is_array($opts)) {
             $opts = [];
         }
 
-        if ($authsuppressed) {
-            unset($opts['auth']);
+        // Registered BEFORE validation, so refusing a mistyped credential is
+        // clean too. A setting of another type than its default's is left to
+        // validation to refuse.
+        $cleandefaults = VoxgigSolardemoClean::defaults();
+        $cleanopts = $cleandefaults;
+        foreach ([$cfgopts, $opts] as $layer) {
+            foreach ($cleandefaults as $key => $dflt) {
+                $val = self::read($layer, 'clean.' . $key);
+                if (null !== $val && VoxgigSolardemoOption::kindOf($val) === VoxgigSolardemoOption::kindOf($dflt)) {
+                    $cleanopts[$key] = $val;
+                }
+            }
+        }
+        $cleancfg = VoxgigSolardemoClean::config($cleanopts);
+        $cleanctx = new VoxgigSolardemoContext(['cleancfg' => $cleancfg], null);
+        self::add_settings($cleanctx, $opts);
+        foreach ([self::read($cfgopts, 'clean.values'), self::read($opts, 'clean.values')] as $values) {
+            foreach (VoxgigSolardemoClean::clean_values($values) as $raw) {
+                VoxgigSolardemoClean::add($cleanctx, $raw);
+            }
         }
 
-        // Feature add-order. options['feature'] may be given as an ordered LIST
-        // of ['name'=>..., 'active'=>..., ...] entries (the list position IS the
-        // order in which features are added), or as a ['name'=>[opts]] map.
-        // Normalize a list to a map (so merge/validate/init are unchanged) and
-        // remember the explicit order; a map defaults to test-first so the
-        // `test` mock transport is installed as the base of the wrapper chain.
+        // The feature option may be an ordered LIST of entries, whose position
+        // is the add-order, or a map. A list becomes a map and its order is kept.
+        $fpath = VoxgigSolardemoOption::path('feature');
         $featureorder = [];
-        if (isset($opts['feature']) && is_array($opts['feature']) && array_is_list($opts['feature'])) {
+        $flist = self::walk($opts, $fpath);
+        if (is_array($flist) && array_is_list($flist)) {
             $fmap = [];
-            foreach ($opts['feature'] as $entry) {
+            foreach ($flist as $entry) {
                 if (!is_array($entry)) {
                     continue;
                 }
@@ -187,71 +342,148 @@ class VoxgigSolardemoMakeOptions
                 $fmap[$name] = $fopts;
                 $featureorder[] = $name;
             }
-            $opts['feature'] = $fmap;
+            self::place($opts, $fpath, $fmap);
+        }
+        self::add_secrets($cleanctx, $opts);
+
+        // Refused before validation: an option in a former form, at a former
+        // path, retired, or a credential no scheme reads, saying why.
+        $refused = VoxgigSolardemoOption::refusedOption($opts);
+        if (null !== $refused) {
+            throw VoxgigSolardemoClean::call($cleanctx, $ctx->make_error($refused['code'],
+                $sdkname . ': the ' . $refused['at'] . ' option ' . $refused['text']));
         }
 
-        // Empty [] would be treated as a list and clobber the map under merge;
-        // substitute an empty stdClass to preserve map semantics.
-        $cfgopts = VoxgigSolardemoHelpers::empty_maps($cfgopts, $optspec);
-        $opts = VoxgigSolardemoHelpers::empty_maps($opts, $optspec);
-        $cfgopts_merge = empty($cfgopts) ? new \stdClass() : $cfgopts;
-        $opts_merge = empty($opts) ? new \stdClass() : $opts;
-        $merged = \Voxgig\Struct\Struct::merge([(object)[], $cfgopts_merge, $opts_merge]);
+        // Either switch puts the client in test mode; the mock transport is on
+        // unless the caller switched the feature off itself.
+        $testpath = VoxgigSolardemoOption::featurePath('test', 'active');
+        if (true === self::read($opts, 'test.active') && isset($config['feature']['test'])
+            && !self::present($opts, $testpath)) {
+            self::place($opts, $testpath, true);
+        }
+
+        $fdefaults = self::feature_defaults($config['feature'] ?? null, self::walk($opts, $fpath));
+        if (null !== $fdefaults) {
+            self::place($opts, $fpath, $fdefaults);
+        }
+
+        // The chosen scheme's auth options sit beneath the caller's, as the primary's do.
+        $scheme = self::auth_scheme($ctx, $cleanctx, is_array($config) ? $config : [],
+            $given, $sdkname);
+        if (is_array($scheme['auth'] ?? null)) {
+            $cfgopts = self::scheme_auth($cfgopts, $scheme['auth']);
+        }
+
+        // A key naming a real utility member REPLACES it; anything else is
+        // attached as a custom extra. Option keys are camelCase, as ts spells
+        // them, and members snake_case; a key with an underscore is the
+        // caller's own name, so `make_error` stays an extension in `custom`.
+        $custom_utils = self::read($given, 'utility');
+        if ((is_array($custom_utils) || is_object($custom_utils)) && $ctx->utility) {
+            $utility = $ctx->utility;
+            foreach ((array)$custom_utils as $k => $v) {
+                $public_name = false === strpos((string)$k, '_');
+                $member = strtolower(preg_replace('/([A-Z])/', '_$1', (string)$k));
+                if ($public_name && 'custom' !== $member
+                    && property_exists($utility, $member)) {
+                    $utility->$member = $v;
+                } else {
+                    $utility->custom[$k] = $v;
+                }
+            }
+        }
+
+        $sys_fetch = self::read($given, 'system.fetch');
+
+        // An empty [] reads as a list and would clobber a map under merge.
+        $merged = self::overlay(VoxgigSolardemoHelpers::empty_maps($cfgopts, $optspec),
+            VoxgigSolardemoHelpers::empty_maps($opts, $optspec));
+        $merged = self::is_map($merged) ? $merged : [];
+        foreach (self::typed() as $entry) {
+            if (!self::present($merged, $entry['path'])) {
+                self::place($merged, $entry['path'], $entry['default']);
+            }
+        }
+        self::add_secrets($cleanctx, $merged);
         try {
-            $validated = \Voxgig\Struct\Struct::validate($merged, $optspec);
+            $validated = \Voxgig\Struct\Struct::validate([] === $merged ? new \stdClass() : $merged,
+                self::given_optspec($optspec, $merged));
         } catch (\Throwable $err) {
-            VoxgigSolardemoClean::call($cleanctx, $err);
-            throw $err;
+            // The message quotes the offending value.
+            throw VoxgigSolardemoClean::call($cleanctx, $ctx->make_error('options_invalid', $err->getMessage()));
         }
         $opts = self::to_array_deep($validated);
         if (!is_array($opts)) {
             $opts = [];
         }
 
-        // Restore the suppression the optspec default would otherwise erase.
-        if ($authsuppressed) {
-            $opts['auth'] = null;
+        if ($sys_fetch) {
+            self::place($opts, VoxgigSolardemoOption::path('system.fetch'), $sys_fetch);
         }
 
-        // Reattach the station binding handle held aside above (the feature
-        // optspec is `$OPEN`, so the extra keys are legal; they were only
-        // kept out of the clone/validate round-trip).
-        if (null !== $station_handle || $station_has_caller) {
-            if (!is_array($opts['feature'] ?? null)) {
-                $opts['feature'] = [];
-            }
-            if (!is_array($opts['feature']['station'] ?? null)) {
-                $opts['feature']['station'] = [];
-            }
-            if (null !== $station_handle) {
-                $opts['feature']['station']['station'] = $station_handle;
-            }
-            if ($station_has_caller) {
-                $opts['feature']['station']['calleropts'] = $station_caller;
+        foreach ($held as $path => $val) {
+            self::place($opts, $path, $val);
+        }
+
+        $authoff = false === self::read($opts, 'auth.active');
+
+        $testmode = true === self::read($opts, 'test.active')
+            || true === self::read($opts, 'feature.test.active');
+
+        foreach ($testmode ? [] : VoxgigSolardemoSchema::option() as $entry) {
+            $val = self::walk($opts, $entry['path']);
+            if (true === $entry['required'] && (null === $val || '' === $val)) {
+                throw VoxgigSolardemoClean::call($cleanctx, $ctx->make_error('option_required',
+                    $sdkname . ': the ' . $entry['path'] . ' option is required'));
             }
         }
 
-        // Resolve a templated base URL (e.g. https://{tenant_id}.hanko.io).
-        // Every placeholder must resolve to a non-empty value: from
-        // $options['server'] (user), else the config default. A placeholder
-        // that resolves to '' is a construction ERROR in live mode — the URL
-        // cannot work — but in test mode substitutes the deterministic value
-        // "test-<name>" so offline tests need no configuration.
-        $base = $opts['base'] ?? null;
+        // A server named by the caller gives the base URL, unless the caller
+        // gave one, and its variables' defaults, beneath the caller's.
+        $named = self::read($given, 'server.name');
+        $givenbase = self::read($given, 'base');
+        $variables = self::read($opts, 'server.variable');
+        if (is_string($named)) {
+            $found = null;
+            $names = [];
+            $servers = \Voxgig\Struct\Struct::getprop($config, 'servers');
+            foreach (is_array($servers) ? $servers : [] as $s) {
+                $s = is_object($s) ? get_object_vars($s) : $s;
+                if (is_array($s) && is_string($s['name'] ?? null)) {
+                    $names[] = $s['name'];
+                    if (null === $found && $named === $s['name']) {
+                        $found = $s;
+                    }
+                }
+            }
+            if (null === $found) {
+                throw VoxgigSolardemoClean::call($cleanctx, $ctx->make_error('server_unknown',
+                    $sdkname . ": no server is named '" . $named . "': the API declares " .
+                    (empty($names) ? 'none' : implode(', ', $names))));
+            }
+            if (!is_string($givenbase) || $givenbase === '') {
+                self::place($opts, VoxgigSolardemoOption::path('base'), $found['url'] ?? null);
+            }
+            $own = self::to_array_deep($found['variables'] ?? null);
+            $caller = self::read($given, 'server.variable');
+            $variables = self::overlay(is_array($own) ? $own : [],
+                self::to_array_deep(null === $caller ? [] : $caller));
+            self::place($opts, VoxgigSolardemoOption::path('server.variable'), $variables);
+        }
+        $variables = is_object($variables) ? get_object_vars($variables)
+            : (is_array($variables) ? $variables : []);
+
+        // Each placeholder of a templated base URL takes its server variable;
+        // one left empty is refused, unless the client is in test mode, where
+        // it reads "test-<name>".
+        $base = self::read($opts, 'base');
         if (is_string($base) && strpos($base, '{') !== false) {
-            $testmode =
-                \Voxgig\Struct\Struct::getpath($opts, 'test.active') === true
-                || \Voxgig\Struct\Struct::getpath($opts, 'feature.test.active') === true;
-            $server = is_array($opts['server'] ?? null) ? $opts['server'] : [];
-            $sdkname = \Voxgig\Struct\Struct::getpath($config, 'main.name');
-            if (!is_string($sdkname) || $sdkname === '') {
-                $sdkname = 'SDK';
-            }
-            $opts['base'] = preg_replace_callback(
+            $vpath = VoxgigSolardemoOption::path('server.variable');
+            self::place($opts, VoxgigSolardemoOption::path('base'), preg_replace_callback(
                 '/\{([A-Za-z0-9_]+)\}/',
-                function ($m) use ($server, $testmode, $sdkname, $base, $cleanctx) {
+                function ($m) use ($ctx, $variables, $testmode, $sdkname, $base, $cleanctx, $vpath) {
                     $name = $m[1];
-                    $val = $server[$name] ?? '';
+                    $val = $variables[$name] ?? '';
                     if (!is_string($val)) {
                         $val = '';
                     }
@@ -260,65 +492,207 @@ class VoxgigSolardemoMakeOptions
                             return 'test-' . $name;
                         }
                         // Its trace holds the raw options.
-                        throw VoxgigSolardemoClean::call($cleanctx, new \InvalidArgumentException(
+                        throw VoxgigSolardemoClean::call($cleanctx, $ctx->make_error('server_var_required',
                             $sdkname . ": the server variable '" . $name . "' is required: " .
                             "the API base URL is '" . $base . "' — pass " .
-                            "['server' => ['" . $name . "' => '...']] in the SDK options"));
+                            self::passed($vpath, '{ ' . $name . ": '...' }") . ' in the SDK options'));
                     }
                     return $val;
                 },
                 $base
-            );
+            ));
         }
 
-        if ($sys_fetch) {
-            if (!is_array($opts['system'] ?? null)) {
-                $opts['system'] = [];
+        // An active feature is one this SDK generates, or one an extend
+        // instance carries (station's adopt path): the constructor can add no
+        // other.
+        $generated = array_map('strval', array_keys(is_array($config['feature'] ?? null)
+            ? $config['feature'] : []));
+        sort($generated, SORT_STRING);
+        $fmap = self::walk($opts, $fpath);
+        $fmap = is_array($fmap) ? $fmap : [];
+        $fnames = array_map('strval', array_keys($fmap));
+        sort($fnames, SORT_STRING);
+        foreach ($fnames as $fname) {
+            if (true === \Voxgig\Struct\Struct::getprop($fmap[$fname] ?? null, 'active')
+                && !in_array($fname, $generated, true) && !in_array($fname, $extended, true)) {
+                throw VoxgigSolardemoClean::call($cleanctx, $ctx->make_error('feature_unknown',
+                    $sdkname . ": no feature is named '" . $fname . "': the SDK generates " .
+                    (empty($generated) ? 'none' : implode(', ', $generated))));
             }
-            $opts['system']['fetch'] = $sys_fetch;
         }
 
-        // Resolve the feature add-order: an explicit list order (above) wins;
-        // otherwise order the map test-first, then the remaining names sorted,
-        // so the outcome is deterministic and `test` is always the base.
-        if (count($featureorder) === 0) {
-            $fmap = $opts['feature'] ?? null;
-            $names = is_array($fmap)
-                ? array_values(array_filter(array_keys($fmap), 'is_string'))
-                : [];
-            sort($names, SORT_STRING);
-            if (in_array('test', $names, true)) {
-                $rest = array_values(array_filter($names, function ($n) {
-                    return $n !== 'test';
-                }));
-                $featureorder = array_merge(['test'], $rest);
-            } else {
-                $featureorder = $names;
-            }
-            // Station special case, mirroring test's: its transport wrap must
-            // sit immediately outside the base transport (inside every other
-            // transport wrap), so map-form activation hoists it to just after
-            // test - or first, when no test entry exists. Without this the
-            // sorted default would init station last and wrap OUTSIDE the
-            // recording features, turning its wire-truth events into fiction.
-            $si = array_search('station', $featureorder, true);
-            if (false !== $si) {
-                array_splice($featureorder, $si, 1);
-                $ti = array_search('test', $featureorder, true);
-                array_splice($featureorder, false === $ti ? 0 : $ti + 1, 0, ['station']);
+        // Refused without the credential the scheme needs, unless auth is off,
+        // the client is in test mode, or the secrets feature supplies it later.
+        $missing = [];
+        $credential = is_array($scheme['credential'] ?? null) ? $scheme['credential']
+            : \Voxgig\Struct\Struct::getprop($config, 'credential');
+        foreach (is_array($credential) ? $credential : [] as $path) {
+            $val = self::walk($opts, (string)$path);
+            if (!is_string($val) || $val === '') {
+                $missing[] = $path;
             }
         }
+        if (!empty($missing) && !$authoff && !$testmode && !self::secrets_active($opts)) {
+            throw VoxgigSolardemoClean::call($cleanctx, $ctx->make_error('auth_required',
+                $sdkname . ': the API requires a credential: set the ' . implode(' and ', $missing) .
+                ' option' . (1 < count($missing) ? 's' : '') . ', or, for a client that calls ' .
+                'only endpoints needing no credential, set ' . VoxgigSolardemoOption::path('auth.active') .
+                ' to false'));
+        }
+
+        if (null !== $scheme && !$authoff) {
+            self::place($opts, VoxgigSolardemoOption::path('auth.scheme'), $scheme['name'] ?? null);
+            if ('hmac' === ($scheme['kind'] ?? null) && !$testmode
+                && true !== self::read($opts, 'feature.hmac.active')) {
+                $which = in_array('hmac', $generated, true)
+                    ? 'is not active: set ' . VoxgigSolardemoOption::featurePath('hmac', 'active') . ', or'
+                    : 'is not in this SDK:';
+                throw VoxgigSolardemoClean::call($cleanctx, $ctx->make_error('hmac_inactive',
+                    $sdkname . ": the auth scheme '" . ($scheme['name'] ?? '') . "' signs every " .
+                    'request, and the hmac feature that signs ' . $which .
+                    ' choose another scheme with ' . VoxgigSolardemoOption::path('auth.scheme')));
+            }
+        }
+
+        // Names an explicit list order leaves out follow it test-first, then
+        // sorted, so the outcome is deterministic and `test` is the base
+        // transport of a map. A feature this SDK generates is placed too where
+        // its switch sits outside the map.
+        $listed = array_map('strval', array_keys($fmap));
+        foreach ($generated as $gname) {
+            if (!in_array($gname, $listed, true)
+                && true === self::read($opts, 'feature.' . $gname . '.active')) {
+                $listed[] = $gname;
+            }
+        }
+        $names = array_values(array_filter($listed, fn ($n) => !in_array($n, $featureorder, true)));
+        sort($names, SORT_STRING);
+        if (in_array('test', $names, true)) {
+            $names = array_merge(['test'], array_values(array_filter($names, fn ($n) => $n !== 'test')));
+        }
+        // Station's transport wrap sits just outside the base transport, as test's is the base.
+        $si = array_search('station', $names, true);
+        if (false !== $si) {
+            array_splice($names, $si, 1);
+            $ti = array_search('test', $names, true);
+            array_splice($names, false === $ti ? 0 : $ti + 1, 0, ['station']);
+        }
+        $featureorder = array_merge($featureorder, $names);
+
+        // Beside the options, not in them: $client->options hands them to callers.
+        $ctx->cleancfg = $cleancfg;
 
         // Again over the merged result: the config's own defaults can carry one.
-        $merged = $opts;
-        unset($merged['clean']);
-        VoxgigSolardemoClean::add_options($cleanctx, $merged);
+        self::add_settings($cleanctx, $opts);
 
-        $opts['__derived__'] = [
-            'clean' => $cleancfg,
+        // Last, once the options are final: each is read here, once, by its path.
+        $ctx->optable = VoxgigSolardemoOption::makeOptionTable($opts, [
             'featureorder' => $featureorder,
-        ];
+            'testmode' => $testmode,
+            'scheme' => null === $scheme || $authoff ? null : $scheme,
+            'allowmethod' => VoxgigSolardemoOption::allowSet(self::read($opts, 'allow.method')),
+            'allowop' => VoxgigSolardemoOption::allowSet(self::read($opts, 'allow.op')),
+        ]);
+        if (null !== $xentry && true === $xentry['active']) {
+            $ctx->optable[$xentry['slot']] = $extend;
+        }
 
         return $opts;
+    }
+
+    // An option's value at its path in a map, by its id.
+    private static function read(mixed $node, string $id): mixed
+    {
+        return self::walk($node, VoxgigSolardemoOption::path($id));
+    }
+
+    private static function walk(mixed $node, string $path): mixed
+    {
+        return VoxgigSolardemoOption::walk($node, $path);
+    }
+
+    private static function present(mixed $node, string $path): bool
+    {
+        return VoxgigSolardemoOption::present($node, $path);
+    }
+
+    // Sets a value at a path, making the maps on the way.
+    private static function place(mixed &$node, string $path, mixed $value): void
+    {
+        $keys = explode('.', $path);
+        $last = array_pop($keys);
+        $at = &$node;
+        foreach ($keys as $key) {
+            if (!is_array($at)) {
+                $at = [];
+            }
+            if (!is_array($at[$key] ?? null)) {
+                $at[$key] = [];
+            }
+            $at = &$at[$key];
+        }
+        if (!is_array($at)) {
+            $at = [];
+        }
+        $at[$last] = $value;
+    }
+
+    // A copy of the map without the value at the path; the given map is untouched.
+    private static function without(mixed $node, string $path): mixed
+    {
+        $keys = explode('.', $path);
+        $key = array_shift($keys);
+        if (is_array($node) && array_key_exists($key, $node)) {
+            if ([] === $keys) {
+                unset($node[$key]);
+            } else {
+                $node[$key] = self::without($node[$key], implode('.', $keys));
+            }
+        } elseif ($node instanceof \stdClass && property_exists($node, $key)) {
+            $node = clone $node;
+            if ([] === $keys) {
+                unset($node->$key);
+            } else {
+                $node->$key = self::without($node->$key, implode('.', $keys));
+            }
+        }
+        return $node;
+    }
+
+    // A credential is one by its record, wherever the model moves it.
+    private static function add_secrets(VoxgigSolardemoContext $cleanctx, mixed $opts): void
+    {
+        foreach (VoxgigSolardemoSchema::option() as $entry) {
+            if (true === $entry['active'] && true === $entry['secret']) {
+                VoxgigSolardemoClean::add_sensitive($cleanctx, self::walk($opts, $entry['path']), true);
+            }
+        }
+    }
+
+    // Registration skips the clean settings wherever the model places them.
+    private static function add_settings(VoxgigSolardemoContext $cleanctx, array $opts): void
+    {
+        $opts = self::without($opts, 'clean');
+        foreach (self::CLEAN as $key) {
+            $opts = self::without($opts, VoxgigSolardemoOption::path('clean.' . $key));
+        }
+        VoxgigSolardemoClean::add_options($cleanctx, $opts);
+    }
+
+    // A value as a caller passes it at a path: `{ a: { b: value } }`.
+    private static function passed(string $path, string $value): string
+    {
+        foreach (array_reverse(explode('.', $path)) as $key) {
+            $value = '{ ' . $key . ': ' . $value . ' }';
+        }
+        return $value;
+    }
+
+    // The options whose type the spec cannot default: lists and integers.
+    private static function typed(): array
+    {
+        return array_values(array_filter(VoxgigSolardemoSchema::option(),
+            fn (array $entry): bool => true === $entry['active'] && array_key_exists('default', $entry)));
     }
 }

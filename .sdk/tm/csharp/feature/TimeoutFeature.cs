@@ -4,6 +4,8 @@
 // finish on its own task (its result is discarded), matching how the ts
 // feature lets the losing racer resolve unobserved.
 
+using VoxgigSolardemoSdk.Util;
+
 using static VoxgigSolardemoSdk.Feature.FeatureOptions;
 
 namespace VoxgigSolardemoSdk.Feature;
@@ -12,6 +14,7 @@ public class TimeoutFeature : BaseFeature
 {
     private VoxgigSolardemoSDK? _client;
     private Dictionary<string, object?>? _options;
+    private readonly object _lock = new();
 
     // Activity tracking (mirrors the ts client._timeout record).
     public int Count;
@@ -43,6 +46,12 @@ public class TimeoutFeature : BaseFeature
     private object? WithTimeout(Context ctx, string url, Dictionary<string, object?> fetchdef,
         FetcherFunc inner)
     {
+        // A file transfer is bounded by its connect and idle limits instead.
+        if (SdkUtility.TransferOf(ctx, fetchdef) != null)
+        {
+            return SdkUtility.TimedTransfer(ctx, fetchdef, def => inner(ctx, url, def));
+        }
+
         var ms = FoptInt(_options, "ms", 30000);
         if (ms <= 0)
         {
@@ -69,8 +78,14 @@ public class TimeoutFeature : BaseFeature
         });
 
         var remaining = Math.Max(0L, ms - (now() - start));
-        if (task == Task.WhenAny(task, Task.Delay(TimeSpan.FromMilliseconds(remaining)))
-            .GetAwaiter().GetResult())
+        var signal = FSignal(fetchdef);
+        var landed = Task.WhenAny(task, Task.Delay(TimeSpan.FromMilliseconds(remaining), signal))
+            .GetAwaiter().GetResult();
+        if (task != landed && signal.IsCancellationRequested)
+        {
+            throw ctx.MakeError("request_aborted", "request aborted");
+        }
+        if (task == landed)
         {
             if (ms < Interlocked.Read(ref arrived) - start)
             {
@@ -91,7 +106,10 @@ public class TimeoutFeature : BaseFeature
 
     private void Track(int ms)
     {
-        Count++;
-        Ms = ms;
+        lock (_lock)
+        {
+            Count++;
+            Ms = ms;
+        }
     }
 }

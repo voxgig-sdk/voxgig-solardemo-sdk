@@ -10,6 +10,8 @@
 
 import 'dart:async';
 
+import '../utility.dart' show atPath;
+
 import '../../lib/VoxgigSolardemoSDK.dart';
 import '../../lib/VoxgigSolardemoError.dart';
 import '../../lib/Config.dart';
@@ -17,8 +19,11 @@ import '../../lib/Operation.dart';
 import '../../lib/Response.dart';
 import '../../lib/Result.dart';
 import '../../lib/Spec.dart';
+import '../../lib/utility/CleanUtility.dart'
+    show CLEAN_DEFAULTS, cleanSettings, makeCleanConfig;
 import '../../lib/utility/ErrUtility.dart';
 import '../../lib/utility/Utility.dart';
+import '../../lib/utility/voxgig_struct.dart' as vs;
 
 // True when this SDK was generated with the named feature.
 bool hasFeature(String name) => null != config.feature[name];
@@ -67,6 +72,9 @@ ServerFn defaultServer() {
     return makeResponse(200, {'ok': true, 'method': method, 'echo': fetchdef['body']});
   };
 }
+
+String opInput(String op) =>
+    ('create' == op || 'update' == op || 'patch' == op) ? 'data' : 'match';
 
 String defaultMethod(String op) {
   if ('create' == op) return 'POST';
@@ -118,7 +126,7 @@ Harness makeClient({
   final client = HarnessClient();
   client.mode = mode ?? 'test';
   client.util = utility;
-  client.opts = {
+  final opts = <String, dynamic>{
     'base': b,
     'headers': headers ?? {},
     'feature': {},
@@ -130,8 +138,16 @@ Harness makeClient({
   };
 
   if (null != options) {
-    options.forEach((k, v) => client.opts[k] = v);
+    options.forEach((k, v) => opts[k] = v);
   }
+  client.opts = atPath(opts);
+
+  // One clean registry per client, as makeOptions gives a real one, so a
+  // value registered with cleanAdd is masked by every clean after it.
+  final cleancfg = makeCleanConfig(<String, dynamic>{
+    ...vs.clone(CLEAN_DEFAULTS),
+    ...vs.clone(cleanSettings(client.opts)),
+  });
 
   var idseq = 0;
   final rootShared = {};
@@ -146,9 +162,15 @@ Harness makeClient({
       // ctx.options - the seam the secrets feature uses for `auth`,
       // `apikey`, `base` and `system.fetch` - saw null without it.
       'options': client.opts,
+      // As the constructor's root context has it: the auth it declares is
+      // the auth the secrets feature places.
+      'config': config.toMap(),
       'ctrl': over['ctrl'] ?? {},
       'entity': over['entity'],
       'shared': rootShared,
+      'cleancfg': cleancfg,
+      'reqmatch': over['reqmatch'] ?? {},
+      'reqdata': over['reqdata'] ?? {},
     });
     ctx.id = 'C' + idseq.toString();
     final opdef = over['op'];
@@ -248,9 +270,11 @@ Harness makeClient({
     final method = (o['method'] ?? defaultMethod(opname)).toString();
 
     final ctx = makeCtx({
-      'op': {'name': opname, 'entity': entity},
+      'op': {'name': opname, 'entity': entity, 'input': opInput(opname)},
       'entity': {'name': entity},
       'ctrl': o['ctrl'] ?? {},
+      'reqmatch': o['reqmatch'],
+      'reqdata': o['reqdata'],
     });
 
     await featureHook(ctx, 'PostConstructEntity');

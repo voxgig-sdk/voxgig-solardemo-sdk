@@ -10,12 +10,13 @@ import '../../../lib/VoxgigSolardemoSDK.dart';
 void tests() {
   describe('PlanetDirect', () {
     test('direct-exists', (t) async {
-      final sdk = VoxgigSolardemoSDK({
+      final sdk = VoxgigSolardemoSDK(live({
+        'auth': {'active': false},
         'system': {
           'fetch': (dynamic url, dynamic init) async => <String, dynamic>{}
         }
-      });
-      ok(null != sdk);
+      }));
+      equal('live', sdk.mode);
     });
 
 
@@ -77,6 +78,7 @@ void tests() {
         ok(200 == result['status']);
         ok(null != result['data']);
         ok('direct01' == result['data']['id']);
+        ok(setup['body'] == result['text']);
         ok(1 == calls.length);
         ok('GET' == calls[0]['init']['method']);
         ok(calls[0]['url'].toString().contains('direct01'));
@@ -125,6 +127,7 @@ void tests() {
         final listArr = unwrapListData(result['data']);
         ok(listArr is List);
         ok(2 == listArr.length);
+        ok(setup['body'] == result['text']);
         ok(1 == calls.length);
         ok('GET' == calls[0]['init']['method']);
       }
@@ -142,22 +145,25 @@ Map<String, dynamic> directSetup([dynamic mockres]) {
     'VOXGIG_SOLARDEMO_TEST_LIVE': 'FALSE',
   });
 
-  final live = 'TRUE' == env['VOXGIG_SOLARDEMO_TEST_LIVE'];
+  final liveMode = 'TRUE' == env['VOXGIG_SOLARDEMO_TEST_LIVE'];
 
-  if (live) {
+  if (liveMode) {
     // Spread FIRST, so the generated fields below win: sdk-test-control.json's
     // test.client.options adds to the live client, it does not redirect it.
-    final client = VoxgigSolardemoSDK(<String, dynamic>{
+    final client = VoxgigSolardemoSDK(atPath(<String, dynamic>{
       ...liveClientOptions(),
-    });
+    }));
 
     dynamic idmap = env['VOXGIG_SOLARDEMO_TEST_PLANET_ENTID'];
     if (idmap is String && idmap.startsWith('{')) {
       idmap = jsonDecode(idmap);
     }
 
-    return {'client': client, 'calls': calls, 'live': live, 'idmap': idmap};
+    return {'client': client, 'calls': calls, 'live': liveMode, 'idmap': idmap};
   }
+
+  final sent = mockres ?? {'id': 'direct01'};
+  final body = jsonEncode(sent);
 
   mockFetch(dynamic url, dynamic init) async {
     calls.add({'url': url, 'init': init});
@@ -165,20 +171,23 @@ Map<String, dynamic> directSetup([dynamic mockres]) {
       'status': 200,
       'statusText': 'OK',
       'headers': <String, dynamic>{},
-      'json': () => mockres ?? {'id': 'direct01'},
+      'json': () => sent,
+      'body': body,
     };
   }
 
-  final client = VoxgigSolardemoSDK({
+  final client = VoxgigSolardemoSDK(live({
+    'auth': {'active': false},
     'base': 'http://localhost:8080',
     'system': {'fetch': mockFetch},
-  });
+  }));
 
   return {
     'client': client,
     'calls': calls,
-    'live': live,
+    'live': liveMode,
     'idmap': <String, dynamic>{},
+    'body': body,
   };
 }
 

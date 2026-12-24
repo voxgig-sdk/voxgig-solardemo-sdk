@@ -2,6 +2,9 @@
 
 local vs = require("utility.struct.struct")
 local helpers = require("core.helpers")
+local op_key = require("utility.op_key")
+local binary = require("utility.binary")
+local optionmod = require("utility.option")
 
 -- How many path segments a point has.
 local function parts_len(point)
@@ -66,7 +69,48 @@ local function unfilled(ctx, point)
 end
 
 
-local function make_point_util(ctx)
+local function path_params(point)
+  local names = {}
+  local params = vs.getpath(point, "args.params")
+  for _, pd in ipairs(type(params) == "table" and params or {}) do
+    local name = vs.getprop(pd, "name")
+    if type(name) == "string" then
+      names[#names + 1] = name
+    end
+  end
+  return names
+end
+
+
+-- Whether the call or its entity holds a select.exist key of a point: one of
+-- the point's path parameters wherever param finds it, any other key in the
+-- call's argument or the entity's selector.
+local function present(ctx, reqselector, selector, point, key)
+  for _, name in ipairs(path_params(point)) do
+    if name == key then
+      return helpers.param_value(ctx, point, key) ~= nil
+    end
+  end
+  return vs.getprop(reqselector, key) ~= nil or vs.getprop(selector, key) ~= nil
+end
+
+
+-- How many of a point's path parameters the call's own argument names, under
+-- the parameter's name or the point's alias for it.
+local function named(reqselector, point)
+  local count = 0
+  for _, name in ipairs(path_params(point)) do
+    local akey = helpers.param_alias(point, name)
+    if vs.getprop(reqselector, name) ~= nil or
+        (akey ~= "" and vs.getprop(reqselector, akey) ~= nil) then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+
+local function select_point(ctx)
   if ctx.out["point"] ~= nil then
     local preset = ctx.out["point"]
     -- PrePoint short-circuit: a feature (e.g. rbac) may place an SDK error
@@ -80,13 +124,21 @@ local function make_point_util(ctx)
   end
 
   local op = ctx.op
-  local options = ctx.options
 
-  local allow_op = vs.getpath(options, "allow.op")
-  if not helpers.allowed(allow_op, op.name) then
+  local allow_op = optionmod.option(ctx, optionmod.DERIVED.allowop)
+  local admitted = false
+  for _, key in ipairs(op_key.op_keys(ctx)) do
+    if optionmod.allows(allow_op, key) then
+      admitted = true
+      break
+    end
+  end
+  if not admitted then
+    local action = op_key.op_action(ctx)
     return nil, ctx:make_error("point_op_allow",
-      'Operation "' .. op.name ..
-      '" not allowed by SDK option allow.op value: "' .. tostring(allow_op or "") .. '"')
+      'Operation "' .. op.name .. (action == nil and "" or ":" .. action) ..
+      '" not allowed by SDK option ' .. optionmod.OPTION["allow.op"].path .. ' value: "' ..
+      optionmod.listed(optionmod.option(ctx, optionmod.OPTION["allow.op"])) .. '"')
   end
 
   if #op.points == 0 then
@@ -110,8 +162,10 @@ local function make_point_util(ctx)
         vs.getprop(vs.getprop(op.points[1], "select"), "$action") then
     ctx.point = op.points[1]
   else
+    -- Of the points the call satisfies, the one whose path it names most
+    -- closely; the first of equals.
     local point = nil
-    local matched = false
+    local best = -1
     for i = 1, #op.points do
       local cand = op.points[i]
       local select_def = helpers.to_map(vs.getprop(cand, "select"))
@@ -121,10 +175,7 @@ local function make_point_util(ctx)
         local exist = vs.getprop(select_def, "exist")
         if type(exist) == "table" then
           for _, ek in ipairs(exist) do
-            local existkey = tostring(ek)
-            local rv = vs.getprop(reqselector, existkey)
-            local sv = vs.getprop(selector, existkey)
-            if rv == nil and sv == nil then
+            if not present(ctx, reqselector, selector, cand, tostring(ek)) then
               found = false
               break
             end
@@ -141,11 +192,14 @@ local function make_point_util(ctx)
       end
 
       if found then
-        point = cand
-        matched = true
-        break
+        local score = named(reqselector, cand)
+        if best < score then
+          point = cand
+          best = score
+        end
       end
     end
+    local matched = -1 < best
 
     -- select.exist can list more than the params needed to pick a point, so
     -- nothing matches — fall back to the entity's own route rather than
@@ -159,6 +213,29 @@ local function make_point_util(ctx)
       local unmatched_action = nil
       if reqselector ~= nil then
         unmatched_action = vs.getprop(reqselector, "$action")
+      end
+      local acting = {}
+      for _, cand in ipairs(unmatched_action ~= nil and op.points or {}) do
+        if unmatched_action == vs.getprop(vs.getprop(cand, "select"), "$action") then
+          acting[#acting + 1] = cand
+        end
+      end
+      if #acting > 0 then
+        local missing, seen = {}, {}
+        for _, cand in ipairs(acting) do
+          local exist = vs.getprop(vs.getprop(cand, "select"), "exist")
+          for _, ek in ipairs(type(exist) == "table" and exist or {}) do
+            local key = tostring(ek)
+            if not present(ctx, reqselector, selector, cand, key) and not seen[key] then
+              seen[key] = true
+              missing[#missing + 1] = key
+            end
+          end
+        end
+        return nil, ctx:make_error("point_no_match",
+          'Operation "' .. op.name .. '" action "' .. vs.stringify(unmatched_action) ..
+          '" has no endpoint whose required fields are all given (missing: ' ..
+          table.concat(missing, ", ") .. ').')
       end
       if unmatched_action ~= nil then
         return nil, ctx:make_error("point_action_invalid",
@@ -214,6 +291,23 @@ local function make_point_util(ctx)
   end
 
   return ctx.point, nil
+end
+
+-- Once the point is known, a body of bytes it answers is refused and the
+-- sources its binary fields carry are lifted out of the data.
+---@param ctx VoxgigSolardemoContext
+---@return table?
+---@return VoxgigSolardemoError?
+local function make_point_util(ctx)
+  local point, err = select_point(ctx)
+  if err ~= nil then
+    return nil, err
+  end
+  err = binary.bytes_refused(ctx) or binary.lift_sources(ctx)
+  if err ~= nil then
+    return nil, err
+  end
+  return point, nil
 end
 
 return make_point_util

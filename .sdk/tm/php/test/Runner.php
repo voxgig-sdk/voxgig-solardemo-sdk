@@ -7,6 +7,18 @@ class VoxgigSolardemoTestRunner
 {
     private static array $env = [];
 
+    // The content a file flow moves, by the rule apidef's content fixture pins.
+    public static function file_content(string $content, int $size, int $seed): string
+    {
+        $n = 'text' === $content ? 96 : 256;
+        $out = '';
+        for ($i = 0; $i < $size; $i++) {
+            $k = ($seed + 7 * intdiv($i, 2)) % $n;
+            $out .= 'text' === $content ? (95 === $k ? "\n" : chr(32 + $k)) : chr($k);
+        }
+        return $out;
+    }
+
     public static function load_env_local(): void
     {
         $env_file = __DIR__ . '/../SDKREL/.env.local';
@@ -157,6 +169,9 @@ class VoxgigSolardemoTestRunner
      * "base" in this block would face no competing value and would silently
      * redirect the whole suite - credential included - to another host.
      */
+    private const LIVE_RESERVED = ['base', 'path', 'server', 'apikey', 'token', 'username', 'password',
+        'key', 'prefix', 'suffix', 'secret'];
+
     public static function live_client_options(): array
     {
         $ctrl = self::load_test_control();
@@ -164,10 +179,9 @@ class VoxgigSolardemoTestRunner
         if (!is_array($opts)) {
             return [];
         }
-        $reserved = ['base', 'prefix', 'suffix', 'server', 'apikey', 'secret'];
         $out = [];
         foreach ($opts as $k => $v) {
-            if (!in_array($k, $reserved, true)) {
+            if (!in_array($k, self::LIVE_RESERVED, true)) {
                 $out[$k] = $v;
             }
         }
@@ -307,6 +321,566 @@ class VoxgigSolardemoTestRunner
             throw $e;
         }
         \PHPUnit\Framework\Assert::markTestSkipped("live run, main.kit.test.live.strict is false: " . $e->getMessage());
+    }
+
+    // Each option the model sets elsewhere than the generator, deepest first:
+    // from where to where, or back.
+    private static function moves(bool $back): array
+    {
+        $out = [];
+        foreach (VoxgigSolardemoSchema::option() as $entry) {
+            if (isset($entry['home'])) {
+                $out[] = $back ? [$entry['path'], $entry['home']] : [$entry['home'], $entry['path']];
+            }
+        }
+        usort($out, fn (array $a, array $b): int =>
+            substr_count($b[0], '.') <=> substr_count($a[0], '.'));
+        return $out;
+    }
+
+    /** Options a test writes at the generator's paths, at this SDK's model paths. */
+    public static function atPath(mixed $opts): mixed
+    {
+        return self::moved($opts, self::moves(false));
+    }
+
+    /** Options this SDK hands back, where the generator sets them. */
+    public static function atHome(mixed $opts): mixed
+    {
+        return self::moved($opts, self::moves(true));
+    }
+
+    public static function homeOf(string $path): string
+    {
+        return self::renamed($path, self::moves(true));
+    }
+
+    // The option ids a scheme binds, a key or user slot before a secret.
+    private const SLOTS = ['key', 'token', 'user', 'id', 'pass', 'secret'];
+
+    /** A scheme's options by slot, the credential's slot first. */
+    public static function slotIds(mixed $scheme): array
+    {
+        $slots = is_array($scheme) ? ($scheme['slot'] ?? null) : null;
+        if (!is_array($slots)) {
+            return [];
+        }
+        $rank = fn ($slot): int => false === ($i = array_search($slot, self::SLOTS, true)) ? -1 : $i;
+        $order = array_map('strval', array_keys($slots));
+        usort($order, fn (string $a, string $b): int => $rank($a) <=> $rank($b));
+        return array_map(fn (string $slot) => $slots[$slot], $order);
+    }
+
+    private static ?array $names = null;
+
+    /**
+     * Each option by its id, and each active one by each path it was set at:
+     * a former path several options list names the one the first scheme
+     * binds, else the first. Built on first use, as the config is.
+     */
+    private static function names(): array
+    {
+        if (null !== self::$names) {
+            return self::$names;
+        }
+        $bound = self::slotIds((VoxgigSolardemoConfig::shared_config()['schemes'] ?? [])[0] ?? null);
+        $entries = [];
+        $byname = [];
+        foreach (VoxgigSolardemoSchema::option() as $id => $entry) {
+            $entry['id'] = (string) $id;
+            $entries[] = $entry;
+            $byname[$entry['id']] = $entry;
+        }
+        $claimed = $entries;
+        $order = fn (array $e): array => [in_array($e['id'], $bound, true) ? 0 : 1, (int) $e['slot']];
+        usort($claimed, fn (array $a, array $b): int => $order($a) <=> $order($b));
+        foreach ($claimed as $entry) {
+            foreach (true === $entry['active'] ? $entry['was'] ?? [] : [] as $was) {
+                if (true !== ($byname[$was]['active'] ?? null)) {
+                    $byname[$was] = $entry;
+                }
+            }
+        }
+        $names = array_map('strval', array_keys($byname));
+        // The earlier names a message can quote: camel-cased or dotted, never a word.
+        $quoted = array_values(array_filter($names, fn (string $n): bool =>
+            $n !== $byname[$n]['id'] && 1 === preg_match('/[A-Z.]/', $n)));
+        usort($quoted, fn (string $a, string $b): int => [-strlen($a), $a] <=> [-strlen($b), $b]);
+        // A feature's option by the key its source reads, where no id or former path names it.
+        $bykey = [];
+        foreach ($entries as $entry) {
+            if (true === $entry['active'] && isset($entry['feature'])) {
+                $key = 'feature.' . $entry['feature'] . '.' . $entry['key'];
+                if (!array_key_exists($key, $byname)) {
+                    $bykey[$key] = $entry['id'];
+                }
+            }
+        }
+        return self::$names = [
+            'entries' => $entries,
+            'byname' => $byname,
+            'names' => $names,
+            'quoted' => $quoted,
+            'bykey' => $bykey,
+        ];
+    }
+
+    /**
+     * Where this SDK sets an option a test names by its id or by a path it
+     * was set at. A name no option has, beneath one that has, follows it.
+     */
+    public static function pathOf(string $name): string
+    {
+        $table = self::names();
+        $head = null;
+        foreach ($table['names'] as $n) {
+            if (($name === $n || str_starts_with($name, $n . '.'))
+                && (null === $head || strlen($n) > strlen($head))) {
+                $head = $n;
+            }
+        }
+        return null === $head ? self::renamed($name, self::moves(false))
+            : $table['byname'][$head]['path'] . substr($name, strlen($head));
+    }
+
+    private static function renamed(string $path, array $moves): string
+    {
+        $found = null;
+        foreach ($moves as [$from, $to]) {
+            if (($path === $from || str_starts_with($path, $from . '.'))
+                && (null === $found || strlen($from) > strlen($found[0]))) {
+                $found = [$from, $to];
+            }
+        }
+        return null === $found ? $path : $found[1] . substr($path, strlen($found[0]));
+    }
+
+    private static function plain(mixed $val): bool
+    {
+        return is_array($val) && ([] === $val || !array_is_list($val));
+    }
+
+    // Each value leaves the maps it emptied and merges into a map already at
+    // its new path. A feature list is moved as the map it names.
+    private static function moved(mixed $opts, array $moves): mixed
+    {
+        if ([] === $moves || !self::plain($opts)) {
+            return $opts;
+        }
+        $out = $opts;
+        $named = fn ($item) => is_array($item) && is_string($item['name'] ?? null);
+        $list = is_array($out['feature'] ?? null) && [] !== $out['feature'] && array_is_list($out['feature'])
+            ? $out['feature'] : null;
+        if (null !== $list) {
+            $out['feature'] = [];
+            foreach (array_filter($list, $named) as $item) {
+                $rest = $item;
+                unset($rest['name']);
+                $out['feature'][$item['name']] = $rest;
+            }
+        }
+        foreach ($moves as [$from, $to]) {
+            [$found, $val] = self::take($out, explode('.', $from));
+            if ($found) {
+                self::put($out, explode('.', $to), $val);
+            }
+        }
+        if (null !== $list) {
+            $fmap = self::plain($out['feature'] ?? null) ? $out['feature'] : [];
+            $names = array_map(fn ($item) => $item['name'], array_filter($list, $named));
+            $out['feature'] = array_map(fn ($item) => $named($item)
+                ? array_merge(['name' => $item['name']],
+                    is_array($fmap[$item['name']] ?? null) ? $fmap[$item['name']] : [])
+                : $item, $list);
+            foreach ($fmap as $name => $rest) {
+                if (!in_array((string) $name, $names, true)) {
+                    $out['feature'][] = array_merge(['name' => (string) $name], is_array($rest) ? $rest : []);
+                }
+            }
+        }
+        return $out;
+    }
+
+    // The value at the keys, taken out with each map it leaves empty: [found, value].
+    private static function take(array &$node, array $keys): array
+    {
+        $key = array_shift($keys);
+        if (!array_key_exists($key, $node)) {
+            return [false, null];
+        }
+        if ([] === $keys) {
+            $val = $node[$key];
+            unset($node[$key]);
+            return [true, $val];
+        }
+        if (!self::plain($node[$key])) {
+            return [false, null];
+        }
+        $taken = self::take($node[$key], $keys);
+        if ($taken[0] && [] === $node[$key]) {
+            unset($node[$key]);
+        }
+        return $taken;
+    }
+
+    private static function put(array &$node, array $keys, mixed $val): void
+    {
+        $key = array_shift($keys);
+        if ([] === $keys) {
+            $node[$key] = self::plain($node[$key] ?? null) && self::plain($val)
+                ? array_replace($val, $node[$key]) : $val;
+            return;
+        }
+        if (!self::plain($node[$key] ?? null)) {
+            $node[$key] = [];
+        }
+        self::put($node[$key], $keys, $val);
+    }
+
+    /**
+     * A client with features of a test's own, given as `extend`. Where this
+     * SDK retires that option, each active one joins the client after
+     * construction, at the end of its features, as the constructor would
+     * have added it.
+     */
+    public static function extendedClient(array $opts): VoxgigSolardemoSDK
+    {
+        $placed = self::atPath($opts);
+        $extend = $placed['extend'] ?? null;
+        if (null === (VoxgigSolardemoSchema::option()['extend']['retired'] ?? null) || !is_array($extend)) {
+            return new VoxgigSolardemoSDK($placed);
+        }
+        unset($placed['extend']);
+        $client = new VoxgigSolardemoSDK($placed);
+        $root = $client->get_root_ctx();
+        $utility = $client->get_utility();
+        foreach ($extend as $f) {
+            if (!is_object($f) || !method_exists($f, 'get_name')) {
+                continue;
+            }
+            $active = VoxgigSolardemoOption::featureOption($root, $f->get_name(), 'active');
+            $own = method_exists($f, 'get_active') ? $f->get_active() : ($f->active ?? null);
+            if (true === $active || (null === $active && true === $own)) {
+                ($utility->feature_add)($root, $f);
+                // A php feature wraps the transport in init, so it is initialised as
+                // the constructor initialises it.
+                ($utility->feature_init)($root, $f);
+            }
+        }
+        return $client;
+    }
+
+    /** A value at a dotted path, merged with a map already there unless it replaces it. */
+    public static function place(array &$node, string $path, mixed $value, bool $replace = false): void
+    {
+        $keys = explode('.', $path);
+        $last = array_pop($keys);
+        $here = &$node;
+        foreach ($keys as $key) {
+            if (!self::plain($here[$key] ?? null)) {
+                $here[$key] = [];
+            }
+            $here = &$here[$key];
+        }
+        $old = $here[$last] ?? null;
+        $here[$last] = !$replace && self::plain($old) && self::plain($value)
+            ? array_replace($old, $value) : $value;
+    }
+
+    public static function walk(mixed $node, string $path): mixed
+    {
+        foreach (explode('.', $path) as $key) {
+            $node = $node instanceof \stdClass ? get_object_vars($node) : $node;
+            if (!is_array($node)) {
+                return null;
+            }
+            $node = $node[$key] ?? null;
+        }
+        return $node;
+    }
+
+    public static function present(mixed $node, string $path): bool
+    {
+        foreach (explode('.', $path) as $key) {
+            $node = $node instanceof \stdClass ? get_object_vars($node) : $node;
+            if (!is_array($node) || !array_key_exists($key, $node)) {
+                return false;
+            }
+            $node = $node[$key];
+        }
+        return true;
+    }
+
+    /** The options giving a scheme (the first by default) `value` and `second` by slot. */
+    public static function credential(mixed $value, mixed $second = null, ?array $scheme = null): array
+    {
+        $ids = self::slotIds($scheme ?? ((VoxgigSolardemoConfig::shared_config()['schemes'] ?? [])[0] ?? null));
+        $opts = [];
+        foreach (array_slice($ids, 0, 2) as $i => $id) {
+            $val = 0 === $i ? $value : $second;
+            if (null !== $val) {
+                self::place($opts, $id, $val);
+            }
+        }
+        return $opts;
+    }
+
+    // An empty array is a list: JSON's empty map decodes to one too.
+    public static function kind(mixed $val): string
+    {
+        return match (true) {
+            null === $val => 'null',
+            is_array($val) && array_is_list($val) => 'list',
+            is_array($val) || $val instanceof \stdClass => 'map',
+            is_bool($val) => 'boolean',
+            is_int($val) || is_float($val) => 'number',
+            is_string($val) => 'string',
+            default => 'other',
+        };
+    }
+
+    public static function number(mixed $val): mixed
+    {
+        if (!(is_int($val) || is_float($val) || (is_string($val) && is_numeric($val)))) {
+            return $val;
+        }
+        $num = (float) $val;
+        return is_finite($num) && floor($num) === $num ? (int) $num : $num;
+    }
+
+    /**
+     * A corpus value in a former form, given to `into` in today's; true where
+     * it was one. A map holding keys no option has replaced a scalar: a
+     * number sets each leaf; a string sets a list of its comma-separated
+     * parts, or a number; null switches it off.
+     */
+    private static function former(string $name, mixed $value, callable $into): bool
+    {
+        $table = self::names();
+        $vkind = self::kind($value);
+        $mapped = 'map' !== $vkind;
+        foreach ($mapped ? [] : array_keys((array) $value) as $key) {
+            $none = true;
+            foreach ($table['names'] as $n) {
+                if ($n === $name . '.' . $key || str_starts_with($n, $name . '.' . $key . '.')) {
+                    $none = false;
+                    break;
+                }
+            }
+            if ($none) {
+                $mapped = true;
+                break;
+            }
+        }
+        $entry = null;
+        foreach ($table['entries'] as $e) {
+            if (is_array($e['earlier'] ?? null) && in_array($e['earlier']['at'], [$name, self::pathOf($name)], true)
+                && $vkind === $e['earlier']['from'] && $mapped) {
+                $entry = $e;
+                break;
+            }
+        }
+        if (null === $entry) {
+            return false;
+        }
+        if ('option_moved' === $entry['earlier']['code']) {
+            $into($entry['id'], $value);
+        } elseif ('null' === $vkind) {
+            $into($name . '.active', false);
+        } elseif ($entry['id'] !== $name) {
+            foreach ($table['entries'] as $e) {
+                if (true === $e['active'] && str_starts_with($e['id'], $name . '.')) {
+                    $into($e['id'], $value);
+                }
+            }
+        } else {
+            $into($entry['id'], is_array($entry['default'] ?? null)
+                ? array_values(array_filter(array_map('trim', explode(',', (string) $value)),
+                    fn (string $part): bool => '' !== $part))
+                : self::number($value));
+        }
+        return true;
+    }
+
+    /**
+     * The options a corpus case writes, where this SDK sets them: by id or
+     * former path, in today's form, less any it does not take, a retired one
+     * among them. A feature's options in the array form of `feature` stay in
+     * its entry.
+     */
+    public static function translated(mixed $opts): array
+    {
+        $table = self::names();
+        $out = [];
+        $visit = function (array $node, string $prefix, callable $into) use (&$visit, $table): void {
+            foreach ($node as $key => $value) {
+                $name = '' === $prefix ? (string) $key : $prefix . '.' . $key;
+                if (self::former($name, $value, $into)) {
+                    continue;
+                }
+                $deeper = false;
+                if (is_array($value) && [] !== $value && !array_is_list($value)) {
+                    foreach ($table['names'] as $n) {
+                        if (str_starts_with($n, $name . '.')) {
+                            $deeper = true;
+                            break;
+                        }
+                    }
+                }
+                if ($deeper) {
+                    $visit($value, $name, $into);
+                } elseif (false !== ($table['byname'][$name]['active'] ?? null)) {
+                    $into($name, $value);
+                }
+            }
+        };
+        $at = fn (string $name): string => self::pathOf($table['bykey'][$name] ?? $name);
+        $opts = is_array($opts) ? $opts : [];
+        $feature = is_array($opts['feature'] ?? null) && array_is_list($opts['feature']) ? $opts['feature'] : null;
+        $rest = $opts;
+        if (null !== $feature) {
+            unset($rest['feature']);
+        }
+        $visit($rest, '', function (string $name, mixed $value) use (&$out, $at): void {
+            self::place($out, $at($name), $value);
+        });
+        if (null !== $feature) {
+            $own = self::pathOf('feature') . '.';
+            $entries = [];
+            foreach ($feature as $item) {
+                if (!is_array($item) || !is_string($item['name'] ?? null)) {
+                    $entries[] = $item;
+                    continue;
+                }
+                $fentry = ['name' => $item['name']];
+                $block = $own . $item['name'] . '.';
+                $into = function (string $key, mixed $value) use (&$fentry, &$out, $block, $at): void {
+                    $path = $at($key);
+                    if (str_starts_with($path, $block)) {
+                        self::place($fentry, substr($path, strlen($block)), $value);
+                    } else {
+                        self::place($out, $path, $value);
+                    }
+                };
+                $given = $item;
+                unset($given['name']);
+                $visit($given, 'feature.' . $item['name'], $into);
+                $entries[] = $fentry;
+            }
+            self::place($out, self::pathOf('feature'), $entries, true);
+        }
+        return $out;
+    }
+
+    /** A message naming an option by a former name, renamed as this SDK sets it. */
+    public static function renamedText(string $text): string
+    {
+        $table = self::names();
+        foreach ($table['quoted'] as $name) {
+            $path = $table['byname'][$name]['path'];
+            $text = preg_replace_callback('/(?<![\w.$])' . preg_quote($name, '/') . '(?![\w$])/',
+                fn () => $path, $text);
+        }
+        return $text;
+    }
+
+    /** The scheme a client of these options (at their paths) uses. */
+    public static function schemeOf(?array $opts = null): ?array
+    {
+        $opts = $opts ?? [];
+        $scope = [];
+        foreach (['auth.active', 'auth.scheme', 'server.name', 'base'] as $id) {
+            $path = self::pathOf($id);
+            if (self::present($opts, $path)) {
+                self::place($scope, $path, self::walk($opts, $path));
+            }
+        }
+        $name = self::walk(VoxgigSolardemoSDK::test(null, $scope)->options, self::pathOf('auth.scheme'));
+        foreach (VoxgigSolardemoConfig::shared_config()['schemes'] ?? [] as $scheme) {
+            if (null !== $name && $name === ($scheme['name'] ?? null)) {
+                return $scheme;
+            }
+        }
+        return null;
+    }
+
+    /** Whether a client of these options would sign. */
+    public static function signs(?array $opts = null): bool
+    {
+        return 'hmac' === (self::schemeOf($opts)['kind'] ?? null);
+    }
+
+    // The kinds of scheme that place a credential, and those that send it as given.
+    public const PLACING = ['apikey', 'bearer', 'basic'];
+    public const RAW = ['apikey', 'bearer'];
+
+    /**
+     * A test of where the credential goes needs a scheme of one of `kinds`:
+     * options whose client would use another are pinned to the first such
+     * scheme placing it where the primary does, each credential at the
+     * option of its slot; null where there is none.
+     */
+    public static function keyed(?array $opts = null, array $kinds = self::PLACING): ?array
+    {
+        $opts = $opts ?? [];
+        $schemes = VoxgigSolardemoConfig::shared_config()['schemes'] ?? [];
+        $chosen = self::schemeOf($opts);
+        if (null === $chosen || in_array($chosen['kind'] ?? null, $kinds, true)) {
+            return $opts;
+        }
+        $where = fn ($s): string => (is_array($s) && is_array($s['auth'] ?? null)
+            ? ($s['auth']['in'] ?? null) : null) ?? 'header';
+        $scheme = null;
+        foreach ($schemes as $s) {
+            if (in_array($s['kind'] ?? null, $kinds, true) && $where($s) === $where($schemes[0] ?? null)) {
+                $scheme = $s;
+                break;
+            }
+        }
+        if (null === $scheme) {
+            return null;
+        }
+        $out = $opts;
+        $table = VoxgigSolardemoSchema::option();
+        $to = self::slotIds($scheme);
+        $values = [];
+        foreach (self::slotIds($chosen) as $id) {
+            $values[] = self::take($out, explode('.', $table[$id]['path']));
+        }
+        self::place($out, self::pathOf('auth.scheme'), $scheme['name']);
+        foreach ($values as $i => [$found, $value]) {
+            if ($found && $i < count($to)) {
+                self::place($out, $table[$to[$i]]['path'], $value);
+            }
+        }
+        return $out;
+    }
+
+    // Why a test of where the credential goes skips: no scheme places one
+    // where the client signs, or each that does encodes the key a raw case
+    // sends as given.
+    public const UNKEYED = 'a client of these options signs, and this SDK declares no scheme '
+        . 'placing a credential where its primary does';
+    public const UNRAW = 'this SDK declares no scheme sending a key as given where its primary '
+        . 'places one';
+
+    /**
+     * A client that would sign is refused while the signer is off, so where
+     * this SDK carries the signer these options switch it on, as a caller
+     * would.
+     */
+    public static function signed(?array $opts = null): array
+    {
+        $opts = $opts ?? [];
+        if (!array_key_exists('hmac', VoxgigSolardemoConfig::shared_config()['feature'] ?? [])
+            || !self::signs($opts)) {
+            return $opts;
+        }
+        $feature = self::plain($opts['feature'] ?? null) ? $opts['feature'] : [];
+        $hmac = self::plain($feature['hmac'] ?? null) ? $feature['hmac'] : [];
+        $feature['hmac'] = array_merge($hmac, ['active' => true]);
+        $opts['feature'] = $feature;
+        return $opts;
     }
 }
 

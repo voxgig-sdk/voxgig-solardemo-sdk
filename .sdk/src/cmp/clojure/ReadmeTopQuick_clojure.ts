@@ -1,5 +1,5 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact, entityItemsPhrase } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,7 +7,7 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { cljListMatch, cljString } from './utility_clojure'
+import { cljListMatch, cljString, quickClient } from './utility_clojure'
 
 
 // A type-correct Clojure literal for a param: numeric/boolean/array/object
@@ -30,17 +30,9 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
 
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
-  const authActive = isAuthActive(model)
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`"apikey" (System/getenv "${envName(model)}_APIKEY")`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`"secret" (System/getenv "${envName(model)}_SECRET")`] : []),
-    ...(0 === svars.length ? [] : [`"server" (vs/jm ` +
-      svars.map((v: any) => `"${v.name}" "<${v.name}>"`).join(' ') + `)`]),
-  ]
-  const ctor = 0 === ctorFields.length
-    ? `(api/make-sdk nil)`
-    : `(api/make-sdk (vs/jm ${ctorFields.join(' ')}))`
+  const showKey = fact(model.main[KIT], 'quick').top.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
+  const ctor = quickClient(model, showKey, showSecret)
 
   if (exampleEntity) {
     const eName = nom(exampleEntity, 'Name')
@@ -61,7 +53,7 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
     const idF = entityIdField(exampleEntity)
 
     if (opnames.includes('list')) {
-      Content(`;; List all ${eLow}s (a vector of entities, one per record; raises on error)
+      Content(`;; List all ${entityItemsPhrase(eName)} (a vector of entities, one per record; raises on error)
 (doseq [${eLow} (e-${eLow}/list (api/${eLow} client nil) ${cljListMatch(exampleEntity)} nil)]
   (println ((:data-get ${eLow}))))
 `)

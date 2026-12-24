@@ -5,6 +5,8 @@ import {
   Folder,
   cmp,
   each,
+  entitySlots,
+  entitySession,
 } from '@voxgig/sdkgen'
 
 
@@ -46,9 +48,22 @@ Entity* ${evar}_entity_new(${Name}SDK* client, voxgig_value* entopts);
 Entity* ${ident}_${evar}(${Name}SDK* client, voxgig_value* entopts);
 voxgig_value* ${evar}_stream(Entity* e, const char* action, voxgig_value* args, voxgig_value* callopts, PNError** err);
 `)
+        if (0 < entitySlots(ent).length) {
+          Content(`BinaryHandle ${evar}_binary(Entity* e, const char* slot);
+`)
+        }
+        if (null != entitySession(ent)) {
+          Content(`Entity* ${evar}_send(Entity* e, BinarySource source, voxgig_value* opts, voxgig_value* ctrl, PNError** err);
+BinarySessionToken* ${evar}_token(Entity* e, PNError** err);
+Entity* ${evar}_resume(Entity* e, const BinarySessionToken* token, PNError** err);
+`)
+        }
       })
 
       Content(`
+// The entity named \`name\` bound to this client, NULL when there is none.
+Entity* sdk_entity(${Name}SDK* client, const char* name, voxgig_value* entopts);
+
 #endif // ${guard}
 `)
     })

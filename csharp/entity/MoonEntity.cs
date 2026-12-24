@@ -16,6 +16,8 @@ public class MoonEntity : VoxgigSolardemoEntityBase
         return new MoonEntity(client, CloneOpts());
     }
 
+
+
     public override object? Load(Dictionary<string, object?>? reqmatch,
         Dictionary<string, object?>? ctrl = null)
     {

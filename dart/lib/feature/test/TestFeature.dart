@@ -43,6 +43,86 @@ dynamic mockEnvelope(dynamic spec, dynamic data) {
   return out;
 }
 
+// The entity's declared identity field (`entity.id.field`), where it names
+// one other than the `id` every record already carries.
+String? declaredIdField(dynamic config, String entname) {
+  final field = vs.getpath(config, ['entity', entname, 'id', 'field']);
+  return field is String && '' != field && 'id' != field ? field : null;
+}
+
+String ownIdField(dynamic config, String entname) =>
+    declaredIdField(config, entname) ?? routeIdField(config, entname);
+
+// The keys besides `id` a record is found by: declared field, then route param.
+List<String> ownIdFields(dynamic config, String entname) {
+  final out = <String>[];
+  for (final field in [ownIdField(config, entname), routeIdField(config, entname)]) {
+    if ('id' != field && !out.contains(field)) {
+      out.add(field);
+    }
+  }
+  return out;
+}
+
+bool _terminalParam(List parts) =>
+    parts.isNotEmpty && '${parts[parts.length - 1]}'.startsWith('{');
+
+String routeIdField(dynamic config, String entname) {
+  var fallback = '';
+
+  for (final opname in ['load', 'remove', 'update', 'patch']) {
+    final listed = vs.getpath(config, ['entity', entname, 'op', opname, 'points']);
+    final points = listed is List ? listed : const [];
+    final canonical = points
+        .where((pt) => null == vs.getprop(vs.getprop(pt, 'select'), r'$action'))
+        .toList();
+    final use = canonical.isNotEmpty ? canonical : points;
+    dynamic best = use.isEmpty ? null : use[0];
+    for (final pt in use) {
+      final ptparts = vs.getprop(pt, 'parts');
+      final bestparts = vs.getprop(best, 'parts');
+      if (ptparts is! List || bestparts is! List) {
+        continue;
+      }
+      final ptterm = _terminalParam(ptparts);
+      if (ptterm != _terminalParam(bestparts)
+          ? ptterm
+          : ptparts.length < bestparts.length) {
+        best = pt;
+      }
+    }
+    final bestparts = vs.getprop(best, 'parts');
+    final parts = bestparts is List ? bestparts : const [];
+    final last = parts.isNotEmpty ? '${parts[parts.length - 1]}' : '';
+    if (last.startsWith('{')) {
+      return last.substring(1, last.length - 1);
+    }
+
+    // A route with no path parameter of its own may still be keyed by its one
+    // required query parameter. The config omits `reqd` where it is false.
+    final query = vs.getpath(best, ['args', 'query']);
+    final reqd = (query is List ? query : const [])
+        .where((q) => true == vs.getprop(q, 'reqd'))
+        .toList();
+    if (1 == reqd.length) {
+      return '${vs.getprop(reqd[0], 'name')}';
+    }
+
+    // The last path parameter of a literal-terminal route is a last resort.
+    if ('' == fallback) {
+      for (var i = parts.length - 1; 0 <= i; i--) {
+        final part = '${parts[i]}';
+        if (part.startsWith('{')) {
+          fallback = part.substring(1, part.length - 1);
+          break;
+        }
+      }
+    }
+  }
+
+  return '' != fallback ? fallback : 'id';
+}
+
 class TestFeature extends BaseFeature {
   dynamic _client;
   int _netcalls = 0;
@@ -66,6 +146,9 @@ class TestFeature extends BaseFeature {
     vs.walk(entity, before: (k, v, parent, path) {
       if (2 == vs.size(path)) {
         vs.setprop(v, 'id', k);
+        for (final field in ownIdFields(ctx.config, '${path[0]}')) {
+          vs.setprop(v, field, k);
+        }
       }
       return v;
     });
@@ -179,6 +262,14 @@ class TestFeature extends BaseFeature {
 
         final ent = vs.clone(fctx.reqdata);
         vs.setprop(ent, 'id', id);
+
+        // A record created during the run is found by the same keys as seed
+        // data.
+        for (final field in ownIdFields(fctx.config, '${op.entity}')) {
+          if (null == vs.getprop(ent, field)) {
+            vs.setprop(ent, field, id);
+          }
+        }
         vs.setprop(entmap, id, ent);
         vs.delprop(ent, r'$KEY');
         final out = vs.clone(ent);
@@ -301,16 +392,52 @@ class TestFeature extends BaseFeature {
       }
     }
 
-    final reqd = vs.transform(
-      vs.select(vs.getpath(point, ['args', 'params']), {'reqd': true}),
-      ['`\$EACH`', '', '`\$KEY.name`'],
-    );
+    // Path AND query: a path-only read misses a query-addressed record.
+    // select marks what it walks, and the point is the shared config's.
+    final reqd = <dynamic>[];
+    for (final kind in ['params', 'query']) {
+      final names = vs.transform(
+        vs.select(vs.clone(vs.getpath(point, ['args', kind])), {'reqd': true}),
+        ['`\$EACH`', '', '`\$KEY.name`'],
+      );
+      if (names is List) {
+        reqd.addAll(names);
+      }
+    }
 
     final qand = <dynamic>[];
     final q = {'`\$AND`': qand};
 
-    for (final k in vs.keysof(args)) {
-      if ('id' == k || !vs.isempty(vs.select(reqd, k))) {
+    final entname = _entname(ctx.entity);
+    final idfrom = vs.getpath(ctx.config, ['entity', entname, 'id', 'from']);
+
+    dynamic nest(String path, dynamic value) {
+      dynamic out = value;
+      for (final key in path.split('.').reversed) {
+        out = <String, dynamic>{key: out};
+      }
+      return out;
+    }
+
+    final names = <dynamic>[...vs.keysof(args)];
+
+    // With no id in the call, the entity's held id (or composite parts)
+    // stands in.
+    if (null == vs.getprop(args, 'id')) {
+      final parts = vs.getpath(ctx.config, ['entity', entname, 'id', 'parts']) ??
+          ('list' == opname ? [] : ['id']);
+      for (final part in (parts is List ? parts : [])) {
+        final pname = part.toString();
+        if (!names.contains(pname) &&
+            (null != vs.getprop(ctx.match, pname) ||
+                null != vs.getprop(ctx.data, pname))) {
+          names.add(pname);
+        }
+      }
+    }
+
+    for (final k in names) {
+      if ('id' == k || reqd.contains(k)) {
         final v = param(ctx, k);
         // Dart's single null stands in for the donor's undefined: an
         // absent match value constrains nothing.
@@ -319,13 +446,18 @@ class TestFeature extends BaseFeature {
         }
         // NOTE: mirrors the donor: op.alias is not present on Operation,
         // so no alias alternates are generated here.
-        dynamic qor = [
+        final qor = <dynamic>[
           {k: v}
         ];
 
-        qor = {'`\$OR`': qor};
+        // An ALTERNATIVE, never a replacement: a seed may keep the part flat
+        // or where `id.from` locates it.
+        final kf = vs.getprop(idfrom, k);
+        if (kf is String && k != kf) {
+          qor.add(nest(kf, v));
+        }
 
-        qand.add(qor);
+        qand.add({'`\$OR`': qor});
       }
     }
 

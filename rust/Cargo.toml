@@ -13,8 +13,15 @@ path = "lib.rs"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 webpki-roots = "0.26"
 flate2 = "1"
-ureq = "2"
+getrandom = "0.2"
+ring = "0.17"
+ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [[test]]
 name = "secrets_feature"
 path = "tests/feature/secrets/main.rs"
+
+# The SDK's own debug builds and tests keep file and line in a panic or a
+# backtrace, without full debug information.
+[profile.dev]
+debug = "line-tables-only"

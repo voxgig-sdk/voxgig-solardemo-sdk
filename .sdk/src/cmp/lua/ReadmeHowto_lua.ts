@@ -1,11 +1,16 @@
 
-import { cmp, Content, isAuthActive, canonScalarKey, entityIdField, pickExampleEntity, luaKey, requiredItems, matchExampleItems, requestExampleItems, envLocalAt, cdTarget, fact, directRoute } from '@voxgig/sdkgen'
+import { cmp, Content, isAuthActive, canonScalarKey, entityIdField, pickExampleEntity, requiredItems, matchExampleItems, requestExampleItems, envLocalAt, cdTarget, fact, directRoute, stringLiteral, credentialIds, optionPairs, optionPath } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
   nom,
 } from '@voxgig/apidef'
+
+import { LANG, luaKey } from './Language_lua'
+import { luaObject } from './utility_lua'
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
 
 
 // A type-correct Lua literal for a field's canonical type.
@@ -22,7 +27,16 @@ function luaLit(type: any): string {
 const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
   const { target, ctx$: { model } } = props
   const dx = directRoute(model)
+
   const ENVVAR = fact(model.main[KIT], 'env')
+  // The options a required credential needs, read as the quick start reads them.
+  const required: string[] = fact(model.main[KIT], 'auth').credential
+  const [credId, secretId] = credentialIds(model)
+  const credential: [string, any][] = [[credId, ENVVAR.apikey], [secretId, ENVVAR.secret]]
+    .filter(([id]) => null != id && required.includes(optionPath(model, id) as string))
+    .map(([id, env]) => [id, `os.getenv("${env}")`])
+  const fetchClient = `sdk.new(${luaObject(optionPairs(model, [...credential,
+    ['base', '"http://localhost:8080"'], ['system.fetch', 'mock_fetch']]), '')})`
 
   const entity = getModelPath(model, `main.${KIT}.entity`)
   // Pick an entity with a real op (prefer a read op) — never fabricate a
@@ -55,7 +69,7 @@ const ReadmeHowto = cmp(function ReadmeHowto(props: any) {
 -- ${'list' === primaryOp ? 'result is an array of entities, one per mock record'
     : 'result is the entity; data_get() reads its mock record'}; err is set on failure`
     : `local result, err = client:direct({ path = "/api/resource", method = "GET" })
--- result holds ok, status, headers and data; err is set on failure`
+-- result holds ok, status, headers, data and text; err is set on failure`
 
   const apikeyEnvLine = isAuthActive(model)
     ? `\n${ENVVAR.apikey}=<your-key>${fact(model.main[KIT], 'auth').secret ? `\n${ENVVAR.secret}=<your-secret>` : ''}`
@@ -77,7 +91,7 @@ For endpoints not covered by entity methods:
 
 \`\`\`lua
 local result, err = client:direct({
-  path = "${dx.path}",
+  path = ${lit(dx.path)},
   method = "${dx.method}",
   params = { ${luaKey(dx.param)} = "example" },
 })
@@ -93,7 +107,7 @@ end
 
 \`\`\`lua
 local fetchdef, err = client:prepare({
-  path = "${dx.path}",
+  path = ${lit(dx.path)},
   method = "${dx.method}",
   params = { ${luaKey(dx.param)} = "example" },
 })
@@ -142,12 +156,7 @@ local function mock_fetch(url, init)
   }, nil
 end
 
-local client = sdk.new({
-  base = "http://localhost:8080",
-  system = {
-    fetch = mock_fetch,
-  },
-})
+local client = ${fetchClient}
 \`\`\`
 
 ### Run live tests

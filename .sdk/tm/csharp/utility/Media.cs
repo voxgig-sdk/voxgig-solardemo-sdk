@@ -18,6 +18,35 @@ public static partial class SdkUtility
         return m == "application/json" || m == "text/json" || m.EndsWith("+json");
     }
 
+    // Every response type a point declares, in model order.
+    internal static List<string> DeclaredMedia(object? point)
+    {
+        var res = StructUtils.GetProp(point, "response");
+        var types = new List<string>();
+        if (StructUtils.GetProp(res, "media") is string media && "" != media)
+        {
+            types.Add(media);
+        }
+        if (StructUtils.GetProp(res, "alternatives") is List<object?> alts)
+        {
+            foreach (var alt in alts)
+            {
+                if (StructUtils.GetProp(alt, "media") is string m && "" != m)
+                {
+                    types.Add(m);
+                }
+            }
+        }
+        return types;
+    }
+
+    // The declared type a call names with ctrl.accept, in its declared spelling.
+    internal static string? ChosenMedia(object? point, string accept)
+    {
+        var want = accept.Trim().ToLowerInvariant();
+        return DeclaredMedia(point).FirstOrDefault(media => want == media.ToLowerInvariant());
+    }
+
     // The declared JSON type alone, else every declared type in the model's
     // order; null when no success response declares a body.
     internal static string? AcceptOf(object? point)
@@ -65,7 +94,7 @@ public static partial class SdkUtility
         }
         if (StructUtils.IsNode(body) || IsJsonRequest(point))
         {
-            return StructUtils.Jsonify(body);
+            return StructUtils.Jsonify(body, 0);
         }
         return body;
     }
@@ -107,18 +136,76 @@ public static partial class SdkUtility
         return headers;
     }
 
-    // Bytes, a Stream or a string, sent as they are. A Stream can be read
-    // once, so it is read here, before the first attempt, and a retry sends
-    // the same bytes again.
-    internal static object? RawBodyOf(Dictionary<string, object?>? reqdata)
+    // Bytes, a Stream, a source or a string, sent as they are. A caller's bare
+    // Stream, or enumerable of byte arrays, can be read once, so it is read
+    // here, within maxBuffer, before the first attempt, and a retry sends the
+    // same bytes again. A source's stream is never buffered.
+    internal static object? RawBodyOf(Context ctx, Dictionary<string, object?>? sources)
     {
-        var body = reqdata != null && reqdata.TryGetValue(RawBody, out var found) ? found : null;
-        if (body is Stream stream)
+        var body = sources != null && sources.TryGetValue(RawBody, out var found) ? found : null;
+        if (body is BinarySource source)
         {
-            using var buffer = new MemoryStream();
-            stream.CopyTo(buffer);
-            return buffer.ToArray();
+            return source.Data;
+        }
+        if (body is BinarySourceBase streamed)
+        {
+            return new BodyPlan(new List<object> { streamed }, streamed.Type);
+        }
+        if (body is Stream || body is IEnumerable<byte[]>)
+        {
+            var max = MaxBuffer(ctx);
+            return ReadWithin(body, max) ?? throw ctx.MakeError("binary_too_large",
+                "A stream given as the body is read into memory before it is sent, and this one " +
+                "is longer than " + SdkOption.Path("limit.buffer") + " (" + max + " bytes): " +
+                "send it as BinarySource.Stream(...), " +
+                "which the binary feature streams.");
         }
         return body;
+    }
+
+    private const long RawMaxBuffer = 16777216;
+
+    // The bound on a body held in memory: the client's limit.buffer option, else the schema's.
+    internal static long MaxBuffer(Context ctx)
+    {
+        var fallback = NumericOption(SdkOption.Walk(SdkSchema.Optspec, SdkOption.Path("limit.buffer")), RawMaxBuffer);
+        return NumericOption(SdkOption.Option(ctx, SdkOption.OPTION["limit.buffer"]), fallback);
+    }
+
+    // The whole of a bare stream, or null once past `max` bytes, read no further.
+    private static byte[]? ReadWithin(object body, long max)
+    {
+        using var buffer = new MemoryStream();
+        if (body is Stream stream)
+        {
+            var chunk = new byte[65536];
+            try
+            {
+                int n;
+                while (0 < (n = stream.Read(chunk, 0, chunk.Length)))
+                {
+                    if (max < buffer.Length + n)
+                    {
+                        return null;
+                    }
+                    buffer.Write(chunk, 0, n);
+                }
+            }
+            finally
+            {
+                stream.Dispose();
+            }
+            return buffer.ToArray();
+        }
+        using var parts = ((IEnumerable<byte[]>)body).GetEnumerator();
+        while (parts.MoveNext())
+        {
+            if (max < buffer.Length + parts.Current.Length)
+            {
+                return null;
+            }
+            buffer.Write(parts.Current, 0, parts.Current.Length);
+        }
+        return buffer.ToArray();
     }
 }

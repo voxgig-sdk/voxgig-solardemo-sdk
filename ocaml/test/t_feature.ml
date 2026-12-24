@@ -19,7 +19,7 @@ let () =
   test "at_least_test_feature_present" (fun () -> check "test present" (has_feature "test"));
 
   (* ---------------- netsim ---------------- *)
-  if has_feature "netsim" then begin
+  if fh_present "netsim" then begin
     test "netsim.fixed_latency_then_delegate" (fun () ->
         let c = make_clock () in
         let h = make_client [("netsim", jo [("latency", Num 250.); ("sleep", clock_sleep_fn c)])] in
@@ -63,11 +63,105 @@ let () =
         check "ok" (op h ~op:"load" ()).or_ok;
         check "no track" (is_nullish (track h "netsim")));
     test "netsim.no_latency" (fun () ->
-        let h = make_client [("netsim", empty_map ())] in check "ok" (op h ~op:"load" ()).or_ok)
+        let h = make_client [("netsim", empty_map ())] in check "ok" (op h ~op:"load" ()).or_ok);
+    test "netsim.latency_waits_without_sleep" (fun () ->
+        List.iter (fun (label, ctrl) ->
+            let sent = ref 0. in
+            let server _ _ _ = sent := Unix.gettimeofday (); (make_response 200 (jo [("ok", Bool true)]), None) in
+            let h = make_client ~server [("netsim", jo [("latency", Num 30.)])] in
+            let start = Unix.gettimeofday () in
+            check "ok" (op h ~op:"load" ~ctrl ()).or_ok;
+            let waited = (!sent -. start) *. 1000. in
+            check (Printf.sprintf "sent %.1fms after the call %s, with 30ms of latency" waited label) (waited >= 30.))
+          [("without a signal", Noval); ("with a signal", jo [("signal", vfunc0 (fun () -> Bool false))])]);
+
+    (* Faults inside a body, around a server that answers `abcdefghij` in
+       chunks of five, a 404 with a body, or a 200 with none. *)
+    let body_server : server = fun _ url _ ->
+      let ends p = let n = String.length p in String.length url >= n && String.sub url (String.length url - n) n = p in
+      let chunks = ref ["abcde"; "fghij"] in
+      let stream = Func (fun _ _ _ _ -> match !chunks with c :: t -> chunks := t; Str c | [] -> Noval) in
+      if ends "/missing" then
+        (jo [("status", vint_of 404); ("statusText", Str "Not Found"); ("headers", empty_map ());
+             ("stream", stream)], None)
+      else if ends "/empty" then
+        (jo [("status", vint_of 200); ("statusText", Str "OK"); ("headers", empty_map ())], None)
+      else (jo [("status", vint_of 200); ("statusText", Str "OK"); ("headers", empty_map ());
+                ("stream", stream)], None) in
+    let fetch ?(transfer = true) h path =
+      let u = h.h_utility in
+      let ctx = u.u_make_context (Sdk_runtime.default_ctxspec ()) (Some h.h_rootctx) in
+      let fd = jo [("method", Str "GET"); ("headers", empty_map ())] in
+      if transfer then setp fd "transfer" (jo [("slot", Str ""); ("direction", Str "read")]);
+      match u.u_fetcher ctx ("http://api.test" ^ path) fd with
+      | (res, None) -> res
+      | (_, Some e) -> raise (Sdk_error_exc e) in
+    (* What a reader of the answer gets, and the code it fails with. *)
+    let read res =
+      let b = Buffer.create 16 in
+      let rec go () = match getp res "stream" with
+        | Func _ as f -> (match call_vfn f Noval with Str c -> Buffer.add_string b c; go () | _ -> None)
+        | _ -> None in
+      match go () with
+      | _ -> (Buffer.contents b, "")
+      | exception Sdk_error_exc e -> (Buffer.contents b, e.err_code) in
+    let faulty body = make_client ~server:body_server [("netsim", jo [("body", body)])] in
+    test "netsim.body_cut" (fun () ->
+        let h = faulty (jo [("cut", jo [("after", Num 4.); ("times", Num 1.)])]) in
+        let res = fetch h "/f" in
+        check_vnum "status" (getp res "status") 200.;
+        let (got, code) = read res in
+        check_str "cut" got "abcd"; check_str "code" code "netsim_cut";
+        let (got, code) = read (fetch h "/f") in
+        check_str "whole" got "abcdefghij"; check_str "no code" code "");
+    test "netsim.body_corrupt" (fun () ->
+        let h = faulty (jo [("corrupt", jo [("at", Num 6.); ("times", Num 2.)])]) in
+        let flipped = "abcdef" ^ String.make 1 (Char.chr (Char.code 'g' lxor 0xff)) ^ "hij" in
+        check_str "first" (fst (read (fetch h "/f"))) flipped;
+        check_str "second" (fst (read (fetch h "/f"))) flipped;
+        check_str "third" (fst (read (fetch h "/f"))) "abcdefghij");
+    test "netsim.body_stall" (fun () ->
+        let slept = ref [] in
+        let h = make_client ~server:body_server
+            [("netsim", jo [("sleep", Func (fun _ v _ _ -> (match v with Num n -> slept := !slept @ [n] | _ -> ()); Noval));
+                            ("body", jo [("stall", jo [("after", Num 3.); ("ms", Num 250.)])])])] in
+        check_str "whole" (fst (read (fetch h "/f"))) "abcdefghij";
+        check "slept" (!slept = [250.]));
+    test "netsim.body_stall_waits_without_sleep" (fun () ->
+        let h = faulty (jo [("stall", jo [("after", Num 3.); ("ms", Num 20.)])]) in
+        let start = Unix.gettimeofday () in
+        check_str "whole" (fst (read (fetch h "/f"))) "abcdefghij";
+        let waited = (Unix.gettimeofday () -. start) *. 1000. in
+        check (Printf.sprintf "read in %.1fms, with a 20ms stall" waited) (waited >= 20.));
+    test "netsim.body_untouched" (fun () ->
+        let h = faulty (jo [("cut", jo [("after", Num 1.)])]) in
+        let res = fetch h "/missing" in
+        check_vnum "404" (getp res "status") 404.;
+        check_str "404 body" (fst (read res)) "abcdefghij";
+        check "no body" (is_nullish (getp (fetch h "/empty") "stream"));
+        check_str "times unspent" (snd (read (fetch h "/f"))) "netsim_cut");
+    test "netsim.H38_body_fault_touches_only_a_transfer" (fun () ->
+        let faults = Sdk_binary.body_faults (jo [("cut", jo [("after", Num 2.); ("times", Num (-1.))])]) (fun _ -> ()) in
+        let answer () = jo [("status", vint_of 200); ("headers", empty_map ()); ("body", Str "\001\002\003\004")] in
+        let plain = answer () in
+        check "no transfer" (faults (jo [("method", Str "POST"); ("headers", empty_map ())]) plain == plain);
+        let moved = faults (jo [("transfer", jo [("slot", Str ""); ("direction", Str "read")])]) (answer ()) in
+        let (got, code) = read moved in
+        check_str "cut" got "\001\002"; check_str "code" code "netsim_cut";
+        let again = answer () in
+        check "times -1 counts as 1"
+          (faults (jo [("transfer", jo [("slot", Str ""); ("direction", Str "read")])]) again == again))
   end;
+  test "test.net_latency_waits_without_sleep" (fun () ->
+      let cl = Sdk_client.test_with (jo [("net", jo [("latency", jo [("min", Num 30.); ("max", Num 30.)])])]) Noval in
+      let start = Unix.gettimeofday () in
+      let res = Sdk_client.direct cl (jo [("path", Str "/ping")]) in
+      let waited = (Unix.gettimeofday () -. start) *. 1000. in
+      check "answered" (not (is_nullish (getp res "status")));
+      check (Printf.sprintf "answered in %.1fms, with 30ms of latency" waited) (waited >= 30.));
 
   (* ---------------- retry ---------------- *)
-  if has_feature "retry" then begin
+  if fh_present "retry" then begin
     test "retry.transient_then_succeeds" (fun () ->
         let c = make_clock () in
         let h = make_client [
@@ -102,6 +196,36 @@ let () =
           ("netsim", jo [("rateLimitTimes", Num 1.); ("retryAfter", Num 2.)]);
           ("retry", jo [("retries", Num 2.); ("minDelay", Num 10.); ("maxDelay", Num 60000.); ("jitter", Bool false); ("sleep", clock_sleep_fn c)]) ] in
         check "ok" (op h ~op:"load" ()).or_ok; check "wait" (clock_now c = 2000.));
+    test "retry.honours_a_retry_after_date" (fun () ->
+        let c = make_clock () in
+        let at = Unix.gmtime (Float.round (Unix.gettimeofday ()) +. 3.) in
+        let date = Printf.sprintf "%s, %02d %s %04d %02d:%02d:%02d GMT"
+            (List.nth ["Sun"; "Mon"; "Tue"; "Wed"; "Thu"; "Fri"; "Sat"] at.Unix.tm_wday) at.Unix.tm_mday
+            (List.nth ["Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep"; "Oct"; "Nov"; "Dec"] at.Unix.tm_mon)
+            (at.Unix.tm_year + 1900) at.Unix.tm_hour at.Unix.tm_min at.Unix.tm_sec in
+        let state = ref 0 in
+        let server _ _ _ =
+          incr state;
+          if !state = 1 then (make_response ~headers:[("Retry-After", Str date)] 503 Noval, None)
+          else (make_response 200 (jo [("ok", Bool true)]), None) in
+        let h = make_client ~server [("retry", jo [("retries", Num 1.); ("minDelay", Num 10.); ("maxDelay", Num 60000.);
+                                                   ("jitter", Bool false); ("sleep", clock_sleep_fn c)])] in
+        check "ok" (op h ~op:"load" ()).or_ok;
+        check (Printf.sprintf "waited %.0fms for %s" (clock_now c) date) (clock_now c > 1000. && clock_now c <= 3500.));
+    test "retry.waits_its_backoff_without_sleep" (fun () ->
+        let sent = ref [] in
+        let server _ _ _ =
+          sent := !sent @ [Unix.gettimeofday ()];
+          if List.length !sent < 3 then (make_response 503 Noval, None)
+          else (make_response 200 (jo [("ok", Bool true)]), None) in
+        let h = make_client ~server [("retry", jo [("retries", Num 2.); ("minDelay", Num 20.); ("jitter", Bool false)])] in
+        check "ok" (op h ~op:"load" ()).or_ok;
+        match !sent with
+        | [a; b; c] ->
+          let gap x y = (y -. x) *. 1000. in
+          check (Printf.sprintf "attempts %.1fms and %.1fms apart, after backoffs of 20ms and 40ms" (gap a b) (gap b c))
+            (gap a b >= 20. && gap b c >= 40.)
+        | l -> failwith (Printf.sprintf "%d attempts" (List.length l)));
     test "retry.non_numeric_status_not_retryable" (fun () ->
         let (srv, calls) = recording_server ~reply:(fun _ _ -> (jo [("status", Str "weird"); ("json", json_thunk (empty_map ())); ("headers", empty_map ())], None)) () in
         let h = make_client ~server:srv [("retry", jo [("retries", Num 3.); ("minDelay", Num 0.)])] in
@@ -112,8 +236,65 @@ let () =
         ignore (op h ~op:"load" ()); check_int "calls" (List.length !calls) 1)
   end;
 
+  (* ---------------- cancel ---------------- *)
+  (* A signal set during a wait ends the call as request_aborted, and no
+     further attempt is made. An injected sleep is where these callers
+     cancel; the cases without one cancel during the SDK's own wait. *)
+  let cancelling () =
+    let flag = ref false in
+    (flag, jo [("signal", vfunc0 (fun () -> Bool !flag))]) in
+  let sets flag = vfunc1 (fun _ -> flag := true; Noval) in
+  if has_feature "retry" then
+    test "cancel.retry_backoff" (fun () ->
+        let (flag, ctrl) = cancelling () in
+        let (srv, calls) = recording_server ~reply:(fun _ _ -> (make_response 503 Noval, None)) () in
+        let h = make_client ~server:srv [("retry", jo [("retries", Num 3.); ("minDelay", Num 20000.);
+                                                       ("jitter", Bool false); ("sleep", sets flag)])] in
+        check_str "code" (err_code (op h ~op:"load" ~ctrl ())) "request_aborted";
+        check_int "calls" (List.length !calls) 1);
+  if has_feature "netsim" then
+    test "cancel.netsim_latency" (fun () ->
+        let (flag, ctrl) = cancelling () in
+        let h = make_client [("netsim", jo [("latency", Num 20000.); ("sleep", sets flag)])] in
+        check_str "code" (err_code (op h ~op:"load" ~ctrl ())) "request_aborted");
+  if has_feature "ratelimit" then
+    test "cancel.ratelimit_wait" (fun () ->
+        let (flag, ctrl) = cancelling () in
+        let h = make_client [("ratelimit", jo [("rate", Num 0.05); ("burst", Num 1.); ("sleep", sets flag)])] in
+        check "first" (op h ~op:"load" ()).or_ok;
+        check_str "code" (err_code (op h ~op:"load" ~ctrl ())) "request_aborted");
+  (* Cancelled 40ms after its second read. The first is the pipeline's check
+     before the transport, so the cancel falls in the wait that follows. *)
+  let cancels_soon () =
+    let reads = ref 0 and at = ref infinity in
+    jo [("signal", vfunc0 (fun () ->
+        let now = Unix.gettimeofday () in
+        incr reads;
+        if !reads = 2 then at := now +. 0.04;
+        Bool (now >= !at)))] in
+  let ends_early h =
+    let start = Unix.gettimeofday () in
+    let code = err_code (op h ~op:"load" ~ctrl:(cancels_soon ()) ()) in
+    let took = (Unix.gettimeofday () -. start) *. 1000. in
+    check_str "code" code "request_aborted";
+    check (Printf.sprintf "ended %.0fms into a wait of 20000ms" took) (took < 5000.) in
+  if has_feature "retry" then
+    test "cancel.retry_backoff_without_sleep" (fun () ->
+        let (srv, calls) = recording_server ~reply:(fun _ _ -> (make_response 503 Noval, None)) () in
+        ends_early (make_client ~server:srv [("retry", jo [("retries", Num 3.); ("minDelay", Num 20000.);
+                                                           ("maxDelay", Num 20000.); ("jitter", Bool false)])]);
+        check_int "calls" (List.length !calls) 1);
+  if has_feature "netsim" then
+    test "cancel.netsim_latency_without_sleep" (fun () ->
+        ends_early (make_client [("netsim", jo [("latency", Num 20000.)])]));
+  if has_feature "ratelimit" then
+    test "cancel.ratelimit_wait_without_sleep" (fun () ->
+        let h = make_client [("ratelimit", jo [("rate", Num 0.05); ("burst", Num 1.)])] in
+        check "first" (op h ~op:"load" ()).or_ok;
+        ends_early h);
+
   (* ---------------- timeout ---------------- *)
-  if has_feature "timeout" then begin
+  if fh_present "timeout" then begin
     test "timeout.slow_times_out" (fun () ->
         let c = make_clock () in
         let h = make_client [
@@ -122,6 +303,12 @@ let () =
         let r = op h ~op:"load" () in
         check_str "code" (err_code r) "timeout";
         check_vnum "count" (getp (track h "timeout") "count") 1.);
+    (* No clock is supplied, and a call blocked in the transport spends no
+       processor time. *)
+    test "timeout.blocked_call_times_out_without_now" (fun () ->
+        let server _ _ _ = Unix.sleepf 0.3; (make_response 200 (jo [("ok", Bool true)]), None) in
+        let h = make_client ~server [("timeout", jo [("ms", Num 50.)])] in
+        check_str "code" (err_code (op h ~op:"load" ())) "timeout");
     test "timeout.fast_passes" (fun () ->
         let h = make_client [("timeout", jo [("ms", Num 1000.)])] in check "ok" (op h ~op:"load" ()).or_ok);
     test "timeout.ms_zero_disables" (fun () ->
@@ -139,7 +326,7 @@ let () =
   end;
 
   (* ---------------- ratelimit ---------------- *)
-  if has_feature "ratelimit" then begin
+  if fh_present "ratelimit" then begin
     test "ratelimit.throttles" (fun () ->
         let c = make_clock () in
         let h = make_client [("ratelimit", jo [("rate", Num 1.); ("burst", Num 2.); ("now", clock_now_fn c); ("sleep", clock_sleep_fn c)])] in
@@ -152,13 +339,24 @@ let () =
         ignore (op h ~op:"load" ()); ignore (op h ~op:"load" ()); clock_advance c 1000.; ignore (op h ~op:"load" ());
         let t = track h "ratelimit" in
         check "no throttle" (match getp t "throttled" with Num n -> n = 0. | _ -> true));
+    (* One token each 25ms: call n, counted from 0, is sent at least n tokens
+       after the first call starts. *)
+    test "ratelimit.spaces_calls_without_sleep" (fun () ->
+        let sent = ref [] in
+        let server _ _ _ = sent := !sent @ [Unix.gettimeofday ()]; (make_response 200 (jo [("ok", Bool true)]), None) in
+        let h = make_client ~server [("ratelimit", jo [("rate", Num 40.); ("burst", Num 1.)])] in
+        let start = Unix.gettimeofday () in
+        for _ = 1 to 3 do check "ok" (op h ~op:"load" ()).or_ok done;
+        let after = List.map (fun t -> (t -. start) *. 1000.) !sent in
+        check (Printf.sprintf "sent at %s" (String.concat ", " (List.map (Printf.sprintf "%.1fms") after)))
+          (List.length after = 3 && List.for_all2 (fun k ms -> ms >= 25. *. k) [0.; 1.; 2.] after));
     test "ratelimit.inactive_no_wrap" (fun () ->
         let h = make_client [("ratelimit", jo [("active", Bool false)])] in
         check "ok" (op h ~op:"load" ()).or_ok; check "no track" (is_nullish (track h "ratelimit")))
   end;
 
   (* ---------------- cache ---------------- *)
-  if has_feature "cache" then begin
+  if fh_present "cache" then begin
     test "cache.serves_repeated_read" (fun () ->
         let (srv, calls) = recording_server () in
         let h = make_client ~server:srv [("cache", jo [("ttl", Num 10000.)])] in
@@ -215,11 +413,45 @@ let () =
         let (srv, calls) = recording_server () in
         let h = make_client ~server:srv [("cache", jo [("active", Bool false)])] in
         ignore (op h ~op:"load" ~path:"/x" ()); ignore (op h ~op:"load" ~path:"/x" ());
-        check_int "calls" (List.length !calls) 2)
+        check_int "calls" (List.length !calls) 2);
+    test "cache.keys_on_request_headers" (fun () ->
+        let (srv, calls) = recording_server () in
+        let h = make_client ~server:srv [("cache", jo [("ttl", Num 10000.)])] in
+        ignore (op h ~op:"load" ~path:"/w/1" ~headers:[("x-tenant", Str "tenant-a")] ());
+        ignore (op h ~op:"load" ~path:"/w/1" ~headers:[("X-Tenant", Str "tenant-b")] ());
+        check_int "tenant calls" (List.length !calls) 2;
+        ignore (op h ~op:"load" ~path:"/w/1" ~headers:[("x-tenant", Str "tenant-b")] ());
+        check_int "same headers calls" (List.length !calls) 2);
+    test "cache.write_drops_collection" (fun () ->
+        let (srv, calls) = recording_server () in
+        let h = make_client ~server:srv [("cache", jo [("ttl", Num 10000.)])] in
+        let paths = ["/w/1"; "/w"; "/w/1/part"; "/other/1"; "/w/2"] in
+        List.iter (fun p -> ignore (op h ~op:"load" ~path:p ())) paths;
+        ignore (op h ~op:"update" ~method_:"PUT" ~path:"/w/1" ());
+        List.iter (fun p -> ignore (op h ~op:"load" ~path:p ())) paths;
+        check_int "calls" (List.length !calls) 9;
+        check_vnum "hit" (getp (track h "cache") "hit") 2.);
+    test "cache.control_prevents_storing" (fun () ->
+        List.iter (fun control ->
+            let (srv, calls) = recording_server
+                ~reply:(fun _ _ -> (make_response ~headers:[("Cache-Control", Str control)] 200 (jo [("ok", Bool true)]), None)) () in
+            let h = make_client ~server:srv [("cache", jo [("ttl", Num 10000.)])] in
+            ignore (op h ~op:"load" ~path:"/w" ()); ignore (op h ~op:"load" ~path:"/w" ());
+            check_int control (List.length !calls) 2)
+          ["no-store"; "private"; "No-Cache"; "max-age=60, private"]);
+    test "cache.max_age_caps_ttl" (fun () ->
+        let c = make_clock () in
+        let (srv, calls) = recording_server
+            ~reply:(fun _ _ -> (make_response ~headers:[("cache-control", Str "max-age=1")] 200 (jo [("ok", Bool true)]), None)) () in
+        let h = make_client ~server:srv [("cache", jo [("ttl", Num 10000.); ("now", clock_now_fn c)])] in
+        ignore (op h ~op:"load" ~path:"/w" ()); clock_advance c 500.; ignore (op h ~op:"load" ~path:"/w" ());
+        check_int "inside max-age" (List.length !calls) 1;
+        clock_advance c 600.; ignore (op h ~op:"load" ~path:"/w" ());
+        check_int "after max-age" (List.length !calls) 2)
   end;
 
   (* ---------------- idempotency ---------------- *)
-  if has_feature "idempotency" then begin
+  if fh_present "idempotency" then begin
     let hdr calls = getp (getp (List.nth !calls 0) "fetchdef") "headers" in
     test "idempotency.adds_key_mutating" (fun () ->
         let (srv, calls) = recording_server () in
@@ -251,11 +483,17 @@ let () =
         let (srv, calls) = recording_server () in
         let h = make_client ~server:srv [("idempotency", jo [("active", Bool false)])] in
         ignore (op h ~op:"create" ~path:"/w" ());
-        check "no key" (is_nullish (getp (hdr calls) "Idempotency-Key")))
+        check "no key" (is_nullish (getp (hdr calls) "Idempotency-Key")));
+    test "idempotency.empty_header_is_the_default" (fun () ->
+        let (srv, calls) = recording_server () in
+        let h = make_client ~server:srv [("idempotency", jo [("header", Str "")])] in
+        ignore (op h ~op:"create" ~path:"/w" ());
+        check "key" (not (is_nullish (getp (hdr calls) "Idempotency-Key")));
+        check "no unnamed header" (is_nullish (getp (hdr calls) "")))
   end;
 
   (* ---------------- rbac ---------------- *)
-  if has_feature "rbac" then begin
+  if fh_present "rbac" then begin
     test "rbac.denies_before_call" (fun () ->
         let (srv, calls) = recording_server () in
         let h = make_client ~server:srv [("rbac", jo [("rules", jo [("widget.remove", Str "admin")]); ("permissions", empty_list ())])] in
@@ -280,8 +518,147 @@ let () =
         check "ok" (op h ~op:"load" ()).or_ok)
   end;
 
+  (* ---------------- action keys ---------------- *)
+  (* A custom action is `$action` in the request argument, and its keys name
+     it: `<entity>.<op>:<action>`, most specific first. *)
+  let audio () = jo [("$action", Str "audio"); ("id", Str "e1")] in
+  let record () = jo [("id", Str "e1")] in
+  let episode h req = op h ~entity:"episode" ~op:"load" ~reqmatch:req () in
+  let has_key v k = match v with Map m -> omap_has m k | _ -> false in
+  let err_msg (r : op_result) = match r.or_error with Some e -> e.err_msg | None -> "" in
+  let contains s sub =
+    let n = String.length sub in
+    let rec at i = i + n <= String.length s && (String.sub s i n = sub || at (i + 1)) in
+    at 0 in
+  if has_feature "rbac" then begin
+    test "action-keys.rbac_record_granted_action_refused" (fun () ->
+        let srv, calls = recording_server () in
+        let h = make_client ~server:srv [("rbac", jo [
+            ("rules", jo [("episode.load", Str "read"); ("episode.load:audio", Str "audio")]);
+            ("permissions", ja [Str "read"])])] in
+        check "record ok" (episode h (record ())).or_ok;
+        let r = episode h (audio ()) in
+        check_str "code" (err_code r) "rbac_denied";
+        check "message" (contains (err_msg r) "operation \"load:audio\"");
+        check_int "calls" (List.length !calls) 1;
+        check_vstr "last action" (getp (getp (track h "rbac") "last") "action") "audio");
+    test "action-keys.rbac_action_granted_record_refused" (fun () ->
+        let h = make_client [("rbac", jo [
+            ("rules", jo [("episode.load", Str "read"); ("episode.load:audio", Str "audio")]);
+            ("permissions", ja [Str "audio"])])] in
+        check_str "record" (err_code (episode h (record ()))) "rbac_denied";
+        check "action ok" (episode h (audio ())).or_ok);
+    test "action-keys.rbac_action_falls_back_to_operation" (fun () ->
+        let h = make_client [("rbac", jo [
+            ("rules", jo [("episode.load", Str "read")]); ("permissions", empty_list ())])] in
+        check_str "fallback" (err_code (episode h (audio ()))) "rbac_denied")
+  end;
+  if has_feature "metrics" then
+    test "action-keys.metrics_action_counted_apart" (fun () ->
+        let h = make_client [("metrics", empty_map ())] in
+        ignore (episode h (record ())); ignore (episode h (audio ())); ignore (episode h (audio ()));
+        let m = track h "metrics" in
+        check_vnum "total" (getpath_s m "total.count") 3.;
+        check_vnum "plain" (getp (getp (getp m "ops") "episode.load") "count") 1.;
+        check_vnum "action" (getp (getp (getp m "ops") "episode.load:audio") "count") 2.);
+  if has_feature "audit" then
+    test "action-keys.audit_record_names_action" (fun () ->
+        let h = make_client [("audit", empty_map ())] in
+        ignore (episode h (record ())); ignore (episode h (audio ()));
+        match getp (track h "audit") "records" with
+        | List r ->
+          let r0 = List.nth !r 0 and r1 = List.nth !r 1 in
+          check "plain has no action" (not (has_key r0 "action"));
+          check_vstr "plain op" (getp r0 "op") "load";
+          check_vstr "action" (getp r1 "action") "audio";
+          check_vstr "action op" (getp r1 "op") "load"
+        | _ -> failwith "no records");
+  if has_feature "cost" then
+    test "action-keys.cost_action_priced_apart" (fun () ->
+        let sunk = ref [] in
+        let sink = vfunc1 (fun v -> sunk := !sunk @ [v]; Noval) in
+        let h = make_client [("cost", jo [
+            ("rates", jo [("episode.load", Num 1.); ("episode.load:audio", Num 5.)]);
+            ("sink", sink)])] in
+        ignore (episode h (record ())); ignore (episode h (audio ()));
+        let c = track h "cost" in
+        let ops = getp c "ops" in
+        check_vnum "total" (getpath_s c "total.amount") 6.;
+        check_vnum "plain calls" (getp (getp ops "episode.load") "calls") 1.;
+        check_vnum "plain amount" (getp (getp ops "episode.load") "amount") 1.;
+        check_vnum "action calls" (getp (getp ops "episode.load:audio") "calls") 1.;
+        check_vnum "action amount" (getp (getp ops "episode.load:audio") "amount") 5.;
+        check "plain sink" (not (has_key (List.nth !sunk 0) "action"));
+        check_vstr "action sink" (getp (List.nth !sunk 1) "action") "audio";
+        check_vstr "last" (getp (getp c "last") "action") "audio");
+
+  (* An action holding a registered secret is cleaned wherever a consumer
+     reads it; a rule still matches the raw action. *)
+  let secret = "ACTSECRET77" in
+  let secret_action () = jo [("$action", Str secret); ("id", Str "e1")] in
+  let secret_options ?(keys = Noval) active =
+    let cl = Sdk_client.test () in
+    let cleanopts = jo [("active", Bool active); ("values", lst [Str secret])] in
+    (match keys with List _ -> setp cleanopts "keys" keys | _ -> ());
+    let ctx = cl.cl_utility.u_make_context
+        { (Sdk_runtime.default_ctxspec ()) with cs_opname = Some "load";
+          cs_options = Some (at_path (jo [("clean", cleanopts)])) } cl.cl_rootctx in
+    ctx.c_config <- jo [("options", empty_map ())];
+    let opts = cl.cl_utility.u_make_options ctx in
+    (opts, ctx.c_cleancfg) in
+  let secret_client active features =
+    let (options, cleancfg) = secret_options active in
+    make_client ~options ~cleancfg features in
+  let key_names v = match v with Map m -> List.map fst m.entries | _ -> [] in
+  let holds_secret ops = List.exists (fun k -> contains k secret) (key_names ops) in
+  if has_feature "rbac" then
+    test "action-keys.rbac_secret_action_cleaned" (fun () ->
+        let (options, cleancfg) = secret_options true in
+        let h = make_client ~options ~cleancfg [("rbac", jo [
+            ("rules", jo [("episode.load:" ^ secret, Str "audio")]);
+            ("permissions", ja [Str "audio"])])] in
+        check "raw rule decides" (episode h (secret_action ())).or_ok;
+        let last = getp (track h "rbac") "last" in
+        check_vstr "masked" (getp last "action") (vs_str (getp cleancfg "mask"));
+        check_vstr "required" (getp last "required") "audio";
+        let plain = secret_client false [("rbac", jo [
+            ("rules", jo [("episode.load:audio", Str "audio")]); ("permissions", ja [Str "audio"])])] in
+        check "plain ok" (episode plain (audio ())).or_ok;
+        check_vstr "plain action" (getp (getp (track plain "rbac") "last") "action") "audio");
+  if has_feature "metrics" then
+    test "action-keys.metrics_secret_action_cleaned" (fun () ->
+        let h = secret_client true [("metrics", empty_map ())] in
+        ignore (episode h (secret_action ())); ignore (episode h (audio ()));
+        let ops = getp (track h "metrics") "ops" in
+        check "no secret key" (not (holds_secret ops));
+        check_vnum "plain name" (getp (getp ops "episode.load:audio") "count") 1.;
+        let off = secret_client false [("metrics", empty_map ())] in
+        ignore (episode off (secret_action ()));
+        check "clean off" (holds_secret (getp (track off "metrics") "ops")));
+  if has_feature "cost" then
+    test "action-keys.cost_secret_action_cleaned" (fun () ->
+        let h = secret_client true [("cost", jo [
+            ("rates", jo [("episode.load:" ^ secret, Num 7.); ("episode.load:audio", Num 5.)])])] in
+        ignore (episode h (secret_action ())); ignore (episode h (audio ()));
+        let c = track h "cost" in
+        check "no secret key" (not (holds_secret (getp c "ops")));
+        check_vnum "raw rate decides" (getpath_s c "total.amount") 12.;
+        check_vnum "plain name" (getp (getp (getp c "ops") "episode.load:audio") "amount") 5.);
+  if has_feature "rbac" && has_feature "metrics" && has_feature "cost" then
+    test "action-keys.sensitive_action_key_masked" (fun () ->
+        let (options, cleancfg) = secret_options ~keys:(lst [Str "action"]) true in
+        let mask = vs_str (getp cleancfg "mask") in
+        let h = make_client ~options ~cleancfg [
+            ("rbac", jo [("rules", jo [("episode.load:audio", Str "audio")]); ("permissions", ja [Str "audio"])]);
+            ("metrics", empty_map ());
+            ("cost", jo [("rates", jo [("episode.load:audio", Num 5.)])])] in
+        check "raw rule decides" (episode h (audio ())).or_ok;
+        check_vstr "rbac masked" (getp (getp (track h "rbac") "last") "action") mask;
+        check "metrics name" (key_names (getp (track h "metrics") "ops") = ["episode.load:" ^ mask]);
+        check "cost name" (key_names (getp (track h "cost") "ops") = ["episode.load:" ^ mask]));
+
   (* ---------------- metrics ---------------- *)
-  if has_feature "metrics" then begin
+  if fh_present "metrics" then begin
     test "metrics.counts_ok_err_per_op" (fun () ->
         let h = make_client [("netsim", jo [("failTimes", Num 1.); ("failStatus", Num 500.)]); ("metrics", empty_map ())] in
         ignore (op h ~op:"load" ()); ignore (op h ~op:"load" ()); ignore (op h ~op:"list" ());
@@ -303,8 +680,42 @@ let () =
         check_vnum "count" (getpath_s (track h "metrics") "total.count") 0.)
   end;
 
+  (* ---------------- sensitive names ---------------- *)
+  (* clean masks a value by the name of its field, and an operation or an
+     actor is no field: a name holding a sensitive word reaches the sink in
+     full. *)
+  if fh_present "metrics" then
+    test "sensitive-names.metrics_sink_gets_each_such_operation" (fun () ->
+        let seen = ref [] in
+        let sink = vfunc1 (fun v -> seen := !seen @ [v]; Noval) in
+        let h = make_client [("metrics", jo [("sink", sink)])] in
+        ignore (op h ~op:"list" ~entity:"api_key_scope" ());
+        ignore (op h ~op:"load" ~entity:"token" ());
+        check_int "sink calls" (List.length !seen) 2;
+        let last = List.nth !seen 1 in
+        let ops = getp last "ops" in
+        check_vnum "api_key_scope.list" (getp (getp ops "api_key_scope.list") "count") 1.;
+        check_vnum "token.load" (getp (getp ops "token.load") "count") 1.;
+        check_vnum "total" (getp (getp last "total") "count") 2.);
+  if fh_present "cost" then
+    test "sensitive-names.cost_sink_gets_each_such_actor_and_operation" (fun () ->
+        let sunk = ref [] in
+        let sink = vfunc1 (fun v -> sunk := !sunk @ [v]; Noval) in
+        let h = make_client [("cost", jo [("unit", Num 1.); ("sink", sink)])] in
+        ignore (op h ~op:"list" ~entity:"api_key_scope" ~ctrl:(jo [("actor", Str "token-bot")]) ());
+        check_int "sunk" (List.length !sunk) 1;
+        check_vstr "entity" (getp (List.nth !sunk 0) "entity") "api_key_scope";
+        check_vstr "actor" (getp (List.nth !sunk 0) "actor") "token-bot";
+        let c = track h "cost" in
+        let o = getp (getp c "ops") "api_key_scope.list" in
+        check_vnum "op calls" (getp o "calls") 1.;
+        check_vnum "op amount" (getp o "amount") 1.;
+        let a = getp (getp c "actors") "token-bot" in
+        check_vnum "actor calls" (getp a "calls") 1.;
+        check_vnum "actor amount" (getp a "amount") 1.);
+
   (* ---------------- telemetry ---------------- *)
-  if has_feature "telemetry" then begin
+  if fh_present "telemetry" then begin
     test "telemetry.opens_spans_propagates" (fun () ->
         let (srv, calls) = recording_server () in
         let exported = ref [] in
@@ -338,7 +749,8 @@ let () =
         let h = make_client [("telemetry", empty_map ())] in
         ignore (op h ~op:"load" ());
         let tid = vs_str (getp (getelem (getp (track h "telemetry") "spans") (Num 0.)) "traceId") in
-        check "starts t" (String.length tid > 0 && tid.[0] = 't'));
+        let hex = String.for_all (fun c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) in
+        check "w3c trace id" (String.length tid = 32 && hex tid && String.exists (fun c -> c <> '0') tid));
     test "telemetry.inactive" (fun () ->
         let h = make_client [("telemetry", jo [("active", Bool false)])] in
         ignore (op h ~op:"load" ());
@@ -346,7 +758,7 @@ let () =
   end;
 
   (* ---------------- debug ---------------- *)
-  if has_feature "debug" then begin
+  if fh_present "debug" then begin
     test "debug.redacted_trace_max_onentry" (fun () ->
         let seen = ref [] in
         let h = make_client [("debug", jo [("max", Num 1.); ("onEntry", vfunc1 (fun e -> seen := !seen @ [e]; Noval))])] in
@@ -371,11 +783,57 @@ let () =
     test "debug.inactive" (fun () ->
         let h = make_client [("debug", jo [("active", Bool false)])] in
         ignore (op h ~op:"load" ());
-        check_int "entries" (size (getp (track h "debug") "entries")) 0)
+        check_int "entries" (size (getp (track h "debug") "entries")) 0);
+    test "debug.trace_context_spec_fetchdef" (fun () ->
+        let off = make_client [("debug", empty_map ())] in
+        ignore (op off ~op:"load" ());
+        let e0 = getelem (getp (track off "debug") "entries") (Num 0.) in
+        check "trace off by default" (getp e0 "trace" = Noval);
+        let h = make_client [("debug", jo [("trace", Bool true)])] in
+        ignore (op h ~op:"create" ~reqdata:(jo [("name", Str "w1")]) ~query:(jo [("q", Str "x")])
+                  ~body:(jo [("name", Str "w1")])
+                  ~headers:[("authorization", Str "Bearer secret"); ("x-plain", Str "kept")] ());
+        let trace = getp (getelem (getp (track h "debug") "entries") (Num 0.)) "trace" in
+        let context = getp trace "context" and spec = getp trace "spec"
+        and fetchdef = getp trace "fetchdef" in
+        check_vstr "context op" (getp context "op") "create";
+        check "reqdata names" (getp context "reqdata" = ja [Str "name"]);
+        check_vstr "spec method" (getp spec "method") "POST";
+        check_vstr "spec query" (getp (getp spec "query") "q") "x";
+        check_vstr "spec body" (getp (getp spec "body") "name") "w1";
+        check_vstr "spec auth" (getp (getp spec "headers") "authorization") "[redacted]";
+        check_vstr "fetchdef method" (getp fetchdef "method") "POST";
+        let url = match getp fetchdef "url" with Str s -> s | _ -> "" in
+        let rec has i = i + 3 <= String.length url && (String.sub url i 3 = "q=x" || has (i + 1)) in
+        check "fetchdef url" (has 0);
+        check_vstr "fetchdef headers" (getp (getp fetchdef "headers") "x-plain") "kept");
+    test "debug.trace_body_size_never_a_sensitive_field" (fun () ->
+        let field = "CANARY-PW-j4k8m2n6p0" in
+        let seen = ref [] in
+        let (srv, calls) = recording_server () in
+        let h = make_client ~server:srv
+            [("debug", jo [("trace", Bool true); ("onEntry", vfunc1 (fun e -> seen := !seen @ [e]; Noval))])] in
+        let data = jo [("name", Str "w1"); ("password", Str field)] in
+        ignore (op h ~op:"create" ~reqdata:data ~body:data ());
+        let sent = vs_str (getp (getp (List.nth !calls 0) "fetchdef") "body") in
+        let contains s sub =
+          let n = String.length sub in
+          let rec at i = i + n <= String.length s && (String.sub s i n = sub || at (i + 1)) in
+          at 0 in
+        check "the transport was handed the field" (contains sent field);
+        let entries = getp (track h "debug") "entries" in
+        List.iter (fun out ->
+            let text = jsonify out in
+            check "the trace was rendered" (contains text "fetchdef");
+            check "a field under a sensitive name never leaves" (not (contains text field)))
+          (entries :: !seen);
+        let fetchdef = getp (getp (getelem entries (Num 0.)) "trace") "fetchdef" in
+        check_vnum "bodySize" (getp fetchdef "bodySize") (float_of_int (String.length sent));
+        check "no body in the fetch definition" (getp fetchdef "body" = Noval))
   end;
 
   (* ---------------- audit ---------------- *)
-  if has_feature "audit" then begin
+  if fh_present "audit" then begin
     test "audit.one_record_per_op" (fun () ->
         let sink = ref [] in
         let h = make_client [("netsim", jo [("failTimes", Num 1.); ("failStatus", Num 500.)]); ("audit", jo [("actor", Str "svc"); ("sink", vfunc1 (fun r -> sink := !sink @ [r]; Noval)); ("max", Num 5.)])] in
@@ -408,8 +866,24 @@ let () =
         check_int "records" (size (getp (track h "audit") "records")) 0)
   end;
 
+  (* ---------------- one call, one id ---------------- *)
+  if has_feature "telemetry" && has_feature "debug" && has_feature "audit" then begin
+    test "telemetry_debug_audit.one_context_id" (fun () ->
+        let h = make_client [("telemetry", empty_map ()); ("debug", empty_map ()); ("audit", empty_map ())] in
+        ignore (op h ~op:"load" ());
+        ignore (op h ~op:"list" ());
+        let ids recs = ja (List.init (size recs) (fun i -> getp (getelem recs (Num (float_of_int i))) "correlationId")) in
+        let calls = ids (getp (track h "audit") "records") in
+        check_int "records" (size calls) 2;
+        check ("string ids " ^ stringify calls)
+          (List.for_all (function Str s -> s <> "" | _ -> false) (match calls with List r -> !r | _ -> []));
+        check "one id per call" (not (veq (getelem calls (Num 0.)) (getelem calls (Num 1.))));
+        check "span ids" (veq (ids (getp (track h "telemetry") "spans")) calls);
+        check "debug entry ids" (veq (ids (getp (track h "debug") "entries")) calls))
+  end;
+
   (* ---------------- clienttrack ---------------- *)
-  if has_feature "clienttrack" then begin
+  if fh_present "clienttrack" then begin
     test "clienttrack.stable_id_ua" (fun () ->
         let (srv, calls) = recording_server () in
         let h = make_client ~server:srv [("clienttrack", jo [("clientName", Str "Acme"); ("clientVersion", Str "2.0.0")])] in
@@ -440,7 +914,7 @@ let () =
   end;
 
   (* ---------------- paging ---------------- *)
-  if has_feature "paging" then begin
+  if fh_present "paging" then begin
     let has s sub =
       let hl = String.length s and nl = String.length sub in
       let rec go i = if i + nl > hl then false else if String.sub s i nl = sub then true else go (i + 1) in nl = 0 || go 0 in
@@ -464,6 +938,62 @@ let () =
         let pg = match r.or_result with Some x -> x.rt_paging | None -> Noval in
         check_vstr "cursor" (getp pg "cursor") "abc";
         check "hasMore" (getp pg "hasMore" = Bool true));
+    (* The documented hasMore loop, one request per page. *)
+    let walk ?(options = empty_map ()) reply =
+      let (srv, calls) = recording_server ~reply:(fun n _ -> (reply n, None)) () in
+      let h = make_client ~server:srv [("paging", options)] in
+      let paging = empty_map () in
+      let ctrl = jo [("paging", paging)] in
+      ignore (op h ~op:"list" ~path:"/w" ~ctrl ());
+      while getp paging "hasMore" = Bool true && List.length !calls < 4 do
+        ignore (op h ~op:"list" ~path:"/w" ~ctrl ())
+      done;
+      (List.map (fun c -> vs_str (getp c "url")) !calls, paging) in
+    let nth_or l n d = if n >= 1 && n <= List.length l then List.nth l (n - 1) else d in
+    test "paging.body_next_is_the_cursor" (fun () ->
+        let (urls, pg) = walk (fun n -> make_response 200 (jo [("next", nth_or [Str "c3"; Str "c6"] n Null)])) in
+        check "requests" (urls = ["http://api.test/w?page=1"; "http://api.test/w?cursor=c3";
+                                  "http://api.test/w?cursor=c6"]);
+        check "hasMore" (getp pg "hasMore" = Bool false));
+    test "paging.body_next_url_is_the_next_request" (fun () ->
+        let (urls, pg) = walk (fun n -> make_response 200 (jo [("next", nth_or
+            [Str "http://api.test/v2/w?cursor=c%2F3&limit=3"; Str "/v2/w?cursor=c6"] n Null)])) in
+        check "requests" (urls = ["http://api.test/w?page=1"; "http://api.test/v2/w?cursor=c%2F3&limit=3";
+                                  "http://api.test/v2/w?cursor=c6"]);
+        check "hasMore" (getp pg "hasMore" = Bool false));
+    test "paging.link_next_url_is_the_next_request" (fun () ->
+        let links = ["<http://api.test/w?after=b3>; rel=\"next\""; "</w?after=b6>; rel=\"next\""] in
+        let (urls, pg) = walk (fun n ->
+            let headers = if n <= List.length links then [("link", Str (List.nth links (n - 1)))] else [] in
+            make_response ~headers 200 (ja [])) in
+        check "requests" (urls = ["http://api.test/w?page=1"; "http://api.test/w?after=b3";
+                                  "http://api.test/w?after=b6"]);
+        check "hasMore" (getp pg "hasMore" = Bool false));
+    test "paging.query_only_link_keeps_the_path" (fun () ->
+        let links = ["</v1/items?page=2>; rel=\"next\""; "<?page=3>; rel=\"next\""] in
+        let (urls, _) = walk (fun n ->
+            let headers = if n <= List.length links then [("link", Str (List.nth links (n - 1)))] else [] in
+            make_response ~headers 200 (ja [])) in
+        check "requests" (urls = ["http://api.test/w?page=1"; "http://api.test/v1/items?page=2";
+                                  "http://api.test/v1/items?page=3"]));
+    test "paging.path_relative_link_resolves_against_the_request" (fun () ->
+        let links = ["</v1/items?page=2>; rel=\"next\""; "<more?page=3>; rel=\"next\""] in
+        let (urls, _) = walk (fun n ->
+            let headers = if n <= List.length links then [("link", Str (List.nth links (n - 1)))] else [] in
+            make_response ~headers 200 (ja [])) in
+        check "requests" (urls = ["http://api.test/w?page=1"; "http://api.test/v1/items?page=2";
+                                  "http://api.test/v1/more?page=3"]));
+    test "paging.foreign_link_ends_the_walk" (fun () ->
+        let (urls, pg) = walk (fun _ ->
+            make_response ~headers:[("link", Str "<https://elsewhere.test/w?after=b3>; rel=\"next\"")] 200 (ja [])) in
+        check "requests" (urls = ["http://api.test/w?page=1"]);
+        check "hasMore" (getp pg "hasMore" = Bool false);
+        check_vstr "foreign" (getp pg "foreign") "https://elsewhere.test/w?after=b3");
+    test "paging.cursor_mode_sends_a_slash_cursor" (fun () ->
+        let (urls, pg) = walk ~options:(jo [("next", Str "cursor")])
+            (fun n -> make_response 200 (jo [("next", nth_or [Str "/c3"] n Null)])) in
+        check "requests" (urls = ["http://api.test/w?page=1"; "http://api.test/w?cursor=%2Fc3"]);
+        check "hasMore" (getp pg "hasMore" = Bool false));
     test "paging.non_list_not_paged" (fun () ->
         let (srv, calls) = recording_server () in
         let h = make_client ~server:srv [("paging", empty_map ())] in
@@ -477,7 +1007,7 @@ let () =
   end;
 
   (* ---------------- streaming ---------------- *)
-  if has_feature "streaming" then begin
+  if fh_present "streaming" then begin
     test "streaming.streams_items" (fun () ->
         let c = make_clock () in
         let (srv, _) = recording_server ~reply:(fun _ _ -> (make_response 200 (ja [Str "a"; Str "b"; Str "c"]), None)) () in
@@ -488,6 +1018,15 @@ let () =
         let seen = match result.rt_stream with Some f -> f () | None -> [] in
         check "items" (List.length seen = 3 && veq (List.nth seen 0) (Str "a") && veq (List.nth seen 2) (Str "c"));
         check "clock" (clock_now c = 15.));
+    test "streaming.chunk_delay_waits_without_sleep" (fun () ->
+        let (srv, _) = recording_server ~reply:(fun _ _ -> (make_response 200 (ja [Str "a"; Str "b"; Str "c"]), None)) () in
+        let h = make_client ~server:srv [("streaming", jo [("chunkDelay", Num 10.)])] in
+        let r = op h ~op:"list" ~path:"/w" () in
+        let start = Unix.gettimeofday () in
+        let seen = match r.or_result with Some { rt_stream = Some f; _ } -> f () | _ -> [] in
+        let waited = (Unix.gettimeofday () -. start) *. 1000. in
+        check_int "items" (List.length seen) 3;
+        check (Printf.sprintf "streamed in %.1fms, with 10ms before each item" waited) (waited >= 30.));
     test "streaming.batches_chunk_size" (fun () ->
         let (srv, _) = recording_server ~reply:(fun _ _ -> (make_response 200 (ja [Num 1.; Num 2.; Num 3.; Num 4.; Num 5.]), None)) () in
         let h = make_client ~server:srv [("streaming", jo [("chunkSize", Num 2.)])] in
@@ -497,6 +1036,20 @@ let () =
         check "3 batches" (List.length batches = 3);
         check "b0" (veq (List.nth batches 0) (ja [Num 1.; Num 2.]));
         check "b2" (veq (List.nth batches 2) (ja [Num 5.])));
+    test "streaming.failed_result_not_streamed" (fun () ->
+        let (srv, _) = recording_server ~reply:(fun _ _ -> (make_response 503 (ja []), None)) () in
+        let h = make_client ~server:srv [("streaming", empty_map ())] in
+        let r = op h ~op:"list" ~path:"/w" () in
+        check "no stream" (match r.or_result with
+            | Some x -> not x.rt_streaming && x.rt_stream = None
+            | None -> true));
+    test "streaming.empty_list_streams_nothing" (fun () ->
+        let (srv, _) = recording_server ~reply:(fun _ _ -> (make_response 200 (ja []), None)) () in
+        let h = make_client ~server:srv [("streaming", empty_map ())] in
+        let r = op h ~op:"list" ~path:"/w" () in
+        check "empty" (match r.or_result with
+            | Some { rt_stream = Some f; _ } -> f () = []
+            | _ -> false));
     test "streaming.non_list_not_streamed" (fun () ->
         let h = make_client [("streaming", empty_map ())] in
         let r = op h ~op:"load" () in
@@ -509,7 +1062,7 @@ let () =
   end;
 
   (* ---------------- proxy ---------------- *)
-  if has_feature "proxy" then begin
+  if fh_present "proxy" then begin
     let fd calls = getp (List.nth !calls 0) "fetchdef" in
     test "proxy.routes_and_agent" (fun () ->
         let (srv, calls) = recording_server () in
@@ -540,7 +1093,7 @@ let () =
   end;
 
   (* ---------------- composition ---------------- *)
-  if has_feature "cache" && has_feature "netsim" then
+  if fh_present "cache" && fh_present "netsim" then
     test "composition.cache_plus_netsim" (fun () ->
         let h = make_client [("netsim", jo [("failEvery", Num 2.)]); ("cache", jo [("ttl", Num 10000.)])] in
         check "1ok" (op h ~op:"load" ~path:"/w" ()).or_ok;

@@ -3,6 +3,9 @@
 -- This SDK is configured with authentication off, so there is no credential
 -- to place. The function stays in the pipeline because make_spec calls it
 -- unconditionally.
+---@param ctx VoxgigSolardemoContext
+---@return VoxgigSolardemoSpec?
+---@return VoxgigSolardemoError?
 local function prepare_auth_util(ctx)
   local spec = ctx.spec
   if spec == nil then

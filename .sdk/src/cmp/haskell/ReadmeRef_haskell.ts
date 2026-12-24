@@ -1,12 +1,12 @@
 
-import { cmp, each, Content, canonKey, File, entityIdField, opRequestShape, featureDocs, fact, entityOps, requiredItems } from '@voxgig/sdkgen'
+import { cmp, each, Content, bodyNote, canonKey, codecTier, File, entityIdField, opRequestShape, featureDocs, fact, entityOps, requiredItems } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
-import { hsOptionRows, hsVarName } from './utility_haskell'
+import { hsCredential, hsDottedNote, hsOptionRows, hsVarName } from './utility_haskell'
 
 
 // A type-correct Haskell `Value` literal for a field's canonical type.
@@ -15,7 +15,7 @@ function hsLit(type: any, placeholder: string = 'example'): string {
   if ('INTEGER' === k || 'NUMBER' === k) return 'VNum 1'
   if ('BOOLEAN' === k) return 'VBool True'
   if ('ARRAY' === k || 'OBJECT' === k) return 'VNoval'
-  return `VStr "${placeholder}"`
+  return `Str "${placeholder}"`
 }
 
 
@@ -74,6 +74,7 @@ const ReadmeRef = cmp(function ReadmeRef(props: any) {
   const entity = getModelPath(model, `main.${KIT}.entity`)
 
   const publishedEntities = each(entity).filter((e: any) => e.active !== false)
+  const client = hsCredential(model, [['base', 'Str "https://api.example.com"']])
 
 
   File({ name: 'REFERENCE.md' }, () => {
@@ -88,14 +89,14 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 ### Constructors
 
 \`\`\`haskell
+{-# LANGUAGE PatternSynonyms #-}
 import qualified SdkClient as Sdk
-import VoxgigStruct (Value (..))
+import VoxgigStruct (Value (..), pattern Str)
 import SdkHelpers (jo)
-
+${client.imports}
 makeClient :: IO Sdk.Client
 makeClient = do
-  opts <- jo [("base", VStr "https://api.example.com")]
-  Sdk.newSdk opts
+${client.lines}  Sdk.newSdk opts
 \`\`\`
 
 Construct a live SDK client.
@@ -111,7 +112,7 @@ Construct a live SDK client.
 
 | Key | Type | Description |
 | --- | --- | --- |
-${hsOptionRows(model, (name: string) => '`' + name + '`')}
+${hsOptionRows(model, (name: string) => '`' + name + '`', target)}${hsDottedNote(model, target)}
 
 ### Test constructors
 
@@ -145,8 +146,8 @@ Construct a \`${ent.Name}\` entity bound to the client. Pass \`VNoval\` for no i
 #### \`direct :: Client -> Value -> IO Value\` (module \`SdkFeatures\`)
 
 Make a direct HTTP request to any API endpoint. Returns a result \`Value\` with
-\`ok\`, \`status\`, \`headers\`, and \`data\` (or \`err\` on failure). This escape
-hatch never raises — branch on \`getp result "ok"\`.
+\`ok\`, \`status\`, \`headers\`, \`data\`, and \`text\` (or \`err\` on failure). This
+escape hatch never raises — branch on \`getp result "ok"\`.
 
 **Argument (map keys):**
 
@@ -330,6 +331,15 @@ ${desc}
 \`\`\`
 
 `)
+          }
+
+          if ('create' === opname || 'update' === opname || 'patch' === opname) {
+            const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
+              values: 'a `VStr` holding the bytes',
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
+            })
+            if ('' !== note) Content(note)
           }
         })
       }

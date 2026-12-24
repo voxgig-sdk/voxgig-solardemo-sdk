@@ -13,11 +13,14 @@ require(Cwd::abs_path("$__dir/../lib/Voxgig/Struct.pm"));
 require(Cwd::abs_path("$__dir/../core/helpers.pm"));
 require(Cwd::abs_path("$__dir/../core/spec.pm"));
 require(Cwd::abs_path("$__dir/prepare_method.pm"));
+require(Cwd::abs_path("$__dir/media.pm"));
+require(Cwd::abs_path("$__dir/option.pm"));
 
 package VoxgigSolardemoUtilities;
 
 our %REGISTRY;
 
+# (VoxgigSolardemoContext $ctx) -> (VoxgigSolardemoSpec|undef, VoxgigSolardemoError|undef)
 $REGISTRY{make_spec} = sub {
   my ($ctx) = @_;
 
@@ -32,14 +35,13 @@ $REGISTRY{make_spec} = sub {
   }
 
   my $point = $ctx->{point};
-  my $options = $ctx->{options};
   my $utility = $ctx->{utility};
 
-  my $base = VoxgigSolardemoHelpers::gp($options, 'base');
+  my $base = VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::OPTION{base});
   $base = '' unless defined $base;
-  my $prefix = VoxgigSolardemoHelpers::gp($options, 'prefix');
+  my $prefix = VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::OPTION{'path.prefix'});
   $prefix = '' unless defined $prefix;
-  my $suffix = VoxgigSolardemoHelpers::gp($options, 'suffix');
+  my $suffix = VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::OPTION{'path.suffix'});
   $suffix = '' unless defined $suffix;
 
   my $parts = [];
@@ -53,18 +55,35 @@ $REGISTRY{make_spec} = sub {
 
   $ctx->{spec}{method} = $utility->{prepare_method}->($ctx);
 
-  my $allow_method = VoxgigSolardemoHelpers::gpath($options, 'allow.method');
-  my $allow_ok = VoxgigSolardemoUtilities::allowed($allow_method, $ctx->{spec}{method});
-  $allow_method = '' unless defined $allow_method && !ref $allow_method;
-  unless ($allow_ok) {
+  unless (VoxgigSolardemoOption::allows(
+    VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::DERIVED{allowmethod}), $ctx->{spec}{method})) {
+    my $allow_method = VoxgigSolardemoOption::option($ctx, $VoxgigSolardemoOption::OPTION{'allow.method'});
+    $allow_method = Voxgig::Struct::islist($allow_method)
+      ? join(',', map { defined $_ && !ref $_ ? $_ : '' } @$allow_method) : '';
     my $shown = $ctx->{spec}{method} // '';
-    return (undef, $ctx->make_error('spec_method_allow',
-      "Method \"$shown\" not allowed by SDK option allow.method value: \"$allow_method\""));
+    return (undef, $ctx->make_error('spec_method_allow', "Method \"$shown\" not allowed by SDK option "
+      . $VoxgigSolardemoOption::OPTION{'allow.method'}{path} . " value: \"$allow_method\""));
   }
 
   $ctx->{spec}{params} = $utility->{prepare_params}->($ctx);
   $ctx->{spec}{query} = $utility->{prepare_query}->($ctx);
   $ctx->{spec}{headers} = $utility->{prepare_headers}->($ctx);
+
+  # A call's accept names one declared response type, and wins over the client's.
+  my $want = ref $ctx->{ctrl} ? $ctx->{ctrl}{accept} : undef;
+  if (defined $want) {
+    my $accept = VoxgigSolardemoUtilities::chosen_media($ctx->{point}, $want);
+    unless (defined $accept) {
+      my $declared = join(', ', VoxgigSolardemoUtilities::declared_media($ctx->{point}));
+      return (undef, $ctx->make_error('spec_accept_undeclared',
+        'Accept "' . $want . '" is not a response type operation "' . $ctx->{op}{name}
+        . '" declares (declared: ' . ('' eq $declared ? 'none' : $declared) . ').'));
+    }
+    my $headers = ref $ctx->{spec}{headers} eq 'HASH' ? $ctx->{spec}{headers} : {};
+    delete $headers->{$_} for grep { 'accept' eq lc $_ } keys %$headers;
+    $headers->{accept} = $accept;
+    $ctx->{spec}{headers} = $headers;
+  }
 
   my $pkind = VoxgigSolardemoHelpers::gp($ctx->{point}, 'kind');
   if (defined $pkind && 'graphql' eq $pkind) {
@@ -82,7 +101,9 @@ $REGISTRY{make_spec} = sub {
       $VoxgigSolardemoUtilities::GRAPHQL_CONTENT_TYPE;
   }
   else {
-    $ctx->{spec}{body} = $utility->{prepare_body}->($ctx);
+    my $body = $utility->{prepare_body}->($ctx);
+    return (undef, $body) if Scalar::Util::blessed($body) && $body->isa('VoxgigSolardemoError');
+    $ctx->{spec}{body} = $body;
     $ctx->{spec}{path} = $utility->{prepare_path}->($ctx);
   }
 

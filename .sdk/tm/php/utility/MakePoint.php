@@ -6,6 +6,9 @@ declare(strict_types=1);
 require_once __DIR__ . '/../core/Helpers.php';
 require_once __DIR__ . '/Param.php';
 require_once __DIR__ . '/PrepareMethod.php';
+require_once __DIR__ . '/Option.php';
+require_once __DIR__ . '/OpKey.php';
+require_once __DIR__ . '/Binary.php';
 
 class VoxgigSolardemoMakePoint
 {
@@ -24,7 +27,65 @@ class VoxgigSolardemoMakePoint
         return $missing;
     }
 
+    /** @return list<string> */
+    private static function pathParams(mixed $point): array
+    {
+        $pl = \Voxgig\Struct\Struct::getpath($point, 'args.params');
+        $names = [];
+        foreach (is_array($pl) ? $pl : [] as $pd) {
+            $name = \Voxgig\Struct\Struct::getprop($pd, 'name');
+            if (is_string($name)) {
+                $names[] = $name;
+            }
+        }
+        return $names;
+    }
+
+    // Whether the call or its entity holds a select.exist key of a point: one
+    // of the point's path parameters wherever param() would find it, any
+    // other key in the call's argument or the entity's selector.
+    private static function present(VoxgigSolardemoContext $ctx, mixed $reqselector, mixed $selector,
+        mixed $point, string $key): bool
+    {
+        if (in_array($key, self::pathParams($point), true)) {
+            return null !== VoxgigSolardemoParam::value($ctx, $point, $key);
+        }
+        return null !== \Voxgig\Struct\Struct::getprop($reqselector, $key) ||
+            null !== \Voxgig\Struct\Struct::getprop($selector, $key);
+    }
+
+    // How many of a point's path parameters the call's own argument names,
+    // under the parameter's name or the point's alias for it.
+    private static function named(mixed $reqselector, mixed $point): int
+    {
+        $count = 0;
+        foreach (self::pathParams($point) as $name) {
+            $akey = VoxgigSolardemoParam::alias($point, $name);
+            if (null !== \Voxgig\Struct\Struct::getprop($reqselector, $name) ||
+                ('' !== $akey && null !== \Voxgig\Struct\Struct::getprop($reqselector, $akey))) {
+                $count++;
+            }
+        }
+        return $count;
+    }
+
+    // Once the point is known, a body of bytes it answers is refused and the
+    // sources its binary fields carry are lifted out of the data.
+    /**
+     * @param VoxgigSolardemoContext $ctx
+     * @return array{0: array<string, mixed>|null, 1: ?VoxgigSolardemoError}
+     */
     public static function call(VoxgigSolardemoContext $ctx): array
+    {
+        [$point, $err] = self::select($ctx);
+        if (null !== $err) {
+            return [null, $err];
+        }
+        $err = VoxgigSolardemoBinaryUtility::bytesRefused($ctx) ?? VoxgigSolardemoBinaryUtility::liftSources($ctx);
+        return null === $err ? [$point, null] : [null, $err];
+    }
+
+    private static function select(VoxgigSolardemoContext $ctx): array
     {
         if (isset($ctx->out['point'])) {
             // A PrePoint feature hook (e.g. rbac) can short-circuit endpoint
@@ -39,13 +100,20 @@ class VoxgigSolardemoMakePoint
         }
 
         $op = $ctx->op;
-        $options = $ctx->options;
 
-        $allow_op = \Voxgig\Struct\Struct::getpath($options, 'allow.op');
-        if (!VoxgigSolardemoPrepareMethod::allowed($allow_op, $op->name)) {
-            $shown = is_string($allow_op) ? $allow_op : '';
+        $allowop = VoxgigSolardemoOption::option($ctx, VoxgigSolardemoOption::derived('allowop'));
+        $admitted = false;
+        foreach (VoxgigSolardemoOpKey::keys($ctx) as $key) {
+            $admitted = $admitted || VoxgigSolardemoOption::allows($allowop, $key);
+        }
+        if (!$admitted) {
+            $allow_op = VoxgigSolardemoOption::option($ctx, VoxgigSolardemoOption::entry('allow.op'));
+            $shown = VoxgigSolardemoOption::listed($allow_op);
+            $action = VoxgigSolardemoOpKey::action($ctx);
+            $named = null === $action ? $op->name : $op->name . ':' . $action;
             return [null, $ctx->make_error('point_op_allow',
-                "Operation \"{$op->name}\" not allowed by SDK option allow.op value: \"{$shown}\"")];
+                "Operation \"{$named}\" not allowed by SDK option " .
+                VoxgigSolardemoOption::path('allow.op') . " value: \"{$shown}\"")];
         }
 
         if (empty($op->points)) {
@@ -64,8 +132,10 @@ class VoxgigSolardemoMakePoint
                 \Voxgig\Struct\Struct::getprop($op->points[0], 'select'), '$action')) {
             $ctx->point = $op->points[0];
         } else {
+            // Of the points the call satisfies, the one whose path it names
+            // most closely; the first of equals.
             $point = null;
-            $matched = false;
+            $best = -1;
             foreach ($op->points as $p) {
                 $select_def = VoxgigSolardemoHelpers::to_map(\Voxgig\Struct\Struct::getprop($p, 'select'));
                 $found = true;
@@ -76,9 +146,7 @@ class VoxgigSolardemoMakePoint
                     $exist = \Voxgig\Struct\Struct::getprop($select_def, 'exist');
                     if (is_array($exist)) {
                         foreach ($exist as $ek) {
-                            $rv = \Voxgig\Struct\Struct::getprop($reqselector, (string)$ek);
-                            $sv = \Voxgig\Struct\Struct::getprop($selector, (string)$ek);
-                            if ($rv === null && $sv === null) {
+                            if (!self::present($ctx, $reqselector, $selector, $p, (string)$ek)) {
                                 $found = false;
                                 break;
                             }
@@ -95,11 +163,14 @@ class VoxgigSolardemoMakePoint
                 }
 
                 if ($found) {
-                    $point = $p;
-                    $matched = true;
-                    break;
+                    $score = self::named($reqselector, $p);
+                    if ($best < $score) {
+                        $point = $p;
+                        $best = $score;
+                    }
                 }
             }
+            $matched = -1 < $best;
 
             // select.exist can list more than the params needed to pick a
             // point, so nothing matches — fall back to the entity's own
@@ -113,6 +184,28 @@ class VoxgigSolardemoMakePoint
                 // fallback lands on the action point itself.
                 $unmatched_action = $reqselector
                     ? \Voxgig\Struct\Struct::getprop($reqselector, '$action') : null;
+                $acting = null === $unmatched_action ? [] : array_values(array_filter($op->points,
+                    fn($cand) => $unmatched_action === \Voxgig\Struct\Struct::getprop(
+                        \Voxgig\Struct\Struct::getprop($cand, 'select'), '$action')));
+                if (0 < count($acting)) {
+                    $missing = [];
+                    foreach ($acting as $cand) {
+                        $exist = \Voxgig\Struct\Struct::getprop(
+                            \Voxgig\Struct\Struct::getprop($cand, 'select'), 'exist');
+                        foreach (is_array($exist) ? $exist : [] as $ek) {
+                            $key = (string)$ek;
+                            if (!self::present($ctx, $reqselector, $selector, $cand, $key) &&
+                                !in_array($key, $missing, true)) {
+                                $missing[] = $key;
+                            }
+                        }
+                    }
+                    return [null, $ctx->make_error('point_no_match',
+                        "Operation \"{$op->name}\" action \"" .
+                        \Voxgig\Struct\Struct::stringify($unmatched_action) .
+                        '" has no endpoint whose required fields are all given (missing: ' .
+                        implode(', ', $missing) . ').')];
+                }
                 if (null !== $unmatched_action) {
                     return [null, $ctx->make_error('point_action_invalid',
                         "Operation \"{$op->name}\" action \"" .

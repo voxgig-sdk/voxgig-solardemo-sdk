@@ -22,7 +22,6 @@ Then build and test the generated output:
 ```bash
 # in this target directory (js/):
 npm install
-make build
 make test
 ```
 

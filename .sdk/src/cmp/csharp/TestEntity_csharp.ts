@@ -1,4 +1,6 @@
 import { flowSteps, opReachable, invalidRequest, flowLoadRoute, flowLoadReadsRecord, fact } from '@voxgig/sdkgen'
+import { flowOwnIdParams, flowRemoveChecked, optionPath } from '@voxgig/sdkgen'
+import { fileContentDigest, entitySlots, entityClassName, entityCollection } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -133,9 +135,15 @@ const TestEntity = cmp(function TestEntity(props: any) {
 
   const basicflow: ModelEntityFlow | undefined =
     getModelPath(model, `main.${KIT}.flow.Basic${nom(entity, 'Name')}Flow`)
-  if (null == basicflow || true !== basicflow.active) {
+  const fileflow: any = getModelPath(model, `main.${KIT}.flow.File${nom(entity, 'Name')}Flow`,
+    { required: false })
+  const dobasic = null != basicflow && true === basicflow.active
+  const dofile = null != fileflow && true === fileflow.active && 'file' === fileflow.kind &&
+    (null == (entity as any).session || false === (entity as any).session.active)
+  if (!dobasic && !dofile) {
     return
   }
+  const setupflow: any = dobasic ? basicflow : fileflow
 
   const Name = model.const.Name
   const ENVVAR = fact(model.main[KIT], 'env')
@@ -147,8 +155,8 @@ const TestEntity = cmp(function TestEntity(props: any) {
     ? `\n            ["${ENVVAR.apikey}"] = "",${authSecret ? `\n            ["${ENVVAR.secret}"] = "",` : ''}`
     : ''
   const apikeyLiveField = authActive
-    ? `\n                    ["apikey"] = env["${ENVVAR.apikey}"],${authSecret ? `\n                    ["secret"] = env["${ENVVAR.secret}"],` : ''}`
-    : ''
+    ? `TestRunner.Credential(env["${ENVVAR.apikey}"]${authSecret ? `, env["${ENVVAR.secret}"]` : ''})`
+    : 'new Dictionary<string, object?>()'
 
   // A templated server URL (OpenAPI server variables) makes a LIVE client
   // impossible to construct without values: makeOptions raises rather than
@@ -158,23 +166,24 @@ const TestEntity = cmp(function TestEntity(props: any) {
   const serverEnvEntry = svars
     .map((v: any) => `\n            ["${ENVVAR.server[v.name]}"] = ${JSON.stringify(v.dflt)},`).join('')
   const serverLiveField = 0 === svars.length ? '' : `
-                    ["server"] = new Dictionary<string, object?>
-                    {${svars
+            TestRunner.Place(liveOpts, "${optionPath(model, 'server.variable') ?? 'server.variable'}", new Dictionary<string, object?>
+            {${svars
       .map((v: any) => `
-                        ["${v.name}"] = env["${ENVVAR.server[v.name]}"],`).join('')}
-                    },`
+                ["${v.name}"] = env["${ENVVAR.server[v.name]}"],`).join('')}
+            });`
 
-  const idnames = buildIdNames(entity, basicflow)
+  const idnames = [...new Set([...buildIdNames(entity, setupflow),
+    ...(dofile ? buildIdNames(entity, fileflow) : [])])]
   const idnamesStr = idnames.map(n => `"${n}"`).join(', ')
 
   // Get all update data entries for alias generation
-  const allSteps = Object.values(flowSteps(basicflow)) as any[]
+  const allSteps = Object.values(flowSteps(setupflow)) as any[]
   const updateData = Object.entries(Object.assign({}, ...allSteps
     .filter((s: any) => 'update' === s.o || 'patch' === s.o).map((s: any) => s.d || {})))
     .filter(([k]: any) => k !== 'id' && !k.endsWith('$'))
   const aliases = updateData.map(([k, v]: any) => [k, v])
 
-  const genCtx: GenCtx = { model, entity, flow: basicflow, PROJUPPER }
+  const genCtx: GenCtx = { model, entity, flow: setupflow, PROJUPPER }
 
   const strict = liveStrict(model, target.name)
   const entidEnvVar = ENVVAR.entid[entity.name]
@@ -206,11 +215,13 @@ const TestEntity = cmp(function TestEntity(props: any) {
 
     Content(`// ${entity.name} entity test - basic flow (generated from the API model).
 
+using System.Text;
 using System.Text.Json;
 
 using ${Name}Sdk.Feature;
 using Voxgig.Struct;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace ${Name}Sdk.Test;
 
@@ -219,6 +230,13 @@ public class ${entity.Name}EntityTest
 ${liveStrictNote(strict, '//', '    ')}
     private const bool LIVE_STRICT = ${strict};
 
+    private readonly ITestOutputHelper _out;
+
+    public ${entity.Name}EntityTest(ITestOutputHelper output)
+    {
+        _out = output;
+    }
+
     [Fact]
     public void Instance()
     {
@@ -226,7 +244,10 @@ ${liveStrictNote(strict, '//', '    ')}
         var ent = testsdk.${entity.Name}();
         Assert.NotNull(ent);
     }
+${dofile ? fileFlowTest(model, entity, fileflow, ENVVAR) : ''}`)
 
+    if (dobasic) {
+    Content(`
     [Fact]
     public void Basic()
     {
@@ -273,7 +294,7 @@ ${skipBlock}`)
 
     // A C# local is in scope throughout its block, so the steps a live run
     // keeps cannot share the method with the full flow's.
-    const gates = liveGates(entity, basicflow)
+    const gates = liveGates(entity, basicflow as ModelEntityFlow)
     const method = (getOnly: boolean) => getOnly ? 'BasicGetOnly' : 'BasicLive'
     for (const { getOnly, plan, runs } of gates) {
       Content(`        if (setup.Live${getOnly ? ` && Environment.GetEnvironmentVariable(${formatCsValue(LIVE_GETONLY_ENV)}) == "TRUE"` : ''})
@@ -286,7 +307,7 @@ ${liveExcludedLines(plan).map((line) => '            Console.WriteLine(' + forma
 `)
     }
 
-    flowBody(basicflow)
+    flowBody(basicflow as ModelEntityFlow)
 
     Content(`    }
 
@@ -309,7 +330,7 @@ ${liveExcludedLines(plan).map((line) => '            Console.WriteLine(' + forma
       Content(`    [Fact]
     public async Task Stream()
     {
-        var setup = ${entity.Name}BasicSetup(new Dictionary<string, object?>
+        var setup = ${entity.Name}BasicSetup(!Fh.HasFeature("streaming") ? null : new Dictionary<string, object?>
         {
             ["feature"] = new Dictionary<string, object?>
             {
@@ -352,6 +373,7 @@ ${liveExcludedLines(plan).map((line) => '            Console.WriteLine(' + forma
     }
 
     Content(failureTests(Name, entity, opReachable((entity.op as any)?.list, [])))
+    }
 
     // Generate setup function
     Content(`    private static EntityTestSetup ${entity.Name}BasicSetup(
@@ -375,7 +397,7 @@ ${fixtureIdentity(entity)}
             ["entity"] = entityData["existing"],
         };
 
-        var client = ${Name}SDK.TestSDK(options, extra);
+        var client = ${Name}SDK.TestSDK(options, TestRunner.AtPath(extra));
 
         // Generate idmap via transform, matching the TS pattern.
         var idmap = StructUtils.Transform(
@@ -431,17 +453,16 @@ ${fixtureIdentity(entity)}
             // argument at all - so a bare 'extra' silently discarded the apikey
             // and server values above and handed the SDK null.
             var extraOpts = extra ?? new Dictionary<string, object?>();
+            var liveOpts = ${apikeyLiveField};${serverLiveField}
             var mergedOpts = StructUtils.Merge(new List<object?>
             {
                 // FIRST, so the generated fields below win: sdk-test-control.json's
                 // test.client.options adds to the live client, it does not redirect it.
                 TestRunner.LiveClientOptions(),
-                new Dictionary<string, object?>
-                {${apikeyLiveField}${serverLiveField}
-                },
+                liveOpts,
                 extraOpts,
             });
-            client = new ${Name}SDK(Helpers.ToMapAny(mergedOpts));
+            client = new ${Name}SDK(TestRunner.AtPath(Helpers.ToMapAny(mergedOpts)));
         }
 
         var live = Equals(env["${ENVVAR.live}"], "TRUE");
@@ -461,6 +482,198 @@ ${fixtureIdentity(entity)}
 `)
   })
 })
+
+
+// The entity's file flow: each step moves content the model describes by
+// size and seed, through the slot's handle, a binary field, or the raw body,
+// and a read compares with what the flow wrote. Steps switched off are left
+// out, as in a basic flow.
+function fileFlowTest(model: any, entity: any, flow: any, ENVVAR: any): string {
+  const Name = model.const.Name
+  const cls = 'global::' + Name + 'Sdk.Entity.' + entityClassName(entity, entityCollection(model))
+  const named = entitySlots(entity).filter((slot: any) => '' !== slot.name).length
+  const steps: any[] = (flowSteps(flow) as any[]).filter((step: any) => false !== step.a)
+  const writes = steps.some((step: any) => 'create' === step.o ||
+    (step.f || []).some((file: any) => 'put' === file.dir))
+  const ops = [...new Set(steps.map((step: any) => step.o))]
+  const created = steps.some((step: any) => 'create' === step.o)
+  const idfield = entityRecordIdField(entity)
+  const lit = (v: any) => JSON.stringify(v)
+  const content = (file: any) =>
+    `TestRunner.FileContent(${lit(file.content)}, ${Number(file.size)}, ${Number(file.seed)})`
+  const source = (file: any) => 'bytes' === file.content ?
+    `BinarySource.Bytes((byte[])${content(file)})` : `(string)${content(file)}`
+  const handle = (file: any) => 0 === named ? 'Binary()' :
+    `Binary(${'' === (file.action ?? '') ? 'null' : lit(file.action)})`
+  const action = (file: any) => '' === (file.action ?? '') ? '' :
+    `, ["$action"] = ${lit(file.action)}`
+
+  const lines: string[] = []
+  for (const step of steps) {
+    const files: any[] = step.f || []
+    const suffix = csVar('x' + (step.i?.suffix ?? '')).slice(1)
+    const match = 'new Dictionary<string, object?> {' + Object.entries(step.m || {})
+      .filter(([k]) => !k.endsWith('$'))
+      .map(([k, v]) => ` [${lit(k)}] = ` + ('id' === k && created ?
+        `StructUtils.GetProp(record, ${lit(idfield)})` :
+        `StructUtils.GetProp(setup.Idmap, ${lit(v)}) ?? StructUtils.GetProp(setup.Idmap, ${lit(k)})`) + ',')
+      .join('') + ' }'
+    const merged = (extra: string) => `Merge(${match}, new Dictionary<string, object?> { ${extra} })`
+
+    lines.push(`
+        // ${step.o.toUpperCase()}${0 < files.length ? ': ' + files.map((f) =>
+      f.via + ' ' + (f.field ?? (f.action || '(own)')) + ' ' + f.dir).join(', ') : ''}`)
+
+    if ('create' === step.o) {
+      const create = 'create' + suffix
+      lines.push(`        var ${create} = new Dictionary<string, object?>(
+            Helpers.ToMapAny(StructUtils.GetPath(setup.Data, ${lit('new.' + entity.name + '.' +
+        (step.i?.ref ?? entity.name + '_ref01'))})) ?? new Dictionary<string, object?>());`)
+      for (const [k, v] of Object.entries(step.m || {})) {
+        if (!k.endsWith('$')) lines.push(`        ${create}[${lit(k)}] = StructUtils.GetProp(setup.Idmap, ${lit(v)});`)
+      }
+      for (const file of files) {
+        const key = 'field' === file.via ? file.field : '$body'
+        lines.push(`        ${create}[${lit(key)}] = ${source(file)};`)
+        if ('' !== (file.action ?? '')) lines.push(`        ${create}["$action"] = ${lit(file.action)};`)
+      }
+      lines.push(`        record = Helpers.ToMapAny(((${Name}EntityBase)client.${entity.Name}().Create(${create}, null)!).Data())
+            ?? new Dictionary<string, object?>();
+        Assert.NotNull(StructUtils.GetProp(record, ${lit(idfield)}));
+        moved += ${files.length};`)
+      continue
+    }
+
+    if ('remove' === step.o) {
+      lines.push(`        At(${match}).Remove(${match}, null);`)
+      continue
+    }
+
+    for (const file of files) {
+      const got = 'got' + suffix
+      if ('put' === file.dir && 'slot' === file.via) {
+        lines.push(`        At(${match}).${handle(file)}.Put(${source(file)});`)
+      }
+      else if ('put' === file.dir && 'text' === file.content) {
+        lines.push(`        if (setup.Live)
+        {
+            At(${match}).${cap(step.o)}(${merged(`["$body"] = ${source(file)}${action(file)}`)}, null);
+        }`)
+      }
+      else if ('put' === file.dir) {
+        const key = 'field' === file.via ? file.field : '$body'
+        lines.push(`        At(${match}).${cap(step.o)}(${merged(`[${lit(key)}] = ${source(file)}${action(file)}`)}, null);`)
+      }
+      else if ('slot' === file.via) {
+        if (null == file.size) {
+          lines.push(`        if (!setup.Live)
+        {
+            Seed(${match}, ${lit(file.action ?? '')});
+        }`)
+        }
+        lines.push(`        var ${got} = At(${match}).${handle(file)}.Bytes();`)
+        lines.push(null == file.size ? `        Assert.True(0 < ${got}.Length);` :
+          `        Assert.Equal((byte[])${content(file)}, ${got});
+        Assert.Equal(${lit(fileContentDigest(file.content, file.size, file.seed))}, Sha256(${got}));`)
+      }
+      else {
+        lines.push(`        if (setup.Live)
+        {
+            var ${got} = StructUtils.GetProp(((${Name}EntityBase)At(${match}).Load(${merged(action(file).replace(/^, /, ''))}, null)!).Data(), "$body") as string;
+            ${null == file.size ? `Assert.False(string.IsNullOrEmpty(${got}));` :
+          `Assert.Equal((string)${content(file)}, ${got});
+            Assert.Equal(${lit(fileContentDigest(file.content, file.size, file.seed))}, Sha256(Encoding.Latin1.GetBytes(${got} ?? "")));`}
+        }`)
+      }
+      // The mock keeps no text body: a text step runs live only.
+      lines.push('text' === file.content ? `        if (setup.Live)
+        {
+            moved++;
+        }
+        else
+        {
+            offline++;
+        }` : '        moved++;')
+    }
+  }
+
+  return `
+    // The ${flow.name}: each step moves content by the model's rule; a read
+    // compares with what was written and with the model's own digest of it.
+    [Fact]
+    public void FileFlow()
+    {
+        var setup = ${entity.Name}BasicSetup(null);
+        var _fmode = setup.Live ? "live" : "unit";
+        foreach (var _op in new string[] { ${ops.map(lit).join(', ')} })
+        {
+            var (_shouldSkip, _) = TestRunner.IsControlSkipped("entityOp", "${entity.name}." + _op, _fmode);
+            if (_shouldSkip)
+            {
+                return;
+            }
+        }
+${writes ? `        if (setup.Live && Environment.GetEnvironmentVariable(${lit(LIVE_GETONLY_ENV)}) == "TRUE")
+        {
+            Console.WriteLine(${lit('skip: GET-only live run: the ' + flow.name + ' flow writes')});
+            return;
+        }
+` : ''}        var client = setup.Client;
+        var record = new Dictionary<string, object?>();
+        var moved = 0;
+        var offline = 0;
+
+        static Dictionary<string, object?> Merge(Dictionary<string, object?> a, Dictionary<string, object?> b)
+        {
+            var merged = new Dictionary<string, object?>(a);
+            foreach (var kv in b)
+            {
+                merged[kv.Key] = kv.Value;
+            }
+            return merged;
+        }
+
+        // Each step addresses its record afresh: a read of text replaces an entity's data.
+        ${cls} At(Dictionary<string, object?> match)
+        {
+            var ent = (${cls})client.${entity.Name}();
+            ent.Data(Merge(record, match));
+            ent.Match(match);
+            return ent;
+        }
+
+        // The model's digest of what a read must return, independent of FileContent.
+        static string Sha256(byte[] data) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant();
+
+        // Offline, a read of content the flow did not write reads what the mock is
+        // seeded with, under the record it names, or with no id the first by key.
+        void Seed(Dictionary<string, object?> match, string slot) =>
+            client.Features.OfType<TestFeature>().FirstOrDefault()?.SeedSlots(new Dictionary<string, object?>
+            {
+                [${lit(entity.name)}] = new Dictionary<string, object?>
+                {
+                    [match.GetValueOrDefault("id") is { } id ? Convert.ToString(id) ?? "" :
+                        StructUtils.KeysOf(StructUtils.GetPath(setup.Data, "existing.${entity.name}"))
+                            .FirstOrDefault() ?? ""] = new Dictionary<string, object?>
+                    {
+                        ["" == slot ? "$body" : slot] = TestRunner.FileContent("bytes", 64, 0),
+                    },
+                },
+            });
+${lines.join('\n')}
+
+        var fileLine = "file: ${flow.name} moved " + moved + " transfer(s), " + offline + " left to a live run";
+        Console.WriteLine(fileLine);
+        _out.WriteLine(fileLine);
+    }
+`
+}
+
+
+function cap(name: string): string {
+  return name.charAt(0).toUpperCase() + name.slice(1)
+}
 
 
 const generateCreate: OpGen = (ctx, step, index) => {
@@ -754,8 +967,33 @@ const generateRemove: OpGen = (ctx, step, index) => {
         {
             ["id"] = ${srcdatavar}![${rid(entity)}],
         };
-${parentMatch(step, matchvar)}        ${entvar}.Remove(${matchvar}, null);
+${parentMatch(step, matchvar, entity, srcdatavar)}`)
+  const checked = flowRemoveChecked(entity, step)
+  if (checked) {
+    Content(`        if (!setup.Live)
+        {
+            Assert.True(TestRunner.LiveSameId(StructUtils.GetProp(Helpers.ToMapAny(((IEntity)${entvar}.Load(${matchvar}, null)!).Data()), ${rid(entity)}), StructUtils.GetProp(${srcdatavar}, ${rid(entity)})), "the record loads before remove");
+        }
 `)
+  }
+  Content(`        ${entvar}.Remove(${matchvar}, null);
+`)
+  if (checked) {
+    Content(`        if (!setup.Live)
+        {
+            var ${matchvar}Gone = false;
+            try
+            {
+                ${entvar}.Load(${matchvar}, null);
+            }
+            catch (Exception err)
+            {
+                ${matchvar}Gone = err is ${ctx.model.const.Name}Error ${matchvar}Err && ${matchvar}Err.NotFound;
+            }
+            Assert.True(${matchvar}Gone, "the removed record must not load");
+        }
+`)
+  }
 }
 
 
@@ -833,10 +1071,13 @@ ${indent}}
 }
 
 
-function parentMatch(step: any, matchvar: string): string {
+function parentMatch(step: any, matchvar: string, entity?: any, srcdatavar?: string): string {
+  const own = null == srcdatavar ? [] : flowOwnIdParams(entity, step)
   return Object.entries(step.m || {})
     .filter(([k]: any) => k !== 'id' && !k.endsWith('$'))
-    .map(([key, val]: any) => `        ${matchvar}["${key}"] = StructUtils.GetProp(setup.Idmap, "${key}") ?? StructUtils.GetProp(setup.Idmap, "${val}");
+    .map(([key, val]: any) => own.includes(key) ?
+      `        ${matchvar}["${key}"] = StructUtils.GetProp(${srcdatavar}, "${key}") ?? StructUtils.GetProp(${srcdatavar}, ${rid(entity)});
+` : `        ${matchvar}["${key}"] = StructUtils.GetProp(setup.Idmap, "${key}") ?? StructUtils.GetProp(setup.Idmap, "${val}");
 `).join('')
 }
 
@@ -847,7 +1088,7 @@ function parentMatch(step: any, matchvar: string): string {
 function loadMatch(entity: any, step: any, matchvar: string, srcdatavar: string): string {
   const route = flowLoadRoute(entity, step)
   if (null == route) {
-    return parentMatch(step, matchvar)
+    return parentMatch(step, matchvar, entity, null == entity.id ? undefined : srcdatavar)
   }
   if (route.offline) {
     const own = route.args.filter((arg) => null != arg.field)
@@ -922,8 +1163,8 @@ function failureTests(Name: string, entity: ModelEntity, hasList: boolean): stri
 
         if (Fh.HasFeature("rbac"))
         {
-            var denied = ${Name}SDK.TestSDK(null,
-                ${map('["feature"] = ' + map('["rbac"] = ' + map('["active"] = true, ["deny"] = true')))});
+            var denied = ${Name}SDK.TestSDK(null, TestRunner.AtPath(
+                ${map('["feature"] = ' + map('["rbac"] = ' + map('["active"] = true, ["deny"] = true')))}));
             var denyerr = await Assert.ThrowsAnyAsync<${Name}Error>(async () =>
             {
                 await foreach (var _ in denied.${Entity}().Stream("list", null, null)) { }
@@ -948,7 +1189,7 @@ function failureTests(Name: string, entity: ModelEntity, hasList: boolean): stri
     public void Unexpected()
     {
         var hook = new FailHook();
-        var client = new ${Name}SDK(new Dictionary<string, object?>
+        var client = TestRunner.ExtendedClient(new Dictionary<string, object?>
         {
             ["feature"] = ${map('["test"] = ' + map('["active"] = true'))},
             ["extend"] = new List<object?> { hook },
@@ -979,8 +1220,8 @@ function failureTests(Name: string, entity: ModelEntity, hasList: boolean): stri
             Console.WriteLine("skip: feature not present in this SDK: validate");
             return;
         }
-        var client = ${Name}SDK.TestSDK(null,
-            ${map('["feature"] = ' + map('["validate"] = ' + map('["active"] = true')))});
+        var client = ${Name}SDK.TestSDK(null, TestRunner.AtPath(
+            ${map('["feature"] = ' + map('["validate"] = ' + map('["active"] = true')))}));
         var err = Assert.ThrowsAny<${Name}Error>(() => client.${Entity}().${Op}(
             ${map(args)}, null));
         Assert.Equal("validate_failed", err.Code);

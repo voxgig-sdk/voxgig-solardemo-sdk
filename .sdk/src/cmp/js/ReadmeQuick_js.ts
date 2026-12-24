@@ -1,5 +1,5 @@
 
-import { cmp, each, Content, isAuthActive, packageName, envName, entityIdField, entityOps, safeVarName, exampleVarName, jsKey, matchArg, listMatchArg, matchExampleItems, requestExampleItems, sendsId, fact } from '@voxgig/sdkgen'
+import { cmp, each, Content, packageName, entityIdField, entityOps, safeVarName, exampleVarName, matchArg, listMatchArg, matchExampleItems, requestExampleItems, sendsId, fact, entityListVar } from '@voxgig/sdkgen'
 
 import {
   KIT,
@@ -7,29 +7,21 @@ import {
   nom,
 } from '@voxgig/apidef'
 
-import { exampleValue } from './utility_js'
+import { exampleValue, quickClient } from './utility_js'
+
+import { LANG, jsKey } from './Language_js'
 
 
 const ReadmeQuick = cmp(function ReadmeQuick(props: any) {
   const { target, ctx$: { model } } = props
+  const showKey = fact(model.main[KIT], 'quick').readme.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
 
   const entity = getModelPath(model, `main.${KIT}.entity`)
 
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
-  // The constructor refuses a templated URL it has no value for, so the quick
-  // start passes each variable the URL uses with no default.
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const serverField = 0 === svars.length ? '' :
-    `\n  // Required: this API's server URL is templated on these.\n  server: {` +
-    svars.map((v: any) => `\n    ${v.name}: '<${v.name}>',`).join('') + `\n  },`
-  const ctorFields = (isAuthActive(model)
-    ? `\n  apikey: process.env.${envName(model)}_APIKEY,${
-      fact(model.main[KIT], 'auth').secret ? `\n  secret: process.env.${envName(model)}_SECRET,` : ''}`
-    : '') + serverField
-  const ctor = '' === ctorFields
-    ? `new ${model.const.Name}SDK()`
-    : `new ${model.const.Name}SDK({${ctorFields}\n})`
+  const ctor = quickClient(model, showKey, showSecret)
 
   Content(`
 ### Create a Client
@@ -53,7 +45,7 @@ const client = ${ctor}
     // `idF` is the entity's id-like field name, or null when it has none —
     // then load/remove match on no argument and update omits the id.
     const idF = entityIdField(exampleEntity)
-    const eVar = exampleVarName(exampleEntity.name, 'js')
+    const eVar = exampleVarName(exampleEntity.name, LANG)
     const exampleFields = (opname: string): string[] => {
       const items = requestExampleItems(exampleEntity, opname)
         .filter((it: any) => (it.name !== idF && (it.name !== 'id' || !it.optional)) ||
@@ -97,8 +89,8 @@ console.log(${eVar}.data())
 ### List ${eName} Records
 
 \`\`\`js
-const ${eVar}s = await client.${eName}().list(${listMatchArg('js', exampleEntity)})
-for (const ${eVar} of ${eVar}s) {
+const ${entityListVar(eVar, LANG)} = await client.${eName}().list(${listMatchArg(LANG, exampleEntity)})
+for (const ${eVar} of ${entityListVar(eVar, LANG)}) {
   console.log(${eVar}.data())
 }
 \`\`\`

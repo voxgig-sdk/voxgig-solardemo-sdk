@@ -1,13 +1,14 @@
 
-import { cmp, each, Content, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, featureDocs, fact, clientOptions, requiredItems } from '@voxgig/sdkgen'
-import { ReadmeRefFeatures } from '@voxgig/sdkgen'
+import { cmp, each, Content, codecTier, canonKey, canonScalarKey, File, isAuthActive, entityIdField, entityOps, bodyNote, matchExampleItems, requestExampleItems, featureDocs, fact, optionDocs, requiredItems, optionPath, serverVariableOption } from '@voxgig/sdkgen'
+import { ReadmeRefFeatures, ReadmeRefFiles, ReadmeRefOptions, ReadmeRefServers } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
 } from '@voxgig/apidef'
 
-import { cIdent, cVarName, cListMatch, cString } from './utility_c'
+import { cIdent, cVarName, cListMatch, cString, cLit } from './utility_c'
+import { fileLang } from './fileexample_c'
 
 
 // Canonical type sentinel -> a C type name for the field/param tables.
@@ -20,18 +21,6 @@ function cType(type: any): string {
   if ('ARRAY' === k) return 'voxgig_value* (list)'
   if ('OBJECT' === k) return 'voxgig_value* (map)'
   return 'voxgig_value*'
-}
-
-
-// A type-correct C expression constructing a voxgig struct Value.
-function cLit(type: any, placeholder: string = 'example'): string {
-  const k = canonScalarKey(type)
-  if ('NULL' === k) return 'v_null()'
-  if ('INTEGER' === k || 'NUMBER' === k) return 'v_num(1)'
-  if ('BOOLEAN' === k) return 'v_bool(true)'
-  if ('ARRAY' === k) return 'v_list()'
-  if ('OBJECT' === k) return 'v_map()'
-  return `v_str(${cString(placeholder)})`
 }
 
 
@@ -94,14 +83,13 @@ Complete API reference for the ${model.Name} ${target.title} SDK.
 
 `)
 
-    // A closed value union holds no feature instance, so there is no `extend`.
-    const OPTION_KIND: Record<string, string> = { string: 'string', map: 'map', list: '' }
-    const optionRows = clientOptions(model).filter((o: any) => 'extend' !== o.name)
-      .map((o: any) => '| `' + o.name + '` | `' + OPTION_KIND[o.kind] + '` | ' + o.desc + ' |\n').join('')
+    const optionKeys = 0 === optionDocs(model, ['extend', 'utility'], target).length ? '' :
+      'The keys `options` takes are listed under [Client options](#client-options).\n'
     const required = fact(model.main[KIT], 'server').filter((v: any) => v.required)
       .map((v: any) => '`' + v.name + '`')
-    const refusal = 0 === required.length ? '' : `
-Construction refuses \`options\` without a \`server\` value for ${required.join(' or ')}:
+    const server = optionPath(model, serverVariableOption(model))
+    const refusal = 0 === required.length || null == server ? '' : `
+Construction refuses \`options\` without a \`${server}\` value for ${required.join(' or ')}:
 \`${ident}_sdk_new\` returns \`NULL\` and sets \`*err\` to a \`PNError\` whose
 \`code\` is \`server_var_required\` and whose message names the variable.
 `
@@ -116,12 +104,9 @@ ${Name}SDK* client = ${ident}_sdk_new(options, &err);
 Create a new SDK client instance. \`options\` is a \`voxgig_value*\` map
 (\`NULL\` for none).
 ${refusal}
-**Parameters (\`options\` map keys):**
+${optionKeys}`)
 
-| Key | Value type | Description |
-| --- | --- | --- |
-${optionRows}
-`)
+    ReadmeRefServers({ target })
 
 
     Content(`
@@ -151,8 +136,9 @@ ${Name}SDK* client = test_sdk(NULL, NULL);
     publishedEntities.map((ent: any) => {
       Content(`#### \`Entity* ${ident}_${cVarName(ent.name)}(${Name}SDK* client, voxgig_value* entopts)\`
 
-Create a new \`${ent.Name}\` entity instance. Pass \`NULL\` for no initial
-options.
+Create a new \`${ent.Name}\` entity instance. Pass \`NULL\` for none.
+Its \`active\` member is an entity option; any other member starts the
+entity's match, such as a parent path parameter.
 
 `)
     })
@@ -161,7 +147,7 @@ options.
     Content(`#### \`voxgig_value* sdk_direct(${Name}SDK* client, voxgig_value* fetchargs, PNError** err)\`
 
 Make a direct HTTP request to any API endpoint. Returns a result map with
-\`ok\`, \`status\`, \`headers\`, and \`data\` (or \`err\` on failure). This escape
+\`ok\`, \`status\`, \`headers\`, \`data\`, and \`text\` (or \`err\` on failure). This escape
 hatch never sets \`*err\` for a non-2xx response — branch on
 \`getp(result, "ok")\`.
 
@@ -347,12 +333,20 @@ Entity* result = ${evar}->vt->${opname}(${evar}, ${cmapExpr(updatePairs)}, NULL,
 
           if ('create' === opname || 'update' === opname || 'patch' === opname) {
             const note = bodyNote(ent.op[opname], {
+              tier: codecTier(target),
+              feature: featureDocs(model, target).some((f: any) => 'binary' === f.name),
               values: 'a string value holding the bytes, such as `voxgig_new_string_n`',
+              source: 'a `BinaryField` beside the data, through `entity_' + opname +
+                '_with(e, data, sources, n, ctrl, &err)`, its source made by ' +
+                '`binary_bytes(data, len, name, type)`',
             })
             if ('' !== note) Content(note)
           }
         })
       }
+
+
+      ReadmeRefFiles({ target, entity: ent, lang: fileLang(model, ent, target) })
 
 
       // Common methods
@@ -376,6 +370,11 @@ Return the entity name.
 
 `)
     })
+
+
+    // A closed value union holds no feature instance or function, so `extend`
+    // and `utility` change nothing here.
+    ReadmeRefOptions({ target, omit: ['extend', 'utility'] })
 
 
     // Features section

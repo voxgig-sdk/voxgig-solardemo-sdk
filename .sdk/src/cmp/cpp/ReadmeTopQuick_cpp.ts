@@ -1,12 +1,15 @@
 
-import { cmp, Content, isAuthActive, envName, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact } from '@voxgig/sdkgen'
+import { cmp, Content, canonKey, canonScalarKey, entityIdField, opRequestShape, matchExampleItems, entityOps, fact, entityListVar, entityItemsPhrase } from '@voxgig/sdkgen'
 
 import {
   KIT,
   getModelPath,
+  nom,
 } from '@voxgig/apidef'
 
-import { cppVarName, cppListMatch, cppEscape } from './utility_cpp'
+import { cppVarName, cppListMatch, cppEscape, quickClient } from './utility_cpp'
+
+import { LANG } from './Language_cpp'
 
 
 // A type-correct C++ literal for a param.
@@ -28,21 +31,10 @@ const ReadmeTopQuick = cmp(function ReadmeTopQuick(props: any) {
 
   const exampleEntity = Object.values(entity).find((e: any) => e.active !== false) as any
 
-  const Name = model.const.Name
-  const authActive = isAuthActive(model)
-  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
-  const ctorFields = [
-    ...(authActive ? [`{"apikey", Value(apikey ? apikey : "")},`] : []),
-    ...(fact(model.main[KIT], 'auth').secret ? [`{"secret", Value(secret ? secret : "")},`] : []),
-    ...(0 === svars.length ? [] : [`{"server", vmap({` +
-      svars.map((v: any) => `{"${v.name}", Value("<${v.name}>")}`).join(', ') + `})},`]),
-  ]
-  const ctor = 0 === ctorFields.length
-    ? `auto client = ${Name}SDK::create();`
-    : (authActive ? `const char* apikey = std::getenv("${envName(model)}_APIKEY");\n` : '') +
-      (fact(model.main[KIT], 'auth').secret ? `const char* secret = std::getenv("${envName(model)}_SECRET");\n` : '') +
-      `auto client = std::make_shared<${Name}SDK>(vmap({${ctorFields.map((f: string) => '\n    ' + f).join('')}\n}));`
-  const ctorIncludes = authActive
+  const showKey = fact(model.main[KIT], 'quick').top.key
+  const showSecret = showKey && fact(model.main[KIT], 'auth').secret
+  const ctor = quickClient(model, showKey, showSecret)
+  const ctorIncludes = showKey
     ? `#include <cstdlib>
 #include "core/sdk.hpp"`
     : `#include "core/sdk.hpp"`
@@ -64,9 +56,9 @@ ${ctor}
     const idF = entityIdField(exampleEntity)
 
     if (opnames.includes('list')) {
-      Content(`// List all ${acc}s (one entity per record, throws on error)
-std::vector<SdkEntityPtr> ${eVar}s = client->${acc}()->list(${cppListMatch(exampleEntity)}, Value::undef());
-for (const auto& ${eVar} : ${eVar}s) {
+      Content(`// List all ${entityItemsPhrase(nom(exampleEntity, 'Name'))} (one entity per record, throws on error)
+std::vector<SdkEntityPtr> ${entityListVar(eVar, LANG)} = client->${acc}()->list(${cppListMatch(exampleEntity)}, Value::undef());
+for (const auto& ${eVar} : ${entityListVar(eVar, LANG)}) {
   std::cout << Struct::jsonify(${eVar}->data()) << std::endl;
 }
 `)

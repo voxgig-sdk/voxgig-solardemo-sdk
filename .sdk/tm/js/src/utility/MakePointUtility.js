@@ -1,5 +1,10 @@
+const { bytesRefused, liftSources } = require('./BinaryUtility')
 const { paramValue } = require('./ParamUtility')
-const { allowed } = require('./PrepareMethodUtility')
+const { DERIVED, OPTION, allows, option } = require('./OptionUtility')
+const { opAction, opKeys } = require('./OpKeyUtility')
+
+/** @typedef {InstanceType<typeof import('../types').Context>} Context */
+/** @typedef {InstanceType<typeof import('../types').Point>} Point */
 
 
 // The entity's OWN route among an op's points, as opposed to a
@@ -24,6 +29,10 @@ const { allowed } = require('./PrepareMethodUtility')
 // helpers/opShape.ts. It cannot be shared with this file — a template ships
 // standalone, outside that package — so it is written twice on purpose, and
 // both sides must move together.
+/**
+ * @param {Point} point
+ * @returns {boolean}
+ */
 function terminalParam(point) {
   const parts = point.parts
   const last = 0 < parts.length ? parts[parts.length - 1] : ''
@@ -31,6 +40,10 @@ function terminalParam(point) {
 }
 
 
+/**
+ * @param {Point[]} points
+ * @returns {Point}
+ */
 function ownPoint(points) {
   let best = points[0]
 
@@ -48,6 +61,11 @@ function ownPoint(points) {
 }
 
 
+/**
+ * @param {any} called
+ * @param {any} declared
+ * @returns {boolean}
+ */
 function sameAction(called, declared) {
   return null == called ? null == declared : called === declared
 }
@@ -55,6 +73,11 @@ function sameAction(called, declared) {
 
 // The path parameters of a point that neither the call nor the entity gives a
 // value for, looked up as prepareParams looks them up.
+/**
+ * @param {Context} ctx
+ * @param {Point} point
+ * @returns {string[]}
+ */
 function unfilled(ctx, point) {
   const missing = []
 
@@ -70,18 +93,108 @@ function unfilled(ctx, point) {
 }
 
 
+// Whether the call or its entity holds a select.exist key of a point: one of
+// the point's path parameters wherever param() would find it, any other key
+// in the call's argument or the entity's selector.
+/**
+ * @param {Context} ctx
+ * @param {any} reqselector
+ * @param {any} selector
+ * @param {Point} point
+ * @param {string} key
+ * @returns {boolean}
+ */
+function present(ctx, reqselector, selector, point, key) {
+  const params = (point.args && point.args.params) || []
+  if (params.some((/** @type {any} */ pd) => key === (pd && pd.name))) {
+    return null != paramValue(ctx, point, key)
+  }
+  const getprop = ctx.utility.struct.getprop
+  return undefined !== getprop(reqselector, key) || undefined !== getprop(selector, key)
+}
+
+
+// How many of a point's path parameters the call's own argument names, under
+// the parameter's name or the point's alias for it.
+/**
+ * @param {Context} ctx
+ * @param {any} reqselector
+ * @param {Point} point
+ * @returns {number}
+ */
+function named(ctx, reqselector, point) {
+  const getprop = ctx.utility.struct.getprop
+  let count = 0
+  for (const pd of ((point.args && point.args.params) || [])) {
+    const name = pd && pd.name
+    if ('string' !== typeof name) continue
+    const akey = getprop(point.alias, name)
+    if (null != getprop(reqselector, name) ||
+      (null != akey && null != getprop(reqselector, akey))) {
+      count++
+    }
+  }
+  return count
+}
+
+
+// The fields the points' select.exist lists that neither the call nor the
+// entity holds, each named once.
+/**
+ * @param {Context} ctx
+ * @param {any} reqselector
+ * @param {any} selector
+ * @param {Point[]} points
+ * @returns {string[]}
+ */
+function absent(ctx, reqselector, selector, points) {
+  /** @type {string[]} */
+  const missing = []
+  for (const cand of points) {
+    for (const key of ((cand.select && cand.select.exist) || [])) {
+      if (!present(ctx, reqselector, selector, cand, key) && !missing.includes(key)) {
+        missing.push(key)
+      }
+    }
+  }
+  return missing
+}
+
+
+// Once the point is known, a body of bytes it answers is refused and the
+// sources its binary fields carry are lifted out of the data.
+/**
+ * @param {Context} ctx
+ * @returns {Point | Error}
+ */
 function makePoint(ctx) {
+  const point = selectPoint(ctx)
+  if (point instanceof Error) {
+    return point
+  }
+  return bytesRefused(ctx) ?? liftSources(ctx) ?? point
+}
+
+
+/**
+ * @param {Context} ctx
+ * @returns {Point | Error}
+ */
+function selectPoint(ctx) {
   if (ctx.out.point) {
     return ctx.point = ctx.out.point
   }
 
   const getprop = ctx.utility.struct.getprop
   const op = ctx.op
-  const options = ctx.options
 
-  if (!allowed(options.allow.op, op.name)) {
+  const allowop = option(ctx, DERIVED.allowop)
+  if (!opKeys(ctx).some((key) => allows(allowop, key))) {
+    const action = opAction(ctx)
     return ctx.error('point_op_allow', 'Operation "' + op.name +
-      '" not allowed by SDK option allow.op value: "' + options.allow.op + '"')
+      (null == action ? '' : ':' + action) +
+      '" not allowed by SDK option ' + OPTION['allow.op'].path + ' value: "' +
+      option(ctx, OPTION['allow.op']) + '"')
   }
 
   if (0 === op.points.length) {
@@ -100,8 +213,10 @@ function makePoint(ctx) {
     ctx.point = op.points[0]
   }
   else {
+    // Of the points the call satisfies, the one whose path it names most
+    // closely; the first of equals.
     let point
-    let matched = false
+    let best = -1
     for (let i = 0; i < op.points.length; i++) {
       const cand = op.points[i]
       const select = cand.select
@@ -109,12 +224,7 @@ function makePoint(ctx) {
 
       if (selector && select.exist) {
         for (let j = 0; j < select.exist.length; j++) {
-          const existkey = select.exist[j]
-
-          if (
-            undefined === getprop(reqselector, existkey)
-            && undefined === getprop(selector, existkey)
-          ) {
+          if (!present(ctx, reqselector, selector, cand, select.exist[j])) {
             found = false
             break
           }
@@ -127,11 +237,14 @@ function makePoint(ctx) {
       }
 
       if (found) {
-        point = cand
-        matched = true
-        break
+        const score = named(ctx, reqselector, cand)
+        if (best < score) {
+          point = cand
+          best = score
+        }
       }
     }
+    const matched = -1 < best
 
     // select.exist can list more than the params needed to pick a point (for
     // /boards/{id} it is Trello's 17 optional query-includes), so a plain
@@ -147,20 +260,27 @@ function makePoint(ctx) {
       // canonical route is longer). An unbuildable action request is an
       // error, never a silent request to some other endpoint.
       if (null != reqselector.$action) {
-        return ctx.error('point_action_invalid', 'Operation "' + op.name +
-          '" action "' + reqselector.$action + '" is not valid.')
+        const acting = op.points.filter((/** @type {any} */ cand) =>
+          reqselector.$action === (cand.select && cand.select.$action))
+        if (0 === acting.length) {
+          return ctx.error('point_action_invalid', 'Operation "' + op.name +
+            '" action "' + reqselector.$action + '" is not valid.')
+        }
+        return ctx.error('point_no_match', 'Operation "' + op.name + '" action "' +
+          reqselector.$action + '" has no endpoint whose required fields are all given (missing: ' +
+          absent(ctx, reqselector, selector, acting).join(', ') + ').')
       }
 
       // A call without an action falls back to a point without one, as
       // generation does, and only to a route the call can fill.
-      const plain = op.points.filter((cand) => null == (cand.select && cand.select.$action))
+      const plain = op.points.filter((/** @type {any} */ cand) => null == (cand.select && cand.select.$action))
 
       if (0 === plain.length) {
         return ctx.error('point_action_required', 'Operation "' + op.name +
           '" has only action endpoints; pass $action to choose one.')
       }
 
-      const fillable = plain.filter((cand) => 0 === unfilled(ctx, cand).length)
+      const fillable = plain.filter((/** @type {any} */ cand) => 0 === unfilled(ctx, cand).length)
 
       if (0 === fillable.length) {
         return ctx.error('point_no_match', 'Operation "' + op.name +

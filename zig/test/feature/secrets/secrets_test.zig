@@ -2,12 +2,13 @@
 // the zig port of tm/ts/test/feature/secrets/Secrets.test.ts, following the
 // go suite's shape (tm/go/test/feature/secrets/secrets_feature_test.go).
 //
-// The contract under test: the `apikey` OPTION keeps its exact old meaning
-// and always wins, because the feature places it FIRST in the provider
-// chain (a `memory` store named `options`) - explicit-beats-lookup falls
-// out of sekreto's first-hit rule rather than from special-case logic. With
-// the feature inactive nothing changes at all. With it active and the
-// option unset, the chain supplies the credential instead.
+// The contract under test: the credential OPTION, the one the client's
+// scheme binds, keeps its meaning and always wins, because the feature
+// places it FIRST in the provider chain (a `memory` store named `options`) -
+// explicit-beats-lookup falls out of sekreto's first-hit rule rather than
+// from special-case logic. With the feature inactive nothing changes at all.
+// With it active and the option unset, the chain supplies the credential
+// instead.
 //
 // EVERY CLIENT HERE IS LIVE, and the thing counted is `system.fetch` - the
 // real transport the whole fetcher chain ends at. That is deliberate, and
@@ -38,12 +39,12 @@
 // names it only when the model activates `secrets`, alongside the feature
 // source and the vendored library.
 //
-// ONE MODULE. A zig test module reaches only its own directory subtree, so
-// this file cannot `@import("../../fh.zig")`; the small harness it needs is
-// here, and the SDK is reached by module name.
+// A zig test module reaches only its own directory subtree, so the SDK and
+// the shared harness, test/fh.zig, are reached by module name.
 
 const std = @import("std");
 const sdk = @import("sdk");
+const fh = @import("fh");
 const h = sdk.h;
 const Value = sdk.Value;
 const testing = std.testing;
@@ -73,25 +74,133 @@ fn present() bool {
 // Read from the config, never from a probe: an SDK whose config declares no
 // auth places no credential, and these tests assert on the one it places.
 fn placesCredential() bool {
-    if (h.getp(h.getp(sdk.make_config(), "options"), "auth") == .object) return true;
+    if (h.getp(fh.at_home(h.getp(sdk.make_config(), "options")), "auth") == .object) return placesKey();
     std.debug.print("\n  SKIP secrets: this SDK's config declares no auth, so it places no credential\n", .{});
     return false;
 }
 
-// The header the credential travels in: the DEFAULT client's auth.name,
-// lower-cased as prepare_auth sends it. Read from a default client because a
-// test's `auth: null` leaves no name to read. Computed once.
-var credheader: ?[]const u8 = null;
+// An SDK whose clients sign, and that declares no scheme to pin, places no key.
+fn placesKey() bool {
+    if (fh.keyed(vnull()) != null) return true;
+    std.debug.print("\n  SKIP secrets: {s}\n", .{fh.UNKEYED});
+    return false;
+}
 
-fn cred_header() []const u8 {
-    if (credheader) |name| return name;
-    const client = sdk.test_sdk(vnull(), vnull());
-    const name: []const u8 = switch (h.getpath(&.{ "auth", "name" }, client.options_map())) {
-        .string => |s| if (s.len == 0) "authorization" else std.ascii.allocLowerString(h.A(), s) catch "authorization",
+// Where the API's scheme signs, each client is pinned to one placing a key,
+// and the options go where this SDK's model sets them.
+fn keyed_or(opts: Value) Value {
+    return fh.at_path(fh.keyed(opts) orelse opts);
+}
+
+// The scheme these clients send by, and the option its credential slot binds:
+// the name the provider chain is asked for.
+var credscheme: ?Value = null;
+
+fn cred_scheme() Value {
+    if (credscheme) |scheme| return scheme;
+    const scheme = fh.scheme_of(fh.keyed(vnull()) orelse vnull());
+    credscheme = scheme;
+    return scheme;
+}
+
+fn cred_id() []const u8 {
+    return sdk.option.slot_id(cred_scheme(), null) orelse "";
+}
+
+// Where an env or memory store holds a secret: `key.id` as `KEY_ID`.
+fn env_key(name: []const u8) []const u8 {
+    const out = h.A().alloc(u8, name.len) catch return name;
+    for (name, 0..) |ch, i| out[i] = if ('.' == ch) '_' else std.ascii.toUpper(ch);
+    return out;
+}
+
+// Options with the credential at the option the scheme binds, and a Basic
+// password where the scheme takes one.
+fn with_cred(opts: Value, key: ?[]const u8, pass: ?[]const u8) Value {
+    const given: Value = if (opts == .object) opts else h.omap();
+    return fh.bound(fh.keyed(given) orelse given, key, pass);
+}
+
+// The credential option as a client holds it.
+fn held_cred(client: *sdk.SDK) []const u8 {
+    return switch (sdk.option.walk(client.options(), sdk.option.path(cred_id()))) {
+        .string => |v| v,
+        else => "",
+    };
+}
+
+// Where the credential travels, as the scheme these clients send by places
+// it, and under the DEFAULT client's auth.name, a header's lower-cased.
+// Computed once.
+var credin: ?[]const u8 = null;
+var credname: ?[]const u8 = null;
+
+fn cred_in() []const u8 {
+    if (credin) |in| return in;
+    const in = fh.placement(h.getp(cred_scheme(), "auth"));
+    credin = in;
+    return in;
+}
+
+fn cred_name() []const u8 {
+    if (credname) |name| return name;
+    const client = sdk.test_sdk(vnull(), keyed_or(vnull()));
+    const header = std.mem.eql(u8, cred_in(), "header");
+    const name: []const u8 = switch (h.getpath(&.{ "auth", "name" }, fh.at_home(client.options()))) {
+        .string => |s| if (s.len == 0) "authorization" else if (!header) s else std.ascii.allocLowerString(h.A(), s) catch "authorization",
         else => "authorization",
     };
-    credheader = name;
+    credname = name;
     return name;
+}
+
+fn pct_decode(text: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if ('%' == text[i] and i + 2 < text.len and std.ascii.isHex(text[i + 1]) and std.ascii.isHex(text[i + 2])) {
+            out.append(h.A(), std.fmt.parseInt(u8, text[i + 1 .. i + 3], 16) catch 0) catch {};
+            i += 2;
+        } else {
+            out.append(h.A(), text[i]) catch {};
+        }
+    }
+    return out.items;
+}
+
+// The credential a request carries where the scheme places it. A request
+// carrying it more than once reads as every copy, joined, so one still
+// holding the refused credential fails.
+fn placed(url: []const u8, headers: Value) ?[]const u8 {
+    var found: std.ArrayList([]const u8) = .empty;
+    if (std.mem.eql(u8, cred_in(), "query")) {
+        if (std.mem.indexOfScalar(u8, url, '?')) |at| {
+            var pairs = std.mem.splitScalar(u8, url[at + 1 ..], '&');
+            while (pairs.next()) |pair| {
+                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse pair.len;
+                if (!std.mem.eql(u8, pct_decode(pair[0..eq]), cred_name())) continue;
+                found.append(h.A(), pct_decode(pair[@min(eq + 1, pair.len)..])) catch {};
+            }
+        }
+    } else if (std.mem.eql(u8, cred_in(), "cookie")) {
+        var pieces = std.mem.splitScalar(u8, h.get_str(headers, "cookie") orelse "", ';');
+        while (pieces.next()) |piece| {
+            const cookie = std.mem.trim(u8, piece, " \t");
+            const eq = std.mem.indexOfScalar(u8, cookie, '=') orelse cookie.len;
+            if (!std.mem.eql(u8, cookie[0..eq], cred_name())) continue;
+            found.append(h.A(), cookie[@min(eq + 1, cookie.len)..]) catch {};
+        }
+    } else if (h.get_str(headers, cred_name())) |value| {
+        found.append(h.A(), value) catch {};
+    }
+    if (0 == found.items.len) return null;
+    return std.mem.join(h.A(), ", ", found.items) catch null;
+}
+
+// A URL as sent, but for the query where the credential rides in it.
+fn sans_query(url: []const u8) []const u8 {
+    if (!std.mem.eql(u8, cred_in(), "query")) return url;
+    return url[0 .. std.mem.indexOfScalar(u8, url, '?') orelse url.len];
 }
 
 // ---- the counted transport ---------------------------------------------
@@ -106,6 +215,8 @@ const Call = struct {
     values: []const u8 = "",
     body: ?[]const u8,
     redirect: ?[]const u8,
+    ctype: ?[]const u8 = null,
+    authz: ?[]const u8 = null,
 };
 
 /// A `system.fetch` that records every call it is handed, so "sent" is a
@@ -121,6 +232,8 @@ const Wire = struct {
     tokenpath: []const u8 = "auth/token",
     tokenfield: []const u8 = "access_token",
     tokenstatus: []const i64 = &.{200},
+    /// The expires_in each token answer states, when set.
+    expires: ?i64 = null,
     issued: usize = 0,
     apicalls: usize = 0,
 
@@ -138,7 +251,7 @@ const Wire = struct {
             "";
         const fetchdef: Value = if (arg == .array and 2 <= arg.array.data.items.len) arg.array.data.items[1] else vnull();
         const headers = h.getp(fetchdef, "headers");
-        const auth: ?[]const u8 = if (h.get_str(headers, cred_header())) |a| (h.A().dupe(u8, a) catch a) else null;
+        const auth = placed(url, headers);
         const body: ?[]const u8 = if (h.get_str(fetchdef, "body")) |b| (h.A().dupe(u8, b) catch b) else null;
         const redirect = h.get_str(fetchdef, "redirect");
         var values: std.ArrayList(u8) = .empty;
@@ -151,14 +264,24 @@ const Wire = struct {
                 }
             }
         }
-        self.calls.append(h.A(), .{ .url = h.A().dupe(u8, url) catch url, .auth = auth, .values = values.items, .body = body, .redirect = redirect }) catch {};
+        self.calls.append(h.A(), .{
+            .url = h.A().dupe(u8, url) catch url,
+            .auth = auth,
+            .values = values.items,
+            .body = body,
+            .redirect = redirect,
+            .ctype = h.get_str(headers, "content-type"),
+            .authz = h.get_str(headers, "authorization"),
+        }) catch {};
 
         const suffix = std.fmt.allocPrint(h.A(), "/{s}", .{self.tokenpath}) catch "/auth/token";
         if (std.mem.endsWith(u8, url, suffix)) {
             const token = self.tokens[@min(self.issued, self.tokens.len - 1)];
             const status = self.tokenstatus[@min(self.issued, self.tokenstatus.len - 1)];
             self.issued += 1;
-            return response(status, h.jo(&.{.{ self.tokenfield, h.vstr(token) }}));
+            const answer = h.jo(&.{.{ self.tokenfield, h.vstr(token) }});
+            if (self.expires) |seconds| h.setp(answer, "expires_in", h.vnum(seconds));
+            return response(status, answer);
         }
 
         const status = self.apistatus[@min(self.apicalls, self.apistatus.len - 1)];
@@ -249,7 +372,7 @@ fn live_client(w: *Wire, sdkopts: Value) *sdk.SDK {
     const opts: Value = if (sdkopts == .object) sdkopts else h.omap();
     h.setp(opts, "base", h.vstr(BASE));
     h.setp(opts, "system", h.jo(&.{.{ "fetch", w.fetch_fn() }}));
-    return sdk.SDK.new_with(opts, &.{sdk.SecretsFeature.make()}).ok;
+    return sdk.SDK.new_with(keyed_or(opts), &.{sdk.SecretsFeature.make()}).ok;
 }
 
 fn secrets_client(w: *Wire, sdkopts: Value, feature_opts: Value) *sdk.SDK {
@@ -273,19 +396,18 @@ fn count_named(client: *sdk.SDK, name: []const u8) usize {
     return n;
 }
 
-// The header value prepare_auth writes for a token, in the form the DEFAULT
-// client's auth gives: under Basic the token is the key half of the encoded
-// pair, and a prefix is space-joined.
+// The value prepare_auth writes for a token, in the form the DEFAULT
+// client's scheme gives: under Basic the token is the user half of the
+// encoded pair, and a prefix is space-joined. The query and the cookie take
+// the key as it is.
 fn credential(token: []const u8, secret: []const u8) []const u8 {
-    const auth = h.getp(sdk.test_sdk(vnull(), vnull()).options_map(), "auth");
+    if (!std.mem.eql(u8, cred_in(), "header")) return token;
+    const auth = h.getp(fh.at_home(sdk.test_sdk(vnull(), keyed_or(vnull())).options()), "auth");
     const prefix: []const u8 = switch (h.getp(auth, "prefix")) {
         .string => |p| p,
         else => "",
     };
-    const basic = switch (h.getp(auth, "basic")) {
-        .bool => |b| b,
-        else => false,
-    };
+    const basic = std.mem.eql(u8, fh.kind_of(cred_scheme()), "basic");
     var value = token;
     if (basic) {
         const text = std.fmt.allocPrint(h.A(), "{s}:{s}", .{ token, secret }) catch token;
@@ -301,7 +423,7 @@ fn paired_is(auth: ?[]const u8, token: []const u8, secret: []const u8) !void {
     const got = auth orelse "";
     const want = credential(token, secret);
     if (!std.mem.eql(u8, got, want)) {
-        std.debug.print("expected the {s} header to carry {s} as {s}, got: {s}\n", .{ cred_header(), token, want, got });
+        std.debug.print("expected the {s} {s} to carry {s} as {s}, got: {s}\n", .{ cred_in(), cred_name(), token, want, got });
         return error.TestUnexpectedResult;
     }
 }
@@ -375,19 +497,19 @@ fn direct_probe(client: *sdk.SDK) Value {
 
 // ---- inactive --------------------------------------------------------------
 
-test "secrets inactive: apikey option behaves exactly as before" {
+test "secrets inactive: the credential option behaves exactly as before" {
     if (!present() or !placesCredential()) return error.SkipZigTest;
     const w = Wire.new();
-    const client = live_client(w, h.jo(&.{.{ "apikey", h.vstr("OPTKEY01") }}));
+    const client = live_client(w, with_cred(h.omap(), "OPTKEY01", "PASS01"));
     // No feature options, no install: `extend` hands the feature in, but an
     // inactive feature installs nothing on the transport.
     const res = direct_probe(client);
     try testing.expect(h.get_bool(res, "ok") orelse false);
     try testing.expect(w.api().len == 1);
-    try credential_is(w.api()[0].auth, "OPTKEY01");
+    try paired_is(w.api()[0].auth, "OPTKEY01", "PASS01");
 }
 
-test "secrets inactive: no apikey means no credential header" {
+test "secrets inactive: no credential option means no credential" {
     if (!present() or !placesCredential()) return error.SkipZigTest;
     const w = Wire.new();
     const client = live_client(w, h.omap());
@@ -398,11 +520,11 @@ test "secrets inactive: no apikey means no credential header" {
 
 // ---- the chain ---------------------------------------------------------------
 
-test "secrets active: apikey option still wins over the chain" {
+test "secrets active: the credential option still wins over the chain" {
     if (!present() or !placesCredential()) return error.SkipZigTest;
     const w = Wire.new();
     const chain = Scripted.new("CHAINKEY01", null);
-    const client = secrets_client(w, h.jo(&.{.{ "apikey", h.vstr("OPTKEY01") }}), secrets_opts(h.ja(&.{chain.fn_val()}), vnull()));
+    const client = secrets_client(w, with_cred(h.omap(), "OPTKEY01", null), secrets_opts(h.ja(&.{chain.fn_val()}), vnull()));
 
     const drove = drive_entity(client);
     if (!drove.ran) return error.SkipZigTest;
@@ -413,7 +535,7 @@ test "secrets active: apikey option still wins over the chain" {
     // The explicit option is a real store, not a special case: a directed
     // read names it like any other.
     const sf = secrets_of(client) orelse return error.TestUnexpectedResult;
-    switch (sf.getfrom("options", "apikey")) {
+    switch (sf.getfrom("options", cred_id())) {
         .ok => |v| try testing.expectEqualStrings("OPTKEY01", v),
         .err => |m| {
             std.debug.print("directed read failed: {s}\n", .{m});
@@ -422,7 +544,7 @@ test "secrets active: apikey option still wins over the chain" {
     }
 }
 
-test "secrets active: an omitted apikey defers to the chain at the transport seam" {
+test "secrets active: an omitted credential option defers to the chain at the transport seam" {
     if (!present() or !placesCredential()) return error.SkipZigTest;
     const w = Wire.new();
     const chain = Scripted.new("CHAINKEY02", null);
@@ -442,13 +564,13 @@ test "secrets active: an omitted apikey defers to the chain at the transport sea
 
     // The options map is never written: the credential lives in feature
     // state and is injected on the wire.
-    try testing.expectEqualStrings("", h.get_str(client.options_map(), "apikey") orelse "");
+    try testing.expectEqualStrings("", held_cred(client));
 }
 
 test "secrets active: the env provider reads the environment handed in" {
     if (!present() or !placesCredential()) return error.SkipZigTest;
     var env = std.process.Environ.Map.init(h.A());
-    try env.put("VOXGIG_SOLARDEMO_TEST_SECRETS_APIKEY", "ENVKEY01");
+    try env.put(try std.fmt.allocPrint(h.A(), "VOXGIG_SOLARDEMO_TEST_SECRETS_{s}", .{env_key(cred_id())}), "ENVKEY01");
     sdk.SecretsFeature.set_environ(&env);
     defer sdk.SecretsFeature.set_environ(null);
 
@@ -468,13 +590,13 @@ test "secrets active: a memory spec map is decoded through sekreto's own specof"
         h.jo(&.{
             .{ "kind", h.vstr("memory") },
             .{ "name", h.vstr("literal") },
-            .{ "values", h.jo(&.{.{ "APIKEY", h.vstr("MEMKEY01") }}) },
+            .{ "values", h.jo(&.{.{ env_key(cred_id()), h.vstr("MEMKEY01") }}) },
         }),
     }), vnull()));
     _ = direct_probe(client);
     try credential_is(w.api()[0].auth, "MEMKEY01");
     const sf = secrets_of(client) orelse return error.TestUnexpectedResult;
-    switch (sf.getfrom("literal", "apikey")) {
+    switch (sf.getfrom("literal", cred_id())) {
         .ok => |v| try testing.expectEqualStrings("MEMKEY01", v),
         .err => return error.TestUnexpectedResult,
     }
@@ -669,35 +791,30 @@ test "secrets active: cache true asks the chain once, cache false every request"
     try testing.expect(fresh.asked == 2);
 }
 
-// `auth: null` - the documented way to disable auth outright, which
-// prepare_auth honours before it ever reads the apikey. Pinned with an
-// explicit apikey AND a resolving chain: nothing may reach the wire.
-test "secrets active: auth null suppresses the credential, chain or no chain" {
+// `auth.active: false` - the documented way to switch auth off, which
+// prepare_auth honours before it ever reads the credential. Pinned with an
+// explicit credential AND a resolving chain: nothing may reach the wire.
+test "secrets active: auth switched off suppresses the credential, chain or no chain" {
     if (!present() or !placesCredential()) return error.SkipZigTest;
     const w = Wire.new();
     const chain = Scripted.new("CHAINKEY03", null);
-    const client = secrets_client(w, h.jo(&.{
-        .{ "apikey", h.vstr("OPTKEY01") },
-        .{ "auth", h.vnull() },
-    }), secrets_opts(h.ja(&.{chain.fn_val()}), vnull()));
+    const client = secrets_client(w, with_cred(h.jo(&.{.{ "auth", fh.auth_off() }}), "OPTKEY01", null), secrets_opts(h.ja(&.{chain.fn_val()}), vnull()));
 
     const res = direct_probe(client);
     try testing.expect(h.get_bool(res, "ok") orelse false);
     try testing.expect(w.api().len == 1);
     try testing.expect(w.api()[0].auth == null);
+    try testing.expect(!contains(w.api()[0].values, "OPTKEY01"));
 
-    // And options.auth survives validate as a PRESENT null, not a default.
-    const opts = client.options_map();
-    try testing.expect(opts == .object);
-    const raw = opts.object.get("auth") orelse return error.TestUnexpectedResult;
-    try testing.expect(raw == .null);
+    // And auth.active survives validate as the caller set it.
+    try testing.expect(h.veq(sdk.option.walk(client.options(), sdk.option.path("auth.active")), h.vbool(false)));
 }
 
 test "secrets active: a resolved key is placed as prepare_auth places it, the secret kept" {
     if (!present() or !placesCredential()) return error.SkipZigTest;
     const w = Wire.new();
     const chain = Scripted.new("CHAINKEY05", null);
-    const client = secrets_client(w, h.jo(&.{.{ "secret", h.vstr("PASS01") }}), secrets_opts(h.ja(&.{chain.fn_val()}), vnull()));
+    const client = secrets_client(w, with_cred(h.omap(), null, "PASS01"), secrets_opts(h.ja(&.{chain.fn_val()}), vnull()));
     _ = direct_probe(client);
     try testing.expect(w.api().len == 1);
     try paired_is(w.api()[0].auth, "CHAINKEY05", "PASS01");
@@ -720,7 +837,7 @@ test "secrets active: sekreto is live for arbitrary secrets and redaction" {
     const client = secrets_client(w, h.omap(), secrets_opts(h.ja(&.{
         h.jo(&.{
             .{ "kind", h.vstr("memory") },
-            .{ "values", h.jo(&.{ .{ "APIKEY", h.vstr("MEMKEY02") }, .{ "DB_PASS", h.vstr("hunter22") } }) },
+            .{ "values", h.jo(&.{ .{ env_key(cred_id()), h.vstr("MEMKEY02") }, .{ "DB_PASS", h.vstr("hunter22") } }) },
         }),
     }), vnull()));
     const sf = secrets_of(client) orelse return error.TestUnexpectedResult;
@@ -834,18 +951,120 @@ test "secrets exchange: a 401 buys another token and retries the SAME request" {
     try testing.expect(w.api().len == 2);
     try credential_is(w.api()[0].auth, "ACCESS01");
     try credential_is(w.api()[1].auth, "ACCESS02");
-    try testing.expectEqualStrings(w.api()[0].url, w.api()[1].url);
+    try testing.expectEqualStrings(sans_query(w.api()[0].url), sans_query(w.api()[1].url));
 }
 
 test "secrets exchange: a token bought on a refusal is placed as prepare_auth places it" {
     if (!present() or !placesCredential()) return error.SkipZigTest;
     const w = Wire.new();
     w.apistatus = &.{ 401, 200 };
-    const client = secrets_client(w, h.jo(&.{.{ "secret", h.vstr("PASS01") }}), exchange_opts(h.ja(&.{Scripted.new("REFRESH01", null).fn_val()}), vnull()));
+    const client = secrets_client(w, with_cred(h.omap(), null, "PASS01"), exchange_opts(h.ja(&.{Scripted.new("REFRESH01", null).fn_val()}), vnull()));
     _ = direct_probe(client);
     try testing.expect(w.api().len == 2);
     try paired_is(w.api()[0].auth, "ACCESS01", "PASS01");
     try paired_is(w.api()[1].auth, "ACCESS02", "PASS01");
+}
+
+// Whichever scheme the client chose, Basic or not, the re-placed token is
+// what prepare_auth places with it as the credential.
+test "secrets exchange: a token bought on a refusal is re-placed as prepare_auth places it for the same options" {
+    if (!present() or !placesCredential()) return error.SkipZigTest;
+    const own = h.get_str(h.getp(cred_scheme(), "auth"), "name") orelse "";
+    var replaced: usize = 0;
+    for (h.getp(sdk.make_config(), "schemes").array.data.items) |scheme| {
+        if (std.mem.eql(u8, fh.kind_of(scheme), "hmac")) continue;
+        if (!std.mem.eql(u8, fh.placement(h.getp(scheme, "auth")), cred_in())) continue;
+        if (!std.mem.eql(u8, h.get_str(h.getp(scheme, "auth"), "name") orelse "", own)) continue;
+        const auth = h.jo(&.{.{ "scheme", h.getp(scheme, "name") }});
+        const w = Wire.new();
+        w.apistatus = &.{ 401, 200 };
+        const client = secrets_client(w, with_cred(h.jo(&.{.{ "auth", h.clone(auth) }}), null, "PASS01"), exchange_opts(h.ja(&.{Scripted.new("REFRESH01", null).fn_val()}), vnull()));
+        _ = direct_probe(client);
+        try testing.expect(w.api().len == 2);
+
+        const prepared = sdk.test_sdk(vnull(), keyed_or(with_cred(h.jo(&.{.{ "auth", h.clone(auth) }}), "ACCESS02", "PASS01")));
+        const fetchdef = try prepared.prepare(h.jo(&.{.{ "path", h.vstr("/") }}));
+        const expected = placed(h.get_str(fetchdef, "url") orelse "", h.getp(fetchdef, "headers")) orelse "";
+        if (!std.mem.eql(u8, w.api()[1].auth orelse "", expected)) {
+            std.debug.print("auth {s}: the re-placed token differs from prepare_auth's: {s} against {s}\n", .{
+                h.jsonify_compact(auth), w.api()[1].auth orelse "", expected,
+            });
+            return error.TestUnexpectedResult;
+        }
+        replaced += 1;
+    }
+    std.debug.print("\nsecrets: re-placed {d} bought token(s) in the {s} as prepareAuth places one\n", .{ replaced, cred_in() });
+}
+
+// The refresh grant renews a token past its expires_in before it is sent, as
+// the client grant does, and keeps one still in its life.
+test "secrets exchange: a token past its expires_in is renewed before it is sent" {
+    if (!present() or !placesCredential()) return error.SkipZigTest;
+    var w = Wire.new();
+    w.expires = 3600;
+    var client = secrets_client(w, h.omap(), exchange_opts(h.ja(&.{Scripted.new("REFRESH01", null).fn_val()}), vnull()));
+    _ = direct_probe(client);
+    _ = direct_probe(client);
+    try testing.expect(w.token_calls() == 1);
+
+    w = Wire.new();
+    w.expires = 1;
+    client = secrets_client(w, h.omap(), exchange_opts(h.ja(&.{Scripted.new("REFRESH01", null).fn_val()}), vnull()));
+    _ = direct_probe(client);
+    const before = w.token_calls();
+    h.sleep_ms(1100);
+    _ = direct_probe(client);
+    const renewed = w.token_calls() - before;
+    try testing.expect(0 < renewed);
+    for (w.calls.items) |c| {
+        if (!std.mem.endsWith(u8, c.url, "/auth/token")) continue;
+        try testing.expect(contains(c.body orelse "", "\"refresh_token\":\"REFRESH01\""));
+    }
+    try testing.expect(w.api().len == 2);
+    const want = try std.fmt.allocPrint(h.A(), "ACCESS0{d}", .{w.token_calls()});
+    try credential_is(w.api()[1].auth, want);
+    std.debug.print("\nsecrets: refresh grant renewed {d} token(s) on expiry\n", .{renewed});
+}
+
+// exchange.url is the token endpoint and path is not read, and a client cannot
+// be built with a url that is not absolute http(s).
+test "secrets exchange: exchange.url is the token endpoint, and one not absolute http(s) is refused" {
+    if (!present() or !placesCredential()) return error.SkipZigTest;
+    const url = "https://auth.example.com/auth/token";
+    const w = Wire.new();
+    const client = secrets_client(w, h.omap(), exchange_opts(h.ja(&.{Scripted.new("REFRESH01", null).fn_val()}), h.jo(&.{
+        .{ "url", h.vstr(url) },
+        .{ "path", h.vstr("not/here") },
+    })));
+    _ = direct_probe(client);
+    try testing.expect(w.token_calls() == 1);
+    for (w.calls.items) |c| {
+        if (std.mem.endsWith(u8, c.url, "/auth/token")) try testing.expectEqualStrings(url, c.url);
+    }
+    try testing.expect(w.api().len == 1);
+    try testing.expect(std.mem.startsWith(u8, w.api()[0].url, BASE ++ "/"));
+    try credential_is(w.api()[0].auth, "ACCESS01");
+
+    const bad = [_][]const u8{ "auth/token", "/auth/token", "ftp://auth.example.com/token", "https://", "auth.example.com/token", "http://?x" };
+    var refused: usize = 0;
+    for (bad) |b| {
+        const opts = h.jo(&.{
+            .{ "base", h.vstr(BASE) },
+            .{ "system", h.jo(&.{.{ "fetch", Wire.new().fetch_fn() }}) },
+            .{ "feature", h.jo(&.{.{ "secrets", exchange_opts(h.ja(&.{Scripted.new("REFRESH01", null).fn_val()}), h.jo(&.{.{ "url", h.vstr(b) }})) }}) },
+        });
+        const msg: []const u8 = switch (sdk.SDK.new_with(keyed_or(opts), &.{sdk.SecretsFeature.make()})) {
+            .ok => "",
+            .err => |e| e.msg,
+        };
+        const want = try std.fmt.allocPrint(h.A(), "url:{s}", .{b});
+        if (!contains(msg, "feature.secrets") or !contains(msg, want)) {
+            std.debug.print("\nexchange.url {s} was not refused at construction: {s}\n", .{ b, msg });
+            return error.TestUnexpectedResult;
+        }
+        refused += 1;
+    }
+    std.debug.print("\nsecrets: exchange.url bought {d} token(s) at its endpoint, and construction refused {d} url(s)\n", .{ w.token_calls(), refused });
 }
 
 test "secrets exchange: the retry happens once, not in a loop" {
@@ -889,11 +1108,11 @@ test "secrets exchange: statuses and field names are configurable" {
     try credential_is(w.api()[1].auth, "ACCESS02");
 }
 
-test "secrets exchange: an explicit apikey is spent before anything is bought" {
+test "secrets exchange: an explicit credential option is spent before anything is bought" {
     if (!present() or !placesCredential()) return error.SkipZigTest;
     const w = Wire.new();
     w.apistatus = &.{ 401, 200 };
-    const client = secrets_client(w, h.jo(&.{.{ "apikey", h.vstr("HELD01") }}), exchange_opts(h.ja(&.{Scripted.new("REFRESH01", null).fn_val()}), vnull()));
+    const client = secrets_client(w, with_cred(h.omap(), "HELD01", null), exchange_opts(h.ja(&.{Scripted.new("REFRESH01", null).fn_val()}), vnull()));
     const res = direct_probe(client);
     try testing.expect(h.get_bool(res, "ok") orelse false);
     // The held token went out first, with NO purchase; its expiry bought one.
@@ -902,10 +1121,10 @@ test "secrets exchange: an explicit apikey is spent before anything is bought" {
     try testing.expect(w.token_calls() == 1);
 }
 
-test "secrets exchange: an explicit exchange.refresh wins over the chain" {
+test "secrets exchange: an explicit refresh option wins over the chain" {
     if (!present() or !placesCredential()) return error.SkipZigTest;
     const w = Wire.new();
-    const client = secrets_client(w, h.omap(), exchange_opts(h.ja(&.{Scripted.new("CHAINREFRESH", null).fn_val()}), h.jo(&.{.{ "refresh", h.vstr("GIVENREFRESH") }})));
+    const client = secrets_client(w, h.jo(&.{.{ "refresh", h.vstr("GIVENREFRESH") }}), exchange_opts(h.ja(&.{Scripted.new("CHAINREFRESH", null).fn_val()}), vnull()));
     _ = direct_probe(client);
     try testing.expect(contains(w.calls.items[0].body orelse "", "GIVENREFRESH"));
 }
@@ -934,11 +1153,11 @@ test "secrets exchange: a failing token endpoint surfaces the API refusal, not a
     try testing.expect(w.token_calls() == 2);
 }
 
-test "secrets exchange: auth null suppresses the credential, refusal or not" {
+test "secrets exchange: auth switched off suppresses the credential, refusal or not" {
     if (!present() or !placesCredential()) return error.SkipZigTest;
     const w = Wire.new();
     w.apistatus = &.{401};
-    const client = secrets_client(w, h.jo(&.{.{ "auth", h.vnull() }}), exchange_opts(h.ja(&.{Scripted.new("REFRESH01", null).fn_val()}), vnull()));
+    const client = secrets_client(w, h.jo(&.{.{ "auth", fh.auth_off() }}), exchange_opts(h.ja(&.{Scripted.new("REFRESH01", null).fn_val()}), vnull()));
     _ = direct_probe(client);
     try testing.expect(w.api().len == 1);
     try testing.expect(w.api()[0].auth == null);
@@ -963,7 +1182,7 @@ test "secrets exchange: test mode buys nothing and needs no token endpoint" {
         .{ "system", h.jo(&.{.{ "fetch", w.fetch_fn() }}) },
         .{ "feature", h.jo(&.{.{ "secrets", exchange_opts(h.ja(&.{Scripted.new("REFRESH01", null).fn_val()}), vnull()) }}) },
     });
-    const client = sdk.test_sdk(vnull(), opts);
+    const client = sdk.test_sdk(vnull(), keyed_or(opts));
     const sf = secrets_of(client) orelse return error.TestUnexpectedResult;
     _ = direct_probe(client);
     try testing.expectEqualStrings("test-access_token", sf.credential());
@@ -980,7 +1199,7 @@ test "secrets exchange: without system.fetch the bundled HTTP transport buys the
         .{ "base", h.vstr("http://127.0.0.1:9/api") },
         .{ "feature", h.jo(&.{.{ "secrets", exchange_opts(h.ja(&.{Scripted.new("REFRESH01", null).fn_val()}), vnull()) }}) },
     });
-    const client = sdk.SDK.new_with(opts, &.{sdk.SecretsFeature.make()}).ok;
+    const client = sdk.SDK.new_with(keyed_or(opts), &.{sdk.SecretsFeature.make()}).ok;
     const res = direct_probe(client);
     try testing.expect(!(h.get_bool(res, "ok") orelse true));
     const msg = h.get_str(res, "err") orelse "";
@@ -1096,13 +1315,14 @@ test "secrets exchange: a redirect answering the exchange is a failure, and noth
         const base = try std.fmt.allocPrint(h.A(), "http://127.0.0.1:{d}/api", .{origin.port});
         const opts = h.jo(&.{
             .{ "base", h.vstr(base) },
+            .{ "refresh", h.vstr("REFRESH01") },
             .{ "feature", h.jo(&.{.{ "secrets", h.jo(&.{
                 .{ "active", h.vbool(true) },
                 .{ "name", h.vstr("refresh_token") },
-                .{ "exchange", h.jo(&.{ .{ "active", h.vbool(true) }, .{ "refresh", h.vstr("REFRESH01") } }) },
+                .{ "exchange", h.jo(&.{.{ "active", h.vbool(true) }}) },
             }) }}) },
         });
-        const client = sdk.SDK.new_with(opts, &.{sdk.SecretsFeature.make()}).ok;
+        const client = sdk.SDK.new_with(keyed_or(opts), &.{sdk.SecretsFeature.make()}).ok;
         const res = client.direct(h.jo(&.{.{ "path", h.vstr("/thing") }}));
 
         origin.close();
@@ -1141,7 +1361,7 @@ const Mover = struct {
         const url: []const u8 = if (arg.array.data.items[0] == .string) arg.array.data.items[0].string else "";
         const fetchdef = arg.array.data.items[1];
         if (!std.mem.startsWith(u8, url, "http://api.test/")) self.elsewhere += 1;
-        if (std.mem.endsWith(u8, url, "/api/thing")) return response(200, h.jo(&.{.{ "ok", h.vbool(true) }}));
+        if (std.mem.endsWith(u8, sans_query(url), "/api/thing")) return response(200, h.jo(&.{.{ "ok", h.vbool(true) }}));
         try self.calls.append(h.A(), try std.fmt.allocPrint(h.A(), "{s} {s} {s} {s}", .{
             url,
             h.get_str(fetchdef, "method") orelse "",
@@ -1189,18 +1409,18 @@ test "secrets exchange: with the option, a redirect on the exchange's own origin
         m.* = .{ .status = c.status, .location = c.location };
         const opts = h.jo(&.{
             .{ "base", h.vstr(base) },
+            .{ "refresh", h.vstr("REFRESH01") },
             .{ "system", h.jo(&.{.{ "fetch", h.callable(@ptrCast(m), Mover.call) }}) },
             .{ "feature", h.jo(&.{.{ "secrets", h.jo(&.{
                 .{ "active", h.vbool(true) },
                 .{ "name", h.vstr("refresh_token") },
                 .{ "exchange", h.jo(&.{
                     .{ "active", h.vbool(true) },
-                    .{ "refresh", h.vstr("REFRESH01") },
                     .{ "redirect", h.vstr("same-origin") },
                 }) },
             }) }}) },
         });
-        const client = sdk.SDK.new_with(opts, &.{sdk.SecretsFeature.make()}).ok;
+        const client = sdk.SDK.new_with(keyed_or(opts), &.{sdk.SecretsFeature.make()}).ok;
         const res = client.direct(h.jo(&.{.{ "path", h.vstr("/thing") }}));
 
         const ok = h.get_bool(res, "ok") orelse false;
@@ -1237,22 +1457,203 @@ test "secrets exchange: with the option, a redirect on the exchange's own origin
     try testing.expect(6 == looped);
 }
 
+// ---- the client-credentials grant -------------------------------------------
+
+const CLIENTID = "CLIENT01";
+// Each half is form-encoded before the pair is joined: the colon, the slash
+// and the space must not reach the Basic value as they are.
+const CLIENTSECRET = "S3CR:ET/01 x";
+const CLIENTPAIR = "CLIENT01:S3CR%3AET%2F01+x";
+const GRANTFORM = "grant_type=client_credentials";
+
+// A store of its own, so the options the caller set do not carry the pair.
+const ClientStore = struct {
+    var anchor: u8 = 0;
+
+    fn call(_: *anyopaque, _: std.mem.Allocator, arg: Value) anyerror!Value {
+        const name: []const u8 = if (arg == .string) arg.string else "";
+        if (std.mem.eql(u8, name, "client.id")) return h.vstr(CLIENTID);
+        if (std.mem.eql(u8, name, "client.secret")) return h.vstr(CLIENTSECRET);
+        return vnull();
+    }
+
+    fn fn_val() Value {
+        return h.callable(@ptrCast(&anchor), call);
+    }
+};
+
+fn grant_opts(extra: Value, providers: Value) Value {
+    const xo = h.jo(&.{ .{ "active", h.vbool(true) }, .{ "grant", h.vstr("client_credentials") } });
+    if (extra == .object) {
+        var it = extra.object.iterator();
+        while (it.next()) |kv| h.setp(xo, kv.key_ptr.*, kv.value_ptr.*);
+    }
+    const chain = if (providers == .array) providers else h.ja(&.{ClientStore.fn_val()});
+    return secrets_opts(chain, h.jo(&.{.{ "exchange", xo }}));
+}
+
+fn basic_of(pair: []const u8) []const u8 {
+    const enc = std.base64.standard.Encoder;
+    const buf = h.A().alloc(u8, enc.calcSize(pair.len)) catch unreachable;
+    return std.fmt.allocPrint(h.A(), "Basic {s}", .{enc.encode(buf, pair)}) catch unreachable;
+}
+
+// Every purchase was the grant: this form body, and the client's own Basic
+// credentials. Answers how many there were.
+fn granted(w: *Wire, body: []const u8, pair: []const u8) !usize {
+    var n: usize = 0;
+    for (w.calls.items) |c| {
+        if (!std.mem.endsWith(u8, c.url, "/auth/token")) continue;
+        try testing.expectEqualStrings("application/x-www-form-urlencoded", c.ctype orelse "");
+        try testing.expectEqualStrings(basic_of(pair), c.authz orelse "");
+        try testing.expectEqualStrings(body, c.body orelse "");
+        try testing.expectEqualStrings("manual", c.redirect orelse "");
+        n += 1;
+    }
+    return n;
+}
+
+test "secrets client credentials: the grant buys a token with the client's own credentials, renewed on a refusal and on expiry" {
+    if (!present() or !placesCredential()) return error.SkipZigTest;
+    var bought: usize = 0;
+
+    var w = Wire.new();
+    var res = direct_probe(secrets_client(w, h.jo(&.{.{ "client", h.jo(&.{.{ "scope", h.vstr("payments:read accounts") }}) }}), grant_opts(vnull(), vnull())));
+    try testing.expect(h.get_bool(res, "ok") orelse false);
+    try testing.expect(w.token_calls() == 1);
+    bought += try granted(w, GRANTFORM ++ "&scope=payments%3Aread+accounts", CLIENTPAIR);
+    try credential_is(w.api()[0].auth, "ACCESS01");
+
+    w = Wire.new();
+    w.expires = 3600;
+    var client = secrets_client(w, h.omap(), grant_opts(vnull(), vnull()));
+    _ = direct_probe(client);
+    _ = direct_probe(client);
+    try testing.expect(w.token_calls() == 1);
+    bought += try granted(w, GRANTFORM, CLIENTPAIR);
+    try credential_is(w.api()[1].auth, "ACCESS01");
+
+    w = Wire.new();
+    client = secrets_client(w, h.jo(&.{.{ "client", h.jo(&.{
+        .{ "id", h.vstr("EXPLICITID01") },
+        .{ "secret", h.vstr("EXPLICITSECRET01") },
+    }) }}), grant_opts(vnull(), vnull()));
+    _ = direct_probe(client);
+    bought += try granted(w, GRANTFORM, "EXPLICITID01:EXPLICITSECRET01");
+    const sf = secrets_of(client) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("EXPLICITID01", switch (sf.getfrom("options", "client.id")) {
+        .ok => |v| v,
+        .err => |m| m,
+    });
+
+    w = Wire.new();
+    w.apistatus = &.{ 401, 200 };
+    res = direct_probe(secrets_client(w, h.omap(), grant_opts(vnull(), vnull())));
+    try testing.expect(h.get_bool(res, "ok") orelse false);
+    try testing.expect(w.token_calls() == 2);
+    try testing.expect(w.api().len == 2);
+    try credential_is(w.api()[1].auth, "ACCESS02");
+    bought += try granted(w, GRANTFORM, CLIENTPAIR);
+    const refusal = w.token_calls() - 1;
+
+    w = Wire.new();
+    w.expires = 1;
+    client = secrets_client(w, h.omap(), grant_opts(vnull(), vnull()));
+    _ = direct_probe(client);
+    h.sleep_ms(1100);
+    _ = direct_probe(client);
+    try testing.expect(w.token_calls() == 2);
+    try testing.expect(w.api().len == 2);
+    try credential_is(w.api()[1].auth, "ACCESS02");
+    bought += try granted(w, GRANTFORM, CLIENTPAIR);
+    const expiry = w.token_calls() - 1;
+
+    w = Wire.new();
+    res = direct_probe(secrets_client(w, h.omap(), grant_opts(vnull(), h.ja(&.{}))));
+    try testing.expect(!(h.get_bool(res, "ok") orelse true));
+    const unset = std.fmt.allocPrint(h.A(), "no client credentials: the provider chain has no " ++
+        "'client.id', and {s} is unset", .{sdk.option.path("client.id")}) catch unreachable;
+    try testing.expect(contains(h.get_str(res, "err") orelse "", unset));
+    try testing.expect(w.calls.items.len == 0);
+
+    // No system.fetch: a supplied one is the caller's, and is not guarded.
+    // Nothing listens on port 9, so a purchase the guard let through fails
+    // there. The environment std captured at startup is swapped for one that
+    // sets the flag.
+    var getonly: usize = 0;
+    const threaded = std.Io.Threaded.global_single_threaded;
+    const saved = threaded.environ.process_environ;
+    if (@TypeOf(saved.block) == std.process.Environ.PosixBlock) {
+        const flagged = [_:null]?[*:0]const u8{"VOXGIG_GETONLY_GUARD=TRUE"};
+        threaded.environ.process_environ = .{ .block = .{ .slice = &flagged } };
+        defer threaded.environ.process_environ = saved;
+        const opts = h.jo(&.{
+            .{ "base", h.vstr("http://127.0.0.1:9/api") },
+            .{ "feature", h.jo(&.{.{ "secrets", grant_opts(vnull(), vnull()) }}) },
+        });
+        res = direct_probe(sdk.SDK.new_with(keyed_or(opts), &.{sdk.SecretsFeature.make()}).ok);
+        try testing.expect(!(h.get_bool(res, "ok") orelse true));
+        try testing.expect(contains(h.get_str(res, "err") orelse "", "[GET-ONLY GUARD] blocked POST /api/auth/token"));
+        getonly += 1;
+    }
+
+    // Bought, refused, and the second purchase fails: the refusal is the
+    // answer. Then the first purchase fails.
+    w = Wire.new();
+    w.apistatus = &.{401};
+    w.tokenstatus = &.{ 200, 500 };
+    client = secrets_client(w, h.omap(), grant_opts(vnull(), vnull()));
+    const failed = direct_probe(client);
+    try testing.expect(w.token_calls() == 2);
+    try testing.expect(!(h.get_bool(failed, "ok") orelse true));
+    const wb = Wire.new();
+    wb.tokenstatus = &.{500};
+    const broken = direct_probe(secrets_client(wb, h.omap(), grant_opts(vnull(), vnull())));
+    try testing.expect(contains(h.get_str(broken, "err") orelse "", "token exchange failed: 500"));
+
+    const basic = basic_of(CLIENTPAIR)["Basic ".len..];
+    const said = std.fmt.allocPrint(h.A(), "id {s}, secret {s}, basic {s}", .{ CLIENTID, CLIENTSECRET, basic }) catch unreachable;
+    const cleaned = client.get_utility().clean(client.get_root_ctx(), h.vstr(said));
+    const surfaces = [_][]const u8{
+        h.stringify(client.options()),
+        h.stringify(failed),
+        h.stringify(broken),
+        h.stringify(cleaned),
+    };
+    var leaks: usize = 0;
+    for (surfaces) |text| {
+        for ([_][]const u8{ CLIENTID, CLIENTSECRET, basic }) |held| {
+            if (contains(text, held)) {
+                std.debug.print("a client credential was carried out: {s}\n", .{text});
+                leaks += 1;
+                break;
+            }
+        }
+    }
+    try testing.expect(leaks == 0);
+
+    std.debug.print("\nsecrets: client credentials grant bought {d} token(s), renewed {d} on a refusal and {d} on expiry, refused {d} under GET-only, {d} leak(s)\n", .{
+        bought, refusal, expiry, getonly, leaks,
+    });
+}
+
 // ---- auth off ----------------------------------------------------------------
 
-// Off by the config where it declares no auth, else by `auth: null`: either
-// way the feature places no credential, buys no token and retries nothing.
+// Off by the config where it declares no auth, else by `auth.active: false`:
+// either way the feature places no credential, buys no token and retries
+// nothing.
 fn carries(c: Call) bool {
     if (c.auth != null) return true;
     const secrets = [_][]const u8{ "OFFKEY01", "OFFKEY02", "OFFREFRESH01", "ACCESS01" };
     for (secrets) |secret| {
-        if (contains(c.values, secret)) return true;
+        if (contains(c.values, secret) or contains(c.url, secret)) return true;
     }
     return false;
 }
 
 test "auth off: the feature places no credential and buys no token" {
     if (!present()) return error.SkipZigTest;
-    const declared = h.getp(h.getp(sdk.make_config(), "options"), "auth") == .object;
+    const declared = h.getp(fh.at_home(h.getp(sdk.make_config(), "options")), "auth") == .object;
     var sent: usize = 0;
     var credentials: usize = 0;
     var bought: usize = 0;
@@ -1261,12 +1662,12 @@ test "auth off: the feature places no credential and buys no token" {
     while (scenario < 3) : (scenario += 1) {
         const w = Wire.new();
         const sdkopts = h.omap();
-        if (declared) h.setp(sdkopts, "auth", h.vnull());
+        if (declared) h.setp(sdkopts, "auth", fh.auth_off());
         var fopts: Value = undefined;
         if (0 == scenario) {
             fopts = secrets_opts(h.ja(&.{Scripted.new("OFFKEY01", null).fn_val()}), vnull());
         } else if (1 == scenario) {
-            h.setp(sdkopts, "apikey", h.vstr("OFFKEY02"));
+            if (0 < cred_id().len) sdk.option.place(sdkopts, fh.id_home(cred_id()), h.vstr("OFFKEY02"));
             fopts = secrets_opts(h.ja(&.{}), vnull());
         } else {
             w.apistatus = &.{401};
@@ -1291,4 +1692,47 @@ test "auth off: the feature places no credential and buys no token" {
     std.debug.print("\nsecrets: auth off by {s}: {d} request(s), {d} credential(s), {d} token(s)\n", .{
         if (declared) "option" else "config", sent, credentials, bought,
     });
+}
+
+fn bare(msg: []const u8) bool {
+    const at = "request: 401: ";
+    const i = std.mem.indexOf(u8, msg, at) orelse return false;
+    return std.mem.indexOfScalar(u8, msg[i + at.len ..], ':') == null;
+}
+
+// With the feature active the auth step leaves no mark, since the
+// credential is placed later, at the transport: a refusal reads as the
+// server sent it.
+test "secrets active: a refusal reads bare with the feature active" {
+    if (!present() or !placesCredential()) return error.SkipZigTest;
+    var seen = [3]usize{ 0, 0, 0 };
+
+    var w = Wire.new();
+    w.apistatus = &.{401};
+    var drove = drive_entity(secrets_client(w, h.omap(), secrets_opts(h.ja(&.{Scripted.new("BAREKEY01", null).fn_val()}), vnull())));
+    if (!drove.ran) return error.SkipZigTest;
+    if (!bare(drove.msg)) std.debug.print("expected a bare message, got: {s}\n", .{drove.msg});
+    try testing.expect(!drove.ok and bare(drove.msg));
+    try credential_is(w.api()[0].auth, "BAREKEY01");
+    seen[0] += 1;
+
+    w = Wire.new();
+    w.apistatus = &.{ 401, 401 };
+    drove = drive_entity(secrets_client(w, h.omap(), exchange_opts(h.ja(&.{Scripted.new("BAREREFRESH01", null).fn_val()}), vnull())));
+    if (!bare(drove.msg)) std.debug.print("expected a bare message, got: {s}\n", .{drove.msg});
+    try testing.expect(!drove.ok and bare(drove.msg));
+    try testing.expect(w.token_calls() == 2);
+    try testing.expect(w.api().len == 2);
+    try credential_is(w.api()[1].auth, "ACCESS02");
+    seen[1] += 1;
+
+    w = Wire.new();
+    w.apistatus = &.{401};
+    drove = drive_entity(secrets_client(w, h.omap(), secrets_opts(h.ja(&.{Scripted.new(null, null).fn_val()}), vnull())));
+    if (!bare(drove.msg)) std.debug.print("expected a bare message, got: {s}\n", .{drove.msg});
+    try testing.expect(!drove.ok and bare(drove.msg));
+    try testing.expect(w.api()[0].auth == null);
+    seen[2] += 1;
+
+    std.debug.print("\nsecrets: 401 bare with a resolved credential: {d}, after a purchase: {d}, with none: {d}\n", .{ seen[0], seen[1], seen[2] });
 }

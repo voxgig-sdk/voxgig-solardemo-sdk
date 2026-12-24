@@ -6,9 +6,12 @@ import {
   File, Content, Copy, Folder, Fragment,
   inactiveFeatureExcludes,
   pluginExcludes,
+  codecExcludes,
   TEST_CONTROL_EXCLUDE,
   TargetLicense,
   TargetVersion,
+  LICENSE_EXCLUDE,
+  VERSION_EXCLUDE,
 } from '@voxgig/sdkgen'
 
 
@@ -32,6 +35,7 @@ import { MainEntity } from './MainEntity_csharp'
 import { SdkError } from './SdkError_csharp'
 import { EntityBase } from './EntityBase_csharp'
 import { EntityTypes } from './EntityTypes_csharp'
+import { CodecIndex } from './CodecIndex_csharp'
 
 
 const Main = cmp(async function Main(props: any) {
@@ -49,14 +53,17 @@ const Main = cmp(async function Main(props: any) {
 
   Copy({
     from: 'tm/' + target.name,
-    exclude: [/src\//, TEST_CONTROL_EXCLUDE,
-      ...inactiveFeatureExcludes(props.ctx$, target), ...pluginExcludes(model)],
+    exclude: [LICENSE_EXCLUDE, VERSION_EXCLUDE, /src\//, TEST_CONTROL_EXCLUDE,
+      ...inactiveFeatureExcludes(props.ctx$, target), ...pluginExcludes(model),
+      ...codecExcludes(model)],
     replace: {
       ...props.ctx$.stdrep,
     }
   })
 
   PrepareAuth({ target })
+
+  CodecIndex({ target })
 
   // Generated files live in core/ beside the copied runtime.
   Folder({ name: 'core' }, () => {

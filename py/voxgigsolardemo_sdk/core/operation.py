@@ -1,11 +1,18 @@
 # VoxgigSolardemo SDK operation
 
 from __future__ import annotations
+from typing import Any
 from voxgigsolardemo_sdk.utility.voxgig_struct import voxgig_struct as vs
 
 
 class VoxgigSolardemoOperation:
-    def __init__(self, opmap=None):
+    entity: str
+    name: str
+    input: str
+    points: list[dict[str, Any]]
+    alias: dict[str, Any] | None
+
+    def __init__(self, opmap: dict[str, Any] | None = None) -> None:
         if opmap is None:
             opmap = {}
 

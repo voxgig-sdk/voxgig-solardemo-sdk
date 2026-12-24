@@ -24,7 +24,8 @@ require_once __DIR__ . '/Runner.php';
 
 use PHPUnit\Framework\TestCase;
 
-// Fake client exposing exactly the options map a test wants.
+// Fake client exposing exactly the options map a test wants, set where this
+// SDK's model sets each option.
 class PlClient
 {
     public string $mode = 'test';
@@ -33,12 +34,7 @@ class PlClient
 
     public function __construct(array $options = [])
     {
-        $this->options = $options;
-    }
-
-    public function options_map(): array
-    {
-        return $this->options;
+        $this->options = Runner::atPath($options);
     }
 }
 
@@ -107,7 +103,7 @@ class PipelineTest extends TestCase
             if ($k === 'utility' || $k === 'client') {
                 continue;
             }
-            $ctx->$k = $v;
+            $ctx->$k = 'options' === $k ? Runner::atPath($v) : $v;
         }
         return $ctx;
     }
@@ -134,9 +130,10 @@ class PipelineTest extends TestCase
 
     // --- feature order ------------------------------------------------------
     // options['feature'] accepts an ordered LIST (developer add-order) or a map
-    // (defaults test-first); make_options records the resolved order in
-    // __derived__.featureorder.
+    // (defaults test-first); make_options records the resolved order in the
+    // featureorder slot of the client's option table.
 
+    // The config declares each feature named here: make_options refuses any other.
     private static function resolve_order(mixed $feature): string
     {
         $utility = self::utility();
@@ -145,10 +142,11 @@ class PipelineTest extends TestCase
             'client' => $client,
             'utility' => $utility,
         ], null);
-        $ctx->options = ['feature' => $feature];
-        $ctx->config = ['options' => []];
-        $opts = ($utility->make_options)($ctx);
-        $order = $opts['__derived__']['featureorder'] ?? [];
+        $ctx->options = Runner::atPath(['feature' => $feature]);
+        $ctx->config = ['options' => [], 'feature' => [
+            'cache' => [], 'metrics' => [], 'retry' => [], 'station' => [], 'test' => []]];
+        ($utility->make_options)($ctx);
+        $order = VoxgigSolardemoOption::option($ctx, VoxgigSolardemoOption::derived('featureorder')) ?? [];
         return implode(',', $order);
     }
 
@@ -201,7 +199,7 @@ class PipelineTest extends TestCase
 
     public function test_make_point_rejects_a_disallowed_operation(): void
     {
-        $ctx = self::ctx(['options' => ['allow' => ['op' => 'load']]]);
+        $ctx = self::ctx(['options' => ['allow' => ['op' => ['load']]]]);
         $ctx->op = new VoxgigSolardemoOperation(['name' => 'nope', 'entity' => 'x']);
         [$point, $err] = VoxgigSolardemoMakePoint::call($ctx);
         $this->assertNull($point);
@@ -210,7 +208,7 @@ class PipelineTest extends TestCase
 
     public function test_make_point_rejects_an_operation_with_no_endpoints(): void
     {
-        $ctx = self::ctx(['options' => ['allow' => ['op' => 'load,list,create,update,remove']]]);
+        $ctx = self::ctx(['options' => ['allow' => ['op' => ['load', 'list', 'create', 'update', 'remove']]]]);
         $ctx->op = new VoxgigSolardemoOperation(['name' => 'load', 'entity' => 'x', 'points' => []]);
         [$point, $err] = VoxgigSolardemoMakePoint::call($ctx);
         $this->assertNull($point);
@@ -220,7 +218,7 @@ class PipelineTest extends TestCase
     public function test_make_point_returns_the_single_point(): void
     {
         $point = ['method' => 'GET', 'parts' => ['a']];
-        $ctx = self::ctx(['options' => ['allow' => ['op' => 'load,list,create,update,remove']]]);
+        $ctx = self::ctx(['options' => ['allow' => ['op' => ['load', 'list', 'create', 'update', 'remove']]]]);
         $ctx->op = new VoxgigSolardemoOperation(['name' => 'load', 'entity' => 'x', 'points' => [$point]]);
         [$got, $err] = VoxgigSolardemoMakePoint::call($ctx);
         $this->assertNull($err);
@@ -249,6 +247,39 @@ class PipelineTest extends TestCase
         $this->assertNull($got);
         $this->assertSame($denial, $err);
         $this->assertSame('rbac_denied', self::code($err));
+    }
+
+    public function test_make_point_an_allow_list_entry_may_name_an_action(): void
+    {
+        $plain = ['method' => 'GET', 'parts' => ['episode', '{id}'], 'select' => ['exist' => ['id']]];
+        $audio = ['method' => 'GET', 'parts' => ['episode', '{id}', 'audio'],
+            'select' => ['exist' => ['id'], '$action' => 'audio']];
+        $point = function (string $allow, array $reqmatch) use ($plain, $audio) {
+            $ctx = self::ctx(['options' => ['allow' => ['op' => [$allow]]], 'reqmatch' => $reqmatch, 'match' => []]);
+            $ctx->op = new VoxgigSolardemoOperation([
+                'name' => 'load', 'entity' => 'episode', 'input' => 'match', 'points' => [$plain, $audio]]);
+            [$got, $err] = VoxgigSolardemoMakePoint::call($ctx);
+            return null === $err ? $got : self::code($err);
+        };
+        $audioReq = ['$action' => 'audio', 'id' => 'e1'];
+        $recordReq = ['id' => 'e1'];
+        $this->assertSame($audio, $point('episode.load:audio', $audioReq));
+        $this->assertSame('point_op_allow', $point('episode.load:audio', $recordReq));
+        $this->assertSame($audio, $point('Episode.Load:AUDIO', $audioReq));
+        $this->assertSame('point_op_allow', $point('episode.load:video', $audioReq));
+        $this->assertSame($audio, $point('episode.load', $audioReq));
+        $this->assertSame($audio, $point('load', $audioReq));
+        $this->assertSame($plain, $point('load', $recordReq));
+        $this->assertSame('point_op_allow', $point('list', $recordReq));
+    }
+
+    public function test_make_point_an_action_refusal_names_the_action(): void
+    {
+        $ctx = self::ctx(['options' => ['allow' => ['op' => ['list']]], 'reqmatch' => ['$action' => 'audio']]);
+        $ctx->op = new VoxgigSolardemoOperation([
+            'name' => 'load', 'entity' => 'episode', 'input' => 'match', 'points' => [['parts' => ['a']]]]);
+        [, $err] = VoxgigSolardemoMakePoint::call($ctx);
+        $this->assertStringContainsString('Operation "load:audio"', $err->getMessage());
     }
 
     public function test_make_spec_short_circuits_a_feature_supplied_spec(): void
@@ -404,6 +435,101 @@ class PipelineTest extends TestCase
         $this->assertSame($preset, $got);
     }
 
+    private const ITEMS = [['id' => 'item0'], ['id' => 'item1'], ['id' => 'item2']];
+
+    // The first entity the client makes, whatever this API names it.
+    private function an_entity(object $client): object
+    {
+        $methods = get_class_methods($client);
+        sort($methods);
+        foreach ($methods as $m) {
+            if (!preg_match('/^[A-Z]/', $m)) {
+                continue;
+            }
+            try {
+                $ent = $client->$m();
+            } catch (\Throwable $e) {
+                continue;
+            }
+            if (is_object($ent) && method_exists($ent, 'make')) {
+                return $ent;
+            }
+        }
+        $this->markTestSkipped('this SDK has no entity');
+    }
+
+    // A hook that records each name it fires, in front of the client's own.
+    private static function recording(VoxgigSolardemoUtility $utility, array &$fired): void
+    {
+        $hook = $utility->feature_hook;
+        $utility->feature_hook = function ($ctx, $name) use ($hook, &$fired) {
+            $fired[] = $name;
+            return $hook($ctx, $name);
+        };
+    }
+
+    private static function held(object $ent, string $name): mixed
+    {
+        return (fn() => $this->$name)->call($ent);
+    }
+
+    public function test_make_result_each_listed_record_is_one_entity_on_the_client_utility(): void
+    {
+        $client = VoxgigSolardemoSDK::test(null, null);
+        $ent = $this->an_entity($client);
+        $utility = $client->get_root_ctx()->utility;
+        $fired = [];
+        self::recording($utility, $fired);
+
+        $ctx = ($utility->make_context)(['opname' => 'list'], self::held($ent, '_entctx'));
+        $ctx->spec = new VoxgigSolardemoSpec(['step' => 's']);
+        $ctx->result = new VoxgigSolardemoResult(['ok' => true, 'resdata' => self::ITEMS]);
+        [$result, $err] = ($utility->make_result)($ctx);
+        $this->assertNull($err);
+
+        $counts = array_map(
+            fn($name) => count(array_keys($fired, $name, true)),
+            ['PostConstructEntity', 'SetData', 'GetData'],
+        );
+        $this->assertSame([3, 3, 0], $counts);
+        foreach ($result->resdata as $listed) {
+            $this->assertSame($utility, self::held($listed, '_utility'));
+        }
+        $this->assertSame(self::ITEMS, array_map(fn($listed) => $listed->data_get(), $result->resdata));
+    }
+
+    public function test_an_entity_sees_a_utility_member_the_client_sets_after_the_entity_was_made(): void
+    {
+        $client = VoxgigSolardemoSDK::test(null, null);
+        $ent = $this->an_entity($client);
+        $seen = [];
+        self::recording($client->get_root_ctx()->utility, $seen);
+        $ent->data_set(['id' => 'item0']);
+        $this->assertSame(['SetData'], $seen);
+    }
+
+    public function test_get_utility_copies_every_member_the_client_utility_holds(): void
+    {
+        $client = VoxgigSolardemoSDK::test(null, null);
+        $utility = $client->get_root_ctx()->utility;
+        $markers = [];
+        foreach (array_keys(get_object_vars($utility)) as $name) {
+            if ('custom' !== $name) {
+                $markers[$name] = 'marker:' . $name;
+                $utility->$name = $markers[$name];
+            }
+        }
+        $utility->custom = ['extra' => 'marker:custom'];
+
+        $copied = $client->get_utility();
+        $held = [];
+        foreach (array_keys($markers) as $name) {
+            $held[$name] = $copied->$name;
+        }
+        $this->assertSame($markers, $held);
+        $this->assertSame($utility->custom, $copied->custom);
+    }
+
 
     // --- make_request -----------------------------------------------------------
 
@@ -477,6 +603,34 @@ class PipelineTest extends TestCase
         $this->assertNotNull($ctx->ctrl->explain['fetchdef'] ?? null);
     }
 
+    public function test_the_cleaned_explain_record_keeps_the_body_size_never_a_sensitive_field(): void
+    {
+        $field = 'CANARY-PW-j4k8m2n6p0';
+        $sent = null;
+        $utility = self::utility();
+        $utility->fetcher = function (VoxgigSolardemoContext $_c, string $_u, array $fetchdef) use (&$sent): array {
+            $sent = $fetchdef['body'] ?? null;
+            return [PipelineTest::resp_public(200, []), null];
+        };
+        $ctx = self::ctx([
+            'utility' => $utility,
+            'spec' => new VoxgigSolardemoSpec(['step' => 's', 'method' => 'POST', 'base' => 'http://h',
+                'parts' => ['a'], 'body' => ['password' => $field, 'title' => 't']]),
+        ]);
+        $ctx->ctrl->explain = ['on' => true];
+        VoxgigSolardemoMakeRequest::call($ctx);
+        $ctx->ctrl->explain['spec'] = $ctx->spec;
+        $ctx->result->ok = true;
+        VoxgigSolardemoDone::call($ctx);
+        $this->assertIsString($sent);
+        $this->assertStringContainsString($field, $sent);
+        $this->assertStringNotContainsString($field, json_encode($ctx->ctrl->explain, JSON_THROW_ON_ERROR));
+        $fetchdef = $ctx->ctrl->explain['fetchdef'];
+        $this->assertArrayNotHasKey('body', $fetchdef);
+        $this->assertSame(strlen($sent), $fetchdef['bodySize']);
+        $this->assertSame('POST', $fetchdef['method']);
+    }
+
     public function test_make_request_a_fetchdef_error_surfaces_as_a_response_error(): void
     {
         $utility = self::utility();
@@ -540,7 +694,7 @@ class PipelineTest extends TestCase
         $proc = proc_open([PHP_BINARY, '-r', $server], [1 => ['pipe', 'w']], $pipes);
         try {
             $base = 'http://127.0.0.1:' . trim((string)fgets($pipes[1]));
-            $client = new VoxgigSolardemoSDK(['base' => $base]);
+            $client = new VoxgigSolardemoSDK(Runner::atPath(['base' => $base, 'auth' => ['active' => false]]));
             $utility = $client->get_utility();
             $ctx = ($utility->make_context)(['opname' => 'load', 'client' => $client,
                 'utility' => $utility], null);
@@ -582,7 +736,8 @@ class PipelineTest extends TestCase
     // The API's origin redirects; the other origin, another port, records what
     // reaches it. Both listen in one child process, which prints each request
     // before it answers. The secret is registered as a caller's is: as the
-    // apikey. $run is handed a fetch answering [res, err, what arrived].
+    // client's credential, or, where the client takes none, as a value to
+    // clean. $run is handed a fetch answering [res, err, what arrived].
     private function with_redirect_origins(array $options, callable $run): void
     {
         if (!function_exists('proc_open')) {
@@ -629,7 +784,11 @@ class PipelineTest extends TestCase
         try {
             $base = 'http://127.0.0.1:' . trim((string)fgets($pipes[1]));
             stream_set_blocking($pipes[1], false);
-            $client = new VoxgigSolardemoSDK(['base' => $base, 'apikey' => self::REDIRECT_SECRET] + $options);
+            $keys = Runner::credential(self::REDIRECT_SECRET);
+            $clean = array_merge(is_array($options['clean'] ?? null) ? $options['clean'] : [],
+                [] === $keys ? ['values' => [self::REDIRECT_SECRET]] : []);
+            $client = new VoxgigSolardemoSDK(Runner::atPath(([] === $clean ? [] : ['clean' => $clean])
+                + $options + $keys + ['base' => $base, 'auth' => ['active' => false]]));
             $utility = $client->get_utility();
             $ctx = ($utility->make_context)(['opname' => 'load'], $client->get_root_ctx());
             $run(function (string $path, array $fetchdef) use ($utility, $ctx, $base, $pipes): array {
@@ -717,7 +876,8 @@ class PipelineTest extends TestCase
         }
         $sdk = realpath(__DIR__ . '/../projectname_sdk.php');
         $code = 'require ' . var_export($sdk, true) . ';'
-            . ' $client = new VoxgigSolardemoSDK(["base" => "http://127.0.0.1:9"]);'
+            . ' $client = new VoxgigSolardemoSDK('
+            . var_export(Runner::atPath(['base' => 'http://127.0.0.1:9', 'auth' => ['active' => false]]), true) . ');'
             . ' $utility = $client->get_utility();'
             . ' $ctx = ($utility->make_context)(["opname" => "create", "client" => $client,'
             . ' "utility" => $utility], null);'
@@ -749,9 +909,9 @@ class PipelineTest extends TestCase
         $sentinel = \Voxgig\Struct\Struct::undef();
         $sentinel->pipelinetest = true;
         try {
-            $client = new VoxgigSolardemoSDK(['base' => 'http://localhost:8080']);
-            $this->assertArrayNotHasKey('fetch', $client->options['system'] ?? []);
-            $this->assertNull(VoxgigSolardemoFetcher::systemFetch($client->options_map()));
+            $client = new VoxgigSolardemoSDK(Runner::atPath(['base' => 'http://localhost:8080', 'auth' => ['active' => false]]));
+            $this->assertArrayNotHasKey('fetch', Runner::atHome($client->options)['system'] ?? []);
+            $this->assertNull(VoxgigSolardemoFetcher::systemFetch($client->options));
             $this->assertTrue(VoxgigSolardemoFetcher::usesDefault(self::ctx(['client' => $client])));
         } finally {
             unset($sentinel->pipelinetest);
@@ -879,11 +1039,32 @@ class PipelineTest extends TestCase
      */
     private const COOKIE_PAIR = '/^[^=;]+=K$/';
 
+    private static function basic(): bool
+    {
+        return 'basic' === ((VoxgigSolardemoConfig::shared_config()['schemes'] ?? [])[0]['kind'] ?? null);
+    }
+
+    // A key, a token or a Basic pair: a static scheme that does not sign, so
+    // prepare_auth places it.
+    private static function staticScheme(): bool
+    {
+        return in_array((VoxgigSolardemoConfig::shared_config()['schemes'] ?? [])[0]['kind'] ?? null,
+            ['apikey', 'bearer', 'basic'], true);
+    }
+
+    private static function auth_sent(string $key, string $password = ''): string
+    {
+        return self::basic() ? base64_encode($key . ':' . $password) : $key;
+    }
+
+    // A client of these exact options: the context reads its client's, and the
+    // primary scheme from the config, as a client's root context does.
     private static function auth_ctx(array $options, ?VoxgigSolardemoSpec $spec): VoxgigSolardemoContext
     {
         $client = new PlClient($options);
         return self::ctx([
             'client' => $client,
+            'config' => VoxgigSolardemoConfig::shared_config(),
             'spec' => $spec,
         ]);
     }
@@ -893,15 +1074,9 @@ class PipelineTest extends TestCase
         return new VoxgigSolardemoSpec(['headers' => [], 'query' => []]);
     }
 
-    /**
-     * `basic: false` is explicit: an HTTP Basic API's generated config carries
-     * `auth.basic: true`, and a client that merges it in takes a branch that
-     * needs a secret as well. With none supplied that branch deliberately
-     * writes nothing, which the probe would read as a public API.
-     */
-    private static function auth_block(string $prefix): array
+    private static function cred(string $value, ?string $second = null): array
     {
-        return ['prefix' => $prefix, 'basic' => false];
+        return Runner::credential($value, $second);
     }
 
     /**
@@ -937,23 +1112,18 @@ class PipelineTest extends TestCase
     /** @return array{where:string,name:string,value:mixed,pair:string}|null */
     private static function auth_credential(): ?array
     {
-        return self::auth_probe(
-            ['apikey' => 'K', 'auth' => self::auth_block('Bearer')]);
+        return self::auth_probe(self::cred('K') + ['auth' => ['prefix' => 'Bearer']]);
     }
 
     /**
-     * Every credential this SDK could possibly place: both credentials and
-     * Basic switched on, so whichever branch the API has, something lands
-     * unless the API is public.
+     * Every credential this SDK could place: each slot its scheme binds set,
+     * so something lands unless the API is public.
      *
      * @return array{where:string,name:string,value:mixed,pair:string}|null
      */
     private static function auth_any_credential(): ?array
     {
-        return self::auth_probe([
-            'apikey' => 'K', 'secret' => 'S',
-            'auth' => ['prefix' => 'Bearer', 'basic' => true],
-        ]);
+        return self::auth_probe(self::cred('K', 'S') + ['auth' => ['prefix' => 'Bearer']]);
     }
 
     /** @return array{0:mixed,1:bool} the value left in the credential slot, and whether it is there */
@@ -984,7 +1154,7 @@ class PipelineTest extends TestCase
 
     public function test_prepare_auth_guards_a_missing_spec(): void
     {
-        $ctx = self::auth_ctx(['auth' => self::auth_block(''), 'apikey' => 'K'], null);
+        $ctx = self::auth_ctx(['auth' => ['prefix' => '']] + self::cred('K'), null);
         [, $err] = VoxgigSolardemoPrepareAuth::call($ctx);
         $this->assertSame('auth_no_spec', self::code($err));
     }
@@ -995,16 +1165,18 @@ class PipelineTest extends TestCase
      */
     public function test_prepare_auth_probe_finds_the_credential_this_sdk_places(): void
     {
-        $this->assertSame(
-            null === self::auth_credential(), null === self::auth_any_credential());
+        $cred = self::auth_credential();
+        $this->assertSame(null === $cred, null === self::auth_any_credential());
+        $this->assertTrue(null !== $cred || !self::staticScheme(),
+            'the probe found nothing where the primary scheme places a credential');
     }
 
-    public function test_prepare_auth_places_the_apikey_where_this_api_puts_it(): void
+    public function test_prepare_auth_places_the_credential_where_this_api_puts_it(): void
     {
         $cred = self::auth_credential();
         if (null === $cred) {
             // A public API places nothing, and that is the whole assertion.
-            [, $has] = self::auth_placed(['apikey' => 'K', 'auth' => self::auth_block('Bearer')]);
+            [, $has] = self::auth_placed(self::cred('K') + ['auth' => ['prefix' => 'Bearer']]);
             $this->assertFalse($has);
             return;
         }
@@ -1020,37 +1192,57 @@ class PipelineTest extends TestCase
         }
         // A header credential is prefix-joined; a query credential is the raw
         // key, because a query parameter has nowhere to put a scheme name.
-        $this->assertSame('query' === $cred['where'] ? 'K' : 'Bearer K', $cred['value']);
+        $this->assertSame('query' === $cred['where'] ? 'K' : 'Bearer ' . self::auth_sent('K'),
+            $cred['value']);
     }
 
-    public function test_prepare_auth_a_raw_apikey_goes_in_as_is(): void
+    public function test_prepare_auth_a_raw_credential_goes_in_as_is(): void
     {
-        [$value, $has] = self::auth_placed(['apikey' => 'K', 'auth' => self::auth_block('')]);
+        [$value, $has] = self::auth_placed(self::cred('K') + ['auth' => ['prefix' => '']]);
         $cred = self::auth_credential();
         if (null === $cred) {
             $this->assertFalse($has);
             return;
         }
-        $this->assertSame($cred['pair'] . 'K', $value);
+        $this->assertSame($cred['pair'] . self::auth_sent('K'), $value);
     }
 
-    public function test_prepare_auth_an_empty_apikey_drops_the_credential(): void
+    public function test_prepare_auth_an_empty_credential_drops_it(): void
     {
-        [, $has] = self::auth_placed(
-            ['apikey' => '', 'auth' => self::auth_block('Bearer')], 'stale');
+        [, $has] = self::auth_placed(self::cred('') + ['auth' => ['prefix' => 'Bearer']], 'stale');
         $this->assertFalse($has);
     }
 
-    public function test_prepare_auth_a_public_api_drops_the_credential(): void
+    public function test_prepare_auth_auth_switched_off_drops_the_credential(): void
     {
-        [, $has] = self::auth_placed(['apikey' => 'K'], 'stale');
+        [, $has] = self::auth_placed(self::cred('K') + ['auth' => ['active' => false]], 'stale');
         $this->assertFalse($has);
     }
 
-    public function test_prepare_auth_a_missing_apikey_option_drops_the_credential(): void
+    public function test_prepare_auth_a_missing_credential_option_drops_the_credential(): void
     {
-        [, $has] = self::auth_placed(['auth' => self::auth_block('Bearer')], 'stale');
+        [, $has] = self::auth_placed(['auth' => ['prefix' => 'Bearer']], 'stale');
         $this->assertFalse($has);
+    }
+
+    /**
+     * HTTP Basic joins the user with a password, which may be empty (RFC
+     * 7617): Lob documents its key as the user with a blank password.
+     */
+    public function test_prepare_auth_http_basic_sends_the_user_with_a_blank_password(): void
+    {
+        if (!self::basic()) {
+            $this->assertTrue(true);
+            return;
+        }
+        $cred = self::auth_credential();
+        $this->assertTrue(null !== $cred && 'headers' === $cred['where'] && '' === $cred['pair'],
+            'the probe did not find the Basic credential in the headers: ' . json_encode($cred));
+        $basic = ['auth' => ['prefix' => 'Basic']];
+        $this->assertSame('Basic ' . base64_encode('K:S'), self::auth_placed(self::cred('K', 'S') + $basic)[0]);
+        $this->assertSame('Basic ' . base64_encode('K:'), self::auth_placed(self::cred('K') + $basic)[0]);
+        $this->assertSame('Basic ' . base64_encode('K:'), self::auth_placed(self::cred('K', '') + $basic)[0]);
+        $this->assertFalse(self::auth_placed(self::cred('', 'S') + $basic, 'stale')[1]);
     }
 
 
@@ -1077,5 +1269,19 @@ class PipelineTest extends TestCase
         ]);
         VoxgigSolardemoResultBody::call($ctx);
         $this->assertNull($ctx->result->body);
+    }
+
+    public function test_result_body_parses_a_body_php_reads_as_false(): void
+    {
+        $ctx = self::ctx([
+            'response' => new VoxgigSolardemoResponse([
+                'json' => function () { return 0; },
+                'body' => '0',
+            ]),
+            'result' => new VoxgigSolardemoResult([]),
+        ]);
+        VoxgigSolardemoResultBody::call($ctx);
+        $this->assertSame(0, $ctx->result->body);
+        $this->assertSame('0', $ctx->result->text);
     }
 }

@@ -16,10 +16,16 @@ import {
   pointPlaceholders,
   pointIsGraphql,
   graphqlDirectSkip,
+  stringLiteral,
 } from '@voxgig/sdkgen'
 
 
 import { cIdent, cVarName } from './utility_c'
+
+import { LANG } from './Language_c'
+
+
+const lit = (text: any): string => stringLiteral(LANG, String(text))
 
 
 // Replace raw OpenAPI parameter names in path parts with model parameter
@@ -117,7 +123,7 @@ const TestDirect = cmp(function TestDirect(props: any) {
 static int CALLS = 0;
 static char LAST_URL[1024];
 
-// Mock transport: records the call, returns 200 + the ud response as json.
+// Mock transport: records the call, returns 200 + the ud response as json and text.
 static voxgig_value* ${evar}_mock(void* ud, voxgig_value* args) {
   CALLS++;
   voxgig_value* url = voxgig_getelem(args, v_int(0), NULL);
@@ -125,18 +131,23 @@ static voxgig_value* ${evar}_mock(void* ud, voxgig_value* args) {
     snprintf(LAST_URL, sizeof(LAST_URL), "%s", voxgig_as_string(url));
   }
   voxgig_value* data = (voxgig_value*)ud;
-  return cmap(4,
+  char* body = voxgig_jsonify(data, NULL);
+  voxgig_value* out = cmap(5,
     "status", v_num(200),
     "statusText", v_str("OK"),
     "headers", v_map(),
-    "json", json_thunk(data));
+    "json", json_thunk(data),
+    "body", v_str(body));
+  free(body);
+  return out;
 }
 
 static ${Name}SDK* ${evar}_direct_setup(voxgig_value* mockres) {
-  voxgig_value* opts = cmap(2,
+  voxgig_value* opts = cmap(3,
+    "auth", cmap(1, "active", v_bool(false)),
     "base", v_str("http://localhost:8080"),
     "system", cmap(1, "fetch", vfn(${evar}_mock, mockres)));
-  return ${ident}_sdk_new(opts, NULL);
+  return ${ident}_sdk_new(at_path(opts), NULL);
 }
 `)
     }
@@ -148,7 +159,7 @@ int main(void) {
     // ---- list test ----
     if (hasList && pointIsGraphql(listPoint)) {
       Content(`
-  printf("skip: %s\\n", "${graphqlDirectSkip('list', entity.name)}");
+  printf("skip: %s\\n", ${lit(graphqlDirectSkip('list', entity.name))});
 `)
     }
     else if (listRest) {
@@ -164,12 +175,12 @@ int main(void) {
 `)
       for (let i = 0; i < listParams.length; i++) {
         const placeholder = 'direct0' + (i + 1)
-        Content(`    setp(params, "${listParams[i].n}", v_str("${placeholder}"));
+        Content(`    setp(params, ${lit(listParams[i].n)}, v_str(${lit(placeholder)}));
 `)
       }
       Content(`    PNError* err = NULL;
     voxgig_value* result = sdk_direct(sdk, cmap(3,
-      "path", v_str("${listPath}"),
+      "path", v_str(${lit(listPath)}),
       "method", v_str("GET"),
       "params", params), &err);
     CHECK(err == NULL, "list: no error");
@@ -179,6 +190,9 @@ int main(void) {
     voxgig_value* data = getp(result, "data");
     CHECK(voxgig_is_list(data), "list: data is array");
     CHECK_INT_EQ(voxgig_size(data), 2, "list: 2 items");
+    char* body = voxgig_jsonify(mockres, NULL);
+    CHECK_STR_EQ(get_str(result, "text"), body, "list: text is the body sent");
+    free(body);
     CHECK_INT_EQ(CALLS, 1, "list: one call");
 `)
       for (let i = 0; i < listParams.length; i++) {
@@ -192,7 +206,7 @@ int main(void) {
     // ---- load test ----
     if (hasLoad && pointIsGraphql(loadPoint)) {
       Content(`
-  printf("skip: %s\\n", "${graphqlDirectSkip('load', entity.name)}");
+  printf("skip: %s\\n", ${lit(graphqlDirectSkip('load', entity.name))});
 `)
     }
     else if (loadRest) {
@@ -206,12 +220,12 @@ int main(void) {
 `)
       for (let i = 0; i < loadParams.length; i++) {
         const placeholder = 'direct0' + (i + 1)
-        Content(`    setp(params, "${loadParams[i].n}", v_str("${placeholder}"));
+        Content(`    setp(params, ${lit(loadParams[i].n)}, v_str(${lit(placeholder)}));
 `)
       }
       Content(`    PNError* err = NULL;
     voxgig_value* result = sdk_direct(sdk, cmap(3,
-      "path", v_str("${loadPath}"),
+      "path", v_str(${lit(loadPath)}),
       "method", v_str("GET"),
       "params", params), &err);
     CHECK(err == NULL, "load: no error");
@@ -223,6 +237,9 @@ int main(void) {
     if (voxgig_is_map(data)) {
       CHECK_STR_EQ(get_str(data, "id"), "direct01", "load: data.id");
     }
+    char* body = voxgig_jsonify(mockres, NULL);
+    CHECK_STR_EQ(get_str(result, "text"), body, "load: text is the body sent");
+    free(body);
     CHECK_INT_EQ(CALLS, 1, "load: one call");
 `)
       for (let i = 0; i < loadParams.length; i++) {

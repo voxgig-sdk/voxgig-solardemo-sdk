@@ -11,6 +11,10 @@ public final class EntyClass: ProjectNameEntityBase {
     return EntyClass(client, cloneOpts())
   }
 
+  // #BinarySlot
+
+  // #SessionDriver
+
   // #LoadOp
 
   // #ListOp

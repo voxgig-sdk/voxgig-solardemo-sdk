@@ -4,10 +4,17 @@ import * as Path from 'node:path'
 
 import {
   camelify,
+  credentialIds,
   canonScalarKey,
-  requiredItems,
+  envName,
   fact,
+  optionPairs,
+  requiredItems,
+  serverVariableOption,
+  stringLiteral,
 } from '@voxgig/sdkgen'
+
+import type { OptionPairs } from '@voxgig/sdkgen'
 
 import { KIT } from '@voxgig/apidef'
 
@@ -16,17 +23,20 @@ import {
   walk,
 } from '@voxgig/struct'
 
+import { LANG, jvmStringChunks } from './Language_kotlin'
+
 
 function projectPath(suffix?: string): string {
   return Path.normalize(Path.join(__dirname, '../../..', suffix ?? ''))
 }
 
 
-// The Kotlin package root, the project's JVM package fact. Each runtime piece
+// The Kotlin package root, from the project's origin and name. Each runtime piece
 // lives under it: <pkg>.core, <pkg>.utility, <pkg>.utility.struct,
 // <pkg>.feature, <pkg>.entity, <pkg>.sdktest.
 function kotlinPackage(model: any): string {
-  return fact(model.main[KIT], 'package').jvm
+  const word = (s: any) => String(s ?? '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase()
+  return word(String(model.origin || 'voxgig-sdk').replace(/-sdk$/, '')) + '.' + word(model.name) + 'sdk'
 }
 
 
@@ -79,19 +89,11 @@ function cleanModel(o: any, dropDefaults?: boolean): any {
 }
 
 
-// Render a JSON-able value as Kotlin source that rebuilds it via a
-// StringBuilder of JSON chunks (parsed at runtime by utility/Json.kt). Each
-// line becomes its own append so no single string constant can approach the
-// 64KB class-file limit. `$` is escaped as `\$` because Kotlin string
-// literals treat `$` as a template-expression introducer.
+// Kotlin source that rebuilds the JSON of a value in the StringBuilder
+// `bufname`, one append per chunk, for utility/Json.kt to parse.
 function jsonAppendLines(value: any, bufname: string): string {
-  const json = JSON.stringify(value, null, 1)
-  return json
-    .split('\n')
-    .map((line) => {
-      const lit = kotlinString(line)
-      return `    ${bufname}.append(${lit})\n`
-    })
+  return jvmStringChunks(JSON.stringify(value))
+    .map((chunk) => `    ${bufname}.append(${stringLiteral(LANG, chunk)})\n`)
     .join('')
 }
 
@@ -112,7 +114,46 @@ function kotlinListMatch(entity: any): string {
 }
 
 
+// Options as a map literal, each at its record's path. A block is a map of its
+// own pairs opened with `nest`; `lines` puts each top-level option on a line.
+function kotlinOptions(pairs: OptionPairs, nest: string, lines = false): string {
+  const value = (v: any): string => Array.isArray(v) ? nest + items(v).join(', ') + ')' : v
+  const items = (block: OptionPairs): string[] =>
+    block.map(([key, v]) => kotlinString(key) + ' to ' + value(v))
+  return 'mutableMapOf<String, Any?>(' + (lines ?
+    items(pairs).map((item) => '\n    ' + item + ',').join('') + '\n)' :
+    items(pairs).join(', ') + ')')
+}
+
+
+// The options a quick start's client is given: its credential read from the
+// environment where the start shows one, and each server variable the URL has
+// no default for.
+function quickOptions(model: any, showKey: boolean, showSecret: boolean): OptionPairs {
+  const svars = fact(model.main[KIT], 'server').filter((v: any) => v.required)
+  const [first, second] = credentialIds(model)
+  return optionPairs(model, [
+    ...(showKey && null != first ?
+      [[first, `System.getenv("${envName(model)}_APIKEY")`] as [string, any]] : []),
+    ...(showSecret && null != second ?
+      [[second, `System.getenv("${envName(model)}_SECRET")`] as [string, any]] : []),
+    ...(0 === svars.length ? [] : [[serverVariableOption(model),
+      svars.map((v: any) => [v.name, `"<${v.name}>"`])] as [string, any]]),
+  ])
+}
+
+
+function quickClient(model: any, options: OptionPairs): string {
+  const SDK = model.const.Name + 'SDK'
+  return 0 === options.length ? `${SDK}()` :
+    `${SDK}(${kotlinOptions(options, 'mutableMapOf<String, Any?>(', true)})`
+}
+
+
 export {
+  kotlinOptions,
+  quickClient,
+  quickOptions,
   kotlinString,
   kotlinListMatch,
   cleanModel,

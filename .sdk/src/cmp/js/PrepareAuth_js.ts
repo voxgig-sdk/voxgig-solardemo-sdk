@@ -5,6 +5,7 @@ import {
   Folder,
   cmp,
   fact,
+  targetFeatures,
 } from '@voxgig/sdkgen'
 
 
@@ -23,25 +24,38 @@ const PrepareAuth = cmp(async function PrepareAuth(props: any) {
   const resolvedName = authFact.name
   const name = 'header' === where ? resolvedName.toLowerCase() : resolvedName
   const prefix = authFact.prefix
-  const basic = authFact.basic
+  // A scheme the caller may choose instead of the primary needs its branch too.
+  const schemes = fact(model.main[KIT], 'schemes')
+  const basic = authFact.basic || schemes.some((s: any) => 'basic' === s.kind)
+  const signed = schemes.some((s: any) => 'hmac' === s.kind)
+  const secrets = null != targetFeatures(model, target).secrets
 
   Folder({ name: 'utility' }, () => {
     File({ name: 'PrepareAuthUtility.' + target.ext }, () => {
-      Content(render({ active, where, name, prefix, basic }))
+      Content(render({ active, where, name, prefix, basic, signed, secrets }))
     })
   })
 })
 
 
 function render(spec: {
-  active: boolean, where: string, name: string, prefix: string, basic: boolean
+  active: boolean, where: string, name: string, prefix: string, basic: boolean,
+  signed: boolean, secrets: boolean,
 }): string {
 
   if (!spec.active) {
     return `
+/** @typedef {InstanceType<typeof import('../types').Context>} Context */
+/** @typedef {InstanceType<typeof import('../types').Spec>} Spec */
+
+
 // This SDK is configured with authentication off, so there is no credential
 // to place. The function stays in the pipeline because makeSpec calls it
 // unconditionally.
+/**
+ * @param {Context} ctx
+ * @returns {Spec | Error}
+ */
 function prepareAuth(ctx) {
   const spec = ctx.spec
 
@@ -59,24 +73,58 @@ module.exports = {
   }
 
   const preamble = `
+/** @typedef {InstanceType<typeof import('../types').Context>} Context */
+/** @typedef {InstanceType<typeof import('../types').Spec>} Spec */
+
 const CRED_name = '${jsstr(spec.name)}'
-${'cookie' === spec.where ? `
+
+const {
+  OPTION, authScheme, option, optionAt, secretsActive, slotOption,
+} = require('./OptionUtility')
+${'header' === spec.where ? `
+const { callArgs } = require('./ParamUtility')
+` : ''}${'cookie' === spec.where ? `
 const { cookieKeep } = require('./PrepareHeadersUtility')
 
 const COOKIE_header = 'cookie'
 ` : ''}
-const OPTION_apikey = 'apikey'${spec.basic && 'header' === spec.where ? `
-const OPTION_secret = 'secret'` : ''}
-
-const NOTFOUND = '__NOTFOUND__'
-
 
 // The client's \`auth.name\` option, when set, replaces the name the API declares.
+/**
+ * @param {unknown} name
+ * @returns {string}
+ */
 function credName(name) {
   return 'string' === typeof name && '' !== name ? ${caseFold(spec.where, 'name')} : CRED_name
 }
 
 
+${ownSpelled(spec.where)}
+// Whether a credential went onto this request under the scheme's name, kept on
+// the call's context for the error a 401 or 403 becomes. None where the secrets
+// feature places the credential, later and perhaps on another thread.
+/**
+ * @param {Context} ctx
+ * @param {boolean} sent
+ */
+function credentialMark(ctx, sent) {
+  if (null == ctx.out || secretsActive(ctx)${'header' === spec.where ? ' || (!sent && ownSpelled(ctx, ctx.spec?.headers))' : ''}) {
+    return
+  }
+  const listed = authScheme(ctx)?.needs ?? ctx.config?.needs
+  /** @type {string[]} */
+  const needs = Array.isArray(listed) ? [...listed] : []
+  ctx.out.credential = sent ? { sent } : {
+    sent, off: false === option(ctx, OPTION['auth.active']), needs,
+    unset: needs.filter((need) => 'string' !== typeof optionAt(ctx, need) || '' === optionAt(ctx, need)),
+  }
+}
+
+
+/**
+ * @param {Context} ctx
+ * @returns {Spec | Error}
+ */
 function prepareAuth(ctx) {
   const utility = ctx.utility
 
@@ -93,64 +141,63 @@ function prepareAuth(ctx) {
   }
 
   const ${bag(spec.where)} = spec.${bag(spec.where)}
-${cookieHelper(spec.where)}
-  const options = client.options()
-
-  // Public APIs that need no auth omit the options.auth block entirely.
-  if (null == options.auth) {
+${cookieHelper(spec.where)}${ownHeader(spec.where)}
+  // A client with auth switched off sends no credential.
+  if (false === option(ctx, OPTION['auth.active'])) {
     ${clear(spec.where, 'CRED_name')}
+    credentialMark(ctx, false)
     return spec
   }
 
-  const name = credName(options.auth.name)
+  const scheme = authScheme(ctx)
+${signedBlock(spec.signed, spec.where)}
+  const prefix = option(ctx, OPTION['auth.prefix'])
+  const name = credName(option(ctx, OPTION['auth.name']))
 
   // A credential left under the declared name would travel beside the renamed one.
   if (CRED_name !== name) {
     ${clear(spec.where, 'CRED_name')}
   }
-
-  const apikey = getprop(options, OPTION_apikey, NOTFOUND)
-`
+${credential(spec.secrets)}`
 
   // HTTP Basic is header-only by definition: the scheme is
   // `Authorization: Basic base64(user:pass)`. It cannot be expressed as a
   // query parameter or a cookie, so the branch is emitted only where it
   // can mean something.
   const basicBlock = (spec.basic && 'header' === spec.where) ? `
-  // True HTTP Basic Auth joins the two credentials, base64-encoded - a single
-  // token in the header (the branch below) can never authenticate against
-  // an API that actually checks \`Authorization: Basic base64(user:pass)\`.
-  // The password may be empty (RFC 7617): Lob, for one, documents the key as
-  // the user with a blank password (\`curl -u key:\`).
-  if (true === options.auth.basic) {
-    const secret = getprop(options, OPTION_secret, NOTFOUND)
-    const noApikey = NOTFOUND === apikey || null == apikey || '' === apikey
-    const pass = NOTFOUND === secret || null == secret ? '' : secret
+  // HTTP Basic joins the user and the password, base64-encoded. The password
+  // may be empty (RFC 7617): Lob, for one, documents the key as the user with
+  // a blank password (\`curl -u key:\`).
+  if ('basic' === scheme?.kind) {
+    const pass = slotOption(ctx, scheme, 'pass')
+    const none = null == cred || '' === cred
 
-    if (noApikey) {
+    if (none) {
       delprop(headers, name)
     }
     else {
-      const b64 = Buffer.from(apikey + ':' + pass).toString('base64')
+      const b64 = Buffer.from(cred + ':' + (null == pass ? '' : pass)).toString('base64')
       // The joined, encoded pair is a wire form neither credential's own
       // registration covers.
       utility.cleanAdd(ctx, b64)
-      setprop(headers, name,
-        options.auth.prefix ? options.auth.prefix + ' ' + b64 : b64)
+      setprop(headers, name, prefix ? prefix + ' ' + b64 : b64)
     }
 
+    credentialMark(ctx, !none)
     return spec
   }
 ` : ''
 
   return preamble + basicBlock + `
-  if (NOTFOUND === apikey || null == apikey || '' === apikey) {
-    ${clear(spec.where, 'name')}
-  }
-  else {
+  const sent = !(null == cred || '' === cred)
+  if (sent) {
 ${place(spec.where, 'name')}
   }
+  else {
+    ${clear(spec.where, 'name')}
+  }
 
+  credentialMark(ctx, sent)
   return spec
 }
 
@@ -161,8 +208,73 @@ module.exports = {
 }
 
 
+// A signing scheme's credential is the signature the hmac feature writes on
+// each attempt, so nothing is placed here.
+function signedBlock(signed: boolean, where: string): string {
+  return !signed ? '' : `
+  if ('hmac' === scheme?.kind) {
+    ${clear(where, 'CRED_name')}
+    return spec
+  }
+`
+}
+
+
+function credential(secrets: boolean): string {
+  return secrets ? `
+  // The secrets feature holds what it resolved or bought; the options hold what the caller set.
+  const held = client._secrets?.credential()
+  const cred = null == held || '' === held ? slotOption(ctx, scheme) : held
+` : `
+  const cred = slotOption(ctx, scheme)
+`
+}
+
+
+function ownHeader(where: string): string {
+  if ('header' !== where) {
+    return ''
+  }
+
+  return `
+  const named = [CRED_name, credName(option(ctx, OPTION['auth.name']))]
+  const own = callArgs(ctx, 'header')
+    .filter((arg) => null != arg.val && named.includes(arg.wire.toLowerCase()))
+    .map((arg) => arg.val)
+  // A call's own header of that name is the caller's credential too.
+  const call = ctx.ctrl?.headers
+  for (const key of Object.keys(call ?? {})) {
+    if (null != call[key] && named.includes(key.toLowerCase())) own.push(call[key])
+  }
+  if (0 < own.length) {
+    // A redirect to another origin drops what the registry knows.
+    for (const val of own) utility.cleanAdd(ctx, struct.stringify(val))
+    credentialMark(ctx, true)
+    return spec
+  }
+`
+}
+
+
 // The bag the credential lands in, per placement. Cookies ride the header
 // bag because a cookie IS a header.
+function ownSpelled(where: string): string {
+  return 'header' !== where ? '' : `
+// A header the caller set under the scheme's name in another case is not
+// cleared, and goes out.
+/**
+ * @param {Context} ctx
+ * @param {Record<string, any> | undefined} headers
+ * @returns {boolean}
+ */
+function ownSpelled(ctx, headers) {
+  const named = [CRED_name, credName(option(ctx, OPTION['auth.name']))]
+  return Object.keys(headers ?? {}).some((key) => named.includes(key.toLowerCase()))
+}
+`
+}
+
+
 function bag(where: string): string {
   return 'query' === where ? 'query' : 'headers'
 }
@@ -196,6 +308,12 @@ function cookieHelper(where: string): string {
   }
 
   return `
+  /**
+   * @param {Record<string, any>} headers
+   * @param {string} name
+   * @param {any} value
+   * @returns {void}
+   */
   function cookieSet(headers, name, value) {
     const existing = getprop(headers, COOKIE_header, '')
     const kept = 'string' === typeof existing ? cookieKeep(existing, [name]) : []
@@ -217,16 +335,15 @@ function cookieHelper(where: string): string {
 
 function place(where: string, name: string): string {
   if ('query' === where) {
-    return `    setprop(query, ${name}, apikey)`
+    return `    setprop(query, ${name}, cred)`
   }
 
   if ('cookie' === where) {
-    return `    cookieSet(headers, ${name}, apikey)`
+    return `    cookieSet(headers, ${name}, cred)`
   }
 
   return `    // Empty prefix (raw apiKey credential) must not add a leading space.
-    setprop(headers, ${name},
-      options.auth.prefix ? options.auth.prefix + ' ' + apikey : apikey)`
+    setprop(headers, ${name}, prefix ? prefix + ' ' + cred : cred)`
 }
 
 
