@@ -61,9 +61,9 @@ const seneca = Seneca()
 await seneca.ready()
 
 const planets = await seneca
-  .entity('provider/voxgig-solardemo/planet').list$()
+  .entity('provider', 'voxgig-solardemo', 'planet').list$()
 const planet = await seneca
-  .entity('provider/voxgig-solardemo/planet').load$('some-id')
+  .entity('provider', 'voxgig-solardemo', 'planet').load$('some-id')
 ```
 
 
@@ -93,6 +93,16 @@ npm install seneca seneca-entity seneca-promisify @seneca/provider @seneca/env
 
 Each API entity is exposed as a Seneca entity under
 `provider/voxgig-solardemo/<entity>`.
+
+`seneca-entity` stops reading a canon passed as one string at the first
+character other than a letter, digit, underscore or slash, so the string
+`'provider/voxgig-solardemo/planet'` names another entity, which this
+plugin never answers. Pass the parts as separate arguments, as every example
+here does:
+
+```js
+seneca.entity('provider', 'voxgig-solardemo', 'planet')
+```
 
 | Seneca entity | Commands | Fields |
 | --- | --- | --- |
@@ -129,7 +139,7 @@ On `save$`, pass it as a directive. The rest of the entity is the
 action's payload:
 
 ```js
-const planet = seneca.entity('provider/voxgig-solardemo/planet')
+const planet = seneca.entity('provider', 'voxgig-solardemo', 'planet')
 
 await planet
   .make$({ id: 'some-id', /* ...the action's own arguments */ })

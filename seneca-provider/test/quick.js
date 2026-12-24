@@ -38,7 +38,7 @@ async function run() {
 
   // Create: the API assigns the id, so none is supplied here.
   let planet = await seneca
-    .entity('provider/voxgig-solardemo/planet')
+    .entity('provider', 'voxgig-solardemo', 'planet')
     .make$({ diameter: 12345, kind: 'quick-kind', name: 'quick-name' })
     .save$()
   console.log('CREATED', planet)
@@ -52,30 +52,30 @@ async function run() {
 
     console.log(
       'LOADED',
-      await seneca.entity('provider/voxgig-solardemo/planet').load$(id)
+      await seneca.entity('provider', 'voxgig-solardemo', 'planet').load$(id)
     )
 
     // moon records hang off planet records, so this one
     // goes under the planet just created — and comes back off again.
     const moon = await seneca
-      .entity('provider/voxgig-solardemo/moon')
+      .entity('provider', 'voxgig-solardemo', 'moon')
       .make$({ planet_id: id, diameter: 12345, kind: 'quick-kind', name: 'quick-name' })
       .save$()
     console.log('MOON CREATED', moon)
 
     await seneca
-      .entity('provider/voxgig-solardemo/moon')
+      .entity('provider', 'voxgig-solardemo', 'moon')
       .remove$({ planet_id: id, id: moon.id })
     console.log('MOON REMOVED')
 
   }
   finally {
-    await seneca.entity('provider/voxgig-solardemo/planet').remove$(id)
+    await seneca.entity('provider', 'voxgig-solardemo', 'planet').remove$(id)
     console.log('REMOVED', id)
   }
 
   console.log(
     'AFTER REMOVE (expect null)',
-    await seneca.entity('provider/voxgig-solardemo/planet').load$(id)
+    await seneca.entity('provider', 'voxgig-solardemo', 'planet').load$(id)
   )
 }

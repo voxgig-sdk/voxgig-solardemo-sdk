@@ -18,7 +18,7 @@ The payoff is uniformity. An application reading from Solar System, a
 payment processor and a CRM uses one access pattern for all three:
 
 ```js
-await seneca.entity('provider/voxgig-solardemo/planet').list$()
+await seneca.entity('provider', 'voxgig-solardemo', 'planet').list$()
 await seneca.entity('provider/stripe/charge').list$()
 ```
 
@@ -43,6 +43,14 @@ function entityBuilder supplies. That thinness is the point rather than an
 accident of effort: a provider that is nearly all glue can be read at a glance,
 generated in full, and regenerated when the API moves. Cleverness added here is
 cleverness that has to be maintained against a moving target.
+
+The name `voxgig-solardemo` costs one exception to that. `@seneca/provider`
+makes each result from its canon written as one string, and `seneca-entity`
+reads each part of such a string as a run of letters, digits and underscores,
+so the result would come back under another canon and a `save$` on it would
+go to another store. The plugin replaces the `entize` entityBuilder supplies
+with one that makes the result from the parts of the canon, so a record comes
+back under the canon it was asked for.
 
 
 ## Two layers of the same idea

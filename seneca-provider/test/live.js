@@ -35,17 +35,17 @@ async function run() {
   const seneca = await makeSeneca()
 
   const planets = await seneca
-    .entity('provider/voxgig-solardemo/planet')
+    .entity('provider', 'voxgig-solardemo', 'planet')
     .list$()
 
   if (0 < planets.length) {
     console.log('MOON', await seneca
-      .entity('provider/voxgig-solardemo/moon')
+      .entity('provider', 'voxgig-solardemo', 'moon')
       .list$({ planet_id: planets[0].id }))
   }
 
   console.log('PLANET', await seneca
-    .entity('provider/voxgig-solardemo/planet')
+    .entity('provider', 'voxgig-solardemo', 'planet')
     .list$())
 
 }
