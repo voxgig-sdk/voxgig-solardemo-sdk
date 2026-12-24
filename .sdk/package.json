@@ -33,7 +33,7 @@
     "@voxgig/model": "~12.1.2",
     "@voxgig/sdkgen": "~5.0.0",
     "@voxgig/sdkgen-infrapack": "^0.0.24",
-    "@voxgig/sdkgen-langpack": "^0.14.0",
+    "@voxgig/sdkgen-langpack": "^0.14.1",
     "@voxgig/util": ">=0.5",
     "@voxgig/struct": ">=0.2",
     "jostraca": ">=0.43.0",
