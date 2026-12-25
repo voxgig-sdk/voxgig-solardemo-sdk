@@ -75,6 +75,19 @@ export interface PlanetCreateData {
     $action?: string;
     [action: string]: any;
 }
+export type PlanetCreateAction = {
+    $action: 'forbid';
+    id: string;
+    forbid?: any;
+    why?: any;
+    [key: string]: any;
+} | {
+    $action: 'terraform';
+    id: string;
+    start?: any;
+    stop?: any;
+    [key: string]: any;
+};
 export interface PlanetUpdateData {
     id: string;
     diameter?: number;
