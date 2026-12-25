@@ -454,7 +454,7 @@ func (e *PlanetEntity) Create(reqdata map[string]any, ctrl map[string]any) (any,
 // PlanetCreateData and returns an Planet. It delegates to the untyped
 // Create (identical runtime) and converts at the typed boundary.
 func (e *PlanetEntity) CreateTyped(reqdata PlanetCreateData, ctrl map[string]any) (Planet, error) {
-	res, err := e.Create(asMap(reqdata), ctrl)
+	res, err := e.Create(asData(reqdata), ctrl)
 	if err != nil {
 		return Planet{}, err
 	}
@@ -493,7 +493,7 @@ func (e *PlanetEntity) Update(reqdata map[string]any, ctrl map[string]any) (any,
 // PlanetUpdateData and returns an Planet. It delegates to the untyped
 // Update (identical runtime) and converts at the typed boundary.
 func (e *PlanetEntity) UpdateTyped(reqdata PlanetUpdateData, ctrl map[string]any) (Planet, error) {
-	res, err := e.Update(asMap(reqdata), ctrl)
+	res, err := e.Update(asData(reqdata), ctrl)
 	if err != nil {
 		return Planet{}, err
 	}

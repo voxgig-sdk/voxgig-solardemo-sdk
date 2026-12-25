@@ -96,9 +96,28 @@ export interface PlanetCreateData {
   // Selects a custom action instead of the plain create:
   //   'forbid' | 'terraform'
   // The remaining keys are that action's own payload.
+  // A call may take PlanetCreateAction in place of this.
   $action?: string
   [action: string]: any
 }
+
+// What a call that selects an action of create takes: what that action's own
+// route requires, and not what the plain create does.
+export type PlanetCreateAction =
+  | {
+    $action: 'forbid'
+    id: string
+    forbid?: any
+    why?: any
+    [key: string]: any
+  }
+  | {
+    $action: 'terraform'
+    id: string
+    start?: any
+    stop?: any
+    [key: string]: any
+  }
 
 export interface PlanetUpdateData {
   id: string

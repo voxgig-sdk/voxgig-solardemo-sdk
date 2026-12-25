@@ -8,9 +8,6 @@
 
 #include "prepare_auth.hpp"
 
-#include <string>
-
-#include "option.hpp"
 #include "../core/sdk.hpp"
 
 namespace sdk {

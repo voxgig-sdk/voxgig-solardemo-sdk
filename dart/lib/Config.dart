@@ -297,6 +297,9 @@ class Config {
   // The security schemes a client can choose, the primary first.
   final List<dynamic> schemes = <dynamic>[];
 
+  // The sets of schemes a client can send, each with its schemes' placements.
+  final List<dynamic> sets = <dynamic>[];
+
   final Map<String, dynamic> entity = <String, dynamic>{
     'moon': <String, dynamic>{
       'fields': <dynamic>[
@@ -1109,6 +1112,7 @@ class Config {
         'needs': needs,
         'servers': servers,
         'schemes': schemes,
+        'sets': sets,
         'entity': entity,
       };
 }

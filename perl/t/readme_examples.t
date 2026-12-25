@@ -14,7 +14,8 @@
 #      a real perl-level error (undefined subroutine, no such method, ...)
 #      REGARDLESS of exit code, so a bug an example's own eval swallows and
 #      prints cannot slip through. Expected not-found domain errors are
-#      tolerated. Each block runs in a directory of its own, removed after,
+#      tolerated, except in a file example, whose record and content are
+#      seeded. Each block runs in a directory of its own, removed after,
 #      since a file example writes where it runs. A block that drives an
 #      upload session is syntax-checked only: the mock answers no session.
 #      Each VoxgigSolardemoSDK->new the block runs is also built as written, outside
@@ -105,6 +106,10 @@ my $FATAL = qr/Can't locate object method|Can't locate \S+ in \@INC|Undefined su
 # The one error a snippet may leave uncaught: the not-found a test-mode call
 # gets for a record the mock does not hold.
 my $NOT_FOUND = qr/\b404\b|not found/i;
+
+# A file's handle, not the client's builder of the same name. A file example's
+# record is seeded, so a not-found there fails.
+my $FILE_HANDLE = qr/(?<!\$client)->binary\b/;
 
 my $FENCE = chr(96) x 3;
 
@@ -427,7 +432,7 @@ ok(scalar(@BLOCKS) > 0, 'docs contain perl examples');
 
 # 2. RUN gate: every runnable perl block executes offline without a FATAL
 # perl-level error (even one an example's eval swallows and prints), and dies
-# of nothing but a not-found.
+# of nothing but a not-found, and no file example of that.
 {
   my $ran = 0;
   my %tally = (built => 0, signatures => 0, unjudged => 0);
@@ -447,7 +452,7 @@ ok(scalar(@BLOCKS) > 0, 'docs contain perl examples');
     chdir $home or die "cannot return to $home: $!";
     File::Path::remove_tree($run);
     $? = $status;
-    my $uncaught = 0 != $? && $out !~ $NOT_FOUND;
+    my $uncaught = 0 != $? && ($out !~ $NOT_FOUND || $blk->{code} =~ $FILE_HANDLE);
     if ($out =~ $FATAL || $uncaught) {
       push @failures, "$blk->{doc} #$blk->{n} (exit @{[ $? >> 8 ]}):\n$out\n$blk->{code}";
     }

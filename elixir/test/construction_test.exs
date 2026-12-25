@@ -17,29 +17,28 @@ defmodule VoxgigSolardemo.ConstructionTest do
   test "keyless" do
     config = VoxgigSolardemo.Config.shared_config()
     options = Omni.at_home(map_or(S.getprop(config, "options"), S.jm([])))
-    schemes = S.getprop(config, "schemes")
+    required = first_required()
 
-    scheme =
-      if S.islist(schemes) and S.size(schemes) > 0,
-        do: map_or(S.getelem(schemes, 0), S.jm([])),
-        else: S.jm([])
+    placing =
+      case first_set() do
+        nil -> [map_or(S.getprop(options, "auth"), S.jm([]))]
+        set -> for s <- Omni.schemes_of(set), S.getprop(s, "kind") != "hmac", do: map_or(S.getprop(s, "auth"), S.jm([]))
+      end
 
-    credential = listed(S.getprop(scheme, "credential")) || listed(S.getprop(config, "credential")) || []
-    auth = map_or(S.getprop(scheme, "auth"), map_or(S.getprop(options, "auth"), S.jm([])))
     configured = Omni.credentialed?(options)
 
     cond do
-      "hmac" == S.getprop(scheme, "kind") ->
+      first_signs?() ->
         IO.puts("keyless: skipped, the first scheme signs, which the hmac feature does")
 
       configured ->
         IO.puts("keyless: skipped, this SDK's config sets a credential")
 
-      [] != credential ->
-        refused(credential)
+      [] != required ->
+        refused(required)
 
       true ->
-        sends(auth)
+        sends(placing)
     end
   end
 
@@ -50,15 +49,8 @@ defmodule VoxgigSolardemo.ConstructionTest do
   test "keyless 401" do
     config = VoxgigSolardemo.Config.shared_config()
     options = Omni.at_home(map_or(S.getprop(config, "options"), S.jm([])))
-    schemes = S.getprop(config, "schemes")
-
-    scheme =
-      if S.islist(schemes) and S.size(schemes) > 0,
-        do: map_or(S.getelem(schemes, 0), S.jm([])),
-        else: S.jm([])
-
-    credential = listed(S.getprop(scheme, "credential")) || listed(S.getprop(config, "credential")) || []
-    needs = listed(S.getprop(scheme, "needs")) || listed(S.getprop(config, "needs")) || []
+    credential = first_required()
+    needs = first_needs()
     configured = Omni.credentialed?(options)
 
     # What the transport was given last, by lower-cased name.
@@ -108,7 +100,7 @@ defmodule VoxgigSolardemo.ConstructionTest do
     end
 
     cond do
-      "hmac" == S.getprop(scheme, "kind") ->
+      first_signs?() ->
         IO.puts("keyless: skipped, the first scheme signs, which the hmac feature does")
 
       configured ->
@@ -136,15 +128,19 @@ defmodule VoxgigSolardemo.ConstructionTest do
           answer.(
             if [] != needs,
               do: Enum.flat_map(needs, &[Omni.home_of(&1), "k1"]),
-              else: Enum.flat_map(List.wrap(O.slot_id(scheme)), &[Omni.id_home(&1), "k1"])
+              else: Enum.flat_map(List.wrap(O.slot_id(first_scheme())), &[Omni.id_home(&1), "k1"])
           )
 
         assert bare == keyed
         IO.puts("keyless: 401 with a credential reads " <> keyed)
 
         # The caller's own header under the scheme's name, its first letter upper
-        # case: where it went out, the refusal names no option.
-        auth = map_or(S.getprop(scheme, "auth"), map_or(S.getprop(options, "auth"), S.jm([])))
+        # case: where it went out, the refusal names no option. A set of several
+        # schemes has no one name.
+        first = first_set()
+        lone = first == nil or length(Omni.schemes_of(first)) == 1
+        declared = if first != nil, do: S.getprop(hd(Omni.schemes_of(first)), "auth")
+        auth = map_or(declared, map_or(S.getprop(options, "auth"), S.jm([])))
         # The config omits the name where it is the default.
         lower =
           cond do
@@ -159,7 +155,7 @@ defmodule VoxgigSolardemo.ConstructionTest do
           [] != credential ->
             nil
 
-          "header" != where or "" == lower ->
+          not lone or "header" != where or "" == lower ->
             IO.puts("keyless: 401 with the caller's own header: none, the scheme places no header")
 
           true ->
@@ -534,6 +530,51 @@ defmodule VoxgigSolardemo.ConstructionTest do
     refute String.contains?(VoxgigSolardemo.Utility.clean(root, "zzvalue-q1w2e3"), "zzvalue-q1w2e3")
   end
 
+  # Each map an option with a default sits in: an empty one is filled, and a
+  # value of another kind is refused, never replaced by the defaults. So is one
+  # in place of the feature map that test mode switches the mock on in.
+  test "a value given where an option takes a map is refused" do
+    typed = Enum.filter(O.entries(), &(&1["active"] == true and Map.has_key?(&1, "default")))
+
+    maps =
+      typed
+      |> Enum.flat_map(fn entry ->
+        keys = String.split(entry["path"], ".")
+        for n <- 1..(length(keys) - 1)//1, do: Enum.join(Enum.take(keys, n), ".")
+      end)
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    assert [] != maps, "this SDK's table has no option with a default inside a map"
+
+    for path <- maps do
+      given = S.jm([])
+      S.setpath(given, Omni.path_of("base"), @keyless_base)
+      S.setpath(given, path, S.jm([]))
+      S.setpath(given, Omni.path_of("auth.active"), false)
+      held = VoxgigSolardemo.options(VoxgigSolardemo.new(given))
+
+      for entry <- typed, String.starts_with?(entry["path"], path <> ".") do
+        got = S.getpath(held, entry["path"])
+        assert entry["default"] == if(S.islist(got), do: listed(got), else: got), entry["path"]
+      end
+    end
+
+    cases =
+      (for path <- maps, value <- [123, "x"], do: {path, value, false}) ++
+        for path <- [O.path("feature"), Omni.path_of("feature.test")], do: {path, 5, true}
+
+    for {path, value, testmode} <- cases do
+      given = S.jm([])
+      S.setpath(given, path, value)
+      if testmode, do: S.setpath(given, O.path("test.active"), true)
+      err = assert_raise VoxgigSolardemo.Error, fn -> VoxgigSolardemo.new(given) end
+      assert "options_invalid" == err.code, "#{path}: #{Exception.message(err)}"
+    end
+
+    IO.puts("construction: refused #{length(cases)} value(s) given where a map is expected")
+  end
+
   # With auth switched off a client is built without a credential even where
   # the project requires one, and its requests carry none.
   test "auth.active false builds a client that sends no credential" do
@@ -548,6 +589,400 @@ defmodule VoxgigSolardemo.ConstructionTest do
 
     for req <- requests, secret <- ["OFFKEY-z9x8", "OFFPASS-z9x8"] do
       refute String.contains?(inspect(req), secret), secret <> " was sent: " <> inspect(req)
+    end
+  end
+
+  # ---- sets of schemes --------------------------------------------------------
+
+  defp set_skip(why), do: IO.puts("SKIP construction sets: " <> why)
+
+  defp set_signs?(set), do: Enum.any?(Omni.schemes_of(set), &(S.getprop(&1, "kind") == "hmac"))
+
+  defp has_feature?(name), do: S.getprop(S.getprop(VoxgigSolardemo.Config.shared_config(), "feature"), name) != nil
+
+  defp set_credential(set), do: listed(S.getprop(set, "credential")) || []
+
+  # A value at each option a set's schemes read, and the signer on where the
+  # set signs and this SDK carries it.
+  defp keys_of(set) do
+    keys = S.jm([])
+    Enum.each(Omni.set_ids(set), &S.setpath(keys, Omni.id_home(&1), "v1"))
+    if set_signs?(set) and has_feature?("hmac"), do: S.setpath(keys, Omni.home_of(Omni.path_of("feature.hmac.active")), true)
+    keys
+  end
+
+  # The options with the secrets feature off, where this SDK carries it: a
+  # model that switches it on exempts every client from the refusal.
+  defp quietly(options) do
+    if has_feature?("secrets"), do: S.setpath(options, Omni.home_of(Omni.path_of("feature.secrets.active")), false)
+    options
+  end
+
+  # Whether a client of a set can be built outside test mode.
+  defp buildable?(set), do: not set_signs?(set) or has_feature?("hmac") or set_credential(set) == []
+
+  defp with_scheme(options, name) do
+    out = if S.ismap(options), do: S.clone(options), else: S.jm([])
+    S.setpath(out, Omni.id_home("auth.scheme"), name)
+    out
+  end
+
+  # A client of this SDK's own config built of these options. A base of its
+  # own leaves the set to the caller and the values.
+  defp set_client(options) do
+    given = if S.ismap(options), do: S.clone(options), else: S.jm([])
+    if not O.present?(given, Omni.id_home("base")), do: S.setpath(given, Omni.id_home("base"), @keyless_base)
+    VoxgigSolardemo.new(Omni.at_path(given))
+  end
+
+  # The set a client of these options chose.
+  defp chose(options), do: O.walk(Omni.at_home(VoxgigSolardemo.options(set_client(options))), Omni.id_home("auth.scheme"))
+
+  defp refused_by(options, code, words \\ []) do
+    err =
+      try do
+        set_client(options)
+        nil
+      rescue
+        err in VoxgigSolardemo.Error -> err
+      end
+
+    assert err != nil, "expected a #{code} error"
+    assert code == err.code, err.msg
+
+    for word <- words do
+      assert String.contains?(err.msg, word), word <> ": " <> err.msg
+    end
+  end
+
+  # Every scheme of every set, once, by name.
+  defp set_schemes do
+    Omni.sets() |> Enum.flat_map(&Omni.schemes_of/1) |> Enum.uniq_by(&S.getprop(&1, "name"))
+  end
+
+  defp kinds_count(schemes, kind), do: Enum.count(schemes, &(S.getprop(&1, "kind") == kind))
+
+  defp scheme_named?(schemes, name), do: Enum.any?(schemes, &(S.getprop(&1, "name") == name))
+
+  # A set is named by its schemes' declared names joined by +, in any order; a
+  # set of one scheme by that name, or by a kind no other scheme has. A name no
+  # set sends alone, an unknown name and a shared kind are refused, listing the sets.
+  test "construction sets: auth.scheme names a set" do
+    named = Enum.filter(Omni.sets(), &(S.getprop(&1, "name") != "" and buildable?(&1)))
+
+    if named == [] do
+      set_skip("this SDK declares no named set")
+    else
+      schemes = set_schemes()
+
+      bykind =
+        Enum.count(named, fn set ->
+          names = Enum.map(Omni.schemes_of(set), &S.getprop(&1, "name"))
+
+          for name <- [S.getprop(set, "name"), names |> Enum.reverse() |> Enum.join("+")] do
+            assert S.getprop(set, "name") == chose(with_scheme(keys_of(set), name)), name
+          end
+
+          kind = S.getprop(hd(Omni.schemes_of(set)), "kind")
+
+          if length(names) == 1 and kinds_count(schemes, kind) == 1 and not scheme_named?(schemes, kind) do
+            assert S.getprop(set, "name") == chose(with_scheme(keys_of(set), kind)), kind
+            true
+          else
+            false
+          end
+        end)
+
+      setnames = Enum.map_join(Omni.sets(), ", ", &S.getprop(&1, "name"))
+      refused_by(with_scheme(S.jm([]), "zznoset"), "scheme_unknown", ["'zznoset'", setnames])
+
+      alone = for set <- Omni.sets(), [one] <- [Omni.schemes_of(set)], do: S.getprop(one, "name")
+      inner = Enum.find(schemes, &(S.getprop(&1, "name") not in alone))
+
+      if inner != nil do
+        name = S.getprop(inner, "name")
+        holder = Enum.find(Omni.sets(), &scheme_named?(Omni.schemes_of(&1), name))
+        refused_by(with_scheme(S.jm([]), name), "scheme_unknown", ["'" <> name <> "'", S.getprop(holder, "name")])
+      end
+
+      shared =
+        schemes
+        |> Enum.map(&S.getprop(&1, "kind"))
+        |> Enum.find(&(kinds_count(schemes, &1) > 1 and not scheme_named?(schemes, &1)))
+
+      if shared != nil, do: refused_by(with_scheme(S.jm([]), shared), "scheme_ambiguous", ["'" <> shared <> "'"])
+
+      refused = 1 + if(inner == nil, do: 0, else: 1) + if(shared == nil, do: 0, else: 1)
+      IO.puts("sets: named #{length(named)} set(s), #{bykind} by kind, refused #{refused} name(s)")
+    end
+  end
+
+  # With none named, the server in use names the set; else the first set whose
+  # every option has a value; else the first, sent with what it has.
+  test "construction sets: with no set named, the first whose every option has a value" do
+    sets = Omni.sets()
+    usable = Enum.filter(sets, &buildable?/1)
+
+    if length(sets) < 2 or length(usable) < 2 do
+      set_skip("this SDK declares one set")
+    else
+      met =
+        Enum.count(usable, fn set ->
+          given = Omni.set_ids(set)
+          expected = Enum.find(sets, fn s -> Enum.all?(Omni.set_ids(s), &(&1 in given)) end)
+          assert S.getprop(expected, "name") == chose(keys_of(set)), S.getprop(set, "name")
+          S.getprop(expected, "name") == S.getprop(set, "name")
+        end)
+
+      testmode = S.jm([])
+      S.setpath(testmode, Omni.id_home("test.active"), true)
+      assert S.getprop(hd(sets), "name") == chose(testmode)
+
+      found = S.getprop(VoxgigSolardemo.Config.shared_config(), "servers")
+      servers = if S.islist(found), do: for(i <- 0..(S.size(found) - 1)//1, do: S.getelem(found, i)), else: []
+
+      byserver =
+        Enum.count(servers, fn server ->
+          set = Enum.find(sets, &(is_binary(S.getprop(server, "set")) and S.getprop(&1, "name") == S.getprop(server, "set")))
+
+          if set != nil and buildable?(set) do
+            opts = keys_of(set)
+            S.setpath(opts, Omni.id_home("server.name"), S.getprop(server, "name"))
+            assert S.getprop(set, "name") == chose(opts)
+            true
+          else
+            false
+          end
+        end)
+
+      IO.puts("sets: chose #{met} of #{length(usable)} set(s) by their values, #{byserver} by the server")
+    end
+  end
+
+  # Where the project requires its credential, a client no set of which it can
+  # send is refused, naming every set that needs one, sets by or and options by
+  # and; a set the caller names is refused without its own options, by path.
+  test "construction sets: refuses a client that can send no set, naming each" do
+    sets = Omni.sets()
+    required = Enum.filter(sets, &(set_credential(&1) != []))
+
+    if required == [] or set_credential(hd(sets)) == [] do
+      set_skip("this SDK's project requires no credential of its first set")
+    else
+      words =
+        if length(required) > 1 do
+          "set " <>
+            Enum.map_join(required, ", or ", fn set ->
+              Enum.map_join(set_credential(set), " and ", &("`" <> O.path(&1) <> "`"))
+            end)
+        else
+          "set the " <> Enum.join(id_paths(S.getprop(hd(sets), "credential")), " and ") <> " option"
+        end
+
+      refused_by(quietly(S.jm([])), "auth_required", [words, "set " <> Omni.path_of("auth.active") <> " to false"])
+
+      bynames =
+        Enum.count(required, fn set ->
+          if S.getprop(set, "name") != "" and buildable?(set) do
+            own = "set the " <> Enum.join(id_paths(S.getprop(set, "credential")), " and ") <> " option"
+            refused_by(with_scheme(quietly(S.jm([])), S.getprop(set, "name")), "auth_required", [own])
+            chose(with_scheme(quietly(keys_of(set)), S.getprop(set, "name")))
+            true
+          else
+            false
+          end
+        end)
+
+      IO.puts("sets: refused naming #{length(required)} set(s), and #{bynames} named set(s) without their own options")
+    end
+  end
+
+  # auth.name and auth.prefix place the credential of a set of one scheme; a
+  # set of several places each where the API declares it, and refuses either.
+  test "construction sets: a set of several schemes takes no auth.name or auth.prefix" do
+    several = Enum.filter(Omni.sets(), &(length(Omni.schemes_of(&1)) > 1 and buildable?(&1)))
+
+    if several == [] do
+      set_skip("every set of this SDK holds one scheme")
+    else
+      for set <- several, key <- ["name", "prefix"] do
+        opts = with_scheme(keys_of(set), S.getprop(set, "name"))
+        S.setpath(opts, Omni.id_home("auth." <> key), "zz")
+        refused_by(opts, "set_placement", ["'" <> S.getprop(set, "name") <> "'", Omni.path_of("auth." <> key)])
+      end
+
+      IO.puts("sets: refused auth.name and auth.prefix for #{length(several)} set(s) of several schemes")
+    end
+  end
+
+  # What one request of a client of these options carried.
+  defp sent_with(options) do
+    {:ok, sent} = Agent.start_link(fn -> [] end)
+    given = if S.ismap(options), do: S.clone(options), else: S.jm([])
+    S.setpath(given, Omni.id_home("base"), @keyless_base)
+    S.setprop(given, "utility", S.getprop(keyless_opts(sent), "utility"))
+    client = VoxgigSolardemo.new(Omni.at_path(given))
+    res = VoxgigSolardemo.direct(client, S.jm(["path", "/probe", "method", "GET"]))
+    assert true == S.getprop(res, "ok"), "the request failed: " <> inspect(S.getprop(res, "err"))
+    hd(Agent.get(sent, & &1))
+  end
+
+  # What one request carries under a scheme, where that scheme places it.
+  defp carried(wire, scheme) do
+    auth = map_or(S.getprop(scheme, "auth"), S.jm([]))
+    where = S.getprop(auth, "in")
+    where = if is_binary(where) and where != "", do: where, else: "header"
+    name = if is_binary(S.getprop(auth, "name")), do: S.getprop(auth, "name"), else: "Authorization"
+
+    found =
+      case where do
+        "query" ->
+          case String.split(wire.url, "?", parts: 2) do
+            [_, query] ->
+              for pair <- String.split(query, "&"), [key | val] = String.split(pair, "="), name == URI.decode(key),
+                do: URI.decode(Enum.join(val, "="))
+
+            _ ->
+              []
+          end
+
+        "cookie" ->
+          for piece <- String.split(Map.get(wire.headers, "cookie", ""), ";"),
+              [key | val] = String.split(String.trim(piece), "="),
+              name == key,
+              do: Enum.join(val, "=")
+
+        _ ->
+          List.wrap(Map.get(wire.headers, String.downcase(name)))
+      end
+
+    if found == [], do: nil, else: Enum.join(found, ", ")
+  end
+
+  defp formed(scheme, value) do
+    auth = map_or(S.getprop(scheme, "auth"), S.jm([]))
+    where = S.getprop(auth, "in")
+    where = if is_binary(where) and where != "", do: where, else: "header"
+    prefix = if "header" == where and is_binary(S.getprop(auth, "prefix")), do: S.getprop(auth, "prefix"), else: ""
+    if prefix == "", do: value, else: prefix <> " " <> value
+  end
+
+  # With no feature placing it, each scheme of a set of several sends its own
+  # options where the API declares it, whether the set is named or chosen by
+  # its values.
+  test "construction sets: a set of several schemes places each credential where its scheme declares it" do
+    several =
+      Enum.filter(Omni.sets(), fn set ->
+        schemes = Omni.schemes_of(set)
+        length(schemes) > 1 and Enum.all?(schemes, &(S.getprop(&1, "kind") in ["apikey", "bearer", "basic"]))
+      end)
+
+    if several == [] do
+      set_skip("this SDK declares no set of several schemes that each place a credential")
+    else
+      count =
+        Enum.reduce(several, 0, fn set, count ->
+          schemes = Omni.schemes_of(set)
+          own = for {_, i} <- Enum.with_index(schemes), do: {"ZZSET#{i}A", "ZZSET#{i}B"}
+          keys = S.jm([])
+
+          for {scheme, {key, pass}} <- Enum.zip(schemes, own), [first | rest] <- [Omni.slot_ids(scheme)] do
+            S.setpath(keys, Omni.id_home(first), key)
+            if "basic" == S.getprop(scheme, "kind") and rest != [], do: S.setpath(keys, Omni.id_home(hd(rest)), pass)
+          end
+
+          ways = [with_scheme(keys, S.getprop(set, "name"))]
+          ways = if S.getprop(set, "name") == chose(keys), do: ways ++ [keys], else: ways
+
+          Enum.reduce(ways, count, fn options, count ->
+            wire = sent_with(quietly(options))
+
+            Enum.reduce(Enum.zip(schemes, own), count, fn {scheme, {key, pass}}, count ->
+              value = if "basic" == S.getprop(scheme, "kind"), do: Base.encode64(key <> ":" <> pass), else: key
+
+              assert formed(scheme, value) == carried(wire, scheme),
+                     "#{S.getprop(set, "name")}: #{S.getprop(scheme, "name")}: #{inspect(wire)}"
+
+              count + 1
+            end)
+          end)
+        end)
+
+      IO.puts("sets: placed #{count} credential(s) of #{length(several)} set(s) of several schemes, " <>
+                "each where its scheme declares it")
+    end
+  end
+
+  # The message of a request the server refused as unauthorized, for a client of these options.
+  defp answer401(options) do
+    fetcher = fn _ctx, _url, _fetchdef ->
+      {S.jm(["status", 401, "statusText", "Unauthorized",
+             "headers", S.jm(["content-type", "application/json"]), "body", "{}",
+             "json", fn -> S.jm([]) end]), nil}
+    end
+
+    given = if S.ismap(options), do: S.clone(options), else: S.jm([])
+    S.setpath(given, Omni.id_home("base"), @keyless_base)
+    S.setprop(given, "utility", S.jm(["fetcher", fetcher]))
+    client = VoxgigSolardemo.new(Omni.at_path(given))
+    utility = VoxgigSolardemo.get_utility(client)
+
+    point =
+      S.jm(["parts", S.jt([]), "args", S.jm(["params", S.jt([])]), "params", S.jt([]),
+            "alias", S.jm([]), "transform", S.jm([])])
+
+    ctx = S.getprop(utility, "make_context").(S.jm(["opname", "list", "point", point]), VoxgigSolardemo.get_root_ctx(client))
+
+    for step <- ["make_spec", "make_request", "make_response"] do
+      {_, err} = S.getprop(utility, step).(ctx)
+      if err != nil, do: raise(err)
+    end
+
+    result = S.getprop(ctx, "result")
+    err = S.getprop(result, "err")
+    assert 401 == S.getprop(result, "status"), inspect(err)
+    err.msg
+  end
+
+  # A set whose scheme needs a feature that is off, the signer or the secrets
+  # feature that buys a token the caller does not hold, constructs where the
+  # project does not require its credential, and an unauthorized answer names it.
+  test "construction sets: a 401 names the feature a set needs that is off" do
+    needing =
+      Enum.filter(Omni.sets(), fn set ->
+        S.getprop(set, "name") != "" and Enum.any?(Omni.schemes_of(set), &is_binary(S.getprop(&1, "feature")))
+      end)
+
+    if needing == [] do
+      set_skip("no set of this SDK needs a feature")
+    else
+      {answered, refused} =
+        Enum.reduce(needing, {0, 0}, fn set, {answered, refused} ->
+          signs = set_signs?(set)
+          options = S.jm([])
+          if signs, do: Enum.each(Omni.set_ids(set), &S.setpath(options, Omni.id_home(&1), "v1"))
+
+          for s <- Omni.schemes_of(set), [feature] <- [S.getprop(s, "feature")], is_binary(feature), has_feature?(feature) do
+            S.setpath(options, Omni.home_of(Omni.path_of("feature." <> feature <> ".active")), false)
+          end
+
+          given = with_scheme(options, S.getprop(set, "name"))
+
+          if set_credential(set) != [] do
+            refused_by(given, if(signs, do: "hmac_inactive", else: "auth_required"))
+            {answered, refused + 1}
+          else
+            said = answer401(given)
+
+            for s <- Omni.schemes_of(set), [feature] <- [S.getprop(s, "feature")], is_binary(feature) do
+              assert String.contains?(said, "the " <> feature <> " feature is not active"), said
+            end
+
+            {answered + 1, refused}
+          end
+        end)
+
+      IO.puts("features: #{answered} set(s) constructed with a feature off and a 401 named it, #{refused} refused")
     end
   end
 
@@ -640,7 +1075,7 @@ defmodule VoxgigSolardemo.ConstructionTest do
     IO.puts("keyless: refused without " <> Enum.join(credential, ", "))
   end
 
-  defp sends(auth) do
+  defp sends(placing) do
     {:ok, sent} = Agent.start_link(fn -> [] end)
     client = VoxgigSolardemo.new(Omni.at_path(keyless_opts(sent)))
     res = VoxgigSolardemo.direct(client, S.jm(["path", "/keyless", "method", "GET"]))
@@ -651,24 +1086,72 @@ defmodule VoxgigSolardemo.ConstructionTest do
     [req] = requests
 
     seen = inspect(req)
-    name = if is_binary(S.getprop(auth, "name")), do: S.getprop(auth, "name"), else: ""
-    where = S.getprop(auth, "in")
-    where = if is_binary(where) and where != "", do: where, else: "header"
-    named = if "header" == where and name != "", do: [String.downcase(name)], else: []
 
-    for header <- ["authorization", "cookie"] ++ named do
-      refute Map.has_key?(req.headers, header), header <> " was sent: " <> seen
+    for auth <- placing do
+      name = if is_binary(S.getprop(auth, "name")), do: S.getprop(auth, "name"), else: ""
+      where = S.getprop(auth, "in")
+      where = if is_binary(where) and where != "", do: where, else: "header"
+      named = if "header" == where and name != "", do: [String.downcase(name)], else: []
+
+      for header <- ["authorization", "cookie"] ++ named do
+        refute Map.has_key?(req.headers, header), header <> " was sent: " <> seen
+      end
+
+      if "query" == where and name != "" do
+        names = (URI.parse(req.url).query || "") |> URI.query_decoder() |> Enum.map(&elem(&1, 0))
+        refute name in names, "the credential parameter was sent: " <> seen
+      end
     end
 
     refute Enum.any?(Map.values(req.headers), &Regex.match?(~r/^(basic|bearer)\b/i, &1)),
            "a credential header was sent: " <> seen
 
-    if "query" == where and name != "" do
-      names = (URI.parse(req.url).query || "") |> URI.query_decoder() |> Enum.map(&elem(&1, 0))
-      refute name in names, "the credential parameter was sent: " <> seen
-    end
-
     IO.puts("keyless: sent 1 request, no credential")
+  end
+
+  # The first set of schemes; nil where the API declares none.
+  defp first_set, do: List.first(Omni.sets())
+
+  defp first_scheme do
+    schemes = S.getprop(VoxgigSolardemo.Config.shared_config(), "schemes")
+    if S.islist(schemes) and S.size(schemes) > 0, do: map_or(S.getelem(schemes, 0), S.jm([])), else: S.jm([])
+  end
+
+  # Where this SDK sets the options of these ids.
+  defp id_paths(ids), do: Enum.map(listed(ids) || [], &O.path/1)
+
+  # What the first set is refused without, by path.
+  defp first_required do
+    case first_set() do
+      nil ->
+        listed(S.getprop(first_scheme(), "credential")) ||
+          listed(S.getprop(VoxgigSolardemo.Config.shared_config(), "credential")) || []
+
+      set ->
+        id_paths(S.getprop(set, "credential"))
+    end
+  end
+
+  # The options that set the first set, by path.
+  defp first_needs do
+    case first_set() do
+      nil ->
+        listed(S.getprop(first_scheme(), "needs")) ||
+          listed(S.getprop(VoxgigSolardemo.Config.shared_config(), "needs")) || []
+
+      set ->
+        id_paths(S.getprop(set, "option"))
+    end
+  end
+
+  defp first_signs? do
+    members =
+      case first_set() do
+        nil -> if S.size(first_scheme()) > 0, do: [first_scheme()], else: []
+        set -> Omni.schemes_of(set)
+      end
+
+    Enum.any?(members, &(S.getprop(&1, "kind") == "hmac"))
   end
 
   defp keyless_opts(sent) do

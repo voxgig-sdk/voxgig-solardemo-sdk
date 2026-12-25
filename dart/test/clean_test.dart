@@ -13,12 +13,24 @@ import 'dart:typed_data';
 import 'harness.dart';
 import 'feature/harness.dart' show hasFeature;
 import 'utility.dart'
-    show credential, extendedClient, homeOf, live, schemeOf, slotIds;
+    show
+        atPath,
+        credential,
+        extendedClient,
+        homeOf,
+        live,
+        pathOf,
+        place,
+        setIds,
+        setOf,
+        settingPath,
+        walk;
 
 import '../lib/VoxgigSolardemoSDK.dart';
 import '../lib/VoxgigSolardemoError.dart';
 import '../lib/feature/base/BaseFeature.dart';
 import '../lib/utility/ErrUtility.dart' show errmsg;
+import '../lib/utility/OptionUtility.dart' show OPTION;
 import '../lib/utility/voxgig_struct.dart' as vs;
 
 // Generated: the credential's wire placement is fixed when the SDK is built.
@@ -33,8 +45,8 @@ const CANARY = <String, String>{
 
 const MASK = '[redacted]';
 
-// The options the client's scheme binds, its credential's first.
-final List<String> KEYS = slotIds(schemeOf());
+// The options the client's set binds, its credential's first.
+final List<String> KEYS = setIds(setOf());
 
 // The values a sweep's client registers. Where the client takes no
 // credential, nothing else registers the credential canary the scenarios quote.
@@ -43,22 +55,72 @@ final List<String> VALUES = [
   if (KEYS.isEmpty) CANARY['apikey']!,
 ];
 
-// A signing scheme places no credential in the request: its signature is
+// A signing set places no credential in the request: its signature is
 // written on the transport's own copy, which no diagnostic reads.
-final bool SIGNS = 'hmac' == vs.getprop(schemeOf(), 'kind');
+final bool SIGNS = () {
+  final schemes = vs.getprop(
+      setOf(atPath(credential(CANARY['apikey'], CANARY['secret']))), 'scheme');
+  return schemes is List &&
+      schemes.isNotEmpty &&
+      schemes.every((s) => 'hmac' == vs.getprop(s, 'kind'));
+}();
+
+// Every other credential record holds a canary of its own, which the client
+// registers by the record's secret flag, wherever the model moves it.
+final List<String> _FILLED = OPTION.keys
+    .where((id) =>
+        null !=
+        walk(credential(CANARY['apikey'], CANARY['secret']), settingPath(id)))
+    .toList();
+final List<List<String>> RECORDS = () {
+  final ids = OPTION.keys
+      .where((id) =>
+          OPTION[id]!.active && OPTION[id]!.secret && !_FILLED.contains(id))
+      .toList();
+  return [
+    for (var i = 0; i < ids.length; i++)
+      [
+        ids[i],
+        'CANARY-RECORD' +
+            i.toString() +
+            '-' +
+            ids[i].replaceAll(RegExp(r'[^A-Za-z0-9]'), '') +
+            '-q7w3e1'
+      ]
+  ];
+}();
 
 // Every form a canary can travel in.
 final List<String> FORMS = _forms();
 
 List<String> _forms() {
   final out = <String>[];
-  for (final v in CANARY.values) {
+  for (final v in [...CANARY.values, ...RECORDS.map((r) => r[1])]) {
     out.add(v);
     out.add(base64Encode(utf8.encode(v)));
     out.add(Uri.encodeComponent(v));
   }
   out.add(base64Encode(utf8.encode(CANARY['apikey']! + ':' + CANARY['secret']!)));
   return out;
+}
+
+// A sweep's client is in test mode, with the test feature off so the
+// scenario's transport answers.
+Map<String, dynamic> offline(Map<String, dynamic> opts) {
+  final feature = <String, dynamic>{
+    ...(opts['feature'] is Map ? Map<String, dynamic>.from(opts['feature']) : {})
+  };
+  if (hasFeature('test')) {
+    feature['test'] = <String, dynamic>{
+      'active': false,
+      ...(feature['test'] is Map ? Map<String, dynamic>.from(feature['test']) : {})
+    };
+  }
+  return <String, dynamic>{
+    ...opts,
+    'feature': feature,
+    'test': <String, dynamic>{'active': true},
+  };
 }
 
 class Sink {
@@ -300,7 +362,7 @@ VoxgigSolardemoSDK makeSdk(Scenario scenario, List<Sink> sinks,
   final clean = <String, dynamic>{'values': VALUES};
   cleanopts?.forEach((k, v) => clean[k] = v);
 
-  return extendedClient(<String, dynamic>{
+  final opts = <String, dynamic>{
     ...credential(CANARY['apikey'], CANARY['secret']),
     'headers': {'X-Custom-Token': CANARY['header']},
     if (!bare) 'clean': clean,
@@ -310,7 +372,11 @@ VoxgigSolardemoSDK makeSdk(Scenario scenario, List<Sink> sinks,
       'fetcher': (dynamic ctx, dynamic url, dynamic fetchdef) async =>
           scenario.respond(url.toString(), fetchdef),
     },
-  });
+  };
+  for (final record in RECORDS) {
+    place(opts, settingPath(record[0]), record[1]);
+  }
+  return extendedClient(offline(opts));
 }
 
 class _Candidate {
@@ -377,15 +443,18 @@ Future<_Target?> usableOp() async {
   for (final c in CANDIDATES) {
     final filled = <String, dynamic>{for (final p in c.params) p: 'p1'};
     for (final match in [<String, dynamic>{}, filled]) {
-      final plain = VoxgigSolardemoSDK(live(<String, dynamic>{
-        for (final name in config.credential)
-          homeOf('$name'): CANARY[homeOf('$name')] ?? CANARY['apikey'],
-        ...credential(CANARY['apikey'], CANARY['secret']),
+      final given = <String, dynamic>{
         'utility': {
           'fetcher': (dynamic ctx, dynamic url, dynamic fd) async =>
               response(200, {'id': 'i1'}),
         },
-      }));
+      };
+      for (final name in config.credential) {
+        place(given, homeOf('$name'), CANARY[homeOf('$name')] ?? CANARY['apikey']);
+      }
+      credential(CANARY['apikey'], CANARY['secret'])
+          .forEach((key, value) => place(given, key, value));
+      final plain = VoxgigSolardemoSDK(live(offline(given)));
       try {
         await c.run(plain, Map<String, dynamic>.of(match), <String, dynamic>{});
         return _Target(c, match);
@@ -679,6 +748,12 @@ void tests() {
           ' surface(s), ' +
           leaked.length.toString() +
           ' leak(s)');
+      print('clean: ' +
+          RECORDS.length.toString() +
+          ' other credential record(s) carried a canary' +
+          (RECORDS.isEmpty
+              ? ''
+              : ': ' + RECORDS.map((r) => pathOf(r[0])).join(', ')));
 
       equal(0, leaked.length, 'credential leaked through: ' + leaked.join('; '));
 
@@ -732,6 +807,7 @@ void tests() {
         final text = jsonText(err.spec) ?? '';
         ok(
             text.contains(CANARY['apikey']!) ||
+                RECORDS.any((r) => text.contains(r[1])) ||
                 text.contains(base64Encode(
                     utf8.encode(CANARY['apikey']! + ':' + CANARY['secret']!))),
             'the raw spec should carry the credential when clean is off');

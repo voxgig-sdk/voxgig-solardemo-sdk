@@ -6,12 +6,11 @@
 ;; base-utility-map's `:prepare-auth u-prepare-auth` still resolves.
 (in-ns 'sdk.core)
 
-;; This SDK is configured with authentication off, so there is no credential
-;; to place.
-;; HEADER-AUTH remains part of sdk.core's public surface because
-;; feature/secrets reads core/HEADER-AUTH.
+;; The primary scheme's header name, kept for a project's own code.
 (def HEADER-AUTH "authorization")
 
+;; This SDK is configured with authentication off, so there is no credential
+;; to place.
 (defn u-prepare-auth [ctx]
   (let [spec (oget ctx :spec)]
     (if (nil? spec) [nil (ctx-error ctx "auth_no_spec" "Expected context spec property to be defined.")]

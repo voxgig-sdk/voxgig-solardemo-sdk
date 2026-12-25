@@ -375,6 +375,24 @@ fn pipeline_make_request_records_fetchdef_to_ctrl_explain() {
     );
 }
 
+// With no origin in the base, a path that starts with // names a host.
+#[test]
+fn pipeline_make_url_followed_link_is_sent_as_written_and_names_no_host() {
+    let (client, utility) = pl_client(Value::Noval);
+    for (base, path, url) in [
+        ("http://h", "/v1//a", "http://h/v1//a"),
+        ("http://h", "//other.test/a", "http://h//other.test/a"),
+        ("", "//other.test/a", "/other.test/a"),
+    ] {
+        let ctx = pl_ctx(&client, &utility, None);
+        let mut spec = Spec::new(&jo(vec![("base", Value::str(base)), ("path", Value::str(path))]));
+        spec.followed = true;
+        *ctx.spec.borrow_mut() = Some(Rc::new(RefCell::new(spec)));
+        *ctx.result.borrow_mut() = Some(Rc::new(RefCell::new(SdkResult::new(&jo(vec![])))));
+        assert_eq!(utility.make_url(&ctx).ok().as_deref(), Some(url));
+    }
+}
+
 #[test]
 fn pipeline_done_cleaned_explain_keeps_the_body_size_never_a_sensitive_field() {
     let field = "CANARY-PW-j4k8m2n6p0";
@@ -686,8 +704,21 @@ fn pl_auth(prefix: &str) -> Value {
     jo(vec![("prefix", Value::str(prefix))])
 }
 
+// A first set of several schemes places each where the API declares it, and
+// takes no auth.prefix.
+fn pl_several() -> bool {
+    let several = sets().first().is_some_and(|set| matches!(getp(set, "scheme"), Value::List(l) if 1 < l.borrow().len()));
+    if several {
+        println!("SKIP prepare_auth: the first set of this SDK sends several schemes, each placed where the API declares it");
+    }
+    several
+}
+
 #[test]
 fn pipeline_prepare_auth_guards_missing_spec() {
+    if pl_several() {
+        return;
+    }
     let (client, utility) = pl_client(pl_opts(Some("K"), None, pl_auth("")));
     let ctx = pl_ctx(&client, &utility, None);
     *ctx.spec.borrow_mut() = None;
@@ -755,6 +786,9 @@ fn pl_auth_probe(sdkopts: Value) -> Option<PlCred> {
 // A client that signs leaves the credential to the hmac feature, so these
 // cases run on the scheme keyed pins, and skip where the API declares none.
 fn pl_auth_keyed() -> bool {
+    if pl_several() {
+        return false;
+    }
     let found = keyed(&Value::empty_map(), &PLACING).is_some();
     if !found {
         println!("SKIP prepare_auth: {}", UNKEYED);

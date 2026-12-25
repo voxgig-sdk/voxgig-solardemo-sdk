@@ -1,9 +1,11 @@
 // prepare_auth — GENERATED from the model (src/cmp/zig/PrepareAuth_zig.ts),
-// not copied from tm/zig, because WHERE THE CREDENTIAL GOES IS A FACT ABOUT
-// THIS API. apidef resolves the security scheme's `in` and `name` into
-// main.kit.info.security; a template can hold only one answer, and the one it
-// held was an `authorization` header, so an apiKey-in-query API was sent a
-// header it does not read and never sent the query parameter it does.
+// not copied from tm/zig, because an SDK whose authentication the project
+// switched off sends no credential and carries none of the placing code.
+//
+// Each scheme of the client's set is placed as its own entry says: a header,
+// the query or the cookie, under its declared name. A set of one scheme takes
+// the client's auth.name and auth.prefix options, beneath which make_options
+// sets the scheme's own.
 //
 // This function used to live in core/utility.zig. It is re-exported from
 // there (`pub const prepare_auth_util = @import("prepare_auth.zig")...`), so

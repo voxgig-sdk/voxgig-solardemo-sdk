@@ -28,12 +28,12 @@ let canary = [
 let canary_of (k : string) : string = List.assoc k canary
 let mask = "[redacted]"
 
-(* Every form a canary can travel in. *)
-let forms_all : string list =
-  List.concat (List.map (fun (_, v) -> [v; base64_encode v; escurl_s v]) canary)
-  @ [base64_encode (canary_of "credential" ^ ":" ^ canary_of "secret")]
+(* Every form a canary can travel in; each record's canary joins it once found. *)
+let forms_all : string list ref = ref (
+    List.concat (List.map (fun (_, v) -> [v; base64_encode v; escurl_s v]) canary)
+    @ [base64_encode (canary_of "credential" ^ ":" ^ canary_of "secret")])
 
-let leaks (text : string) : string list = List.filter (fun f -> substr_contains text f) forms_all
+let leaks (text : string) : string list = List.filter (fun f -> substr_contains text f) !forms_all
 
 (* The marker a body of bytes carries. *)
 let content = "CANARY-CONTENT-b7n3v9x1c5"
@@ -149,6 +149,24 @@ let offline (opts : value) : value =
 let credential ?(secret = false) (opts : value) : value =
   bound ~key:(canary_of "credential") ?pass:(if secret then Some (canary_of "secret") else None) opts
 
+(* Every other credential record holds a canary of its own, which the client
+ * registers by the record's secret flag, wherever the model moves it. *)
+let records : (string * string) list Lazy.t = lazy (
+  let filled = credential ~secret:true (empty_map ()) in
+  let alnum id = String.concat "" (List.filter_map (fun c -> match c with
+      | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' -> Some (String.make 1 c) | _ -> None)
+      (List.init (String.length id) (String.get id))) in
+  let found = Array.to_list Sdk_option.entries
+              |> List.stable_sort (fun (a : option_entry) (b : option_entry) -> compare a.oe_slot b.oe_slot)
+              |> List.filter (fun (e : option_entry) ->
+                  e.oe_active && e.oe_secret
+                  && (match Sdk_option.walk filled (String.split_on_char '.' (id_home e.oe_id)) with
+                      | Noval -> true | _ -> false))
+              |> List.mapi (fun i (e : option_entry) ->
+                  (e.oe_id, "CANARY-RECORD" ^ string_of_int i ^ "-" ^ alnum e.oe_id ^ "-q7w3e1")) in
+  List.iter (fun (_, v) -> forms_all := !forms_all @ [v; base64_encode v; escurl_s v]) found;
+  found)
+
 (* The values a sweep's client registers. Where the client takes no
  * credential, nothing else registers the credential canary the scenarios
  * quote. *)
@@ -164,14 +182,20 @@ let construct (opts : value) : sdk_client =
     failwith ("clean harness: the client could not be constructed, so nothing was swept: "
               ^ Printexc.to_string e)
 
+(* The set a client of the canary credential uses. *)
+let client_set () : value option =
+  let c = construct (credential ~secret:true (empty_map ())) in
+  let name = getpath_s (at_home (client_options c)) "auth.scheme" in
+  List.find_opt (fun set -> veq (getp set "name") name) (sets ())
+
 (* A signing scheme places no credential in the request: its signature is
  * written on the transport's own copy, which no diagnostic reads. *)
 let signs () : bool =
-  let c = construct (credential ~secret:true (empty_map ())) in
-  let name = getpath_s (at_home (client_options c)) "auth.scheme" in
-  match getp (Sdk_config.make_config ()) "schemes" with
-  | List r -> List.exists (fun s -> getp s "kind" = Str "hmac" && veq (getp s "name") name) !r
-  | _ -> false
+  match client_set () with
+  | Some set ->
+    let members = schemes_of set in
+    members <> [] && List.for_all (fun s -> getp s "kind" = Str "hmac") members
+  | None -> false
 
 (* Every diagnostic feature this SDK ships, on, each with a capturing sink. *)
 let diagnostics (sinks : sinks) : value =
@@ -200,7 +224,10 @@ let make_sdk ?(extra = []) ?(auth = Noval) (sc : scenario) (sinks : sinks)
       ("clean", clean); ("feature", feature);
       ("system", jo [("fetch", fetch)])] in
   (match auth with Map _ -> setp opts "auth" auth | _ -> ());
-  let client = construct (credential ~secret:true opts) in
+  let withcred = credential ~secret:true opts in
+  List.iter (fun (id, v) -> Sdk_option.place withcred (String.split_on_char '.' (id_home id)) (Str v))
+    (Lazy.force records);
+  let client = construct withcred in
   client.cl_features <- client.cl_features @ [capture_feature sinks] @ extra;
   client
 
@@ -446,9 +473,11 @@ let () =
               (match getp ctrl "explain" with Map _ as ex -> explains := (key, ex) :: !explains | _ -> ());
               value_forms sinks "sdk" (client_to_value sdk)) variants) scenarios;
       (* A name given at run time replaces the declared one: the match
-       * leaves out whichever name prepare_auth placed. *)
-      ignore (drive (make_sdk ~auth:(jo [("name", Str "zzcred")]) (List.hd scenarios) sinks [])
-                target (empty_map ()) sinks);
+       * leaves out whichever name prepare_auth placed. A set of several
+       * schemes takes no name. *)
+      if (match client_set () with Some set -> List.length (schemes_of set) | None -> 0) < 2 then
+        ignore (drive (make_sdk ~auth:(jo [("name", Str "zzcred")]) (List.hd scenarios) sinks [])
+                  target (empty_map ()) sinks);
       (* A credential mistyped as a map is rejected by validation, whose
        * message quotes the value it rejected. *)
       (match credential_id () with
@@ -522,6 +551,9 @@ let () =
         failwith ("client_options carries a credential beyond the option the caller set: " ^ heldjson);
       let leaked = List.filter (fun (_, text) -> leaks text <> []) !sinks in
       Printf.printf "clean: swept %d surface(s), %d leak(s)\n%!" (List.length !sinks) (List.length leaked);
+      let paths = List.map (fun (id, _) -> path_of id) (Lazy.force records) in
+      Printf.printf "clean: %d other credential record(s) carried a canary%s\n%!" (List.length paths)
+        (if paths = [] then "" else ": " ^ String.concat ", " paths);
       if leaked <> [] then
         failwith ("credential leaked through: "
                   ^ String.concat "; " (List.map (fun (n, t) -> n ^ " [" ^ String.concat ", " (leaks t) ^ "]") leaked));
@@ -576,6 +608,7 @@ let () =
           let text = jsonify e.err_spec in
           check "the raw spec should carry the credential when clean is off"
             (substr_contains text (canary_of "credential")
+             || List.exists (fun (_, v) -> substr_contains text v) (Lazy.force records)
              || substr_contains text (base64_encode (canary_of "credential" ^ ":" ^ canary_of "secret")))
         end
       | _ -> failwith "the 404 scenario must throw an SDK error")

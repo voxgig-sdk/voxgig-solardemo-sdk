@@ -38,8 +38,37 @@ defmodule VoxgigSolardemo.CleanTest do
 
   # Every form a canary can travel in.
   defp forms_of do
-    Enum.flat_map(Map.values(@canary), fn v -> [v, Base.encode64(v), S.escurl(v)] end) ++
+    canaries = Map.values(@canary) ++ Enum.map(records(), &elem(&1, 1))
+
+    Enum.flat_map(canaries, fn v -> [v, Base.encode64(v), S.escurl(v)] end) ++
       [Base.encode64(@canary.credential <> ":" <> @canary.secret)]
+  end
+
+  # Every other credential record holds a canary of its own, which the client
+  # registers by the record's secret flag, wherever the model moves it.
+  defp records do
+    case :persistent_term.get({__MODULE__, :records}, nil) do
+      nil ->
+        filled = credential(S.jm([]), true)
+
+        found =
+          VoxgigSolardemo.Schema.option()
+          |> Enum.sort_by(fn {_id, entry} -> entry["slot"] end)
+          |> Enum.filter(fn {id, entry} ->
+            entry["active"] == true and entry["secret"] == true and
+              not VoxgigSolardemo.Option.present?(filled, VoxgigSolardemo.Omni.id_home(id))
+          end)
+          |> Enum.with_index()
+          |> Enum.map(fn {{id, _entry}, i} ->
+            {id, "CANARY-RECORD#{i}-" <> String.replace(id, ~r/[^A-Za-z0-9]/, "") <> "-q7w3e1"}
+          end)
+
+        :persistent_term.put({__MODULE__, :records}, found)
+        found
+
+      found ->
+        found
+    end
   end
 
   defp leaks(text), do: Enum.filter(forms_of(), &String.contains?(text, &1))
@@ -222,8 +251,8 @@ defmodule VoxgigSolardemo.CleanTest do
     VoxgigSolardemo.Omni.bound(opts, key: @canary.credential, pass: if(secret, do: @canary.secret))
   end
 
-  # The options the client's scheme binds, its credential's first.
-  defp keys, do: VoxgigSolardemo.Omni.slot_ids(VoxgigSolardemo.Omni.scheme_of())
+  # The options the client's set binds, its credential's first.
+  defp keys, do: VoxgigSolardemo.Omni.set_ids(VoxgigSolardemo.Omni.set_of())
 
   # The values a sweep's client registers. Where the client takes no
   # credential, nothing else registers the credential canary the scenarios quote.
@@ -245,13 +274,15 @@ defmodule VoxgigSolardemo.CleanTest do
   defp signs? do
     sdk = construct(credential(S.jm([]), true))
     name = S.getpath(VoxgigSolardemo.Omni.at_home(VoxgigSolardemo.options(sdk)), "auth.scheme")
-    schemes = S.getprop(S.getprop(VoxgigSolardemo.get_root_ctx(sdk), "config"), "schemes")
 
-    name != nil and S.islist(schemes) and
-      Enum.any?(0..(max(S.size(schemes), 1) - 1), fn i ->
-        sc = S.getelem(schemes, i)
-        S.ismap(sc) and S.getprop(sc, "name") == name and S.getprop(sc, "kind") == "hmac"
-      end)
+    case Enum.find(VoxgigSolardemo.Omni.sets(), &(name != nil and S.getprop(&1, "name") == name)) do
+      nil ->
+        false
+
+      set ->
+        members = VoxgigSolardemo.Omni.schemes_of(set)
+        members != [] and Enum.all?(members, &(S.getprop(&1, "kind") == "hmac"))
+    end
   end
 
   # Every diagnostic feature this SDK ships, switched on with a capturing sink.
@@ -289,7 +320,9 @@ defmodule VoxgigSolardemo.CleanTest do
       ])
 
     if auth != nil, do: S.setprop(opts, "auth", auth)
-    construct(credential(opts, true))
+    withcred = credential(opts, true)
+    Enum.each(records(), fn {id, value} -> S.setpath(withcred, VoxgigSolardemo.Omni.id_home(id), value) end)
+    construct(withcred)
   end
 
   # A fresh struct node of the match, since an operation may keep what it is
@@ -522,9 +555,13 @@ defmodule VoxgigSolardemo.CleanTest do
       end)
 
     # A name given at run time replaces the declared one: the match leaves
-    # out whichever name prepare_auth placed.
+    # out whichever name prepare_auth placed. A set of several schemes takes
+    # no name.
     [{_ok, ok_respond} | _] = scenarios()
-    drive(make_sdk(ok_respond, sinks, [], [], S.jm(["name", "zzcred"])), target, S.jm([]), sinks)
+
+    if length(VoxgigSolardemo.Omni.schemes_of(VoxgigSolardemo.Omni.set_of())) < 2 do
+      drive(make_sdk(ok_respond, sinks, [], [], S.jm(["name", "zzcred"])), target, S.jm([]), sinks)
+    end
 
     # A credential mistyped as a map is rejected by validation, whose message
     # quotes the value it rejected.
@@ -623,6 +660,12 @@ defmodule VoxgigSolardemo.CleanTest do
     leaked = Enum.filter(all, fn s -> leaks(s.text) != [] end)
 
     IO.puts("clean: swept #{length(all)} surface(s), #{length(leaked)} leak(s)")
+    paths = Enum.map(records(), fn {id, _value} -> VoxgigSolardemo.Omni.path_of(id) end)
+
+    IO.puts(
+      "clean: #{length(paths)} other credential record(s) carried a canary" <>
+        if(paths == [], do: "", else: ": " <> Enum.join(paths, ", "))
+    )
 
     assert leaked == [],
            "credential leaked through: " <>
@@ -682,6 +725,7 @@ defmodule VoxgigSolardemo.CleanTest do
       text = S.jsonify(err.spec)
 
       assert String.contains?(text, @canary.credential) or
+               Enum.any?(records(), fn {_id, value} -> String.contains?(text, value) end) or
                String.contains?(text, Base.encode64(@canary.credential <> ":" <> @canary.secret)),
              "the raw spec should carry the credential when clean is off"
     end

@@ -11,13 +11,16 @@ class VoxgigSolardemoOption
     private const DERIVED = [
         'featureorder' => [],
         'testmode' => [],
-        'scheme' => [],
+        'set' => [],
         'allowmethod' => ['derive' => 'allow.method'],
         'allowop' => ['derive' => 'allow.op'],
     ];
 
     // The slot carrying a kind's credential: Basic's `user`, a signing key's `id`.
-    private const CREDENTIAL_SLOT = ['apikey' => 'key', 'bearer' => 'token', 'basic' => 'user', 'hmac' => 'id'];
+    private const CREDENTIAL_SLOT = [
+        'apikey' => 'key', 'bearer' => 'token', 'basic' => 'user', 'hmac' => 'id',
+        'client' => 'token', 'refresh' => 'token',
+    ];
 
     private static ?array $entries = null;
     private static array $derived = [];
@@ -143,7 +146,8 @@ class VoxgigSolardemoOption
     // One predicate for the constructor's credential check and the mark a call carries.
     public static function secretsActive(mixed $ctx): bool
     {
-        return true === self::featureOption($ctx, 'secrets', 'active');
+        return true === self::featureOption($ctx, 'secrets', 'active')
+            || true === self::featureOption($ctx, 'station', 'active');
     }
 
     // A feature's options by the keys its source reads, a dotted key as a member.
@@ -305,18 +309,56 @@ class VoxgigSolardemoOption
         };
     }
 
-    // The scheme the client authenticates with: none where auth is off, the primary by hand.
+    // The client's set of schemes, none where auth is off; `declaredSet` either way.
+    public static function authSet(mixed $ctx): ?array
+    {
+        if (false === self::option($ctx, self::entry('auth.active'))) {
+            return null;
+        }
+        return self::declaredSet($ctx);
+    }
+
+    public static function declaredSet(mixed $ctx): ?array
+    {
+        $set = self::option($ctx, self::derived('set'));
+        if (is_array($set)) {
+            return $set;
+        }
+        $sets = self::prop(is_object($ctx) ? ($ctx->config ?? null) : null, 'sets');
+        return is_array($sets) && is_array($sets[0] ?? null) ? $sets[0] : null;
+    }
+
+    // A credential's value: what the secrets feature resolved, else the option's.
+    public static function heldOption(mixed $ctx, ?string $id): mixed
+    {
+        if (null === $id) {
+            return null;
+        }
+        $client = is_object($ctx) ? ($ctx->client ?? null) : null;
+        $secrets = is_object($client) ? ($client->_secrets ?? null) : null;
+        $held = is_object($secrets) && method_exists($secrets, 'credential') ? $secrets->credential($id) : null;
+        return is_string($held) && '' !== $held ? $held : self::option($ctx, self::entry($id));
+    }
+
+    // Unused here, kept for a project's own code: the set's first scheme, a slot's option.
     public static function authSchemeOf(mixed $ctx): ?array
     {
         if (false === self::option($ctx, self::entry('auth.active'))) {
             return null;
         }
-        $scheme = self::option($ctx, self::derived('scheme'));
-        if (is_array($scheme)) {
-            return $scheme;
-        }
+        return self::declaredSchemeOf($ctx);
+    }
+
+    public static function declaredSchemeOf(mixed $ctx): ?array
+    {
+        $first = self::declaredSet($ctx)['scheme'][0] ?? null;
         $schemes = self::prop(is_object($ctx) ? ($ctx->config ?? null) : null, 'schemes');
-        return is_array($schemes) && is_array($schemes[0] ?? null) ? $schemes[0] : null;
+        foreach (is_array($schemes) ? $schemes : [] as $scheme) {
+            if (is_array($scheme) && is_array($first) && ($first['name'] ?? null) === ($scheme['name'] ?? null)) {
+                return $scheme;
+            }
+        }
+        return is_array($first) ? $first : null;
     }
 
     // The id of the option a slot of a scheme reads; the credential's slot by default.

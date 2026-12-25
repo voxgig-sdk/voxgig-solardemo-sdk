@@ -1,5 +1,25 @@
 # API Information
 
 
-
+main: {
+  kit: {
+    info: {
+      auth: false
+      credential: {
+        none: 12
+        optional: 0
+        required: 0
+        unspecified: 0
+      }
+      description: "The Solar System API."
+      servers: [
+        {
+          url: "http://localhost:8901"
+        }
+      ]
+      title: "Solar System API"
+      version: "1.0.0"
+    }
+  }
+}
 
