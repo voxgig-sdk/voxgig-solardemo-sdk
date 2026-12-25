@@ -31,7 +31,7 @@
     "typescript": ">=6.0",
     "@voxgig/apidef": "~10.1.0",
     "@voxgig/model": "~12.1.2",
-    "@voxgig/sdkgen": "~5.0.0",
+    "@voxgig/sdkgen": "~5.4.0",
     "@voxgig/sdkgen-infrapack": "^0.0.25",
     "@voxgig/sdkgen-langpack": "^0.14.1",
     "@voxgig/util": ">=0.5",
