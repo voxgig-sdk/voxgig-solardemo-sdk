@@ -1,4 +1,4 @@
-// prepare_auth utility (mirrors utility/prepare_auth.rs).
+// prepare_auth utility (mirrors utility/PrepareAuthUtility.ts).
 //
 // GENERATED, not templated - see PrepareAuth_c.
 //

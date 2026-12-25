@@ -57,6 +57,20 @@ for my $v (sort values %CANARY) {
 }
 push @FORMS, MIME::Base64::encode_base64("$CANARY{credential}:$CANARY{secret}", '');
 
+# Every other credential record holds a canary of its own, which the client
+# registers by the record's secret flag, wherever the model moves it.
+my $OPTIONS = VoxgigSolardemoTestRunner::option_table();
+my $FILLING = VoxgigSolardemoTestRunner::credential($CANARY{credential}, $CANARY{secret});
+my @RECORDS = do {
+  my $i = 0;
+  map { [$_, 'CANARY-RECORD' . $i++ . '-' . ($_ =~ s/[^A-Za-z0-9]//gr) . '-q7w3e1'] }
+    grep { $OPTIONS->{$_}{active} && $OPTIONS->{$_}{secret}
+      && !defined VoxgigSolardemoTestRunner::walk($FILLING, VoxgigSolardemoTestRunner::setting_path($_)) } sort keys %$OPTIONS;
+};
+for my $record (@RECORDS) {
+  push @FORMS, $record->[1], MIME::Base64::encode_base64($record->[1], ''), pct($record->[1]);
+}
+
 # The marker a body of bytes carries.
 my $CONTENT = 'CANARY-CONTENT-b7n3v9x1c5';
 
@@ -458,8 +472,8 @@ sub construct {
   return $client;
 }
 
-# The options the client's scheme binds, its credential's first.
-my @KEYS = VoxgigSolardemoTestRunner::slot_ids(VoxgigSolardemoTestRunner::scheme_of());
+# The options the client's set binds, its credential's first.
+my @KEYS = VoxgigSolardemoTestRunner::set_ids(VoxgigSolardemoTestRunner::set_of());
 
 # The values a client registers to mask: with no credential option, the
 # credential canary too, as the scenarios quote it.
@@ -470,9 +484,10 @@ my @VALUES = ($CANARY{value}, @KEYS ? () : $CANARY{credential});
 my $SIGNS = do {
   my $sdk = construct(VoxgigSolardemoTestRunner::credential($CANARY{credential}, $CANARY{secret}));
   my $name = VoxgigSolardemoHelpers::gpath(VoxgigSolardemoTestRunner::at_home($sdk->options()), 'auth.scheme');
-  my ($scheme) = grep { Voxgig::Struct::ismap($_) && defined $name && ($_->{name} // '') eq $name }
-    @{ $sdk->get_root_ctx()->{config}{schemes} // [] };
-  'hmac' eq ((defined $scheme ? $scheme->{kind} : undef) // '');
+  my ($set) = grep { Voxgig::Struct::ismap($_) && defined $name && ($_->{name} // '') eq $name }
+    @{ $sdk->get_root_ctx()->{config}{sets} // [] };
+  my @schemes = defined $set && Voxgig::Struct::islist($set->{scheme}) ? @{ $set->{scheme} } : ();
+  defined $set && !grep { 'hmac' ne ($_->{kind} // '') } @schemes;
 };
 
 # A sink that keeps, in the sinks given, what the named feature hands it.
@@ -513,6 +528,7 @@ sub make_sdk {
       return $respond->($url, $fetchdef);
     } },
   };
+  VoxgigSolardemoTestRunner::place($opts, VoxgigSolardemoTestRunner::setting_path($_->[0]), $_->[1]) for @RECORDS;
   $opts->{auth} = $auth if defined $auth;
   return construct($opts);
 }
@@ -793,9 +809,13 @@ SKIP: {
   }
 
   # A name given at run time replaces the declared one: the match leaves out
-  # whichever name prepare_auth placed.
-  drive(make_sdk($SCENARIOS[0], \@sinks, undef, undef, { 'name' => 'zzcred' }),
-    $target, {}, \@sinks);
+  # whichever name prepare_auth placed. A set of several schemes takes no
+  # name.
+  my $chosen = VoxgigSolardemoTestRunner::set_of() // {};
+  if (scalar(@{ $chosen->{scheme} // [] }) < 2) {
+    drive(make_sdk($SCENARIOS[0], \@sinks, undef, undef, { 'name' => 'zzcred' }),
+      $target, {}, \@sinks);
+  }
 
   # A credential mistyped as a map is rejected by validation, whose message
   # quotes the value it rejected.
@@ -971,6 +991,8 @@ SKIP: {
     map { { 'name' => $_->{name}, 'found' => [ leaks($_->{text}) ] } } @sinks;
 
   note(sprintf('clean: swept %d surface(s), %d leak(s)', scalar(@sinks), scalar(@leaked)));
+  note('clean: ' . scalar(@RECORDS) . ' other credential record(s) carried a canary'
+    . (@RECORDS ? ': ' . join(', ', map { VoxgigSolardemoTestRunner::path_of($_->[0]) } @RECORDS) : ''));
 
   is(scalar(@leaked), 0, 'no credential leaves the SDK in any form')
     or diag('credential leaked through: ' . join('; ',
@@ -1044,8 +1066,8 @@ SKIP: {
     # serialiser prints every field.
     my $text = Voxgig::Struct::stringify($err->{spec});
     my $pair = MIME::Base64::encode_base64("$CANARY{credential}:$CANARY{secret}", '');
-    ok(index($text, $CANARY{credential}) >= 0 || index($text, $pair) >= 0,
-      'the raw spec carries the credential when clean is off');
+    ok(index($text, $CANARY{credential}) >= 0 || (grep { index($text, $_->[1]) >= 0 } @RECORDS)
+      || index($text, $pair) >= 0, 'the raw spec carries the credential when clean is off');
   }
 }
 

@@ -17,8 +17,8 @@ defmodule VoxgigSolardemo.MakeOptions do
   # The options whose type the spec cannot default: lists and integers.
   @typed Enum.filter(O.entries(), &(&1["active"] == true and Map.has_key?(&1, "default")))
 
-  # The secrets feature supplies the credential at the transport, after the
-  # construction check and the auth step.
+  # The secrets and station features supply the credential at the transport,
+  # after the construction check and the auth step.
   def secrets_active(options), do: O.secrets_active?(S.jm(["options", options]))
 
   # Public camelCase option key -> snake_case utility member name, or nil
@@ -124,12 +124,47 @@ defmodule VoxgigSolardemo.MakeOptions do
          not O.present?(opts, testpath),
        do: place(opts, testpath, true)
 
-    feature_defaults(opts, S.getprop(config, "feature"))
+    # The chosen set's auth options and exchange sit beneath the caller's, as
+    # the primary's do. A set of several schemes places each where the API
+    # declares it.
+    {set, by} = auth_set(cleanctx, config, given, opts, cfgopts, sdkname) || {nil, nil}
 
-    # The chosen scheme's auth options sit beneath the caller's, as the primary's do.
-    scheme = auth_scheme(cleanctx, config, given, sdkname)
-    scheme_auth = if scheme != nil, do: S.getprop(scheme, "auth"), else: nil
-    cfgopts = if S.ismap(scheme_auth), do: scheme_auth(cfgopts, scheme_auth), else: cfgopts
+    {config, cfgopts} =
+      if set != nil do
+        setname = S.getprop(set, "name")
+        lone =
+          case O.schemes(set) do
+            [one] -> one
+            _ -> nil
+          end
+
+        placed =
+          if lone == nil, do: Enum.find(@scheme_auth, &(read(given, "auth." <> &1) not in [nil, ""]))
+
+        if placed != nil do
+          refuse(cleanctx, "set_placement",
+            "#{sdkname}: the auth set '#{setname}' places each of its schemes where the API " <>
+              "declares it, so it takes no #{O.path("auth." <> placed)} option")
+        end
+
+        secretname = O.walk(opts, O.feature_path("secrets", "name"))
+
+        if lone == nil and S.getpath(config, "feature.secrets") != nil and is_binary(secretname) and
+             secretname != "" do
+          refuse(cleanctx, "secrets_name",
+            "#{sdkname}: the auth set '#{setname}' asks the secrets feature for each of its " <>
+              "credentials by its option's id, so it takes no " <>
+              "#{O.feature_path("secrets", "name")} option")
+        end
+
+        auth = if lone == nil, do: S.jm([]), else: S.getprop(lone, "auth")
+        cfgopts = if auth != nil, do: scheme_auth(cfgopts, auth), else: cfgopts
+        set_exchange(config, cfgopts, set)
+      else
+        {config, cfgopts}
+      end
+
+    feature_defaults(opts, S.getprop(config, "feature"))
 
     map_utility(ctx, read(opts, "utility"))
 
@@ -261,32 +296,48 @@ defmodule VoxgigSolardemo.MakeOptions do
           if(generated == [], do: "none", else: Enum.join(generated, ", ")))
     end
 
-    # Refused without the credential the scheme needs, unless auth is off,
-    # the client is in test mode, or the secrets feature supplies it later.
+    # Where the project requires its credential, a client is refused without
+    # the chosen set's, unless auth is off, the client is in test mode, or the
+    # secrets or station feature supplies it later. With none chosen, every set
+    # is named.
+    required =
+      Enum.filter(elems(S.getprop(config, "sets")), &(S.ismap(&1) and ids(&1) != []))
+
     credential =
-      H.or_(if(scheme != nil, do: S.getprop(scheme, "credential"), else: nil),
-        S.getprop(config, "credential"))
+      if set != nil,
+        do: Enum.map(ids(set), &O.path/1),
+        else: Enum.filter(elems(S.getprop(config, "credential")), &is_binary/1)
 
     missing =
-      Enum.filter(elems(credential), fn path ->
-        val = if is_binary(path), do: O.walk(opts, path), else: nil
-        is_binary(path) and not (is_binary(val) and val != "")
+      Enum.filter(credential, fn path ->
+        val = O.walk(opts, path)
+        not (is_binary(val) and val != "")
       end)
 
     if missing != [] and not authoff and not testmode and not secrets_active(opts) do
+      words =
+        if by == "first" and length(required) > 1 do
+          "set " <>
+            Enum.map_join(required, ", or ", fn each ->
+              Enum.map_join(ids(each), " and ", &("`" <> O.path(&1) <> "`"))
+            end)
+        else
+          "set the #{Enum.join(missing, " and ")} option#{if length(missing) > 1, do: "s", else: ""}"
+        end
+
       refuse(cleanctx, "auth_required",
-        "#{sdkname}: the API requires a credential: set the #{Enum.join(missing, " and ")} " <>
-          "option#{if length(missing) > 1, do: "s", else: ""}, or, for a client that calls " <>
+        "#{sdkname}: the API requires a credential: #{words}, or, for a client that calls " <>
           "only endpoints needing no credential, set #{O.path("auth.active")} to false")
     end
 
-    if scheme != nil and not authoff do
-      place(opts, O.path("auth.scheme"), S.getprop(scheme, "name"))
+    if set != nil and not authoff do
+      place(opts, O.path("auth.scheme"), S.getprop(set, "name"))
+      signs = Enum.find(O.schemes(set), &("hmac" == S.getprop(&1, "kind")))
 
-      if "hmac" == S.getprop(scheme, "kind") and not testmode and
+      if ids(set) != [] and signs != nil and not testmode and
            true != read(opts, "feature.hmac.active") do
         refuse(cleanctx, "hmac_inactive",
-          "#{sdkname}: the auth scheme '#{S.getprop(scheme, "name")}' signs every request, " <>
+          "#{sdkname}: the auth scheme '#{S.getprop(signs, "name")}' signs every request, " <>
             "and the hmac feature that signs " <>
             if("hmac" in generated,
               do: "is not active: set #{O.feature_path("hmac", "active")}, or",
@@ -346,7 +397,8 @@ defmodule VoxgigSolardemo.MakeOptions do
       O.make_option_table(opts, %{
         "featureorder" => feature_order,
         "testmode" => testmode,
-        "scheme" => if(scheme == nil or authoff, do: nil, else: S.clone(scheme)),
+        # Held in the table, outside the heap.
+        "set" => if(set == nil or authoff, do: nil, else: S.keep(S.clone(set))),
         "allowmethod" => O.allow_set(read(opts, "allow.method")),
         "allowop" => O.allow_set(read(opts, "allow.op"))
       })
@@ -396,24 +448,30 @@ defmodule VoxgigSolardemo.MakeOptions do
     path |> String.split(".") |> Enum.reverse() |> Enum.reduce(value, &"%{\"#{&1}\" => #{&2}}")
   end
 
-  # Sets a value at a path, making the maps on the way; nil is stored as a null.
+  # Sets a value at a path, making the maps absent on the way; nil is stored as
+  # a null. A value on the way that is not a map is left for validation to refuse.
   defp place(map, path, value) do
     {parents, [last]} = Enum.split(String.split(path, "."), -1)
 
     node =
-      Enum.reduce(parents, map, fn key, node ->
+      Enum.reduce_while(parents, map, fn key, node ->
         child = S.getprop(node, key)
 
-        if S.ismap(child) do
-          child
-        else
-          fresh = S.jm([])
-          S.setprop(node, key, fresh)
-          fresh
+        cond do
+          S.ismap(child) ->
+            {:cont, child}
+
+          nil == child ->
+            fresh = S.jm([])
+            S.setprop(node, key, fresh)
+            {:cont, fresh}
+
+          true ->
+            {:halt, nil}
         end
       end)
 
-    S.setprop(node, last, value)
+    if nil != node, do: S.setprop(node, last, value)
   end
 
   defp drop(map, path) do
@@ -453,12 +511,12 @@ defmodule VoxgigSolardemo.MakeOptions do
     out
   end
 
-  # The caller's scheme, else the named server's, else the default server's
-  # where the caller gave no base, else the primary.
-  defp auth_scheme(cleanctx, config, given, sdkname) do
-    schemes = Enum.filter(elems(S.getprop(config, "schemes")), &S.ismap/1)
+  # The set the caller names, else the server in use's, else the first whose
+  # every credential has a value, else the first.
+  defp auth_set(cleanctx, config, given, opts, cfgopts, sdkname) do
+    sets = Enum.filter(elems(S.getprop(config, "sets")), &S.ismap/1)
 
-    if false == read(given, "auth.active") or schemes == [] do
+    if false == read(given, "auth.active") or sets == [] do
       nil
     else
       servers = Enum.filter(elems(S.getprop(config, "servers")), &S.ismap/1)
@@ -472,52 +530,160 @@ defmodule VoxgigSolardemo.MakeOptions do
           true -> nil
         end
 
+      served =
+        cond do
+          server == nil -> nil
+          S.getprop(server, "set") != nil -> S.getprop(server, "set")
+          true -> S.getprop(server, "scheme")
+        end
+
       asked = read(given, "auth.scheme")
+      name = if is_binary(asked) and asked != "", do: asked, else: served
 
-      name =
-        if is_binary(asked) and asked != "",
-          do: asked,
-          else: if(server != nil, do: S.getprop(server, "scheme"), else: nil)
-
-      if not (is_binary(name) and name != "") do
-        List.first(schemes)
+      if is_binary(name) and name != "" do
+        {named_set(cleanctx, sets, name, sdkname), "name"}
       else
-        # A declared name, else a kind exactly one scheme has.
-        kinded = Enum.filter(schemes, &(S.getprop(&1, "kind") == name))
-
-        found =
-          Enum.find(schemes, &(S.getprop(&1, "name") == name)) ||
-            if(length(kinded) == 1, do: hd(kinded), else: nil)
-
-        names = schemes |> Enum.map(&S.getprop(&1, "name")) |> Enum.filter(&(is_binary(&1) and &1 != ""))
-
-        if found == nil and length(kinded) > 1 do
-          refuse(cleanctx, "scheme_ambiguous",
-            "#{sdkname}: the API declares #{length(kinded)} '#{name}' schemes: name one of " <>
-              Enum.map_join(kinded, ", ", &to_string(S.getprop(&1, "name"))))
+        value = fn id ->
+          val = O.walk(opts, O.path(id))
+          val = if val == nil, do: O.walk(cfgopts, O.path(id)), else: val
+          is_binary(val) and val != ""
         end
 
-        if found == nil do
-          refuse(cleanctx, "scheme_unknown",
-            "#{sdkname}: no auth scheme is named '#{name}': the API declares " <>
-              if(names == [], do: "none", else: Enum.join(names, ", ")))
+        case Enum.find(sets, fn set -> Enum.all?(O.schemes(set), &scheme_met(&1, value)) end) do
+          nil -> {hd(sets), "first"}
+          met -> {met, "met"}
         end
-
-        # PrepareAuth places a credential where the primary scheme does, and nowhere else.
-        where = fn w -> if is_binary(w) and w != "", do: w, else: "header" end
-        placed = where.(O.walk(found, "auth.in"))
-        primary = where.(O.walk(hd(schemes), "auth.in"))
-
-        if "hmac" != S.getprop(found, "kind") and placed != primary do
-          refuse(cleanctx, "scheme_placement",
-            "#{sdkname}: the auth scheme '#{name}' sends its credential in the " <>
-              "#{placed}, and this client places one in the #{primary}")
-        end
-
-        found
       end
     end
   end
+
+  # A scheme has what it sends with: every slot's credential, or for a kind
+  # that buys its token, the token or what buys one.
+  defp scheme_met(scheme, value) do
+    slot = H.or_(S.getprop(scheme, "slot"), S.jm([]))
+    has = fn key -> is_binary(S.getprop(slot, key)) and value.(S.getprop(slot, key)) end
+
+    case S.getprop(scheme, "kind") do
+      "client" -> has.("token") or (has.("id") and has.("secret"))
+      "refresh" -> has.("token") or has.("refresh")
+      _ -> Enum.all?(H.entries(slot), fn {_key, id} -> is_binary(id) and value.(id) end)
+    end
+  end
+
+  # A set by its name, its schemes' names joined by + in any order, else the
+  # set a declared scheme, or a kind only one scheme has, is sent alone in.
+  defp named_set(cleanctx, sets, name, sdkname) do
+    key = fn n -> n |> to_string() |> String.split("+") |> Enum.sort() |> Enum.join("+") end
+    found = Enum.find(sets, &(key.(name) == key.(S.getprop(&1, "name"))))
+
+    if found != nil do
+      found
+    else
+      schemes = Enum.flat_map(sets, &O.schemes/1)
+
+      kinded =
+        schemes
+        |> Enum.filter(&(S.getprop(&1, "kind") == name))
+        |> Enum.map(&S.getprop(&1, "name"))
+        |> Enum.uniq()
+
+      scheme =
+        cond do
+          Enum.any?(schemes, &(S.getprop(&1, "name") == name)) -> name
+          length(kinded) == 1 -> hd(kinded)
+          true -> nil
+        end
+
+      holding = fn names ->
+        sets
+        |> Enum.filter(fn set -> Enum.any?(O.schemes(set), &(S.getprop(&1, "name") in names)) end)
+        |> Enum.map(&S.getprop(&1, "name"))
+      end
+
+      alone =
+        scheme != nil and
+          Enum.find(sets, fn set ->
+            match?([_], O.schemes(set)) and S.getprop(hd(O.schemes(set)), "name") == scheme
+          end)
+
+      cond do
+        alone ->
+          alone
+
+        scheme != nil ->
+          sending = holding.([scheme])
+
+          refuse(cleanctx, "scheme_unknown",
+            "#{sdkname}: no set sends the auth scheme '#{scheme}' alone: name " <>
+              if(length(sending) == 1, do: "the set ", else: "one of the sets ") <>
+              Enum.map_join(sending, ", ", &"'#{&1}'"))
+
+        length(kinded) > 1 ->
+          refuse(cleanctx, "scheme_ambiguous",
+            "#{sdkname}: the API declares #{length(kinded)} '#{name}' schemes: name one of " <>
+              Enum.join(holding.(kinded), ", "))
+
+        true ->
+          names = sets |> Enum.map(&S.getprop(&1, "name")) |> Enum.reject(&(&1 in [nil, ""]))
+
+          refuse(cleanctx, "scheme_unknown",
+            "#{sdkname}: no auth scheme is named '#{name}': the API declares " <>
+              if(names == [], do: "none", else: Enum.join(names, ", ")))
+      end
+    end
+  end
+
+  # The chosen set's exchange in the feature's options, where the model's hold
+  # the primary's. A key bound to an option of its own goes to that option.
+  # The config is shared by every client, so what changes is a copy.
+  defp set_exchange(config, cfgopts, set) do
+    scheme = O.schemes(set) |> Enum.find(&S.ismap(S.getprop(&1, "exchange")))
+    exchange = if scheme != nil, do: S.getprop(scheme, "exchange")
+    secrets = S.getpath(config, "feature.secrets")
+    fopts = S.getprop(secrets, "options")
+
+    if exchange == nil or not S.ismap(fopts) do
+      {config, cfgopts}
+    else
+      block = O.feature_path("secrets", "exchange")
+      own = S.jm([])
+
+      placed =
+        Enum.reduce(H.entries(exchange), cfgopts, fn {key, val}, placed ->
+          bound = if key == "scope", do: O.walk(scheme, "slot.scope")
+          at = if is_binary(bound), do: O.path(bound), else: O.feature_path("secrets", "exchange." <> key)
+
+          if block <> "." <> key == at do
+            S.setprop(own, key, S.clone(val))
+            placed
+          else
+            placed = if placed == cfgopts, do: S.clone(cfgopts), else: placed
+            place(placed, at, S.clone(val))
+            placed
+          end
+        end)
+
+      beneath = S.getprop(fopts, "exchange")
+      options = shallow(fopts)
+      S.setprop(options, "exchange", overlay(S.clone(if(S.ismap(beneath), do: beneath, else: S.jm([]))), own))
+      copy = shallow(secrets)
+      S.setprop(copy, "options", options)
+      feature = shallow(S.getprop(config, "feature"))
+      S.setprop(feature, "secrets", copy)
+      out = shallow(config)
+      S.setprop(out, "feature", feature)
+      {out, placed}
+    end
+  end
+
+  defp shallow(node) do
+    out = S.jm([])
+    Enum.each(H.entries(node), fn {k, v} -> S.setprop(out, k, v) end)
+    out
+  end
+
+  # The ids of the options a set's credential is read from.
+  defp ids(set), do: Enum.filter(elems(S.getprop(set, "credential")), &is_binary/1)
 
   defp elems(v) do
     if S.islist(v) and S.size(v) > 0,

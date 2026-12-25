@@ -1,6 +1,6 @@
 // VoxgigSolardemo SDK utility: prepareAuth - place the API credential.
 //
-// GENERATED, not templated: WHERE the credential goes - header, query or
+// GENERATED, not templated: WHERE each credential goes - header, query or
 // cookie, and under what name - is a fact about THIS API, and tm/ can only
 // hold one answer. Extracted from utility/Prepare.swift, which keeps the
 // seven prepare* functions that do not depend on the model. Bound by

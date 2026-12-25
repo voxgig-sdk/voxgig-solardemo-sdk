@@ -454,7 +454,7 @@ func (e *MoonEntity) Create(reqdata map[string]any, ctrl map[string]any) (any, e
 // MoonCreateData and returns an Moon. It delegates to the untyped
 // Create (identical runtime) and converts at the typed boundary.
 func (e *MoonEntity) CreateTyped(reqdata MoonCreateData, ctrl map[string]any) (Moon, error) {
-	res, err := e.Create(asMap(reqdata), ctrl)
+	res, err := e.Create(asData(reqdata), ctrl)
 	if err != nil {
 		return Moon{}, err
 	}
@@ -493,7 +493,7 @@ func (e *MoonEntity) Update(reqdata map[string]any, ctrl map[string]any) (any, e
 // MoonUpdateData and returns an Moon. It delegates to the untyped
 // Update (identical runtime) and converts at the typed boundary.
 func (e *MoonEntity) UpdateTyped(reqdata MoonUpdateData, ctrl map[string]any) (Moon, error) {
-	res, err := e.Update(asMap(reqdata), ctrl)
+	res, err := e.Update(asData(reqdata), ctrl)
 	if err != nil {
 		return Moon{}, err
 	}

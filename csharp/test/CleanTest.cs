@@ -33,8 +33,8 @@ public class CleanTest
     private const string CanaryHeader = "CANARY-HEADER-z1x4c7v0b3";
     private const string CanaryValue = "CANARY-VALUE-n5m8b2v9c4";
 
-    // The options the client's scheme binds, its credential's first.
-    private static readonly List<string> Keys = TestRunner.SlotIds(TestRunner.SchemeOf());
+    // The options the client's set binds, its credential's first.
+    private static readonly List<string> Keys = TestRunner.SetIds(TestRunner.SetOf());
 
     // The values a sweep's client registers. Where the client takes no
     // credential, nothing else registers the credential canary the scenarios quote.
@@ -50,6 +50,19 @@ public class CleanTest
         _out = output;
     }
 
+    // Every other credential record holds a canary of its own, which the client
+    // registers by the record's secret flag, wherever the model moves it.
+    private static readonly List<string> FilledIds = SdkSchema.Option.Keys
+        .Where(id => null != SdkOption.Walk(TestRunner.Credential(CanaryCredential, CanarySecret),
+            TestRunner.SettingPath(id)))
+        .ToList();
+
+    private static readonly List<(string Id, string Value)> Records = SdkSchema.Option
+        .Where(kv => kv.Value.Active && kv.Value.Secret && !FilledIds.Contains(kv.Key))
+        .Select((kv, i) => (kv.Key,
+            "CANARY-RECORD" + i + "-" + Regex.Replace(kv.Key, "[^A-Za-z0-9]", "") + "-q7w3e1"))
+        .ToList();
+
     // Every form a canary can travel in.
     private static readonly List<string> Forms = BuildForms();
 
@@ -63,6 +76,12 @@ public class CleanTest
             forms.Add(Uri.EscapeDataString(v));
         }
         forms.Add(Convert.ToBase64String(Encoding.UTF8.GetBytes(CanaryCredential + ":" + CanarySecret)));
+        foreach (var (_, v) in Records)
+        {
+            forms.Add(v);
+            forms.Add(Convert.ToBase64String(Encoding.UTF8.GetBytes(v)));
+            forms.Add(Uri.EscapeDataString(v));
+        }
         return forms;
     }
 
@@ -429,10 +448,10 @@ public class CleanTest
     {
         var sdk = Construct(TestRunner.Credential(CanaryCredential, CanarySecret));
         var name = StructUtils.GetPath(TestRunner.AtHome(sdk.Options()), StructUtils.Jt("auth", "scheme"));
-        var schemes = StructUtils.GetProp(sdk.GetRootCtx().Config, "schemes") as System.Collections.IList;
-        return "hmac".Equals(schemes?.Cast<object?>()
-            .FirstOrDefault(s => null != name && name.Equals(StructUtils.GetProp(s, "name"))) is { } scheme
-            ? StructUtils.GetProp(scheme, "kind") : null);
+        var sets = StructUtils.GetProp(sdk.GetRootCtx().Config, "sets") as System.Collections.IList;
+        var set = sets?.Cast<object?>()
+            .FirstOrDefault(s => null != name && name.Equals(StructUtils.GetProp(s, "name")));
+        return null != set && SdkOption.SetSchemes(set).All(s => "hmac".Equals(s.GetValueOrDefault("kind")));
     });
 
     // Every diagnostic feature this SDK ships, on, each with a capturing sink.
@@ -505,6 +524,10 @@ public class CleanTest
         }
 
         var opts = TestRunner.Credential(CanaryCredential, CanarySecret);
+        foreach (var (id, value) in Records)
+        {
+            TestRunner.Place(opts, TestRunner.SettingPath(id), value);
+        }
         opts["headers"] = new Dictionary<string, object?> { ["X-Custom-Token"] = CanaryHeader };
         opts["clean"] = clean;
         opts["feature"] = feature;
@@ -756,9 +779,13 @@ public class CleanTest
         }
 
         // A name given at run time replaces the declared one: the match leaves
-        // out whichever name PrepareAuth placed.
-        Drive(MakeSdk(Scenarios[0], sinks, auth: new Dictionary<string, object?> { ["name"] = "zzcred" }),
-            target, new Dictionary<string, object?>(), sinks);
+        // out whichever name PrepareAuth placed. A set of several schemes
+        // takes no name.
+        if (SdkOption.SetSchemes(TestRunner.SetOf()).Count < 2)
+        {
+            Drive(MakeSdk(Scenarios[0], sinks, auth: new Dictionary<string, object?> { ["name"] = "zzcred" }),
+                target, new Dictionary<string, object?>(), sinks);
+        }
 
         // A credential mistyped as a map is rejected by validation, whose
         // message quotes the value it rejected.
@@ -862,6 +889,8 @@ public class CleanTest
             .ToList();
 
         Report("clean: swept " + sinks.Count + " surface(s), " + leaked.Count + " leak(s)");
+        Report("clean: " + Records.Count + " other credential record(s) carried a canary" +
+            (0 == Records.Count ? "" : ": " + string.Join(", ", Records.Select(r => TestRunner.PathOf(r.Id)))));
 
         Assert.True(0 == leaked.Count, "credential leaked through: " +
             string.Join("; ", leaked.Select(l => l.Name + " [" + string.Join(", ", l.Found) + "]")));
@@ -930,7 +959,7 @@ public class CleanTest
         if (!AuthSuppressed && !Signs.Value)
         {
             var text = Render((err as VoxgigSolardemoError)?.SpecVal);
-            Assert.True(text.Contains(CanaryCredential) ||
+            Assert.True(text.Contains(CanaryCredential) || Records.Any(r => text.Contains(r.Value)) ||
                 text.Contains(Convert.ToBase64String(Encoding.UTF8.GetBytes(CanaryCredential + ":" + CanarySecret))),
                 "the raw spec should carry the credential when clean is off");
         }

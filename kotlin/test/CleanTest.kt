@@ -81,8 +81,8 @@ class CleanTest {
   private val canaryHeader = "CANARY-HEADER-z1x4c7v0b3"
   private val canaryValue = "CANARY-VALUE-n5m8b2v9c4"
 
-  // The options the client's scheme binds, its credential's first.
-  private val keys: List<String> = RunnerSupport.slotIds(RunnerSupport.schemeOf())
+  // The options the client's set binds, its credential's first.
+  private val keys: List<String> = RunnerSupport.setIds(RunnerSupport.setOf())
 
   // The values a sweep's client registers. Where the client takes no
   // credential, nothing else registers the credential canary the scenarios quote.
@@ -97,10 +97,20 @@ class CleanTest {
   private fun b64(s: String): String =
     Base64.getEncoder().encodeToString(s.toByteArray(StandardCharsets.UTF_8))
 
+  // Every other credential record holds a canary of its own, which the client
+  // registers by the record's secret flag, wherever the model moves it.
+  private val filled: List<String> = Option.OPTION.keys
+    .filter { null != Option.walk(RunnerSupport.credential(canaryCredential, canarySecret),
+      RunnerSupport.settingPath(it)) }
+
+  private val records: List<Pair<String, String>> = Option.OPTION.entries
+    .filter { it.value.active && it.value.secret && it.key !in filled }
+    .mapIndexed { i, e -> e.key to "CANARY-RECORD$i-" + e.key.replace(Regex("[^A-Za-z0-9]"), "") + "-q7w3e1" }
+
   // Every form a canary can travel in.
   private val forms: List<String> = run {
     val out = mutableListOf<String>()
-    for (v in listOf(canaryCredential, canarySecret, canaryHeader, canaryValue)) {
+    for (v in listOf(canaryCredential, canarySecret, canaryHeader, canaryValue) + records.map { it.second }) {
       out.add(v)
       out.add(b64(v))
       out.add(URLEncoder.encode(v, StandardCharsets.UTF_8))
@@ -355,7 +365,12 @@ class CleanTest {
 
   // A signing scheme places no credential in the request: its signature is
   // written on the transport's own copy, which no diagnostic reads.
-  private val signs: Boolean by lazy { RunnerSupport.signs(linkedMapOf()) }
+  private val signs: Boolean by lazy {
+    val sdk = construct(RunnerSupport.credential(canaryCredential, canarySecret))
+    val name = Option.walk(RunnerSupport.atHome(sdk.options()), "auth.scheme")
+    val set = RunnerSupport.sets().firstOrNull { null != name && name == it["name"] }
+    null != set && Option.setSchemes(set).all { "hmac" == it["kind"] }
+  }
 
   // Every diagnostic feature this SDK ships, each with a capturing sink.
   private fun diagnostics(sinks: MutableList<Sink>): MutableMap<String, Any?> {
@@ -406,6 +421,7 @@ class CleanTest {
       { _, url, fetchdef -> scenario.respond(url, fetchdef) }
 
     val opts = RunnerSupport.credential(canaryCredential, canarySecret)
+    for ((id, value) in records) RunnerSupport.place(opts, RunnerSupport.settingPath(id), value)
     opts["headers"] = linkedMapOf<String, Any?>("X-Custom-Token" to canaryHeader)
     opts["clean"] = clean
     opts["feature"] = feature
@@ -894,9 +910,12 @@ class CleanTest {
     }
 
     // A name given at run time replaces the declared one: the match leaves
-    // out whichever name prepareAuth placed.
-    drive(makeSdk(scenarios[0], sinks, null, auth = linkedMapOf<String, Any?>("name" to "zzcred")),
-      target, null, sinks)
+    // out whichever name prepareAuth placed. A set of several schemes takes
+    // no name.
+    if (Option.setSchemes(RunnerSupport.setOf()).size < 2) {
+      drive(makeSdk(scenarios[0], sinks, null, auth = linkedMapOf<String, Any?>("name" to "zzcred")),
+        target, null, sinks)
+    }
 
     // No clean option at all: the schema defaults still apply.
     val bareFetch: (Context, String, MutableMap<String, Any?>) -> Any? =
@@ -986,6 +1005,8 @@ class CleanTest {
       .filter { it.second.isNotEmpty() }
 
     println("clean: swept " + sinks.size + " surface(s), " + leaked.size + " leak(s)")
+    println("clean: " + records.size + " other credential record(s) carried a canary" +
+      (if (records.isEmpty()) "" else ": " + records.joinToString(", ") { RunnerSupport.pathOf(it.first) }))
 
     assertEquals(0, leaked.size, "credential leaked through: " +
       leaked.joinToString("; ") { it.first + " [" + it.second.joinToString(", ") + "]" })
@@ -1042,7 +1063,8 @@ class CleanTest {
 
     if (!authSuppressed && !signs) {
       val text = Struct.jsonify(plain((err as? SdkError)?.spec))
-      assertTrue(text.contains(canaryCredential) || text.contains(b64(canaryCredential + ":" + canarySecret)),
+      assertTrue(text.contains(canaryCredential) || records.any { text.contains(it.second) } ||
+        text.contains(b64(canaryCredential + ":" + canarySecret)),
         "the raw spec should carry the credential when clean is off")
     }
   }

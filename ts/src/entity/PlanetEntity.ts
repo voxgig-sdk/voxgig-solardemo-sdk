@@ -20,6 +20,7 @@ import type {
   PlanetLoadMatch,
   PlanetListMatch,
   PlanetCreateData,
+  PlanetCreateAction,
   PlanetUpdateData,
   PlanetRemoveMatch,
 } from '../VoxgigSolardemoTypes'
@@ -303,7 +304,7 @@ class PlanetEntity extends VoxgigSolardemoEntityBase<Planet, PlanetMatch> {
 
 
 
-  async create(this: any, reqdata?: PlanetCreateData, ctrl?: Control): Promise<PlanetEntity> {
+  async create(this: any, reqdata?: PlanetCreateData | PlanetCreateAction, ctrl?: Control): Promise<PlanetEntity> {
 
     const utility = this._utility
     const {

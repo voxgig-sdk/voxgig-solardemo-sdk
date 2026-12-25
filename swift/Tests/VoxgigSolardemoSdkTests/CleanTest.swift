@@ -20,8 +20,8 @@ private let canaryHeader = "CANARY-HEADER-z1x4c7v0b3"
 private let canaryValue = "CANARY-VALUE-n5m8b2v9c4"
 private let canaryConfig = "CANARY-CONFIG-h6j3k8l2m5"
 
-// The options the client's scheme binds, its credential's first.
-private let KEYS: [String] = SdkRunner.slotIds(SdkRunner.schemeOf())
+// The options the client's set binds, its credential's first.
+private let KEYS: [String] = SdkRunner.setIds(SdkRunner.setOf())
 
 // The values a sweep's client registers. Where the client takes no
 // credential, nothing else registers the credential canary the scenarios quote.
@@ -39,6 +39,24 @@ private func percent(_ s: String) -> String {
   s.addingPercentEncoding(withAllowedCharacters: unreserved) ?? s
 }
 
+// Every other credential record holds a canary of its own, which the client
+// registers by the record's secret flag, wherever the model moves it.
+private let FILLED: [String] = {
+  let given = Value.map(SdkRunner.credential(.string(canaryCredential), .string(canarySecret)))
+  return OPTION_ENTRIES.map { $0.id }.filter { !optionWalk(given, SdkRunner.settingPath($0)).isNoval }
+}()
+
+// A record's canary: its place among them, and its id's letters and digits.
+private func recordCanary(_ index: Int, _ id: String) -> String {
+  let token = id.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+  return "CANARY-RECORD\(index)-\(token)-q7w3e1"
+}
+
+private let RECORDS: [(id: String, value: String)] = OPTION_ENTRIES
+  .filter { $0.active && $0.secret && !FILLED.contains($0.id) }
+  .enumerated()
+  .map { (id: $0.element.id, value: recordCanary($0.offset, $0.element.id)) }
+
 // Every form a canary can travel in.
 private let forms: [String] = {
   var out: [String] = []
@@ -48,6 +66,11 @@ private let forms: [String] = {
     out.append(percent(v))
   }
   out.append(base64(canaryCredential + ":" + canarySecret))
+  for record in RECORDS {
+    out.append(record.value)
+    out.append(base64(record.value))
+    out.append(percent(record.value))
+  }
   return out
 }()
 
@@ -348,10 +371,16 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     return out
   }
 
-  // A signing scheme places no credential in the request: its signature is
-  // written on the transport's own copy, which no diagnostic reads.
+  // A set that only signs places no credential in the request: its signature
+  // is written on the transport's own copy, which no diagnostic reads.
+  static let signing: Bool = {
+    let given = SdkRunner.credential(.string(canaryCredential), .string(canarySecret))
+    let schemes = setSchemes(SdkRunner.setOf(given)?.asMap)
+    return !schemes.isEmpty && schemes.allSatisfy { "hmac" == gp($0, "kind").asString }
+  }()
+
   static func signs() -> Bool {
-    SdkRunner.signs(nil)
+    signing
   }
 
   // Every diagnostic feature this SDK ships, each with a capturing sink.
@@ -400,6 +429,9 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     let fetch: FetcherFunc = { _, url, fetchdef in try scenario.respond(url, fetchdef) }
 
     let opts = SdkRunner.credential(.string(canaryCredential), .string(canarySecret))
+    for record in RECORDS {
+      SdkRunner.place(opts, SdkRunner.settingPath(record.id), .string(record.value))
+    }
     opts.entries["headers"] = .map(vm(("X-Custom-Token", .string(canaryHeader))))
     opts.entries["clean"] = .map(clean)
     opts.entries["feature"] = .map(feature)
@@ -744,10 +776,13 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
     }
 
     // A name given at run time replaces the declared one: the match leaves
-    // out whichever name prepareAuth placed.
-    _ = try VoxgigSolardemoCleanTest.drive(
-      VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[0], box, auth: vm(("name", .string("zzcred")))),
-      target, VMap(), box)
+    // out whichever name prepareAuth placed. A set of several schemes takes
+    // no name.
+    if setSchemes(SdkRunner.setOf()?.asMap).count < 2 {
+      _ = try VoxgigSolardemoCleanTest.drive(
+        VoxgigSolardemoCleanTest.makeSdk(VoxgigSolardemoCleanTest.scenarios[0], box, auth: vm(("name", .string("zzcred")))),
+        target, VMap(), box)
+    }
 
     // A credential mistyped as a map is refused by validation, whose message
     // quotes the value it refused; with and without a clean block.
@@ -862,6 +897,8 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
       .filter { !$0.found.isEmpty }
 
     print("clean: swept \(box.sinks.count) surface(s), \(leaked.count) leak(s)")
+    print("clean: \(RECORDS.count) other credential record(s) carried a canary"
+      + (RECORDS.isEmpty ? "" : ": " + RECORDS.map { SdkRunner.pathOf($0.id) }.joined(separator: ", ")))
 
     XCTAssertEqual(leaked.count, 0, "credential leaked through: " +
       leaked.map { $0.name + " [" + $0.found.joined(separator: ", ") + "]" }.joined(separator: "; "))
@@ -923,7 +960,8 @@ final class VoxgigSolardemoCleanTest: XCTestCase {
 
     if !authSuppressed, !VoxgigSolardemoCleanTest.signs(), let e = err as? VoxgigSolardemoError {
       let text = render(e.specVal)
-      XCTAssertTrue(text.contains(canaryCredential) || text.contains(base64(canaryCredential + ":" + canarySecret)),
+      XCTAssertTrue(text.contains(canaryCredential) || RECORDS.contains { text.contains($0.value) }
+        || text.contains(base64(canaryCredential + ":" + canarySecret)),
         "the raw spec should carry the credential when clean is off")
     }
   }

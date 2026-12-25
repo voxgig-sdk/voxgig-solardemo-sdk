@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <memory>
+#include <set>
 #include <type_traits>
 
 #include "harness.hpp"
@@ -154,6 +155,7 @@ static void credential_refusals() {
     refusedWith(holding(ids, {"k1", ""}), "auth_required", rest);
   }
   refusedWith(vmap({{"feature", vmap({{"secrets", active(false)}})}}), "auth_required", "");
+  refusedWith(vmap({{"feature", vmap({{"station", active(false)}})}}), "auth_required", "");
 }
 
 static void exemptions() {
@@ -162,6 +164,26 @@ static void exemptions() {
   constructs(vmap({{"test", active(true)}}), "the test option constructs");
   constructs(vmap({{"feature", vmap({{"test", active(true)}})}}), "the test feature constructs");
   constructs(vmap({{"feature", vmap({{"secrets", active(true)}})}}), "the secrets feature constructs");
+}
+
+// Station places the credential at the transport, as secrets does. This port
+// has no extend option, so only a generated station can be active.
+static void station_exemption() {
+  if (probeIds().empty()) {
+    std::cout << "station: skipped, this SDK takes no credential\n";
+    return;
+  }
+  auto stationed = []() {
+    Value config = constructConfig();
+    sdktest::placeAt(config, "feature.station", vmap(), true);
+    return config;
+  };
+  SdkErrorPtr err = refusalIn(stationed(), vmap({{"feature", vmap({{"station", active(true)}})}}));
+  ASSERT_FALSE((bool)err, "a generated station constructs: " + (err ? err->msg : std::string()));
+  err = refusalIn(stationed(), vmap({{"feature", vmap({{"station", active(false)}})}}));
+  ASSERT_TRUE((bool)err && "auth_required" == err->code, "a generated station off is no exemption");
+  refusedWith(vmap({{"feature", vmap({{"station", active(true)}})}}), "feature_unknown",
+    "no feature is named 'station'");
 }
 
 // An invalid option is refused with the struct port's own validation message,
@@ -334,10 +356,46 @@ static bool queryHas(const std::string& url, const std::string& name) {
   return false;
 }
 
-// Whether the config sets a credential at an option the first scheme binds.
+// Whether the config sets a credential at an option the first set binds.
 static bool keyedConfig(const Value& options) {
-  for (const std::string& id : sdktest::slotIds(sdktest::primary())) {
+  for (const std::string& id : sdktest::bound()) {
     if (!textOf(at(options, id)).empty()) return true;
+  }
+  return false;
+}
+
+// The ids a node lists under a key.
+static std::vector<std::string> idsOf(const Value& node, const std::string& key) {
+  std::vector<std::string> out;
+  Value list = getp(node, key);
+  if (list.is_list()) {
+    for (const Value& id : *list.as_list()) out.push_back(textOf(id));
+  }
+  return out;
+}
+
+// What the first set is refused without, or the options that set it, by path.
+static std::vector<std::string> firstNamed(const std::string& key) {
+  std::vector<Value> all = sdktest::sets();
+  std::vector<std::string> out;
+  if (!all.empty()) {
+    for (const std::string& id : idsOf(all[0], "needs" == key ? "option" : "credential")) {
+      out.push_back(util::optionPath(id));
+    }
+    return out;
+  }
+  std::vector<Value> schemes = sdktest::schemes();
+  Value scheme = schemes.empty() ? Value::undef() : schemes[0];
+  return idsOf(getp(scheme, key).is_list() ? scheme : makeConfig(), key);
+}
+
+// Whether the first set signs, which the hmac feature does.
+static bool firstSigns() {
+  std::vector<Value> all = sdktest::sets();
+  std::vector<Value> held = all.empty() ? sdktest::schemes() : sdktest::setSchemes(all[0]);
+  if (all.empty() && 1 < held.size()) held.resize(1);
+  for (const Value& scheme : held) {
+    if ("hmac" == textOf(getp(scheme, "kind"))) return true;
   }
   return false;
 }
@@ -349,11 +407,18 @@ static void keyless() {
   int fails = sdktest::fails();
   Value config = makeConfig();
   Value options = sdktest::atHome(getp(config, "options"));
-  Value schemes = getp(config, "schemes");
-  Value scheme = schemes.is_list() && !schemes.as_list()->empty() ? (*schemes.as_list())[0] : Value::undef();
-  Value credential = getp(scheme, "credential").is_list() ? getp(scheme, "credential") : getp(config, "credential");
-  Value auth = getp(scheme, "auth").is_map() ? getp(scheme, "auth") : getp(options, "auth");
-  if ("hmac" == textOf(getp(scheme, "kind"))) {
+  std::vector<std::string> names = firstNamed("credential");
+  // The schemes of the first set that place a credential.
+  std::vector<Value> placing;
+  std::vector<Value> all = sdktest::sets();
+  if (all.empty()) {
+    placing.push_back(vmap({{"auth", getp(options, "auth")}}));
+  } else {
+    for (const Value& scheme : sdktest::setSchemes(all[0])) {
+      if ("hmac" != textOf(getp(scheme, "kind"))) placing.push_back(scheme);
+    }
+  }
+  if (firstSigns()) {
     std::cout << "keyless: skipped, the first scheme signs, which the hmac feature does\n";
     return;
   }
@@ -375,10 +440,6 @@ static void keyless() {
   Value opts = sdktest::atPath(vmap({{"base", Value(KEYLESS_BASE)},
                                      {"system", vmap({{"fetch", Value(fetch)}})}}));
 
-  std::vector<std::string> names;
-  if (credential.is_list()) {
-    for (const Value& name : *credential.as_list()) names.push_back(textOf(name));
-  }
   if (!names.empty()) {
     SdkErrorPtr err;
     try {
@@ -409,17 +470,22 @@ static void keyless() {
   if (1 != sent->size()) return;
 
   const KeylessRequest& request = (*sent)[0];
-  std::string name = textOf(getp(auth, "name"));
-  std::string where = textOf(getp(auth, "in"));
-  if (where.empty()) where = "header";
-  for (const auto& header : request.headers) {
-    bool credential_header = "authorization" == header.first || "cookie" == header.first ||
-                             ("header" == where && !name.empty() && lower(name) == header.first);
-    ASSERT_FALSE(credential_header, "keyless: the header " + header.first + " was sent");
-    ASSERT_FALSE(prefixed(header.second), "keyless: the header " + header.first + " carries a credential");
+  for (const Value& scheme : placing) {
+    Value auth = getp(scheme, "auth");
+    std::string name = textOf(getp(auth, "name"));
+    std::string where = textOf(getp(auth, "in"));
+    if (where.empty()) where = "header";
+    for (const auto& header : request.headers) {
+      bool credential_header = "authorization" == header.first || "cookie" == header.first ||
+                               ("header" == where && !name.empty() && lower(name) == header.first);
+      ASSERT_FALSE(credential_header, "keyless: the header " + header.first + " was sent");
+    }
+    if ("query" == where && !name.empty()) {
+      ASSERT_FALSE(queryHas(request.url, name), "keyless: the credential parameter was sent: " + request.url);
+    }
   }
-  if ("query" == where && !name.empty()) {
-    ASSERT_FALSE(queryHas(request.url, name), "keyless: the credential parameter was sent: " + request.url);
+  for (const auto& header : request.headers) {
+    ASSERT_FALSE(prefixed(header.second), "keyless: the header " + header.first + " carries a credential");
   }
   if (fails == sdktest::fails()) std::cout << "keyless: sent 1 request, no credential\n";
 }
@@ -432,19 +498,9 @@ static void keyless_401() {
   int fails = sdktest::fails();
   Value config = makeConfig();
   Value options = sdktest::atHome(getp(config, "options"));
-  Value schemes = getp(config, "schemes");
-  Value scheme = schemes.is_list() && !schemes.as_list()->empty() ? (*schemes.as_list())[0] : Value::undef();
-  auto listed = [&](const std::string& key) {
-    Value list = getp(scheme, key).is_list() ? getp(scheme, key) : getp(config, key);
-    std::vector<std::string> out;
-    if (list.is_list()) {
-      for (const Value& name : *list.as_list()) out.push_back(textOf(name));
-    }
-    return out;
-  };
-  std::vector<std::string> credential = listed("credential");
-  std::vector<std::string> needs = listed("needs");
-  if ("hmac" == textOf(getp(scheme, "kind"))) {
+  std::vector<std::string> credential = firstNamed("credential");
+  std::vector<std::string> needs = firstNamed("needs");
+  if (firstSigns()) {
     std::cout << "keyless: skipped, the first scheme signs, which the hmac feature does\n";
     return;
   }
@@ -524,13 +580,18 @@ static void keyless_401() {
   if (!credential.empty() || fails != sdktest::fails()) return;
 
   // The caller's own header under the scheme's name, its first letter upper
-  // case: where it went out, the refusal names no option.
-  Value auth = getp(scheme, "auth").is_map() ? getp(scheme, "auth") : getp(options, "auth");
+  // case: where it went out, the refusal names no option. A set of several
+  // schemes has no one name.
+  std::vector<Value> all = sdktest::sets();
+  std::vector<Value> firsts = all.empty() ? std::vector<Value>{} : sdktest::setSchemes(all[0]);
+  bool lone = all.empty() || 1 == firsts.size();
+  Value auth = firsts.empty() ? Value::undef() : getp(firsts[0], "auth");
+  if (!auth.is_map()) auth = getp(options, "auth");
   // The config omits the name where it is the default.
   std::string name = lower(textOf(getp(auth, "name")));
   if (name.empty() && !needs.empty()) name = "authorization";
   std::string where = textOf(getp(auth, "in"));
-  if (!(where.empty() || "header" == where) || name.empty()) {
+  if (!lone || !(where.empty() || "header" == where) || name.empty()) {
     std::cout << "keyless: 401 with the caller's own header: none, the scheme places no header\n";
     return;
   }
@@ -602,86 +663,120 @@ static void list_replaces() {
   if (nullptr != entry) ASSERT_EQ_VAL(at(made, "allow.method"), entry->dflt, "the default where none is given");
 }
 
-// Each scheme that places a credential where the primary does reads it from
-// the options its slots bind: a key or a token as given, HTTP Basic the user
-// and password joined and base64-encoded. With auth off nothing goes out.
-static void binding() {
+// Each map an option with a default sits in: an empty one is filled, and a
+// value of another kind is refused, never replaced by the defaults. So is one
+// in place of the feature map that test mode switches the mock on in.
+static void map_refusals() {
   int fails = sdktest::fails();
-  Value first = sdktest::primary();
-  Value auth = getp(first, "auth").is_map() ? getp(first, "auth")
-                                            : getp(sdktest::atHome(getp(makeConfig(), "options")), "auth");
-  std::string where = textOf(getp(auth, "in"));
-  if (where.empty()) where = "header";
-  std::string name = textOf(getp(auth, "name"));
-  if (name.empty()) name = "authorization";
-  if ("cookie" == where) {
-    std::cout << "binding: skipped, this SDK places its credential in a cookie\n";
-    return;
+  std::vector<const OptionEntry*> typed;
+  for (const OptionEntry* e : util::optionEntries()) {
+    if (e->active && !e->dflt.is_undef()) typed.push_back(e);
   }
-  auto last = std::make_shared<std::pair<std::string, Value>>();
-  vs::Injector fetch = [last](vs::Injection&, const Value& args, const std::string&, const Value&) -> Value {
-    last->first = textOf(vs::getelem(args, Value(int64_t(0))));
-    last->second = Struct::clone(getp(vs::getelem(args, Value(int64_t(1))), "headers"));
-    return fh::fhResponse(200, vmap(), vmap({{"content-type", Value("application/json")}}));
-  };
-  // What went out last under a name: a header's value, its name in any case,
-  // or a query parameter's, its name exactly; empty where none.
-  auto sent = [&](const std::string& under) -> std::string {
-    if ("query" == where) {
-      const std::string& url = last->first;
-      for (size_t q = url.find('?'); std::string::npos != q; q = url.find('&', q + 1)) {
-        if (0 == url.compare(q + 1, under.size() + 1, under + "=")) {
-          size_t from = q + under.size() + 2;
-          size_t end = url.find('&', from);
-          return url.substr(from, std::string::npos == end ? std::string::npos : end - from);
-        }
-      }
-      return "";
+  std::set<std::string> maps;
+  for (const OptionEntry* e : typed) {
+    for (size_t dot = e->path.find('.'); std::string::npos != dot; dot = e->path.find('.', dot + 1)) {
+      maps.insert(e->path.substr(0, dot));
     }
-    if (last->second.is_map()) {
-      for (const auto& kv : *last->second.as_map()) {
-        if (lower(kv.first) == lower(under)) return textOf(kv.second);
-      }
+  }
+  ASSERT_TRUE(!maps.empty(), "this SDK's table has no option with a default inside a map");
+
+  for (const std::string& path : maps) {
+    Value given = vmap();
+    sdktest::placeAt(given, path, vmap());
+    sdktest::placeAt(given, sdktest::pathOf("auth.active"), Value(false));
+    SdkErrorPtr err = refusal(given, true);
+    ASSERT_FALSE((bool)err, "an empty " + path + ": " + (err ? err->msg : std::string()));
+    if (err) continue;
+    Value made = constructRawIn(constructConfig(), given);
+    for (const OptionEntry* e : typed) {
+      if (0 != e->path.rfind(path + ".", 0)) continue;
+      ASSERT_EQ_VAL(at(made, e->path), e->dflt, e->path);
     }
-    return "";
-  };
-  std::string kinds;
-  int count = 0;
-  for (const Value& scheme : sdktest::schemes()) {
-    std::string kind = textOf(getp(scheme, "kind"));
-    if (!sdktest::kinded(scheme, sdktest::PLACING) || sdktest::placed(scheme) != where) continue;
-    // A scheme names its own header or parameter, else takes the primary's.
-    std::string under = textOf(getp(getp(scheme, "auth"), "name"));
-    if (under.empty()) under = name;
-    Value opts = sdktest::credential("K1", "S1", scheme);
-    sdktest::placeAt(opts, "auth.scheme", getp(scheme, "name"));
-    sdktest::placeAt(opts, "base", Value(KEYLESS_BASE));
-    sdktest::placeAt(opts, "system.fetch", Value(fetch));
-    std::string wanted = "basic" == kind ? util::cleanBase64("K1:S1") : "K1";
-    for (bool switched : {false, true}) {
-      if (switched) sdktest::placeAt(opts, "auth.active", Value(false));
-      std::shared_ptr<VoxgigSolardemoSDK> client;
-      try {
-        client = std::make_shared<VoxgigSolardemoSDK>(sdktest::atPath(Struct::clone(opts)));
-      } catch (const SdkErrorPtr& e) {
-        ASSERT_TRUE(false, "binding: " + kind + ": " + e->msg);
-        break;
-      }
-      *last = {"", Value::undef()};
-      client->direct(vmap({{"path", Value(switched ? "/off" : "/bound")}, {"method", Value("GET")}}));
-      std::string value = sent(under);
-      if (switched) {
-        ASSERT_TRUE(value.empty(), "binding: " + kind + ": a credential went out with auth off");
-      } else {
-        ASSERT_TRUE(value == wanted || endsWith(value, " " + wanted),
-                    "binding: " + kind + ": sent " + (value.empty() ? "nothing" : value) + ", wanted " + wanted);
-      }
+  }
+
+  std::vector<Value> cases;
+  for (const std::string& path : maps) {
+    for (const Value& value : {Value(123), Value("x")}) {
+      Value given = vmap();
+      sdktest::placeAt(given, path, value);
+      cases.push_back(given);
     }
-    kinds += (kinds.empty() ? "" : ", ") + kind;
-    count++;
+  }
+  for (const std::string& path : {util::OPTION("feature")->path, sdktest::pathOf("feature.test")}) {
+    Value given = vmap();
+    sdktest::placeAt(given, path, Value(5));
+    sdktest::placeAt(given, util::OPTION("test.active")->path, Value(true));
+    cases.push_back(given);
+  }
+  for (const Value& given : cases) {
+    SdkErrorPtr err = refusal(given, true);
+    ASSERT_TRUE(err && "options_invalid" == err->code,
+      vs::stringify(given) + ": " + (err ? err->code + " " + err->msg : std::string("a client was made")));
   }
   if (fails == sdktest::fails()) {
-    std::cout << "binding: " << count << " scheme(s) sent their credential, none with auth off: " << kinds << "\n";
+    std::cout << "construction: refused " << cases.size() << " value(s) given where a map is expected\n";
+  }
+}
+
+// Each scheme a set sends alone, placing a credential, reads it from the
+// options its slots bind: a key or a token as given, HTTP Basic the user and
+// password joined and base64-encoded. With auth off nothing goes out.
+static void binding() {
+  std::vector<Value> placing;
+  for (const Value& set : sdktest::sets()) {
+    std::vector<Value> held = sdktest::setSchemes(set);
+    if (1 == held.size() && sdktest::kinded(held[0], sdktest::PLACING)) placing.push_back(held[0]);
+  }
+  if (placing.empty()) {
+    std::cout << "credential: skipped, this SDK declares no scheme placing a credential that a set sends alone\n";
+    return;
+  }
+  // What the last request carried: its URL and every header.
+  auto wire = std::make_shared<std::string>();
+  vs::Injector fetch = [wire](vs::Injection&, const Value& args, const std::string&, const Value&) -> Value {
+    *wire = textOf(vs::getelem(args, Value(int64_t(0)))) + " " +
+            vs::jsonify(getp(vs::getelem(args, Value(int64_t(1))), "headers"), 0);
+    return fh::fhResponse(200, vmap(), vmap({{"content-type", Value("application/json")}}));
+  };
+  const std::string pair = util::cleanBase64("ZZKEY01:ZZPASS01");
+  for (const Value& scheme : placing) {
+    int before = sdktest::fails();
+    std::string kind = textOf(getp(scheme, "kind"));
+    Value keys = sdktest::credential("ZZKEY01", "ZZPASS01", scheme);
+    ASSERT_FALSE(keys.as_map()->empty(), "credential: " + sdktest::vstr(scheme));
+    std::string name = textOf(getp(scheme, "name"));
+    for (bool switched : {false, true}) {
+      Value opts = Struct::clone(keys);
+      if (switched) {
+        sdktest::placeAt(opts, "auth", off(), true);
+      } else if (!name.empty()) {
+        sdktest::placeAt(opts, "auth.scheme", Value(name));
+      }
+      sdktest::placeAt(opts, "base", Value(KEYLESS_BASE));
+      sdktest::placeAt(opts, "system.fetch", Value(fetch));
+      std::shared_ptr<VoxgigSolardemoSDK> client;
+      try {
+        client = std::make_shared<VoxgigSolardemoSDK>(sdktest::atPath(opts));
+      } catch (const SdkErrorPtr& e) {
+        ASSERT_TRUE(false, "credential: " + kind + ": " + e->msg);
+        break;
+      }
+      wire->clear();
+      Value res = client->direct(vmap({{"path", Value("/probe")}, {"method", Value("GET")}}));
+      ASSERT_TRUE(is_true(getp(res, "ok")), "credential: " + kind + ": the request failed: " + sdktest::vstr(res));
+      if (switched) {
+        ASSERT_TRUE(std::string::npos == wire->find("ZZKEY01") && std::string::npos == wire->find("ZZPASS01") &&
+                      std::string::npos == wire->find(pair),
+                    "credential: " + kind + ": a credential went out with auth off: " + *wire);
+      } else {
+        ASSERT_TRUE(std::string::npos != wire->find("basic" == kind ? pair : std::string("ZZKEY01")),
+                    "credential: " + kind + ": " + *wire);
+      }
+    }
+    if (before != sdktest::fails()) continue;
+    std::string ids;
+    for (const std::string& id : sdktest::slotIds(scheme)) ids += (ids.empty() ? "" : ", ") + id;
+    std::cout << "credential: " << kind << " through " << ids << ", none with auth off\n";
   }
 }
 
@@ -1035,15 +1130,515 @@ static void headers_in_a_call_s_control_reach_that_call_alone() {
   }
 }
 
+// ---- sets -----------------------------------------------------------------
+
+static std::string nameOf(const Value& node) { return textOf(getp(node, "name")); }
+
+static bool signing(const Value& set) {
+  for (const Value& scheme : sdktest::setSchemes(set)) {
+    if ("hmac" == textOf(getp(scheme, "kind"))) return true;
+  }
+  return false;
+}
+
+static std::string joinedOf(const std::vector<std::string>& items, const std::string& quote) {
+  std::string out;
+  for (const auto& item : items) out += (out.empty() ? "" : " and ") + quote + item + quote;
+  return out;
+}
+
+// What a set is refused without, by path.
+static std::vector<std::string> requiredPaths(const Value& set) {
+  std::vector<std::string> out;
+  for (const std::string& id : idsOf(set, "credential")) out.push_back(util::optionPath(id));
+  return out;
+}
+
+// The options with a base of their own, which leaves the set to the caller
+// and the values.
+static Value withBase(const Value& options) {
+  Value given = Struct::clone(options);
+  sdktest::placeAt(given, "base", Value(KEYLESS_BASE));
+  return given;
+}
+
+// The options a client of this SDK's own config makes, where the generator
+// sets each.
+static std::string chosen(const Value& options) {
+  try {
+    return textOf(at(constructIn(makeConfig(), withBase(options)), "auth.scheme"));
+  } catch (const SdkErrorPtr& e) {
+    ASSERT_TRUE(false, "no client: " + e->code + ": " + e->msg);
+  }
+  return "";
+}
+
+static void refusedBy(const Value& options, const std::string& code, const std::vector<std::string>& words) {
+  SdkErrorPtr err = refusalIn(makeConfig(), withBase(options));
+  ASSERT_TRUE((bool)err, "expected a " + code + " error: " + sdktest::vstr(options));
+  if (!err) return;
+  ASSERT_EQ(err->code, code, err->msg);
+  for (const auto& word : words) ASSERT_TRUE(std::string::npos != err->msg.find(word), word + ": " + err->msg);
+}
+
+// The options with auth naming a set, its other auth options gone.
+static Value naming(Value options, const std::string& set) {
+  sdktest::placeAt(options, "auth", vmap({{"scheme", Value(set)}}), true);
+  return options;
+}
+
+// A value for each option a set's schemes read, and the signer on where the
+// set signs and this SDK carries it.
+static Value keysOf(const Value& set) {
+  Value keys = vmap();
+  for (const std::string& id : sdktest::setIds(set)) sdktest::placeAt(keys, util::optionPath(id), Value("v1"));
+  if (signing(set) && fh::fhHasFeature("hmac")) sdktest::placeAt(keys, "feature.hmac.active", Value(true));
+  return keys;
+}
+
+// The options with the secrets feature off, where this SDK carries it: a model
+// that switches it on exempts every client from the refusal.
+static Value quietly(Value options) {
+  if (fh::fhHasFeature("secrets")) sdktest::placeAt(options, "feature.secrets.active", Value(false));
+  return options;
+}
+
+// Whether a client of a set can be built outside test mode.
+static bool buildable(const Value& set) {
+  return !signing(set) || fh::fhHasFeature("hmac") || idsOf(set, "credential").empty();
+}
+
+// The message of a request the server refused as unauthorized, for a client of these options.
+static std::string answer401(const Value& options) {
+  vs::Injector fetch = [](vs::Injection&, const Value&, const std::string&, const Value&) -> Value {
+    Value response = fh::fhResponse(401, vmap(), vmap({{"content-type", Value("application/json")}}));
+    map_put(response, "statusText", Value("Unauthorized"));
+    return response;
+  };
+  Value opts = withBase(options);
+  sdktest::placeAt(opts, "system.fetch", Value(fetch));
+  std::shared_ptr<VoxgigSolardemoSDK> client;
+  try {
+    client = std::make_shared<VoxgigSolardemoSDK>(sdktest::atPath(opts));
+  } catch (const SdkErrorPtr& e) {
+    ASSERT_TRUE(false, "no client: " + e->code + ": " + e->msg);
+    return "";
+  }
+  UtilityPtr utility = client->getUtility();
+  CtxSpec cs;
+  cs.setOpname("list");
+  cs.point = vmap({{"parts", vlist()}, {"args", vmap({{"params", vlist()}})}, {"params", vlist()},
+                   {"alias", vmap()}, {"transform", vmap()}});
+  CtxPtr ctx = utility->makeContext(cs, client->getRootCtx());
+  utility->makeSpec(ctx);
+  utility->makeRequest(ctx);
+  utility->makeResponse(ctx);
+  ASSERT_TRUE(ctx->result && ctx->result->err, "a 401 is an error");
+  if (!ctx->result || !ctx->result->err) return "";
+  ASSERT_EQ(ctx->result->status, 401, ctx->result->err->getMessage());
+  return ctx->result->err->getMessage();
+}
+
+// A set is named by its schemes' declared names joined by +, in any order; a
+// set of one scheme by that name, or by a kind no other scheme has. A name no
+// set sends alone, an unknown name and a shared kind are refused, listing the sets.
+static void auth_scheme_names_a_set() {
+  int fails = sdktest::fails();
+  std::vector<Value> all = sdktest::sets();
+  std::vector<Value> named;
+  for (const Value& set : all) {
+    if (!nameOf(set).empty() && buildable(set)) named.push_back(set);
+  }
+  if (named.empty()) {
+    std::cout << "sets: skipped, this SDK declares no named set\n";
+    return;
+  }
+  std::vector<Value> declared;
+  for (const Value& set : all) {
+    for (const Value& scheme : sdktest::setSchemes(set)) {
+      auto held = std::find_if(declared.begin(), declared.end(),
+                               [&](const Value& each) { return nameOf(each) == nameOf(scheme); });
+      if (declared.end() == held) {
+        declared.push_back(scheme);
+      } else {
+        *held = scheme;
+      }
+    }
+  }
+  std::vector<std::string> kinds;
+  for (const Value& scheme : declared) kinds.push_back(textOf(getp(scheme, "kind")));
+  auto isName = [&](const std::string& kind) {
+    return std::any_of(declared.begin(), declared.end(), [&](const Value& s) { return nameOf(s) == kind; });
+  };
+  auto many = [&](const std::string& kind) { return std::count(kinds.begin(), kinds.end(), kind); };
+  int bykind = 0;
+  for (const Value& set : named) {
+    std::vector<Value> held = sdktest::setSchemes(set);
+    std::string reversed;
+    for (auto it = held.rbegin(); it != held.rend(); ++it) reversed += (reversed.empty() ? "" : "+") + nameOf(*it);
+    for (const std::string& name : {nameOf(set), reversed}) {
+      ASSERT_EQ(chosen(naming(keysOf(set), name)), nameOf(set), name);
+    }
+    std::string kind = textOf(getp(held[0], "kind"));
+    if (1 == held.size() && 1 == many(kind) && !isName(kind)) {
+      ASSERT_EQ(chosen(naming(keysOf(set), kind)), nameOf(set), kind);
+      bykind++;
+    }
+  }
+  std::string listed;
+  for (const Value& set : all) listed += (listed.empty() ? "" : ", ") + nameOf(set);
+  refusedBy(naming(vmap(), "zznoset"), "scheme_unknown", {"'zznoset'", listed});
+  std::vector<std::string> alone;
+  for (const Value& set : all) {
+    std::vector<Value> held = sdktest::setSchemes(set);
+    if (1 == held.size()) alone.push_back(nameOf(held[0]));
+  }
+  std::string inner;
+  for (const Value& scheme : declared) {
+    if (alone.end() == std::find(alone.begin(), alone.end(), nameOf(scheme))) {
+      inner = nameOf(scheme);
+      break;
+    }
+  }
+  if (!inner.empty()) {
+    std::string holder;
+    for (const Value& set : all) {
+      std::vector<Value> held = sdktest::setSchemes(set);
+      if (std::any_of(held.begin(), held.end(), [&](const Value& s) { return nameOf(s) == inner; })) {
+        holder = nameOf(set);
+        break;
+      }
+    }
+    refusedBy(naming(vmap(), inner), "scheme_unknown", {"'" + inner + "'", holder});
+  }
+  std::string shared;
+  for (const std::string& kind : kinds) {
+    if (1 < many(kind) && !isName(kind)) {
+      shared = kind;
+      break;
+    }
+  }
+  if (!shared.empty()) refusedBy(naming(vmap(), shared), "scheme_ambiguous", {"'" + shared + "'"});
+  if (fails == sdktest::fails()) {
+    std::cout << "sets: named " << named.size() << " set(s), " << bykind << " by kind, refused "
+              << (1 + (inner.empty() ? 0 : 1) + (shared.empty() ? 0 : 1)) << " name(s)\n";
+  }
+}
+
+// With none named, the server in use names the set; else the first set whose
+// every option has a value; else the first, sent with what it has.
+static void with_no_set_named_the_first_whose_every_option_has_a_value() {
+  int fails = sdktest::fails();
+  std::vector<Value> all = sdktest::sets();
+  std::vector<Value> usable;
+  for (const Value& set : all) {
+    if (buildable(set)) usable.push_back(set);
+  }
+  if (all.size() < 2 || usable.size() < 2) {
+    std::cout << "sets: skipped, this SDK declares one set\n";
+    return;
+  }
+  int met = 0;
+  for (const Value& set : usable) {
+    std::vector<std::string> given = sdktest::setIds(set);
+    std::string expected;
+    for (const Value& held : all) {
+      std::vector<std::string> ids = sdktest::setIds(held);
+      if (std::all_of(ids.begin(), ids.end(), [&](const std::string& id) {
+            return given.end() != std::find(given.begin(), given.end(), id);
+          })) {
+        expected = nameOf(held);
+        break;
+      }
+    }
+    ASSERT_EQ(chosen(keysOf(set)), expected, nameOf(set));
+    if (expected == nameOf(set)) met++;
+  }
+  ASSERT_EQ(chosen(vmap({{"test", active(true)}})), nameOf(all[0]), "test mode sends the first set");
+  int byserver = 0;
+  Value servers = getp(makeConfig(), "servers");
+  for (const Value& server : servers.is_list() ? *servers.as_list() : std::vector<Value>{}) {
+    Value setname = getp(server, "set");
+    if (!setname.is_string()) continue;
+    auto set = std::find_if(all.begin(), all.end(), [&](const Value& s) { return nameOf(s) == setname.as_string(); });
+    if (all.end() == set || !buildable(*set)) continue;
+    Value opts = keysOf(*set);
+    sdktest::placeAt(opts, "server", vmap({{"name", getp(server, "name")}}), true);
+    ASSERT_EQ(chosen(opts), nameOf(*set), nameOf(server));
+    byserver++;
+  }
+  if (fails == sdktest::fails()) {
+    std::cout << "sets: chose " << met << " of " << usable.size() << " set(s) by their values, " << byserver
+              << " by the server\n";
+  }
+}
+
+// Where the project requires its credential, a client no set of which it can
+// send is refused, naming every set that needs one, sets by or and options by
+// and; a set the caller names is refused without its own options, by path.
+static void refuses_a_client_that_can_send_no_set_naming_each() {
+  int fails = sdktest::fails();
+  std::vector<Value> all = sdktest::sets();
+  std::vector<Value> required;
+  for (const Value& set : all) {
+    if (!idsOf(set, "credential").empty()) required.push_back(set);
+  }
+  if (required.empty() || idsOf(all[0], "credential").empty()) {
+    std::cout << "sets: skipped, this SDK's project requires no credential of its first set\n";
+    return;
+  }
+  std::string words = "set ";
+  if (1 < required.size()) {
+    for (size_t i = 0; i < required.size(); i++) {
+      words += (0 < i ? ", or " : "") + joinedOf(requiredPaths(required[i]), "`");
+    }
+  } else {
+    words += "the " + joinedOf(requiredPaths(all[0]), "") + " option";
+  }
+  refusedBy(quietly(vmap()), "auth_required", {words, authOff()});
+  int named = 0;
+  for (const Value& set : required) {
+    if (nameOf(set).empty() || !buildable(set)) continue;
+    refusedBy(naming(quietly(vmap()), nameOf(set)), "auth_required",
+              {"set the " + joinedOf(requiredPaths(set), "") + " option"});
+    SdkErrorPtr err = refusalIn(makeConfig(), withBase(naming(quietly(keysOf(set)), nameOf(set))));
+    ASSERT_FALSE((bool)err, nameOf(set) + ": no client: " + (err ? err->msg : std::string()));
+    named++;
+  }
+  if (fails == sdktest::fails()) {
+    std::cout << "sets: refused naming " << required.size() << " set(s), and " << named
+              << " named set(s) without their own options\n";
+  }
+}
+
+// auth.name and auth.prefix place the credential of a set of one scheme; a
+// set of several places each where the API declares it, and refuses either.
+static void a_set_of_several_schemes_takes_no_auth_name_or_auth_prefix() {
+  int fails = sdktest::fails();
+  std::vector<Value> several;
+  for (const Value& set : sdktest::sets()) {
+    if (1 < sdktest::setSchemes(set).size() && buildable(set)) several.push_back(set);
+  }
+  if (several.empty()) {
+    std::cout << "sets: skipped, every set of this SDK holds one scheme\n";
+    return;
+  }
+  for (const Value& set : several) {
+    for (const std::string key : {"name", "prefix"}) {
+      Value opts = keysOf(set);
+      sdktest::placeAt(opts, "auth", vmap({{"scheme", Value(nameOf(set))}, {key, Value("zz")}}), true);
+      refusedBy(opts, "set_placement", {"'" + nameOf(set) + "'", sdktest::pathOf("auth." + key)});
+    }
+  }
+  if (fails == sdktest::fails()) {
+    std::cout << "sets: refused auth.name and auth.prefix for " << several.size() << " set(s) of several schemes\n";
+  }
+}
+
+// What one request of a client of these options carried.
+static KeylessRequest sentWith(const Value& options) {
+  auto sent = std::make_shared<std::vector<KeylessRequest>>();
+  vs::Injector fetch = [sent](vs::Injection&, const Value& args, const std::string&, const Value&) -> Value {
+    KeylessRequest request{textOf(vs::getelem(args, Value(int64_t(0)))), {}};
+    Value headers = getp(vs::getelem(args, Value(int64_t(1))), "headers");
+    if (headers.is_map()) {
+      for (const auto& kv : *headers.as_map()) request.headers.push_back({lower(kv.first), textOf(kv.second)});
+    }
+    sent->push_back(request);
+    return fh::fhResponse(200, vmap(), vmap({{"content-type", Value("application/json")}}));
+  };
+  Value opts = Struct::clone(options);
+  sdktest::placeAt(opts, "base", Value(KEYLESS_BASE));
+  sdktest::placeAt(opts, "system.fetch", Value(fetch));
+  auto client = std::make_shared<VoxgigSolardemoSDK>(sdktest::atPath(opts));
+  Value res = client->direct(vmap({{"path", Value("/probe")}, {"method", Value("GET")}}));
+  ASSERT_TRUE(is_true(getp(res, "ok")), "the request failed: " + sdktest::vstr(res));
+  return sent->empty() ? KeylessRequest{} : sent->front();
+}
+
+static std::string pctDecode(const std::string& text) {
+  auto hex = [](char c) {
+    return '0' <= c && c <= '9' ? c - '0' : 'a' <= c && c <= 'f' ? c - 'a' + 10 :
+      'A' <= c && c <= 'F' ? c - 'A' + 10 : -1;
+  };
+  std::string out;
+  for (size_t i = 0; i < text.size(); i++) {
+    if ('%' == text[i] && i + 2 < text.size() && 0 <= hex(text[i + 1]) && 0 <= hex(text[i + 2])) {
+      out += static_cast<char>(hex(text[i + 1]) * 16 + hex(text[i + 2]));
+      i += 2;
+    } else {
+      out += text[i];
+    }
+  }
+  return out;
+}
+
+// What one request carries under a scheme, where that scheme places it, or undef.
+static Value carried(const KeylessRequest& wire, const Value& scheme) {
+  Value auth = getp(scheme, "auth");
+  std::string where = getp(auth, "in").is_string() ? getp(auth, "in").as_string() : "header";
+  std::string name = getp(auth, "name").is_string() ? getp(auth, "name").as_string() : "Authorization";
+  auto header = [&wire](const std::string& held) {
+    const std::string* value = nullptr;
+    for (const auto& kv : wire.headers) {
+      if (held == kv.first) value = &kv.second;
+    }
+    return value;
+  };
+  std::vector<std::string> found;
+  if ("query" == where) {
+    size_t at = wire.url.find('?');
+    std::string query = std::string::npos == at ? "" : wire.url.substr(at + 1);
+    for (size_t from = 0; std::string::npos != at && from <= query.size();) {
+      size_t end = std::min(query.find('&', from), query.size());
+      std::string pair = query.substr(from, end - from);
+      size_t eq = pair.find('=');
+      if (name == pctDecode(pair.substr(0, eq))) {
+        found.push_back(std::string::npos == eq ? "" : pctDecode(pair.substr(eq + 1)));
+      }
+      from = end + 1;
+    }
+  } else if ("cookie" == where) {
+    const std::string* given = header("cookie");
+    std::string cookie = nullptr == given ? "" : *given;
+    for (size_t from = 0; from <= cookie.size();) {
+      size_t end = std::min(cookie.find(';', from), cookie.size());
+      std::string piece = cookie.substr(from, end - from);
+      size_t a = piece.find_first_not_of(" \t\r\n");
+      piece = std::string::npos == a ? "" : piece.substr(a, piece.find_last_not_of(" \t\r\n") - a + 1);
+      size_t eq = piece.find('=');
+      if (name == piece.substr(0, eq)) found.push_back(std::string::npos == eq ? "" : piece.substr(eq + 1));
+      from = end + 1;
+    }
+  } else if (const std::string* value = header(lower(name))) {
+    found.push_back(*value);
+  }
+  if (found.empty()) return Value::undef();
+  std::string joined;
+  for (size_t i = 0; i < found.size(); i++) joined += (0 < i ? ", " : "") + found[i];
+  return Value(joined);
+}
+
+static std::string formed(const Value& scheme, const std::string& value) {
+  Value auth = getp(scheme, "auth");
+  Value in = getp(auth, "in");
+  Value prefix = getp(auth, "prefix");
+  std::string by = (!in.is_string() || "header" == in.as_string()) && prefix.is_string() ? prefix.as_string() : "";
+  return by.empty() ? value : by + " " + value;
+}
+
+// With no feature placing it, each scheme of a set of several sends its own
+// options where the API declares it, whether the set is named or chosen by
+// its values.
+static void a_set_of_several_schemes_places_each_credential_where_its_scheme_declares_it() {
+  int fails = sdktest::fails();
+  std::vector<Value> several;
+  for (const Value& set : sdktest::sets()) {
+    std::vector<Value> held = sdktest::setSchemes(set);
+    if (1 < held.size() &&
+        std::all_of(held.begin(), held.end(), [](const Value& s) { return sdktest::kinded(s, sdktest::PLACING); })) {
+      several.push_back(set);
+    }
+  }
+  if (several.empty()) {
+    std::cout << "sets: skipped, this SDK declares no set of several schemes that each place a credential\n";
+    return;
+  }
+  int count = 0;
+  for (const Value& set : several) {
+    std::vector<Value> held = sdktest::setSchemes(set);
+    std::vector<std::pair<std::string, std::string>> own;
+    for (size_t i = 0; i < held.size(); i++) {
+      own.push_back({"ZZSET" + std::to_string(i) + "A", "ZZSET" + std::to_string(i) + "B"});
+    }
+    Value keys = vmap();
+    for (size_t i = 0; i < held.size(); i++) {
+      bool basic = "basic" == textOf(getp(held[i], "kind"));
+      sdktest::withCredential(keys, own[i].first.c_str(), basic ? own[i].second.c_str() : nullptr, held[i]);
+    }
+    std::vector<Value> ways = {naming(Struct::clone(keys), nameOf(set))};
+    if (nameOf(set) == chosen(keys)) ways.push_back(keys);
+    for (const Value& options : ways) {
+      KeylessRequest wire = sentWith(quietly(options));
+      std::string shown = wire.url;
+      for (const auto& kv : wire.headers) shown += " " + kv.first + ": " + kv.second;
+      for (size_t i = 0; i < held.size(); i++) {
+        std::string value = "basic" == textOf(getp(held[i], "kind")) ?
+          util::cleanBase64(own[i].first + ":" + own[i].second) : own[i].first;
+        ASSERT_EQ_VAL(carried(wire, held[i]), Value(formed(held[i], value)),
+                      nameOf(set) + ": " + nameOf(held[i]) + ": " + shown);
+        count++;
+      }
+    }
+  }
+  if (fails == sdktest::fails()) {
+    std::cout << "sets: placed " << count << " credential(s) of " << several.size()
+              << " set(s) of several schemes, each where its scheme declares it\n";
+  }
+}
+
+// A set whose scheme needs a feature that is off, the signer or the secrets
+// feature that buys a token the caller does not hold, constructs where the
+// project does not require its credential, and an unauthorized answer names it.
+static void a_401_names_the_feature_a_set_needs_that_is_off() {
+  int fails = sdktest::fails();
+  std::vector<Value> needing;
+  for (const Value& set : sdktest::sets()) {
+    std::vector<Value> held = sdktest::setSchemes(set);
+    if (!nameOf(set).empty() &&
+        std::any_of(held.begin(), held.end(), [](const Value& s) { return getp(s, "feature").is_string(); })) {
+      needing.push_back(set);
+    }
+  }
+  if (needing.empty()) {
+    std::cout << "features: skipped, no set of this SDK needs a feature\n";
+    return;
+  }
+  int named = 0, refused = 0;
+  for (const Value& set : needing) {
+    bool signs = signing(set);
+    Value options = vmap();
+    if (signs) {
+      for (const std::string& id : sdktest::setIds(set)) sdktest::placeAt(options, id, Value("v1"));
+    }
+    std::vector<std::string> needed;
+    for (const Value& scheme : sdktest::setSchemes(set)) {
+      Value feature = getp(scheme, "feature");
+      if (!feature.is_string()) continue;
+      needed.push_back(feature.as_string());
+      if (fh::fhHasFeature(feature.as_string())) {
+        sdktest::placeAt(options, "feature." + feature.as_string() + ".active", Value(false));
+      }
+    }
+    options = naming(options, nameOf(set));
+    if (!idsOf(set, "credential").empty()) {
+      refusedBy(options, signs ? "hmac_inactive" : "auth_required", {});
+      refused++;
+      continue;
+    }
+    std::string said = answer401(options);
+    for (const std::string& feature : needed) {
+      ASSERT_TRUE(std::string::npos != said.find("the " + feature + " feature is not active"), said);
+    }
+    named++;
+  }
+  if (fails == sdktest::fails()) {
+    std::cout << "features: " << named << " set(s) constructed with a feature off and a 401 named it, " << refused
+              << " refused\n";
+  }
+}
+
 int main() {
   T_RUN(credential_refusals);
   T_RUN(exemptions);
+  T_RUN(station_exemption);
   T_RUN(refuses_an_invalid_option);
   T_RUN(server_names);
   T_RUN(server_variables);
   T_RUN(feature_refusals);
   T_RUN(test_switch);
   T_RUN(list_replaces);
+  T_RUN(map_refusals);
   T_RUN(binding);
   T_RUN(keyless);
   T_RUN(keyless_401);
@@ -1052,5 +1647,11 @@ int main() {
   T_RUN(deepest_key);
   T_RUN(a_write_into_the_options_changes_no_request);
   T_RUN(headers_in_a_call_s_control_reach_that_call_alone);
+  T_RUN(auth_scheme_names_a_set);
+  T_RUN(with_no_set_named_the_first_whose_every_option_has_a_value);
+  T_RUN(refuses_a_client_that_can_send_no_set_naming_each);
+  T_RUN(a_set_of_several_schemes_takes_no_auth_name_or_auth_prefix);
+  T_RUN(a_set_of_several_schemes_places_each_credential_where_its_scheme_declares_it);
+  T_RUN(a_401_names_the_feature_a_set_needs_that_is_off);
   return sdktest::summary("construction_test");
 }

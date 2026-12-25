@@ -27,6 +27,8 @@ public final class VoxgigSolardemoSDK {
   // A signing feature's signer, which the base transport asks to sign each
   // redirect hop it follows itself.
   public var signer: ((VoxgigSolardemoSdk.Context, String, VoxgigSolardemoSdk.VMap) throws -> VoxgigSolardemoSdk.VMap)?
+  // The secrets feature, where it is on, answers with what it resolved for a credential.
+  var secrets: ((String) -> String)?
 
   public init(_ optionsIn: VoxgigSolardemoSdk.VMap? = nil) throws {
     utility = VoxgigSolardemoSdk.Utility()

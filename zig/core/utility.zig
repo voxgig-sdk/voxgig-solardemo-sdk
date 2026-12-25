@@ -1122,6 +1122,12 @@ pub fn make_url_util(ctx: *Context) E![]const u8 {
         h.vstr(spec.path),
         h.vstr(spec.suffix),
     }), "/", true) catch "";
+    // join merges the // a followed link may hold; with no origin before it, a leading // names a host.
+    if (spec.followed) {
+        const lead: usize = if (std.mem.startsWith(u8, spec.path, "/")) 1 else 0;
+        const path = if (spec.base.len == 0) std.mem.trimStart(u8, spec.path, "/") else spec.path[lead..];
+        url = std.mem.concat(h.A(), u8, &.{ spec.base, "/", path }) catch url;
+    }
 
     // A route ending in a slash keeps it, as defined or as passed to direct(), for
     // Django, and a host with no path takes /, or luasocket reads a query as the host.
@@ -2374,8 +2380,9 @@ pub fn graphql_errors_util(ctx: *Context) bool {
 pub const prepare_auth_util = @import("prepare_auth.zig").prepare_auth_util;
 
 // A 401 or 403 to a request the auth step marked as sent without a
-// credential names the options the scheme takes that the client has not set,
-// or says auth is switched off. No mark, no hint.
+// credential names the options its set takes that the client has not set and
+// the feature it needed that is off, or says auth is switched off. No mark,
+// no hint.
 fn credential_hint(ctx: *Context, status: i64) []const u8 {
     const mark = ctx.out_val("credential");
     const needs = h.getp(mark, "needs");
@@ -2385,13 +2392,23 @@ fn credential_hint(ctx: *Context, status: i64) []const u8 {
     const off = h.getp(mark, "off");
     if (off == .bool and off.bool) return ": auth is switched off for this client";
     const unset = h.getp(mark, "unset");
-    const left: usize = if (unset == .array) unset.array.data.items.len else 0;
-    if (left == 0) return "";
-    var named: []const u8 = "";
-    for (unset.array.data.items, 0..) |name, i| {
-        named = if (i == 0) h.stringify(name) else fmt("{s} and {s}", .{ named, h.stringify(name) });
+    var names: std.ArrayList([]const u8) = .empty;
+    if (unset == .array) {
+        for (unset.array.data.items) |name| names.append(h.A(), h.stringify(name)) catch {};
     }
-    return fmt(": the {s} {s} not set", .{ named, if (left > 1) "options are" else "option is" });
+    const many = 1 < names.items.len;
+    const named: []const u8 = if (2 < names.items.len)
+        fmt("{s} and {s}", .{ std.mem.join(h.A(), ", ", names.items[0 .. names.items.len - 1]) catch "", names.items[names.items.len - 1] })
+    else
+        std.mem.join(h.A(), " and ", names.items) catch "";
+    var missing: std.ArrayList([]const u8) = .empty;
+    if (0 < names.items.len) {
+        missing.append(h.A(), fmt("the {s} {s} not set", .{ named, if (many) "options are" else "option is" })) catch {};
+    }
+    const feature = h.getp(mark, "feature");
+    if (feature == .string) missing.append(h.A(), fmt("the {s} feature is not active", .{feature.string})) catch {};
+    if (0 == missing.items.len) return "";
+    return fmt(": {s}", .{std.mem.join(h.A(), if (many) ", and " else " and ", missing.items) catch ""});
 }
 
 pub fn result_basic_util(ctx: *Context) ?*SdkResult {

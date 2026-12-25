@@ -6,7 +6,7 @@ declare(strict_types=1);
 //
 // The contract under test: the credential OPTION keeps its exact old meaning
 // and always wins, because the feature places it FIRST in the provider
-// chain (a `memory` store named 'options') - explicit-beats-lookup falls
+// chain (a provider named 'options') - explicit-beats-lookup falls
 // out of sekreto's first-hit rule rather than from special-case logic. With
 // the feature inactive nothing changes at all. With it active and the
 // option unset, the chain (env, a custom provider, a vault) supplies the
@@ -139,6 +139,7 @@ class VoxgigSolardemoSecretsWire
             'auth' => $auth,
             'has' => null !== $auth,
             'values' => implode("\n", array_map(fn($v) => is_scalar($v) ? (string)$v : '', $headers)),
+            'headers' => $headers,
             'body' => $fetchdef['body'] ?? null,
             'redirect' => $fetchdef['redirect'] ?? null,
             'ctype' => $headers['content-type'] ?? null,
@@ -567,14 +568,14 @@ class VoxgigSolardemoSecretsTest extends TestCase
                 'providers' => [$this->customProvider(
                     function (string $name) use (&$asked) {
                         $asked[] = $name;
-                        return 'CUSTOM01';
+                        return self::credid() === $name ? 'CUSTOM01' : null;
                     })],
             ]],
         ]);
 
         $this->driveOp($client, $wire);
         $this->assertCredential($wire->api()[0]['auth'], 'CUSTOM01');
-        $this->assertSame(self::credid(), $asked[0]);
+        $this->assertSame(VoxgigSolardemoTestRunner::slotIds(VoxgigSolardemoSecretsWire::scheme()), $asked);
     }
 
     // php cannot carry a provider CLASS INSTANCE through the option
@@ -720,12 +721,12 @@ class VoxgigSolardemoSecretsTest extends TestCase
             'feature' => ['secrets' => [
                 'active' => true,
                 'providers' => [$this->customProvider(
-                    function (string $_name) use (&$calls) {
+                    function (string $name) use (&$calls) {
                         $calls++;
                         if (1 === $calls) {
                             throw new \Voxgig\Sekreto\SekretoError('vault unreachable');
                         }
-                        return 'RECOVERED01';
+                        return self::credid() === $name ? 'RECOVERED01' : null;
                     })],
             ]],
         ]);
@@ -752,8 +753,8 @@ class VoxgigSolardemoSecretsTest extends TestCase
                 'active' => true,
                 'cache' => false,
                 'providers' => [$this->customProvider(
-                    function (string $_name) use (&$have) {
-                        return $have ? 'REVOCABLE01' : null;
+                    function (string $name) use (&$have) {
+                        return $have && self::credid() === $name ? 'REVOCABLE01' : null;
                     })],
             ]],
         ]);
@@ -789,7 +790,10 @@ class VoxgigSolardemoSecretsTest extends TestCase
             'feature' => ['secrets' => [
                 'active' => true,
                 'providers' => [$this->customProvider(
-                    function (string $_name) use (&$present, &$calls) {
+                    function (string $name) use (&$present, &$calls) {
+                        if (self::credid() !== $name) {
+                            return null;
+                        }
                         $calls++;
                         return $present ? 'LATEKEY01' : null;
                     })],
@@ -825,7 +829,10 @@ class VoxgigSolardemoSecretsTest extends TestCase
             'feature' => ['secrets' => [
                 'active' => true,
                 'providers' => [$this->customProvider(
-                    function (string $_name) use (&$calls) {
+                    function (string $name) use (&$calls) {
+                        if (self::credid() !== $name) {
+                            return null;
+                        }
                         $calls++;
                         return 'STABLEKEY01';
                     })],
@@ -1278,12 +1285,30 @@ class VoxgigSolardemoSecretsTest extends TestCase
         $granted($wire, $grant);
         $this->assertCredential($wire->api()[1]['auth'], 'ACCESS01');
 
-        // An explicit client.id and client.secret win over the chain.
+        // An explicit client.id and client.secret win over the chain. The pair
+        // can meet a set whose scheme declares its own exchange: the purchase
+        // goes there.
+        $explicit = ['client' => ['id' => 'EXPLICITID01', 'secret' => 'EXPLICITSECRET01']];
+        $base = 'http://grant.test/api';
+        $found = VoxgigSolardemoTestRunner::setOf(VoxgigSolardemoTestRunner::atPath($explicit + ['base' => $base]));
+        $exchange = [];
+        foreach ($found['scheme'] ?? [] as $s) {
+            if (isset($s['exchange'])) {
+                $exchange = $s['exchange'];
+                break;
+            }
+        }
         $wire = new VoxgigSolardemoSecretsWire();
-        $client = $grantClient($wire, [], 'http://grant.test/api',
-            ['client' => ['id' => 'EXPLICITID01', 'secret' => 'EXPLICITSECRET01']]);
-        $client->direct(['path' => '/thing']);
-        $granted($wire, $grant, base64_encode('EXPLICITID01:EXPLICITSECRET01'));
+        $wire->tokenpath = self::exchangePath($exchange);
+        $client = $grantClient($wire, [], $base, $explicit);
+        $res = $client->direct(['path' => '/thing']);
+        $this->assertTrue($res['ok'] ?? false, (string)json_encode($res));
+        $this->assertCount(1, $wire->token(), 'expected one purchase');
+        if (isset($exchange['url'])) {
+            $this->assertSame($exchange['url'], $wire->token()[0]['url']);
+        }
+        $scope = isset($exchange['scope']) ? '&' . http_build_query(['scope' => $exchange['scope']]) : '';
+        $granted($wire, $grant . $scope, base64_encode('EXPLICITID01:EXPLICITSECRET01'));
         $this->assertSame('EXPLICITID01',
             $this->secretsFeatureOf($client)->sekreto()->getfrom('options', 'client.id'));
 
@@ -1433,15 +1458,23 @@ class VoxgigSolardemoSecretsTest extends TestCase
 
         try {
             $client = $this->withSecrets(function (bool $adopt) use ($port, $tricky) {
+                $base = 'http://127.0.0.1:' . $port . '/api';
                 $opts = [
-                    'base' => 'http://127.0.0.1:' . $port . '/api',
+                    'base' => $base,
                     'refresh' => $tricky,
                     'feature' => ['secrets' => [
                         'active' => true,
                         'name' => 'refresh_token',
-                        'exchange' => ['active' => true],
+                        // Pinned, since a scheme holding `refresh` buys where its definition says.
+                        'exchange' => ['active' => true, 'url' => $base . '/auth/token'],
                     ]],
                 ];
+                // The scheme the stub reads, which a refresh value alone would not
+                // choose where a scheme of its own holds it.
+                $scheme = VoxgigSolardemoSecretsWire::scheme();
+                if (null !== $scheme) {
+                    $opts['auth'] = ['scheme' => $scheme['name']];
+                }
                 if ($adopt) {
                     $opts['extend'] = [new VoxgigSolardemoSecretsFeature()];
                 }
@@ -1527,7 +1560,8 @@ ROUTER;
                 'feature' => ['secrets' => [
                     'active' => true,
                     'name' => 'refresh_token',
-                    'exchange' => array_merge(['active' => true], $exchange),
+                    // Pinned, since a scheme holding `refresh` buys where its definition says.
+                    'exchange' => array_merge(['active' => true, 'url' => $base . '/auth/token'], $exchange),
                 ]],
             ];
             if ($adopt) {
@@ -1714,12 +1748,20 @@ ROUTER;
         };
         $sent = [];
         $bought = 0;
+        $unnamed = 0;
 
+        // An unnamed exchange names its secret as with auth on, by the scheme's
+        // credential option, or not at all where the API declares no scheme.
         $scenarios = [
             ['a key the chain resolves', [self::credkey() => 'OFFKEY01'], [], [], [200]],
             ['an explicit credential', [], VoxgigSolardemoTestRunner::credential('OFFKEY02'), [], [200]],
             ['a refusal', ['REFRESH_TOKEN' => 'OFFREFRESH01'], [],
                 ['name' => 'refresh_token', 'exchange' => ['active' => true]], [401]],
+            ['an unnamed refresh exchange', [], ['refresh' => 'OFFREFRESH01'],
+                ['exchange' => ['active' => true]], [401]],
+            ['an unnamed client credentials exchange', [],
+                ['client' => ['id' => 'OFFKEY01', 'secret' => 'OFFKEY02']],
+                ['exchange' => ['active' => true, 'grant' => 'client_credentials']], [401]],
         ];
 
         foreach ($scenarios as [$what, $env, $sdkopts, $fopts, $statuses]) {
@@ -1741,6 +1783,7 @@ ROUTER;
 
             $sent = array_merge($sent, $wire->api());
             $bought += count($wire->token());
+            $unnamed += str_starts_with($what, 'an unnamed') ? 1 : 0;
             foreach ($env as $name => $value) {
                 $this->clearenv($name);
             }
@@ -1748,6 +1791,7 @@ ROUTER;
 
         print("\nsecrets: auth off by " . $by . ': ' . count($sent) . ' request(s), ' .
             count(array_filter($sent, $carries)) . ' credential(s), ' . $bought . " token(s)\n");
+        print('secrets: auth off with an unnamed exchange: ' . $unnamed . " client(s) built\n");
     }
 
     // With the feature active the auth step leaves no mark, since the
@@ -1793,6 +1837,447 @@ ROUTER;
 
         print("\nsecrets: 401 bare with a resolved credential: " . $seen['resolved'] .
             ', after a purchase: ' . $seen['purchased'] . ', with none: ' . $seen['none'] . "\n");
+    }
+
+    // -----------------------------------------------------------------
+    // The sets of schemes this SDK chooses between. Requests go through
+    // `direct`, since resolution lives at the transport.
+
+    private static array $seen = ['records' => 0, 'several' => 0, 'basic' => 0, 'signing' => 0,
+        'first' => 0, 'refresh' => 0, 'credname' => 0, 'given' => 0, 'scope' => 0, 'again' => 0];
+
+    // The kinds of scheme that send a key as given, and those that buy a token.
+    private const RAWKINDS = ['apikey', 'bearer'];
+    private const BUYING = ['client', 'refresh'];
+
+    // Printed only where a set test ran: a test run in a process of its own
+    // tears its class down there too.
+    private static bool $sets = false;
+
+    public static function tearDownAfterClass(): void
+    {
+        if (!self::$sets) {
+            return;
+        }
+        $seen = self::$seen;
+        print("\nsecrets: sets asked the chain for " . $seen['records'] . ' record(s) of ' . $seen['several']
+            . ' set(s) of several schemes, ' . $seen['basic'] . ' Basic set(s) and ' . $seen['signing']
+            . " signing set(s), and spent the caller's token first in " . $seen['first'] . " client set(s)\n");
+        print('secrets: refresh sets asked the chain for the refresh token by its own id in ' . $seen['refresh']
+            . " set(s), and by the credential's name where that held none in " . $seen['credname'] . "\n");
+        print('secrets: ' . $seen['given'] . ' value(s) given in code reached their own scheme, ' . $seen['scope']
+            . " token request(s) carried their scheme's scope, and " . $seen['again']
+            . " set(s) resolved in part were asked again\n");
+    }
+
+    private static function sets(): array
+    {
+        self::$sets = true;
+        return array_values(array_filter(VoxgigSolardemoConfig::shared_config()['sets'] ?? [], 'is_array'));
+    }
+
+    private static function alone(string $kind): ?array
+    {
+        foreach (self::sets() as $set) {
+            if (1 === count($set['scheme'] ?? []) && $kind === ($set['scheme'][0]['kind'] ?? null)) {
+                return $set;
+            }
+        }
+        return null;
+    }
+
+    // What a request carries under one scheme of a set, where that scheme places it.
+    private static function carried(array $call, array $scheme): ?string
+    {
+        $auth = is_array($scheme['auth'] ?? null) ? $scheme['auth'] : [];
+        $where = is_string($auth['in'] ?? null) ? $auth['in'] : 'header';
+        $name = is_string($auth['name'] ?? null) ? $auth['name'] : 'Authorization';
+        $headers = is_array($call['headers'] ?? null) ? $call['headers'] : [];
+        $found = [];
+        if ('query' === $where) {
+            $at = strpos((string)$call['url'], '?');
+            foreach (false === $at ? [] : explode('&', substr((string)$call['url'], $at + 1)) as $pair) {
+                $kv = explode('=', $pair, 2);
+                if ($name === rawurldecode($kv[0])) {
+                    $found[] = rawurldecode($kv[1] ?? '');
+                }
+            }
+        } elseif ('cookie' === $where) {
+            foreach (explode(';', (string)($headers['cookie'] ?? '')) as $piece) {
+                $kv = explode('=', trim($piece), 2);
+                if ($name === $kv[0]) {
+                    $found[] = $kv[1] ?? '';
+                }
+            }
+        } elseif (array_key_exists(strtolower($name), $headers)) {
+            $found[] = (string)$headers[strtolower($name)];
+        }
+        return [] === $found ? null : implode(', ', $found);
+    }
+
+    private static function formed(array $scheme, string $value): string
+    {
+        $auth = is_array($scheme['auth'] ?? null) ? $scheme['auth'] : [];
+        $prefix = 'header' === ($auth['in'] ?? 'header') && is_string($auth['prefix'] ?? null) ? $auth['prefix'] : '';
+        return '' === $prefix ? $value : $prefix . ' ' . $value;
+    }
+
+    // The env name of a record, beneath ENVPREFIX.
+    private static function envOf(string $id): string
+    {
+        return strtoupper(str_replace('.', '_', $id));
+    }
+
+    private static function holding(array $entries): array
+    {
+        $opts = [];
+        foreach ($entries as [$id, $value]) {
+            VoxgigSolardemoTestRunner::place($opts, VoxgigSolardemoSchema::option()[$id]['path'], $value);
+        }
+        return $opts;
+    }
+
+    // A set of several schemes, each of which sends a key as given.
+    private static function keysOnly(array $set): bool
+    {
+        return 1 < count($set['scheme'] ?? []) && [] === array_filter($set['scheme'],
+            fn ($x) => !in_array($x['kind'] ?? null, self::RAWKINDS, true));
+    }
+
+    private static function meetAsEnv(array $set): bool
+    {
+        $ids = VoxgigSolardemoTestRunner::setIds($set);
+        return count(array_unique(array_map(fn ($id) => self::envOf($id), $ids))) < count($ids);
+    }
+
+    private static function exchangePath(array $exchange): string
+    {
+        $url = $exchange['url'] ?? null;
+        return is_string($url) ? ltrim((string)parse_url($url, PHP_URL_PATH), '/') : 'auth/token';
+    }
+
+    // A live client of the set named, its transport the recorder. Not pinned:
+    // the set is the subject.
+    private function setClient(VoxgigSolardemoSecretsWire $wire, array $set, array $opts)
+    {
+        return $this->withSecrets(function (bool $adopt) use ($wire, $set, $opts) {
+            $o = array_merge([
+                'base' => 'http://sets.test/api',
+                'system' => ['fetch' => $wire->fetch()],
+                'auth' => ['scheme' => $set['name']],
+            ], $opts);
+            if ($adopt) {
+                $o['extend'] = [new VoxgigSolardemoSecretsFeature()];
+            }
+            return VoxgigSolardemoTestRunner::extendedClient(VoxgigSolardemoTestRunner::atPath($o));
+        });
+    }
+
+    public function testEachRecordOfASetOfSeveralSchemesIsAskedOfTheChainByItsOwnId(): void
+    {
+        // Records that meet as environment names are one variable there.
+        $set = null;
+        foreach (self::sets() as $s) {
+            if (null === $set && self::keysOnly($s) && !self::meetAsEnv($s)) {
+                $set = $s;
+            }
+        }
+        if (null === $set) {
+            $this->markTestSkipped('no set of this SDK sends several schemes that each place a key');
+        }
+        $ids = VoxgigSolardemoTestRunner::setIds($set);
+        foreach ($ids as $i => $id) {
+            $this->setenv(self::envOf($id), 'CHAINED0' . $i);
+        }
+        $wire = new VoxgigSolardemoSecretsWire();
+        $res = $this->setClient($wire, $set, ['feature' => $this->secretsOpts()])->direct(['path' => '/thing']);
+        $this->assertTrue(true === ($res['ok'] ?? null), 'direct refused: ' . (string)($res['err'] ?? ''));
+        foreach ($set['scheme'] as $scheme) {
+            $id = VoxgigSolardemoTestRunner::slotIds($scheme)[0];
+            $this->assertSame(self::formed($scheme, 'CHAINED0' . array_search($id, $ids, true)),
+                self::carried($wire->api()[0], $scheme), (string)$scheme['name']);
+        }
+        self::$seen['records'] += count($ids);
+        self::$seen['several']++;
+    }
+
+    public function testFeatureSecretsNameIsRefusedWhereTheChosenSetAsksForSeveralRecords(): void
+    {
+        $set = null;
+        foreach (self::sets() as $s) {
+            if (null === $set && 1 < count($s['scheme'] ?? [])) {
+                $set = $s;
+            }
+        }
+        if (null === $set) {
+            $this->markTestSkipped('every set of this SDK holds one scheme');
+        }
+        try {
+            VoxgigSolardemoSDK::test(null, VoxgigSolardemoTestRunner::atPath([
+                'auth' => ['scheme' => $set['name']],
+                'feature' => $this->secretsOpts(['name' => 'zzname']),
+            ]));
+        } catch (VoxgigSolardemoError $err) {
+            $this->assertSame('secrets_name', $err->sdk_code, $err->getMessage());
+            $this->assertStringContainsString("'" . $set['name'] . "'", $err->getMessage());
+            return;
+        }
+        $this->fail('a client naming its secret for a set of several schemes was built');
+    }
+
+    public function testABasicSetAsksTheChainForItsUserAndItsPasswordByTheirIds(): void
+    {
+        $set = self::alone('basic');
+        if (null === $set) {
+            $this->markTestSkipped('no set of this SDK sends HTTP Basic alone');
+        }
+        $scheme = $set['scheme'][0];
+        [$user, $pass] = VoxgigSolardemoTestRunner::slotIds($scheme);
+        $this->setenv(self::envOf($user), 'CHAINUSER01');
+        $this->setenv(self::envOf($pass), 'CHAINPASS01');
+        $wire = new VoxgigSolardemoSecretsWire();
+        $res = $this->setClient($wire, $set, ['feature' => $this->secretsOpts()])->direct(['path' => '/thing']);
+        $this->assertTrue(true === ($res['ok'] ?? null), 'direct refused: ' . (string)($res['err'] ?? ''));
+        $this->assertSame(self::formed($scheme, base64_encode('CHAINUSER01:CHAINPASS01')),
+            self::carried($wire->api()[0], $scheme));
+        self::$seen['records'] += 2;
+        self::$seen['basic']++;
+    }
+
+    public function testTheSignerAsksTheChainForItsKeyByEachRecordsId(): void
+    {
+        $set = self::alone('hmac');
+        $features = VoxgigSolardemoConfig::shared_config()['feature'] ?? [];
+        if (null === $set || !array_key_exists('hmac', $features)) {
+            $this->markTestSkipped('no set of this SDK signs alone with the hmac feature generated');
+        }
+        $scheme = $set['scheme'][0];
+        [$id, $secret] = VoxgigSolardemoTestRunner::slotIds($scheme);
+        $header = strtolower((string)($scheme['hmac']['header'] ?? 'authorization'));
+        $signedBy = function (array $opts) use ($set, $header, $features): ?string {
+            $sent = new \ArrayObject();
+            $fetch = function (string $url, array $fetchdef) use ($sent): array {
+                $sent[] = array_change_key_case(is_array($fetchdef['headers'] ?? null) ? $fetchdef['headers'] : []);
+                return [['status' => 200, 'statusText' => 'OK', 'headers' => ['content-type' => 'application/json'],
+                    'json' => fn () => [], 'body' => '{}'], null];
+            };
+            $feature = array_merge($opts['feature'] ?? [], ['hmac' => ['active' => true]]);
+            if (array_key_exists('test', $features)) {
+                $feature['test'] = ['active' => false];
+            }
+            $client = $this->withSecrets(function (bool $adopt) use ($opts, $set, $fetch, $feature) {
+                $o = array_merge($opts, [
+                    'test' => ['active' => true],
+                    'base' => 'http://sign.test', 'path' => ['prefix' => '', 'suffix' => ''],
+                    'auth' => ['scheme' => $set['name']],
+                    'system' => ['fetch' => $fetch, 'now' => 1664932648, 'nonce' => 'n0'],
+                    'feature' => $feature,
+                ]);
+                if ($adopt && true === ($feature['secrets']['active'] ?? null)) {
+                    $o['extend'] = [new VoxgigSolardemoSecretsFeature()];
+                }
+                return VoxgigSolardemoTestRunner::extendedClient(VoxgigSolardemoTestRunner::atPath($o));
+            });
+            $client->direct(['method' => 'GET', 'path' => '/thing']);
+            $value = $sent[0][$header] ?? null;
+            return is_string($value) ? $value : null;
+        };
+
+        $given = $signedBy(self::holding([[$id, 'SIGNID01'], [$secret, 'SIGNSECRET01']]));
+        $this->setenv(self::envOf($id), 'SIGNID01');
+        $this->setenv(self::envOf($secret), 'SIGNSECRET01');
+        $chained = $signedBy(['feature' => $this->secretsOpts()]);
+        // With the exchange on, the set has no scheme to place a bought token:
+        // it buys none, and its request goes out signed as before.
+        $exchanged = $signedBy(array_merge(self::holding([[$id, 'SIGNID01'], [$secret, 'SIGNSECRET01']]), [
+            'refresh' => 'REFRESH01',
+            'feature' => ['secrets' => ['active' => true, 'exchange' => ['active' => true]]],
+        ]));
+        $this->assertTrue(is_string($given) && '' !== $given, 'the signer signed nothing with its key given');
+        $this->assertSame($given, $chained);
+        $this->assertSame($given, $exchanged, 'with the exchange on, the signing set did not sign as without it');
+        self::$seen['records'] += 2;
+        self::$seen['signing']++;
+    }
+
+    public function testAClientSchemeSpendsTheCallersTokenFirstThenBuysWithItsDeclaredExchange(): void
+    {
+        $set = self::alone('client');
+        if (null === $set || !isset($set['scheme'][0]['exchange'])) {
+            $this->markTestSkipped('no set of this SDK sends a client credentials scheme with a declared exchange');
+        }
+        $scheme = $set['scheme'][0];
+        $exchange = $scheme['exchange'];
+        $wire = new VoxgigSolardemoSecretsWire();
+        $wire->apistatus = [401, 200];
+        $wire->tokenpath = self::exchangePath($exchange);
+        $client = $this->setClient($wire, $set, array_merge(
+            ['base' => 'http://grant.test/api'],
+            self::holding([[$scheme['slot']['token'], 'CALLER01'], [$scheme['slot']['id'], 'CLIENT01'],
+                [$scheme['slot']['secret'], 'SECRET01']]),
+            ['feature' => ['secrets' => ['active' => true, 'providers' => [], 'exchange' => ['active' => true]]]]));
+
+        $res = $client->direct(['path' => '/thing']);
+
+        $this->assertTrue(true === ($res['ok'] ?? null), 'direct refused: ' . (string)($res['err'] ?? ''));
+        $api = $wire->api();
+        $this->assertCount(2, $api, 'expected the refused request and its retry');
+        $this->assertSame(self::formed($scheme, 'CALLER01'), self::carried($api[0], $scheme));
+        $this->assertSame(self::formed($scheme, 'ACCESS01'), self::carried($api[1], $scheme));
+        $bought = $wire->token();
+        $this->assertCount(1, $bought, 'expected one purchase, on the refusal');
+        if (isset($exchange['url'])) {
+            $this->assertSame($exchange['url'], $bought[0]['url']);
+        }
+        $this->assertStringStartsWith('grant_type=client_credentials', (string)$bought[0]['body']);
+        $this->assertSame('Basic ' . base64_encode('CLIENT01:SECRET01'), $bought[0]['authz']);
+        self::$seen['first']++;
+    }
+
+    public function testARefreshSchemeAsksTheChainForItsRefreshTokenByItsOwnIdThenByTheCredentialsName(): void
+    {
+        $set = self::alone('refresh');
+        if (null === $set || !isset($set['scheme'][0]['exchange'])
+            || !is_string($set['scheme'][0]['slot']['refresh'] ?? null)) {
+            $this->markTestSkipped('no set of this SDK sends a refresh scheme with a declared exchange');
+        }
+        $scheme = $set['scheme'][0];
+        $exchange = $scheme['exchange'];
+        $field = is_string($exchange['request'] ?? null) ? $exchange['request'] : 'refresh_token';
+        $bought = function (string $refresh) use ($set, $scheme, $exchange, $field): void {
+            $wire = new VoxgigSolardemoSecretsWire();
+            $wire->apistatus = [401, 200];
+            $wire->tokenpath = self::exchangePath($exchange);
+            $client = $this->setClient($wire, $set, array_merge(
+                ['base' => 'http://grant.test/api'],
+                self::holding([[$scheme['slot']['token'], 'CALLER01']]),
+                ['feature' => $this->secretsOpts(['exchange' => ['active' => true]])]));
+
+            $res = $client->direct(['path' => '/thing']);
+
+            $this->assertTrue(true === ($res['ok'] ?? null), 'direct refused: ' . (string)($res['err'] ?? ''));
+            $api = $wire->api();
+            $this->assertCount(2, $api, 'expected the refused request and its retry');
+            $this->assertSame(self::formed($scheme, 'CALLER01'), self::carried($api[0], $scheme));
+            $this->assertSame(self::formed($scheme, 'ACCESS01'), self::carried($api[1], $scheme));
+            $token = $wire->token();
+            $this->assertCount(1, $token, 'expected one purchase, on the refusal');
+            $this->assertSame($refresh, json_decode((string)$token[0]['body'], true)[$field] ?? null,
+                (string)$token[0]['body']);
+        };
+
+        $this->setenv(self::envOf($scheme['slot']['refresh']), 'CHAINREFRESH01');
+        $this->setenv(self::envOf($scheme['slot']['token']), 'WRONGREFRESH01');
+        $bought('CHAINREFRESH01');
+        self::$seen['refresh']++;
+
+        // Where the chain holds it under the credential's name alone, as 5.1.0
+        // asked for it, the exchange still finds it.
+        $this->clearenv(self::envOf($scheme['slot']['refresh']));
+        $this->setenv(self::envOf($scheme['slot']['token']), 'OLDREFRESH01');
+        $bought('OLDREFRESH01');
+        self::$seen['credname']++;
+    }
+
+    public function testEachValueGivenInCodeReachesItsOwnSchemeWhereTwoRecordsMeetAsEnvironmentNames(): void
+    {
+        $set = null;
+        foreach (self::sets() as $s) {
+            if (null === $set && self::keysOnly($s) && self::meetAsEnv($s)) {
+                $set = $s;
+            }
+        }
+        if (null === $set) {
+            $this->markTestSkipped('no set of this SDK sends two keys whose records meet as environment names');
+        }
+        $ids = VoxgigSolardemoTestRunner::setIds($set);
+        $wire = new VoxgigSolardemoSecretsWire();
+        $res = $this->setClient($wire, $set, array_merge(
+            self::holding(array_map(fn ($id, $i) => [$id, 'GIVEN0' . $i], $ids, array_keys($ids))),
+            ['feature' => ['secrets' => ['active' => true, 'providers' => []]]]))->direct(['path' => '/thing']);
+        $this->assertTrue(true === ($res['ok'] ?? null), 'direct refused: ' . (string)($res['err'] ?? ''));
+        foreach ($set['scheme'] as $scheme) {
+            $id = VoxgigSolardemoTestRunner::slotIds($scheme)[0];
+            $this->assertSame(self::formed($scheme, 'GIVEN0' . array_search($id, $ids, true)),
+                self::carried($wire->api()[0], $scheme), (string)$scheme['name']);
+        }
+        self::$seen['given'] += count($ids);
+    }
+
+    public function testEachClientSchemeAsksForItsTokenWithTheScopeItsOwnExchangeDeclares(): void
+    {
+        $sets = array_values(array_filter(self::sets(), fn ($s) => 1 === count($s['scheme'] ?? [])
+            && 'client' === ($s['scheme'][0]['kind'] ?? null)
+            && is_string($s['scheme'][0]['exchange']['scope'] ?? null)
+            && '' !== $s['scheme'][0]['exchange']['scope']));
+        if ([] === $sets) {
+            $this->markTestSkipped('no set of this SDK sends a client scheme whose exchange declares a scope');
+        }
+        foreach ($sets as $set) {
+            $scheme = $set['scheme'][0];
+            $wire = new VoxgigSolardemoSecretsWire();
+            $wire->tokenpath = self::exchangePath($scheme['exchange']);
+            $client = $this->setClient($wire, $set, array_merge(
+                ['base' => 'http://grant.test/api'],
+                self::holding([[$scheme['slot']['id'], 'CLIENT01'], [$scheme['slot']['secret'], 'SECRET01']]),
+                ['feature' => ['secrets' => ['active' => true, 'providers' => [], 'exchange' => ['active' => true]]]]));
+
+            $res = $client->direct(['path' => '/thing']);
+
+            $this->assertTrue(true === ($res['ok'] ?? null),
+                $set['name'] . ': direct refused: ' . (string)($res['err'] ?? ''));
+            $bought = $wire->token();
+            $this->assertCount(1, $bought, $set['name'] . ': expected one purchase');
+            parse_str((string)$bought[0]['body'], $form);
+            $this->assertSame($scheme['exchange']['scope'], $form['scope'] ?? null,
+                $set['name'] . ': ' . (string)$bought[0]['body']);
+            self::$seen['scope']++;
+        }
+    }
+
+    public function testASetTheChainResolvesInPartIsAskedAgainOnTheNextRequest(): void
+    {
+        $sets = array_values(array_filter(self::sets(), fn ($s) => 2 === count($s['scheme'] ?? [])
+            && [] !== array_filter($s['scheme'], fn ($x) => in_array($x['kind'] ?? null, self::BUYING, true)
+                && isset($x['exchange']))
+            && [] !== array_filter($s['scheme'], fn ($x) => in_array($x['kind'] ?? null, self::RAWKINDS, true))));
+        if ([] === $sets) {
+            $this->markTestSkipped('no set of this SDK sends a key beside a scheme that buys its token');
+        }
+        foreach ($sets as $set) {
+            $buyer = array_values(array_filter($set['scheme'],
+                fn ($x) => in_array($x['kind'] ?? null, self::BUYING, true)))[0];
+            $key = array_values(array_filter($set['scheme'],
+                fn ($x) => in_array($x['kind'] ?? null, self::RAWKINDS, true)))[0];
+            $keyenv = self::envOf(VoxgigSolardemoTestRunner::slotIds($key)[0]);
+            $given = 'client' === $buyer['kind']
+                ? [[$buyer['slot']['id'], 'CLIENT01'], [$buyer['slot']['secret'], 'SECRET01']]
+                : [[$buyer['slot']['refresh'], 'REFRESH01']];
+            $wire = new VoxgigSolardemoSecretsWire();
+            $wire->tokenpath = self::exchangePath($buyer['exchange']);
+            $this->clearenv($keyenv);
+            $client = $this->setClient($wire, $set, array_merge(
+                ['base' => 'http://grant.test/api'],
+                self::holding($given),
+                ['feature' => $this->secretsOpts(['exchange' => ['active' => true]])]));
+
+            $first = $client->direct(['path' => '/one']);
+            $this->setenv($keyenv, 'LATEKEY01');
+            $second = $client->direct(['path' => '/two']);
+
+            $this->assertTrue(true === ($first['ok'] ?? null),
+                $set['name'] . ': direct refused: ' . (string)($first['err'] ?? ''));
+            $this->assertTrue(true === ($second['ok'] ?? null),
+                $set['name'] . ': direct refused: ' . (string)($second['err'] ?? ''));
+            $api = $wire->api();
+            $this->assertCount(2, $api, $set['name'] . ': expected two requests');
+            $this->assertNull(self::carried($api[0], $key), (string)$set['name']);
+            $this->assertSame(self::formed($key, 'LATEKEY01'), self::carried($api[1], $key),
+                $set['name'] . ': the second request');
+            $this->assertSame(self::formed($buyer, 'ACCESS01'), self::carried($api[1], $buyer),
+                (string)$set['name']);
+            self::$seen['again']++;
+        }
     }
 }
 

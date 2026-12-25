@@ -52,14 +52,15 @@
 (def DERIVED
   {"featureorder" {:slot OPTION-SIZE}
    "testmode" {:slot (+ OPTION-SIZE 1)}
-   "scheme" {:slot (+ OPTION-SIZE 2)}
+   "set" {:slot (+ OPTION-SIZE 2)}
    "allowmethod" {:slot (+ OPTION-SIZE 3)
                   :derive (fn [options] (allow-set (given options (OPTION "allow.method"))))}
    "allowop" {:slot (+ OPTION-SIZE 4)
               :derive (fn [options] (allow-set (given options (OPTION "allow.op"))))}})
 
 ;; The slot carrying a kind's credential: Basic's `user`, a signing key's `id`.
-(def ^:private CREDENTIAL-SLOT {"apikey" "key" "bearer" "token" "basic" "user" "hmac" "id"})
+(def ^:private CREDENTIAL-SLOT {"apikey" "key" "bearer" "token" "basic" "user" "hmac" "id"
+                                "client" "token" "refresh" "token"})
 
 ;; Each feature's options by the key its source reads, and in slot order.
 (def ^:private OPTION-FEATURE
@@ -132,8 +133,9 @@
 ;; One predicate for the constructor's credential check and the mark a call
 ;; carries. Given an options map, it reads that map as make-options does.
 (defn secrets-active? [ctx]
-  (true? (feature-option (if (instance? clojure.lang.IDeref ctx) ctx (atom {:options ctx}))
-                         "secrets" "active")))
+  (let [ctx (if (instance? clojure.lang.IDeref ctx) ctx (atom {:options ctx}))]
+    (or (true? (feature-option ctx "secrets" "active"))
+        (true? (feature-option ctx "station" "active")))))
 
 ;; A copy of a map without the value at a path, and without a map that held only it.
 (defn- without-at [m ks]
@@ -181,7 +183,7 @@
   [opts derived]
   (into (mapv (fn [e] (if (:active e) (walk opts (:path e)) (vs/clone (:default e))))
               OPTION-ENTRIES)
-        (map #(get derived %) ["featureorder" "testmode" "scheme" "allowmethod" "allowop"])))
+        (map #(get derived %) ["featureorder" "testmode" "set" "allowmethod" "allowop"])))
 
 ;; Set at a path, even to nil.
 (defn- present? [node path]
@@ -251,13 +253,36 @@
             (vreset! refused {:code "option_unused" :at at :text (str "is not used: " why)})))))
     @refused))
 
-;; The scheme the client authenticates with: none where auth is off, the primary by hand.
+;; The schemes a set sends, each a map.
+(defn set-schemes [set]
+  (let [s (vs/getprop set "scheme")] (if (vs/islist s) (filterv vs/ismap (vec s)) [])))
+
+;; The client's set of schemes whether or not auth is off: the first by hand.
+(defn declared-set [ctx]
+  (or (option ctx (DERIVED "set"))
+      (let [sets (when (instance? clojure.lang.IDeref ctx) (vs/getprop (oget ctx :config) "sets"))]
+        (when (instance? java.util.List sets) (first sets)))))
+
+;; The set the client authenticates with: none where auth is off.
+(defn auth-set [ctx]
+  (when-not (false? (option ctx (OPTION "auth.active")))
+    (declared-set ctx)))
+
+;; Unused here, kept for a project's own code: the set's first scheme.
+(defn declared-scheme [ctx]
+  (let [schemes (vs/getprop (declared-set ctx) "scheme")
+        first-scheme (when (instance? java.util.List schemes) (first schemes))
+        declared (when (instance? clojure.lang.IDeref ctx) (vs/getprop (oget ctx :config) "schemes"))]
+    (or (when (instance? java.util.List declared)
+          (some #(when (and (vs/ismap %) (some? first-scheme)
+                            (= (vs/getprop first-scheme "name") (vs/getprop % "name")))
+                   %)
+                declared))
+        first-scheme)))
+
 (defn auth-scheme [ctx]
   (when-not (false? (option ctx (OPTION "auth.active")))
-    (or (option ctx (DERIVED "scheme"))
-        (let [schemes (when (instance? clojure.lang.IDeref ctx)
-                        (vs/getprop (oget ctx :config) "schemes"))]
-          (when (instance? java.util.List schemes) (first schemes))))))
+    (declared-scheme ctx)))
 
 ;; The id of the option a slot of a scheme reads; the credential's slot by default.
 (defn slot-id
@@ -273,3 +298,13 @@
   ([ctx scheme] (slot-option ctx scheme nil))
   ([ctx scheme slot]
    (when-let [id (slot-id scheme slot)] (option ctx (OPTION id)))))
+
+;; A credential's value: what the secrets feature resolved, else the option's.
+(defn held-option [ctx id]
+  (when (some? id)
+    (let [client (when (instance? clojure.lang.IDeref ctx) (oget ctx :client))
+          secrets (some #(when (and (= "secrets" (:name (deref %))) (true? (:active (deref %)))) %)
+                        (some-> client client-features deref))
+          credential (when secrets (:credential (deref secrets)))
+          held (when (fn? credential) (credential id))]
+      (if (and (string? held) (seq held)) held (option ctx (OPTION id))))))

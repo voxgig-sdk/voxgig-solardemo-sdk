@@ -485,6 +485,23 @@ class PipelineTest {
     assertNotNull(ctx.ctrl.explain!!["fetchdef"], "expected explain.fetchdef recorded")
   }
 
+  // With no origin in the base, a path that starts with // names a host.
+  @Test
+  fun makeUrl_followedLinkIsSentAsWrittenAndNamesNoHost() {
+    val client = plClient(null)
+    val utility = client.getUtility()
+    for ((base, path, url) in listOf(
+      Triple("http://h", "/v1//a", "http://h/v1//a"),
+      Triple("http://h", "//other.test/a", "http://h//other.test/a"),
+      Triple("", "//other.test/a", "/other.test/a"),
+    )) {
+      val ctx = plCtx(client, utility, null)
+      ctx.spec = Spec(fhMap("base", base, "path", path)).also { it.followed = true }
+      ctx.result = Result(linkedMapOf())
+      assertEquals(url, utility.makeUrl(ctx))
+    }
+  }
+
   @Test
   fun done_cleanedExplainKeepsTheBodySizeNeverASensitiveField() {
     val field = "CANARY-PW-j4k8m2n6p0"
@@ -653,6 +670,11 @@ class PipelineTest {
     return Spec(m)
   }
 
+  // A first set of several schemes places each where the API declares it,
+  // and takes no auth.prefix.
+  private fun several() = Assumptions.assumeFalse(1 < Option.setSchemes(RunnerSupport.sets().firstOrNull()).size,
+    "the first set of this SDK sends several schemes, each placed where the API declares it")
+
   // A client that signs leaves the credential to the hmac feature, so these
   // cases run on the scheme keyed pins, and skip where the API declares none.
   private fun authKeyed(sdkopts: MutableMap<String, Any?>): MutableMap<String, Any?> {
@@ -680,6 +702,7 @@ class PipelineTest {
 
   @Test
   fun prepareAuth_guardsMissingSpec() {
+    several()
     val client = plClient(RunnerSupport.credential("K"))
     val utility = client.getUtility()
     val ctx = plCtx(client, utility, null)
@@ -689,6 +712,7 @@ class PipelineTest {
 
   @Test
   fun prepareAuth_credentialWithPrefixSpaceJoined() {
+    several()
     val sdkopts = authKeyed(authOpts("K", fhMap("prefix", "Bearer")))
     val cred = AuthCredential.discover(authScheme(sdkopts))
     val client = plClient(sdkopts)
@@ -701,6 +725,7 @@ class PipelineTest {
 
   @Test
   fun prepareAuth_rawCredentialEmptyPrefixAsIs() {
+    several()
     val sdkopts = authKeyed(authOpts("K", fhMap("prefix", "")))
     val cred = AuthCredential.discover(authScheme(sdkopts))
     val client = plClient(sdkopts)
@@ -713,6 +738,7 @@ class PipelineTest {
 
   @Test
   fun prepareAuth_emptyCredentialDropsHeader() {
+    several()
     val sdkopts = authKeyed(authOpts("", fhMap("prefix", "Bearer")))
     val cred = AuthCredential.discover(authScheme(sdkopts))
     val client = plClient(sdkopts)
@@ -725,6 +751,7 @@ class PipelineTest {
 
   @Test
   fun prepareAuth_missingCredentialDropsHeader() {
+    several()
     val sdkopts = authKeyed(fhMap("auth", fhMap("prefix", "Bearer")))
     val cred = AuthCredential.discover(authScheme(sdkopts))
     val client = plClient(sdkopts)
@@ -742,6 +769,7 @@ class PipelineTest {
 
   @Test
   fun prepareAuth_authOffDropsHeader() {
+    several()
     val sdkopts = authKeyed(authOpts("K", fhMap("active", false)))
     val cred = AuthCredential.discover(authScheme(sdkopts))
     val client = plClient(sdkopts)
@@ -756,6 +784,7 @@ class PipelineTest {
   // Lob documents its key as the user with a blank password.
   @Test
   fun prepareAuth_basicSendsTheUserWithABlankPassword() {
+    several()
     if (!basic(null)) return
     val cred = AuthCredential.discover(null)
     assertTrue(null != cred && "headers" == cred.bag && "" == cred.pair,

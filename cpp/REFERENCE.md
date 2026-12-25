@@ -349,6 +349,8 @@ auto client = std::make_shared<VoxgigSolardemoSDK>(vmap({
 Each feature is inactive until switched on, and an SDK with no feature
 configured does no feature work at all.
 Every option below keeps its default unless you name it.
+A dotted name is a key inside a block, so `param.cursor` is the
+`cursor` key of `param`.
 
 The array form of `feature` is significant: several features wrap the
 transport, and the order you list them in is the order they nest.
@@ -383,7 +385,7 @@ Debug capture.
 | Option | Type |
 |---|---|
 | `now` | function |
-| `onEntry` | function |
+| `sink` | function |
 
 These take no default: the feature behaves one way when you supply them and
 another when you do not.
@@ -468,14 +470,14 @@ Paging.
 | Option | Default |
 |---|---|
 | `active` | `false` |
-| `afterVar` | `'after'` |
-| `cursorParam` | `'cursor'` |
-| `firstVar` | `'first'` |
-| `limitParam` | `'limit'` |
 | `next` | `'auto'` |
 | `ops` | `['list']` |
-| `pageParam` | `'page'` |
-| `startPage` | `1` |
+| `param.cursor` | `'cursor'` |
+| `param.limit` | `'limit'` |
+| `param.page` | `'page'` |
+| `start` | `1` |
+| `variable.after` | `'after'` |
+| `variable.first` | `'first'` |
 
 | Option | Type |
 |---|---|
@@ -535,10 +537,10 @@ Retry.
 | Option | Default |
 |---|---|
 | `active` | `false` |
+| `count` | `2` |
+| `delay.max` | `2000` |
+| `delay.min` | `50` |
 | `factor` | `2` |
-| `maxDelay` | `2000` |
-| `minDelay` | `50` |
-| `retries` | `2` |
 | `statuses` | `[408, 425, 429, 500, 502, 503, 504]` |
 
 | Option | Type |
@@ -570,7 +572,16 @@ Secrets.
 |---|---|
 | `active` | `false` |
 | `cache` | `true` |
-| `exchange` | `{active: false, grant: 'refresh_token', method: 'POST', path: 'auth/token', redirect: 'refuse', request: 'refresh_token', response: 'access_token', retries: 1, statuses: [401], url: ''}` |
+| `exchange.active` | `false` |
+| `exchange.grant` | `'refresh_token'` |
+| `exchange.method` | `'POST'` |
+| `exchange.path` | `'auth/token'` |
+| `exchange.redirect` | `'refuse'` |
+| `exchange.request` | `'refresh_token'` |
+| `exchange.response` | `'access_token'` |
+| `exchange.retries` | `1` |
+| `exchange.statuses` | `[401]` |
+| `exchange.url` | `''` |
 | `name` | `''` |
 | `providers` | `[]` |
 
@@ -600,7 +611,14 @@ Test transport.
 |---|---|
 | `binary` | map |
 | `entity` | map |
-| `net` | any |
+| `net.body` | map |
+| `net.error.times` | number |
+| `net.fail.status` | number |
+| `net.fail.times` | number |
+| `net.latency.max` | number |
+| `net.latency.min` | number |
+| `net.offline` | boolean |
+| `net.sleep` | function |
 
 These take no default: the feature behaves one way when you supply them and
 another when you do not.
@@ -630,9 +648,9 @@ Timeout.
 
 | Option | Type |
 |---|---|
-| `clearTimer` | function |
 | `now` | function |
-| `setTimer` | function |
+| `timer.clear` | function |
+| `timer.set` | function |
 
 These take no default: the feature behaves one way when you supply them and
 another when you do not.

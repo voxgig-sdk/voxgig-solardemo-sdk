@@ -70,8 +70,41 @@ static char* pct(const char* in) {
   return out;
 }
 
+// Every other credential record holds a canary of its own, which the client
+// registers by the record's secret flag, wherever the model moves it.
+#define MAX_RECORDS 16
+static const char* RECORD_IDS[MAX_RECORDS];
+static char* RECORDS[MAX_RECORDS];
+static size_t NRECORDS = 0;
+
+static void build_records(void) {
+  voxgig_value* filled = credential(CANARY_APIKEY, CANARY_SECRET, NULL);
+  for (size_t i = 0; i < OPTION_COUNT && NRECORDS < MAX_RECORDS; i++) {
+    const OptionEntry* e = &OPTION_ENTRIES[i];
+    if (!e->active || !e->secret || option_lookup(filled, ct_setting_path(e->id), NULL)) continue;
+    char bare[128];
+    size_t n = 0;
+    for (const char* c = e->id; '\0' != *c && n + 1 < sizeof(bare); c++) {
+      if (isalnum((unsigned char)*c)) bare[n++] = *c;
+    }
+    bare[n] = '\0';
+    char* canary = (char*)malloc(n + 40);
+    sprintf(canary, "CANARY-RECORD%zu-%s-q7w3e1", NRECORDS, bare);
+    RECORD_IDS[NRECORDS] = e->id;
+    RECORDS[NRECORDS++] = canary;
+  }
+}
+
+// The same options with every other credential record's canary.
+static voxgig_value* recorded(voxgig_value* opts) {
+  for (size_t i = 0; i < NRECORDS; i++) {
+    place(opts, ct_setting_path(RECORD_IDS[i]), v_str(RECORDS[i]), false);
+  }
+  return opts;
+}
+
 // Every form a canary can travel in.
-static const char* FORMS[16];
+static const char* FORMS[13 + 3 * MAX_RECORDS];
 static size_t NFORMS = 0;
 
 static void build_forms(void) {
@@ -84,6 +117,12 @@ static void build_forms(void) {
   char pair[256];
   snprintf(pair, sizeof(pair), "%s:%s", CANARY_APIKEY, CANARY_SECRET);
   FORMS[NFORMS++] = b64(pair);
+  build_records();
+  for (size_t i = 0; i < NRECORDS; i++) {
+    FORMS[NFORMS++] = RECORDS[i];
+    FORMS[NFORMS++] = b64(RECORDS[i]);
+    FORMS[NFORMS++] = pct(RECORDS[i]);
+  }
 }
 
 // A marker as bytes are copied: a list of byte values, hex, base64.
@@ -317,21 +356,21 @@ static voxgig_value* transport_fn(void* ud, voxgig_value* args) {
   return respond(sc, url);
 }
 
-// The options the scheme of a default client binds, its credential's first.
-static size_t keys(const char* ids[7]) {
-  return slot_ids(scheme_of(v_map()), ids);
+// The options the set of a default client binds, its credential's first.
+static size_t keys(const char* ids[CT_SET_IDS + 1]) {
+  return set_ids(set_of(v_map()), ids);
 }
 
 // The values a sweep's client registers. Where the client takes no
 // credential, nothing else registers the credential canary the scenarios quote.
 static voxgig_value* values(void) {
-  const char* ids[7];
+  const char* ids[CT_SET_IDS + 1];
   voxgig_value* out = clist(1, v_str(CANARY_VALUE));
   if (0 == keys(ids)) voxgig_list_push(voxgig_as_list(out), v_str(CANARY_APIKEY));
   return out;
 }
 
-// The credential canaries at the options the first scheme binds, the second
+// The credential canaries at the options the first set binds, the second
 // only where asked, and the rest.
 static voxgig_value* canaried(bool second, voxgig_value* rest) {
   voxgig_value* opts = credential(CANARY_APIKEY, second ? CANARY_SECRET : NULL, NULL);
@@ -353,18 +392,19 @@ static voxgig_value* offline(voxgig_value* opts) {
   return at_path(opts);
 }
 
-// A signing scheme places no credential in the request: its signature is
-// written on the transport's own copy, which no diagnostic reads.
+// A set that only signs places no credential in the request: its signature
+// is written on the transport's own copy, which no diagnostic reads.
 static bool signing(void) {
   VoxgigSolardemoSDK* sdk = voxgigsolardemo_sdk_new(offline(canaried(true, NULL)), NULL);
   voxgig_value* opts = at_home(sdk_options(sdk));
   voxgig_value* name = getpath2(opts, "auth", "scheme");
-  voxgig_value* schemes = getp(shared_config(), "schemes");
-  voxgig_list* sl = v_is_list(schemes) ? voxgig_as_list(schemes) : NULL;
-  for (size_t i = 0; NULL != sl && i < sl->len; i++) {
-    if (voxgig_is_string(name) && v_str_eq(getp(sl->items[i], "name"), voxgig_as_string(name))) {
-      return v_str_eq(getp(sl->items[i], "kind"), "hmac");
-    }
+  voxgig_list* all = ct_sets();
+  for (size_t i = 0; NULL != all && i < all->len; i++) {
+    if (!voxgig_is_string(name) || !v_str_eq(getp(all->items[i], "name"), voxgig_as_string(name))) continue;
+    voxgig_list* held = ct_set_schemes(all->items[i]);
+    bool signs = NULL != held;
+    for (size_t j = 0; signs && j < held->len; j++) signs = v_str_eq(getp(held->items[j], "kind"), "hmac");
+    return signs;
   }
   return false;
 }
@@ -413,11 +453,11 @@ static VoxgigSolardemoSDK* make_sdk_with(int sc, voxgig_value* cleanopts, Featur
   voxgig_value* feature = diagnostics();
   voxgig_value* clean = clean_block(cleanopts);
 
-  voxgig_value* opts = canaried(true, cmap(4,
+  voxgig_value* opts = recorded(canaried(true, cmap(4,
     "headers", cmap(1, "X-Custom-Token", v_str(CANARY_HEADER)),
     "clean", clean,
     "feature", feature,
-    "system", cmap(1, "fetch", vfn(transport_fn, (void*)(intptr_t)sc))));
+    "system", cmap(1, "fetch", vfn(transport_fn, (void*)(intptr_t)sc)))));
   if (auth) setp(opts, "auth", auth);
   VoxgigSolardemoSDK* sdk = voxgigsolardemo_sdk_new(offline(opts), NULL);
   extend(sdk, extra);
@@ -951,12 +991,16 @@ int main(void) {
   }
 
   // A name given at run time replaces the declared one: the match leaves
-  // out whichever name prepare_auth placed.
-  drive(make_sdk_with(SC_OK, NULL, NULL, cmap(1, "name", v_str("zzcred"))), op, NULL);
+  // out whichever name prepare_auth placed. A set of several schemes takes
+  // no name.
+  voxgig_list* chosen = ct_set_schemes(set_of(v_map()));
+  if (NULL == chosen || chosen->len < 2) {
+    drive(make_sdk_with(SC_OK, NULL, NULL, cmap(1, "name", v_str("zzcred"))), op, NULL);
+  }
 
   // A credential mistyped as a map is rejected by validation, whose message
   // quotes the value it rejected; with and without a clean block.
-  const char* ids[7];
+  const char* ids[CT_SET_IDS + 1];
   for (int c = 0; 0 < keys(ids) && c < 2; c++) {
     PNError* rejected = NULL;
     voxgig_value* opts = v_map();
@@ -1010,9 +1054,9 @@ int main(void) {
   push("stepped", pn_error_str(stepped));
 
   // A client given no clean block at all masks by the schema defaults.
-  VoxgigSolardemoSDK* bare = voxgigsolardemo_sdk_new(offline(canaried(true, cmap(2,
+  VoxgigSolardemoSDK* bare = voxgigsolardemo_sdk_new(offline(recorded(canaried(true, cmap(2,
     "headers", cmap(1, "X-Custom-Token", v_str(CANARY_HEADER)),
-    "system", cmap(1, "fetch", vfn(transport_fn, (void*)(intptr_t)SC_NOTFOUND))))), NULL);
+    "system", cmap(1, "fetch", vfn(transport_fn, (void*)(intptr_t)SC_NOTFOUND)))))), NULL);
   PNError* barerr = drive(bare, op, NULL);
   CHECK(barerr != NULL, "the 404 scenario must throw without a clean block");
 
@@ -1050,6 +1094,13 @@ int main(void) {
   }
 
   printf("clean: swept %zu surface(s), %zu leak(s)\n", NSINKS, nleaks);
+  printf("clean: %zu other credential record(s) carried a canary", NRECORDS);
+  for (size_t i = 0; i < NRECORDS; i++) {
+    char* path = path_of(RECORD_IDS[i]);
+    printf("%s%s", 0 == i ? ": " : ", ", path);
+    free(path);
+  }
+  printf("\n");
   CHECK(0 == nleaks, "a credential leaked (see above)");
 
   // The positive half: the slot the credential travelled in is masked, and
@@ -1105,7 +1156,9 @@ int main(void) {
     char pair[256];
     snprintf(pair, sizeof(pair), "%s:%s", CANARY_APIKEY, CANARY_SECRET);
     char* pairb64 = b64(pair);
-    CHECK(strstr(text, CANARY_APIKEY) || strstr(text, pairb64),
+    bool record = false;
+    for (size_t i = 0; i < NRECORDS; i++) record = record || NULL != strstr(text, RECORDS[i]);
+    CHECK(strstr(text, CANARY_APIKEY) || record || strstr(text, pairb64),
           "the raw spec should carry the credential when clean is off");
   }
 
