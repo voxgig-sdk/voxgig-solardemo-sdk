@@ -35,7 +35,7 @@ public static class SdkOption
     {
         public readonly OptionSlot FeatureOrder = new() { Slot = SIZE };
         public readonly OptionSlot TestMode = new() { Slot = SIZE + 1 };
-        public readonly OptionSlot Scheme = new() { Slot = SIZE + 2 };
+        public readonly OptionSlot Set = new() { Slot = SIZE + 2 };
         public readonly OptionSlot AllowMethod = new()
         {
             Slot = SIZE + 3, Derive = options => AllowSet(Given(options, OPTION["allow.method"])),
@@ -55,6 +55,7 @@ public static class SdkOption
     private static readonly Dictionary<string, string> CREDENTIAL_SLOT = new()
     {
         ["apikey"] = "key", ["bearer"] = "token", ["basic"] = "user", ["hmac"] = "id",
+        ["client"] = "token", ["refresh"] = "token",
     };
 
     // Each feature's options by the key its source reads.
@@ -155,7 +156,8 @@ public static class SdkOption
     // One predicate for the constructor's credential check and the mark a call carries.
     public static bool SecretsActive(Context? ctx)
     {
-        return FeatureOption(ctx, "secrets", "active") is true;
+        return FeatureOption(ctx, "secrets", "active") is true
+            || FeatureOption(ctx, "station", "active") is true;
     }
 
     // A feature's options by the keys its source reads, a dotted key as a map
@@ -231,7 +233,7 @@ public static class SdkOption
 
     // Each option read once at its path, or its default where it is off, then the derived values.
     internal static object?[] MakeOptionTable(Dictionary<string, object?> opts, List<string> featureorder,
-        bool testmode, object? scheme, HashSet<string> allowmethod, HashSet<string> allowop)
+        bool testmode, object? set, HashSet<string> allowmethod, HashSet<string> allowop)
     {
         var table = new object?[SIZE + 5];
         foreach (var entry in ENTRIES)
@@ -240,7 +242,7 @@ public static class SdkOption
         }
         table[DERIVED.FeatureOrder.Slot] = featureorder;
         table[DERIVED.TestMode.Slot] = testmode;
-        table[DERIVED.Scheme.Slot] = scheme;
+        table[DERIVED.Set.Slot] = set;
         table[DERIVED.AllowMethod.Slot] = allowmethod;
         table[DERIVED.AllowOp.Slot] = allowop;
         return table;
@@ -327,16 +329,28 @@ public static class SdkOption
         _ => "other",
     };
 
-    // The scheme the client authenticates with: none where auth is off, and the
-    // primary for a context built by hand.
-    public static Dictionary<string, object?>? AuthScheme(Context? ctx)
+    // The client's set of schemes, none where auth is off; DeclaredSet either way.
+    public static Dictionary<string, object?>? AuthSet(Context? ctx) =>
+        Option(ctx, OPTION["auth.active"]) is false ? null : DeclaredSet(ctx);
+
+    public static Dictionary<string, object?>? DeclaredSet(Context? ctx) =>
+        Option(ctx, DERIVED.Set) as Dictionary<string, object?>
+            ?? Helpers.ToMapAny((Prop(ctx?.Config, "sets") as IList)?.Cast<object?>().FirstOrDefault());
+
+    // A set's schemes.
+    public static List<Dictionary<string, object?>> SetSchemes(object? set) =>
+        (Prop(set, "scheme") as IList)?.Cast<object?>().Select(Helpers.ToMapAny)
+            .OfType<Dictionary<string, object?>>().ToList() ?? new List<Dictionary<string, object?>>();
+
+    // A credential's value: what the secrets feature resolved, else the option's.
+    public static object? HeldOption(Context? ctx, string? id)
     {
-        if (Option(ctx, OPTION["auth.active"]) is false)
+        if (null == id)
         {
             return null;
         }
-        return Option(ctx, DERIVED.Scheme) as Dictionary<string, object?>
-            ?? Helpers.ToMapAny((Prop(ctx?.Config, "schemes") as IList)?.Cast<object?>().FirstOrDefault());
+        var held = ctx?.Client?._secrets?.Invoke(id);
+        return !string.IsNullOrEmpty(held) ? held : Option(ctx, OPTION[id]);
     }
 
     // The id of the option a slot of a scheme reads; the credential's slot by default.
@@ -345,6 +359,17 @@ public static class SdkOption
         var name = slot ?? (Prop(scheme, "kind") is string kind && CREDENTIAL_SLOT.TryGetValue(kind, out var s)
             ? s : null);
         return null == name ? null : Prop(Prop(scheme, "slot"), name) as string;
+    }
+
+    // Unused here, kept for a project's own code: the set's first scheme, a slot's option.
+    public static Dictionary<string, object?>? AuthScheme(Context? ctx) =>
+        Option(ctx, OPTION["auth.active"]) is false ? null : DeclaredScheme(ctx);
+
+    public static Dictionary<string, object?>? DeclaredScheme(Context? ctx)
+    {
+        var first = SetSchemes(DeclaredSet(ctx)).FirstOrDefault();
+        return (Prop(ctx?.Config, "schemes") as IList)?.Cast<object?>().Select(Helpers.ToMapAny)
+            .FirstOrDefault(s => null != s && Equals(Prop(first, "name"), Prop(s, "name"))) ?? first;
     }
 
     public static object? SlotOption(Context? ctx, Dictionary<string, object?>? scheme, string? slot = null)

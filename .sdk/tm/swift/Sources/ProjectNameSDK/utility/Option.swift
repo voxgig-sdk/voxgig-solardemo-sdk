@@ -19,7 +19,7 @@ public struct OptionSlot {
 public struct OptionDerived {
   public let featureorder = OptionSlot(slot: OPTION_SIZE, derive: nil)
   public let testmode = OptionSlot(slot: OPTION_SIZE + 1, derive: nil)
-  public let scheme = OptionSlot(slot: OPTION_SIZE + 2, derive: nil)
+  public let set = OptionSlot(slot: OPTION_SIZE + 2, derive: nil)
   public let allowmethod = OptionSlot(slot: OPTION_SIZE + 3, derive: { options in
     allowSet(optionGiven(options, OPTION["allow.method"]))
   })
@@ -33,6 +33,7 @@ public let DERIVED = OptionDerived()
 // The slot carrying a kind's credential: Basic's `user`, a signing key's `id`.
 private let CREDENTIAL_SLOT: [String: String] = [
   "apikey": "key", "bearer": "token", "basic": "user", "hmac": "id",
+  "client": "token", "refresh": "token",
 ]
 
 // Each feature's options by the key its source reads.
@@ -127,6 +128,7 @@ public func featurePath(_ name: String, _ key: String) -> String {
 // One predicate for the constructor's credential check and the mark a call carries.
 public func secretsActive(_ ctx: Context?) -> Bool {
   featureOption(ctx, "secrets", "active") == .bool(true)
+    || featureOption(ctx, "station", "active") == .bool(true)
 }
 
 // A feature's options by the keys its source reads, a dotted key as a member.
@@ -182,7 +184,7 @@ private func optionWithin(_ map: Value, _ keys: [String], _ val: Value) -> VMap 
 }
 
 // Each option read once at its path, or its default where it is off, then the derived values.
-func makeOptionTable(_ opts: VMap, _ featureorder: [Value], _ testmode: Bool, _ scheme: VMap?,
+func makeOptionTable(_ opts: VMap, _ featureorder: [Value], _ testmode: Bool, _ set: VMap?,
                      _ allowmethod: Value, _ allowop: Value) -> [Value] {
   var table = [Value](repeating: .noval, count: OPTION_SIZE + 5)
   for entry in OPTION_ENTRIES {
@@ -190,8 +192,8 @@ func makeOptionTable(_ opts: VMap, _ featureorder: [Value], _ testmode: Bool, _ 
   }
   table[DERIVED.featureorder.slot] = .list(VList(featureorder))
   table[DERIVED.testmode.slot] = .bool(testmode)
-  if let scheme = scheme {
-    table[DERIVED.scheme.slot] = .map(scheme)
+  if let set = set {
+    table[DERIVED.set.slot] = .map(set)
   }
   table[DERIVED.allowmethod.slot] = allowmethod
   table[DERIVED.allowop.slot] = allowop
@@ -266,13 +268,27 @@ public func kindOf(_ val: Value) -> String {
   }
 }
 
-// The scheme the client authenticates with: none where auth is off, the primary by hand.
-public func authScheme(_ ctx: Context?) -> VMap? {
-  if option(ctx, OPTION["auth.active"]) == .bool(false) {
-    return nil
+// The client's set of schemes, none where auth is off; declaredSet either way.
+public func authSet(_ ctx: Context?) -> VMap? {
+  option(ctx, OPTION["auth.active"]) == .bool(false) ? nil : declaredSet(ctx)
+}
+
+public func declaredSet(_ ctx: Context?) -> VMap? {
+  option(ctx, DERIVED.set).asMap ?? ctx?.config?.entries["sets"]?.asList?.items.first?.asMap
+}
+
+// A set's schemes.
+public func setSchemes(_ set: VMap?) -> [VMap] {
+  (gp(set, "scheme").asList?.items ?? []).compactMap { $0.asMap }
+}
+
+// A credential's value: what the secrets feature resolved, else the option's.
+public func heldOption(_ ctx: Context?, _ id: String?) -> Value {
+  guard let id = id else { return .noval }
+  if let held = ctx?.client?.secrets?(id), !held.isEmpty {
+    return .string(held)
   }
-  return option(ctx, DERIVED.scheme).asMap
-    ?? ctx?.config?.entries["schemes"]?.asList?.items.first?.asMap
+  return option(ctx, OPTION[id])
 }
 
 // The id of the option a slot of a scheme reads; the credential's slot by default.
@@ -282,6 +298,18 @@ public func slotId(_ scheme: VMap?, _ slot: String? = nil) -> String? {
     return nil
   }
   return gp(gp(scheme, "slot"), name).asString
+}
+
+// Unused here, kept for a project's own code: the set's first scheme, a slot's option.
+public func authScheme(_ ctx: Context?) -> VMap? {
+  option(ctx, OPTION["auth.active"]) == .bool(false) ? nil : declaredScheme(ctx)
+}
+
+public func declaredScheme(_ ctx: Context?) -> VMap? {
+  let first = setSchemes(declaredSet(ctx)).first
+  let name = gp(first, "name")
+  return (ctx?.config?.entries["schemes"]?.asList?.items ?? []).compactMap { $0.asMap }
+    .first(where: { !name.isNoval && name == gp($0, "name") }) ?? first
 }
 
 public func slotOption(_ ctx: Context?, _ scheme: VMap?, _ slot: String? = nil) -> Value {

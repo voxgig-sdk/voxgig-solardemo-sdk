@@ -944,6 +944,25 @@ class PipelineTest extends TestCase
     }
 
 
+    // --- make_url ------------------------------------------------------------------
+
+    // With no origin in the base, a path that starts with // names a host.
+    public function test_make_url_followed_link_is_sent_as_written_and_names_no_host(): void
+    {
+        foreach ([
+            ['http://h', '/v1//a', 'http://h/v1//a'],
+            ['http://h', '//other.test/a', 'http://h//other.test/a'],
+            ['', '//other.test/a', '/other.test/a'],
+        ] as [$base, $path, $url]) {
+            $ctx = self::ctx([
+                'spec' => new VoxgigSolardemoSpec(['base' => $base, 'path' => $path, 'followed' => true]),
+                'result' => new VoxgigSolardemoResult([]),
+            ]);
+            $this->assertSame([$url, null], VoxgigSolardemoMakeUrl::call($ctx));
+        }
+    }
+
+
     // --- make_error + done ---------------------------------------------------------
 
     public function test_done_returns_resdata_on_success(): void
@@ -1038,6 +1057,18 @@ class PipelineTest extends TestCase
      * probe key, with no scheme prefix and nothing else in the bag.
      */
     private const COOKIE_PAIR = '/^[^=;]+=K$/';
+
+    /**
+     * A first set of several schemes places each where the API declares it,
+     * and takes no auth.prefix. A group skips only per test, so each does.
+     */
+    private function several(): void
+    {
+        if (1 < count(((VoxgigSolardemoConfig::shared_config()['sets'] ?? [])[0] ?? [])['scheme'] ?? [])) {
+            $this->markTestSkipped('the first set of this SDK sends several schemes, '
+                . 'each placed where the API declares it');
+        }
+    }
 
     private static function basic(): bool
     {
@@ -1154,6 +1185,7 @@ class PipelineTest extends TestCase
 
     public function test_prepare_auth_guards_a_missing_spec(): void
     {
+        $this->several();
         $ctx = self::auth_ctx(['auth' => ['prefix' => '']] + self::cred('K'), null);
         [, $err] = VoxgigSolardemoPrepareAuth::call($ctx);
         $this->assertSame('auth_no_spec', self::code($err));
@@ -1165,6 +1197,7 @@ class PipelineTest extends TestCase
      */
     public function test_prepare_auth_probe_finds_the_credential_this_sdk_places(): void
     {
+        $this->several();
         $cred = self::auth_credential();
         $this->assertSame(null === $cred, null === self::auth_any_credential());
         $this->assertTrue(null !== $cred || !self::staticScheme(),
@@ -1173,6 +1206,7 @@ class PipelineTest extends TestCase
 
     public function test_prepare_auth_places_the_credential_where_this_api_puts_it(): void
     {
+        $this->several();
         $cred = self::auth_credential();
         if (null === $cred) {
             // A public API places nothing, and that is the whole assertion.
@@ -1198,6 +1232,7 @@ class PipelineTest extends TestCase
 
     public function test_prepare_auth_a_raw_credential_goes_in_as_is(): void
     {
+        $this->several();
         [$value, $has] = self::auth_placed(self::cred('K') + ['auth' => ['prefix' => '']]);
         $cred = self::auth_credential();
         if (null === $cred) {
@@ -1209,18 +1244,21 @@ class PipelineTest extends TestCase
 
     public function test_prepare_auth_an_empty_credential_drops_it(): void
     {
+        $this->several();
         [, $has] = self::auth_placed(self::cred('') + ['auth' => ['prefix' => 'Bearer']], 'stale');
         $this->assertFalse($has);
     }
 
     public function test_prepare_auth_auth_switched_off_drops_the_credential(): void
     {
+        $this->several();
         [, $has] = self::auth_placed(self::cred('K') + ['auth' => ['active' => false]], 'stale');
         $this->assertFalse($has);
     }
 
     public function test_prepare_auth_a_missing_credential_option_drops_the_credential(): void
     {
+        $this->several();
         [, $has] = self::auth_placed(['auth' => ['prefix' => 'Bearer']], 'stale');
         $this->assertFalse($has);
     }
@@ -1231,6 +1269,7 @@ class PipelineTest extends TestCase
      */
     public function test_prepare_auth_http_basic_sends_the_user_with_a_blank_password(): void
     {
+        $this->several();
         if (!self::basic()) {
             $this->assertTrue(true);
             return;

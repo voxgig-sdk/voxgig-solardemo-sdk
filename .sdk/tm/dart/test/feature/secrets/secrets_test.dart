@@ -2,7 +2,7 @@
 //
 // The contract under test: the credential OPTION keeps its exact old meaning
 // and always wins, because SecretsFeature places it FIRST in the provider
-// chain (a `memory` store named `options`) - explicit-beats-lookup falls
+// chain (a store named `options`) - explicit-beats-lookup falls
 // out of sekreto's first-hit rule rather than from special-case logic. With
 // the option unset, the chain (memory, env, dotenv, a vault) supplies the
 // credential instead. And a broken store FAILS the operation rather than
@@ -53,8 +53,11 @@ import '../../utility.dart'
         keyed,
         live,
         pathOf,
+        place,
         resolveTestPath,
         schemeOf,
+        setIds,
+        setOf,
         slotIds,
         walk;
 import '../harness.dart' as fh;
@@ -62,6 +65,7 @@ import '../harness.dart' as fh;
 import '../../../lib/VoxgigSolardemoSDK.dart' show VoxgigSolardemoSDK;
 import '../../../lib/Config.dart' show FEATURE_PLUGINS, config;
 import '../../../lib/utility/ErrUtility.dart' show errcode, errmsg, iserr;
+import '../../../lib/utility/OptionUtility.dart' show OPTION;
 import '../../../lib/utility/voxgig_struct.dart' as vs;
 import '../../../lib/feature/secrets/sekreto/src/provider.dart';
 import '../../../lib/feature/secrets/sekreto/src/sekreto.dart' show SekretoError;
@@ -236,12 +240,12 @@ class FlakyProvider extends Provider {
   int asked = 0;
 
   @override
-  FutureOr<String?> lookup(String _name) {
+  FutureOr<String?> lookup(String name) {
     asked++;
     if (1 == asked) {
       throw SekretoError('vault unreachable');
     }
-    return 'RECOVERED01';
+    return CREDID == name ? 'RECOVERED01' : null;
   }
 
   @override
@@ -249,16 +253,14 @@ class FlakyProvider extends Provider {
 }
 
 
-// Counts every lookup, answering with a different value each time, so
-// `cache: false` can be told from `cache: true`.
+// Counts every lookup of the credential, answering with a different value
+// each time, so `cache: false` can be told from `cache: true`.
 class CountingProvider extends Provider {
   int asked = 0;
 
   @override
-  FutureOr<String?> lookup(String _name) {
-    asked++;
-    return 'KEY$asked';
-  }
+  FutureOr<String?> lookup(String name) =>
+      CREDID == name ? 'KEY${++asked}' : null;
 
   @override
   String describe() => 'counting:test';
@@ -423,6 +425,17 @@ Entity entitySdk(List<dynamic> providers, [Map<String, dynamic>? options]) {
     ...?options,
   };
 
+  // The harness runs no make-options, so the feature takes the first set of
+  // the config it carries: the set a real client of these options chooses.
+  final pipeconfig = config.toMap();
+  final chosen = setOf(atPath(clientopts));
+  if (null != chosen) {
+    pipeconfig['sets'] = [
+      chosen,
+      ...config.sets.where((s) => !identical(s, chosen)),
+    ];
+  }
+
   out.harness = fh.makeClient(
     features: [
       <String, dynamic>{
@@ -431,6 +444,7 @@ Entity entitySdk(List<dynamic> providers, [Map<String, dynamic>? options]) {
       }
     ],
     options: clientopts,
+    pipeconfig: pipeconfig,
     server: (dynamic _ctx, dynamic url, dynamic fetchdef) {
       out.calls.add(<String, dynamic>{'url': url, 'fetchdef': fetchdef});
       return fh.makeResponse(200, <String, dynamic>{'ok': true});
@@ -453,6 +467,82 @@ final String? _noauth = null == atHome(config.options)['auth']
 const Map<String, dynamic> _RAWOPS = {
   'op': ['direct', 'graphql']
 };
+
+
+// The sets of schemes this SDK chooses between, and the schemes of one.
+final List<dynamic> _SETS = config.sets;
+
+List<dynamic> _schemesOf(dynamic set) {
+  final schemes = vs.getprop(set, 'scheme');
+  return schemes is List ? schemes : const [];
+}
+
+const String GRANTBASE = 'http://grant.test/api';
+
+// The kinds of scheme that send a key as given, and those that buy a token.
+const List<String> _RAWKINDS = ['apikey', 'bearer'];
+const List<String> _BUYING = ['client', 'refresh'];
+
+// The name a store keyed like the environment finds a record under.
+String _envName(String id) => id.split('.').join('_').toUpperCase();
+
+// What a request carries under one scheme of a set, where that scheme places it.
+String? carried(Map<String, dynamic> call, dynamic scheme) {
+  final where = '${vs.getpath(scheme, 'auth.in') ?? 'header'}';
+  final name = '${vs.getpath(scheme, 'auth.name') ?? 'Authorization'}';
+  final headers = call['headers'] is Map ? call['headers'] as Map : const {};
+  final found = <String>[];
+  if ('query' == where) {
+    final url = '${call['url']}';
+    final at = url.indexOf('?');
+    for (final pair in at < 0 ? const <String>[] : url.substring(at + 1).split('&')) {
+      final eq = pair.indexOf('=');
+      if (name == Uri.decodeComponent(eq < 0 ? pair : pair.substring(0, eq))) {
+        found.add(Uri.decodeComponent(eq < 0 ? '' : pair.substring(eq + 1)));
+      }
+    }
+  } else if ('cookie' == where) {
+    for (final piece in '${headers['cookie'] ?? ''}'.split(';')) {
+      final kv = piece.trim();
+      final eq = kv.indexOf('=');
+      if (0 < eq && name == kv.substring(0, eq)) {
+        found.add(kv.substring(eq + 1));
+      }
+    }
+  } else if (null != headers[name.toLowerCase()]) {
+    found.add('${headers[name.toLowerCase()]}');
+  }
+  return found.isEmpty ? null : found.join(', ');
+}
+
+String formed(dynamic scheme, String value) {
+  final prefix = vs.getpath(scheme, 'auth.prefix');
+  return 'header' == '${vs.getpath(scheme, 'auth.in') ?? 'header'}' &&
+          prefix is String &&
+          prefix.isNotEmpty
+      ? '$prefix $value'
+      : value;
+}
+
+// Options holding each value at its option's path.
+Map<String, dynamic> holding(List<List<dynamic>> entries) {
+  final opts = <String, dynamic>{};
+  for (final entry in entries) {
+    place(opts, OPTION['${entry[0]}']!.path!, entry[1]);
+  }
+  return opts;
+}
+
+// The path a stub answers purchases at: the declared exchange's own, else the default.
+String tokenPathOf(dynamic url) => url is String && url.isNotEmpty
+    ? Uri.parse(url).path.replaceFirst(RegExp(r'^/+'), '')
+    : 'auth/token';
+
+// The first exchange a scheme of the set declares.
+dynamic exchangeOf(dynamic set) => _schemesOf(set)
+    .map((s) => vs.getprop(s, 'exchange'))
+    .where((x) => x is Map)
+    .firstOrNull;
 
 
 void tests() {
@@ -486,14 +576,15 @@ void _authon() {
     // --- the chain --------------------------------------------------------
 
     test('an explicit credential option wins over the chain', (t) async {
-      // The explicit option seats FIRST as a `memory` store named
-      // 'options', so it wins by sekreto's own first-hit rule rather than
-      // by any special case in this feature.
+      // The explicit option seats FIRST as a store named 'options', so it
+      // wins by sekreto's own first-hit rule rather than by any special case
+      // in this feature.
       final wire = Wire();
       final chain = GoodProvider('CHAINKEY01');
+      // Every record of the set given, or the chain is asked for the rest.
       final sdk = VoxgigSolardemoSDK(keyedLive(<String, dynamic>{
         'base': RAWBASE,
-        ...cred('OPTKEY01'),
+        ...cred('OPTKEY01', 'OPTPASS01'),
         'allow': _RAWOPS,
         'system': <String, dynamic>{'fetch': wire.fetch},
         'feature': <String, dynamic>{
@@ -507,7 +598,7 @@ void _authon() {
       await sdk.direct(<String, dynamic>{'path': '/thing'});
 
       equal(1, wire.sent, 'the request never reached the transport');
-      credentialIs(wire.calls[0]['auth'], 'OPTKEY01');
+      credentialIs(wire.calls[0]['auth'], 'OPTKEY01', 'OPTPASS01');
       equal(0, chain.asked,
           'first-hit means the chain behind the explicit option is not '
           'even asked');
@@ -529,7 +620,7 @@ void _authon() {
 
       // The credential lives in FEATURE STATE, and the shared options map
       // is left exactly as makeOptions built it.
-      equal('CHAINKEY01', secretsOf(sdk).credential);
+      equal('CHAINKEY01', secretsOf(sdk).credential());
       ok([null, ''].contains(credOption(sdk)),
           'the feature wrote the shared options map');
     });
@@ -564,7 +655,7 @@ void _authon() {
       await sdk.direct(<String, dynamic>{'path': '/thing'});
 
       credentialIs(wire.calls[0]['auth'], 'CUSTOM01');
-      deepEqual([CREDID], provider.names,
+      deepEqual(slotIds(SCHEME), provider.names,
           'the chain asked for something other than the configured name');
     });
 
@@ -668,7 +759,7 @@ void _authon() {
 
       // A credential nothing will place is not looked up.
       equal(0, chain.asked, 'the chain was asked with auth off');
-      equal('', secretsOf(sdk).credential);
+      equal('', secretsOf(sdk).credential());
     });
 
 
@@ -1093,8 +1184,16 @@ void _authon() {
 
     test('an explicit refresh option wins over the chain', (t) async {
       final wire = Wire();
+      // Pinned, since a scheme holding `refresh` buys where its definition says.
       final sdk = exchangeSdk(
-          wire, null, <String, dynamic>{'refresh': 'EXPLICIT01'});
+          wire,
+          <String, dynamic>{
+            'exchange': <String, dynamic>{
+              'active': true,
+              'url': '$EXBASE/auth/token',
+            }
+          },
+          <String, dynamic>{'refresh': 'EXPLICIT01'});
 
       await sdk.direct(<String, dynamic>{'path': '/thing'});
 
@@ -1358,7 +1457,7 @@ void _authon() {
       await sdk.direct(<String, dynamic>{'path': '/thing'});
 
       credentialIs(wire.api()[1]['auth'], 'ACCESS02');
-      equal('ACCESS02', secretsOf(sdk).credential);
+      equal('ACCESS02', secretsOf(sdk).credential());
 
       final held = '${sdk.options()}';
       for (final secret in [REFRESH, 'ACCESS01', 'ACCESS02']) {
@@ -1397,12 +1496,13 @@ void _authon() {
       equal(0, wire.sent, 'test mode must not do IO');
       // A deterministic placeholder, so offline suites need no
       // configuration.
-      equal('test-access_token', secretsOf(sdk).credential);
+      equal('test-access_token', secretsOf(sdk).credential());
     });
 
 
     VoxgigSolardemoSDK redirectSdk(Origins o, [Map<String, dynamic>? exchange]) {
-      final x = <String, dynamic>{'active': true};
+      // Pinned, since a scheme holding `refresh` buys where its definition says.
+      final x = <String, dynamic>{'active': true, 'url': '${o.base}/auth/token'};
       exchange?.forEach((k, v) => x[k] = v);
       return VoxgigSolardemoSDK(keyedLive(<String, dynamic>{
         'base': o.base,
@@ -1571,7 +1671,6 @@ void _authon() {
 
 
   describe('secrets client credentials', () {
-    const GRANTBASE = 'http://grant.test/api';
     const CLIENTID = 'CLIENT01';
     // Each half is form-encoded before the pair is joined: the colon, the
     // slash and the space below must not reach the Basic value as they are.
@@ -1657,21 +1756,34 @@ void _authon() {
 
 
     test('an explicit client id and secret win over the chain', (t) async {
-      final wire = Wire();
+      final explicit = <String, dynamic>{
+        'client': <String, dynamic>{
+          'id': 'EXPLICITID01',
+          'secret': 'EXPLICITSECRET01',
+        },
+      };
+      // The set the pair meets buys where its scheme declares, if it declares.
+      final exchange = exchangeOf(
+          setOf(atPath(<String, dynamic>{...explicit, 'base': GRANTBASE})));
+      final url = vs.getprop(exchange, 'url');
+      final wire = Wire(tokenPath: tokenPathOf(url));
       final chain = clients();
-      final sdk = grantSdk(
+      final sdk = grantSdk(wire, explicit, [chain]);
+
+      final res = await sdk.direct(<String, dynamic>{'path': '/thing'});
+
+      equal(true, res['ok'], '${res['err'] ?? res}');
+      equal(1, wire.token().length, 'expected one purchase');
+      if (url is String) {
+        equal(url, wire.token()[0]['url']);
+      }
+      final scope = vs.getprop(exchange, 'scope');
+      granted(
           wire,
-          <String, dynamic>{
-            'client': <String, dynamic>{
-              'id': 'EXPLICITID01',
-              'secret': 'EXPLICITSECRET01',
-            },
-          },
-          [chain]);
-
-      await sdk.direct(<String, dynamic>{'path': '/thing'});
-
-      granted(wire, GRANT,
+          GRANT +
+              (scope is String
+                  ? '&scope=${Uri.encodeQueryComponent(scope)}'
+                  : ''),
           base64Encode(utf8.encode('EXPLICITID01:EXPLICITSECRET01')));
       equal(0, chain.asked, 'the chain behind the explicit pair was asked');
       equal('EXPLICITID01', await sdk.secrets().getfrom('options', 'client.id'));
@@ -1880,6 +1992,465 @@ void _authon() {
       ok(1 == seen['resolved'] && 1 == seen['purchased'] && 1 == seen['none']);
     });
   });
+
+
+  describe('secrets sets', () {
+    final seen = <String, int>{
+      'records': 0,
+      'several': 0,
+      'basic': 0,
+      'signing': 0,
+      'first': 0,
+      'refresh': 0,
+      'credname': 0,
+      'given': 0,
+      'scope': 0,
+      'again': 0,
+    };
+
+    // A live client of the named set, its credentials in a store the chain asks.
+    VoxgigSolardemoSDK setSdk(Wire wire, dynamic set, Map<String, dynamic> extra,
+        Map<String, dynamic> secrets) {
+      return VoxgigSolardemoSDK(live(<String, dynamic>{
+        ...extra,
+        'base': GRANTBASE,
+        'allow': _RAWOPS,
+        'auth': <String, dynamic>{'scheme': set['name']},
+        'system': <String, dynamic>{'fetch': wire.fetch},
+        'feature': <String, dynamic>{
+          'secrets': <String, dynamic>{'active': true, ...secrets},
+        },
+      }));
+    }
+
+
+    test('each record of a set of several schemes is asked of the chain by '
+        'its own id', (t) async {
+      // Records that meet as environment names are one variable there.
+      final set = _SETS
+          .where((s) =>
+              1 < _schemesOf(s).length &&
+              _schemesOf(s)
+                  .every((x) => _RAWKINDS.contains(vs.getprop(x, 'kind'))) &&
+              setIds(s).map(_envName).toSet().length == setIds(s).length)
+          .firstOrNull;
+      if (null == set) {
+        t.skip(
+            'no set of this SDK sends several schemes that each place a key');
+        return;
+      }
+      final ids = setIds(set);
+      final wire = Wire();
+      final sdk = setSdk(wire, set, <String, dynamic>{}, <String, dynamic>{
+        'providers': [
+          NamedProvider(<String, String>{
+            for (var i = 0; i < ids.length; i++) ids[i]: 'CHAINED0$i'
+          })
+        ],
+      });
+
+      final res = await sdk.direct(<String, dynamic>{'path': '/thing'});
+
+      equal(true, res['ok'], '${res['err'] ?? res}');
+      for (final scheme in _schemesOf(set)) {
+        final id = slotIds(scheme)[0];
+        equal(formed(scheme, 'CHAINED0${ids.indexOf(id)}'),
+            carried(wire.api()[0], scheme), '${vs.getprop(scheme, 'name')}');
+      }
+      seen['records'] = seen['records']! + ids.length;
+      seen['several'] = seen['several']! + 1;
+    });
+
+
+    test('feature.secrets.name is refused where the chosen set asks for '
+        'several records', (t) {
+      final set = _SETS.where((s) => 1 < _schemesOf(s).length).firstOrNull;
+      if (null == set) {
+        t.skip('every set of this SDK holds one scheme');
+        return;
+      }
+      dynamic thrown;
+      try {
+        VoxgigSolardemoSDK.test({}, atPath(<String, dynamic>{
+          'auth': <String, dynamic>{'scheme': set['name']},
+          'feature': <String, dynamic>{
+            'secrets': <String, dynamic>{
+              'active': true,
+              'name': 'zzname',
+              'providers': [],
+            },
+          },
+        }));
+      } catch (err) {
+        thrown = err;
+      }
+      ok(null != thrown, 'a client naming one secret for a set of several was built');
+      equal('secrets_name', errcode(thrown), errmsg(thrown));
+      ok(errmsg(thrown).contains("'${set['name']}'"), errmsg(thrown));
+    });
+
+
+    test('a Basic set asks the chain for its user and its password by their '
+        'ids', (t) async {
+      final set = _SETS
+          .where((s) =>
+              1 == _schemesOf(s).length &&
+              'basic' == vs.getprop(_schemesOf(s)[0], 'kind'))
+          .firstOrNull;
+      if (null == set) {
+        t.skip('no set of this SDK sends HTTP Basic alone');
+        return;
+      }
+      final scheme = _schemesOf(set)[0];
+      final ids = slotIds(scheme);
+      final wire = Wire();
+      final sdk = setSdk(wire, set, <String, dynamic>{}, <String, dynamic>{
+        'providers': [
+          NamedProvider(<String, String>{
+            ids[0]: 'CHAINUSER01',
+            ids[1]: 'CHAINPASS01',
+          })
+        ],
+      });
+
+      final res = await sdk.direct(<String, dynamic>{'path': '/thing'});
+
+      equal(true, res['ok'], '${res['err'] ?? res}');
+      equal(
+          formed(scheme, base64Encode(utf8.encode('CHAINUSER01:CHAINPASS01'))),
+          carried(wire.api()[0], scheme));
+      seen['records'] = seen['records']! + 2;
+      seen['basic'] = seen['basic']! + 1;
+    });
+
+
+    test("the signer asks the chain for its key by each record's id", (t) {
+      final set = _SETS
+          .where((s) =>
+              1 == _schemesOf(s).length &&
+              'hmac' == vs.getprop(_schemesOf(s)[0], 'kind'))
+          .firstOrNull;
+      if (null == set || null == vs.getprop(config.feature, 'hmac')) {
+        t.skip('no set of this SDK signs alone with the hmac feature '
+            'generated');
+        return;
+      }
+      fail('this SDK carries an hmac feature, which no dart secrets case drives');
+    });
+
+
+    test("a client scheme spends the caller's token first, then buys with its "
+        'declared exchange', (t) async {
+      final set = _SETS
+          .where((s) =>
+              1 == _schemesOf(s).length &&
+              'client' == vs.getprop(_schemesOf(s)[0], 'kind') &&
+              null != vs.getprop(_schemesOf(s)[0], 'exchange'))
+          .firstOrNull;
+      if (null == set) {
+        t.skip('no set of this SDK sends a client credentials scheme '
+            'with a declared exchange');
+        return;
+      }
+      final scheme = _schemesOf(set)[0];
+      final exchange = vs.getprop(scheme, 'exchange');
+      final url = vs.getprop(exchange, 'url');
+      final slot = vs.getprop(scheme, 'slot');
+      final wire = Wire(apiStatus: [401, 200], tokenPath: tokenPathOf(url));
+      final sdk = setSdk(
+          wire,
+          set,
+          holding([
+            [slot['token'], 'CALLER01'],
+            [slot['id'], 'CLIENT01'],
+            [slot['secret'], 'SECRET01'],
+          ]),
+          <String, dynamic>{
+            'providers': [],
+            'exchange': <String, dynamic>{'active': true},
+          });
+
+      final res = await sdk.direct(<String, dynamic>{'path': '/thing'});
+
+      equal(true, res['ok'], '${res['err'] ?? res}');
+      final api = wire.api();
+      equal(2, api.length, 'expected the refused request and its retry');
+      equal(formed(scheme, 'CALLER01'), carried(api[0], scheme));
+      equal(formed(scheme, 'ACCESS01'), carried(api[1], scheme));
+      final bought = wire.token();
+      equal(1, bought.length, 'expected one purchase, on the refusal');
+      if (url is String) {
+        equal(url, bought[0]['url']);
+      }
+      ok('${bought[0]['body']}'.startsWith('grant_type=client_credentials'),
+          '${bought[0]['body']}');
+      equal('Basic ${base64Encode(utf8.encode('CLIENT01:SECRET01'))}',
+          bought[0]['headers']['authorization']);
+      seen['first'] = seen['first']! + 1;
+    });
+
+
+    test("a refresh scheme asks the chain for its refresh token by that "
+        "record's id", (t) async {
+      final set = _SETS
+          .where((s) =>
+              1 == _schemesOf(s).length &&
+              'refresh' == vs.getprop(_schemesOf(s)[0], 'kind') &&
+              null != vs.getprop(_schemesOf(s)[0], 'exchange') &&
+              vs.getpath(_schemesOf(s)[0], 'slot.refresh') is String)
+          .firstOrNull;
+      if (null == set) {
+        t.skip('no set of this SDK sends a refresh scheme with a '
+            'declared exchange');
+        return;
+      }
+      final scheme = _schemesOf(set)[0];
+      final exchange = vs.getprop(scheme, 'exchange');
+      final url = vs.getprop(exchange, 'url');
+      final slot = vs.getprop(scheme, 'slot');
+      final request = vs.getprop(exchange, 'request');
+      final field = request is String ? request : 'refresh_token';
+
+      // The refresh token the one purchase sent, the chain holding these.
+      Future<dynamic> sent(Map<String, String> held) async {
+        final wire = Wire(apiStatus: [401, 200], tokenPath: tokenPathOf(url));
+        final sdk = setSdk(
+            wire,
+            set,
+            holding([
+              [slot['token'], 'CALLER01']
+            ]),
+            <String, dynamic>{
+              'providers': [NamedProvider(held)],
+              'exchange': <String, dynamic>{'active': true},
+            });
+
+        final res = await sdk.direct(<String, dynamic>{'path': '/thing'});
+
+        equal(true, res['ok'], '${res['err'] ?? res}');
+        final api = wire.api();
+        equal(2, api.length, 'expected the refused request and its retry');
+        equal(formed(scheme, 'CALLER01'), carried(api[0], scheme));
+        equal(formed(scheme, 'ACCESS01'), carried(api[1], scheme));
+        final bought = wire.token();
+        equal(1, bought.length, 'expected one purchase, on the refusal');
+        return jsonDecode('${bought[0]['body']}')[field];
+      }
+
+      equal(
+          'CHAINREFRESH01',
+          await sent(<String, String>{
+            slot['refresh']: 'CHAINREFRESH01',
+            slot['token']: 'WRONGREFRESH01',
+          }));
+      seen['refresh'] = seen['refresh']! + 1;
+
+      // Where the chain holds it under the credential's name alone, as 5.1.0
+      // asked for it, the exchange still finds it.
+      equal('OLDREFRESH01',
+          await sent(<String, String>{slot['token']: 'OLDREFRESH01'}));
+      seen['credname'] = seen['credname']! + 1;
+    });
+
+
+    test('a set with no scheme to place a bought token buys none', (t) async {
+      final set = _SETS
+          .where((s) =>
+              _schemesOf(s).isNotEmpty &&
+              _schemesOf(s).every((x) => 'hmac' == vs.getprop(x, 'kind')))
+          .firstOrNull;
+      if (null == set) {
+        t.skip('no set of this SDK signs alone');
+        return;
+      }
+      final credential = vs.getprop(set, 'credential');
+      if (credential is List && credential.isNotEmpty) {
+        t.skip('no set of this SDK signs alone without requiring the hmac '
+            'feature');
+        return;
+      }
+      final wire = Wire();
+      final sdk = setSdk(
+          wire,
+          set,
+          holding([
+            ['refresh', 'REFRESH01'],
+            for (final scheme in _schemesOf(set))
+              for (final (i, id) in slotIds(scheme).indexed)
+                [id, 0 == i ? 'SIGNID01' : 'SIGNSECRET01'],
+          ]),
+          <String, dynamic>{
+            'providers': [],
+            'exchange': <String, dynamic>{'active': true},
+          });
+
+      final res = await sdk.direct(<String, dynamic>{'path': '/thing'});
+
+      // With the exchange on, its request goes out as without it.
+      equal(true, res['ok'], '${res['err'] ?? res}');
+      final sent = wire.api().length;
+      final bought = wire.token().length;
+      equal(1, sent, 'expected the request to go out');
+      equal(0, bought, 'expected no purchase');
+      print('secrets: a set with no scheme to place a bought token sent $sent '
+          'request(s) with the exchange on and bought $bought token(s)');
+    });
+
+
+    test('each value given in code reaches its own scheme where two records '
+        'meet as environment names', (t) async {
+      final set = _SETS
+          .where((s) =>
+              1 < _schemesOf(s).length &&
+              _schemesOf(s)
+                  .every((x) => _RAWKINDS.contains(vs.getprop(x, 'kind'))) &&
+              setIds(s).map(_envName).toSet().length < setIds(s).length)
+          .firstOrNull;
+      if (null == set) {
+        t.skip('no set of this SDK sends two keys whose records meet as '
+            'environment names');
+        return;
+      }
+      final ids = setIds(set);
+      final wire = Wire();
+      final sdk = setSdk(
+          wire,
+          set,
+          holding([
+            for (var i = 0; i < ids.length; i++) [ids[i], 'GIVEN0$i']
+          ]),
+          <String, dynamic>{'providers': []});
+
+      final res = await sdk.direct(<String, dynamic>{'path': '/thing'});
+
+      equal(true, res['ok'], '${res['err'] ?? res}');
+      for (final scheme in _schemesOf(set)) {
+        equal(formed(scheme, 'GIVEN0${ids.indexOf(slotIds(scheme)[0])}'),
+            carried(wire.api()[0], scheme), '${vs.getprop(scheme, 'name')}');
+      }
+      seen['given'] = seen['given']! + ids.length;
+    });
+
+
+    test('each client scheme asks for its token with the scope its own '
+        'exchange declares', (t) async {
+      final sets = _SETS.where((s) {
+        final scope = vs.getpath(_schemesOf(s).firstOrNull, 'exchange.scope');
+        return 1 == _schemesOf(s).length &&
+            'client' == vs.getprop(_schemesOf(s)[0], 'kind') &&
+            scope is String &&
+            scope.isNotEmpty;
+      }).toList();
+      if (sets.isEmpty) {
+        t.skip('no set of this SDK sends a client scheme whose exchange '
+            'declares a scope');
+        return;
+      }
+      for (final set in sets) {
+        final scheme = _schemesOf(set)[0];
+        final exchange = vs.getprop(scheme, 'exchange');
+        final slot = vs.getprop(scheme, 'slot');
+        final wire = Wire(tokenPath: tokenPathOf(vs.getprop(exchange, 'url')));
+        final sdk = setSdk(
+            wire,
+            set,
+            holding([
+              [slot['id'], 'CLIENT01'],
+              [slot['secret'], 'SECRET01'],
+            ]),
+            <String, dynamic>{
+              'providers': [],
+              'exchange': <String, dynamic>{'active': true},
+            });
+
+        final res = await sdk.direct(<String, dynamic>{'path': '/thing'});
+
+        equal(true, res['ok'], '${set['name']}: ${res['err'] ?? res}');
+        final bought = wire.token();
+        equal(1, bought.length, '${set['name']}: expected one purchase');
+        equal(vs.getprop(exchange, 'scope'),
+            Uri.splitQueryString('${bought[0]['body']}')['scope'],
+            '${set['name']}: ${bought[0]['body']}');
+        seen['scope'] = seen['scope']! + 1;
+      }
+    });
+
+
+    test('a set the chain resolves in part is asked again on the next '
+        'request', (t) async {
+      final sets = _SETS
+          .where((s) =>
+              2 == _schemesOf(s).length &&
+              _schemesOf(s).any((x) =>
+                  _BUYING.contains(vs.getprop(x, 'kind')) &&
+                  null != vs.getprop(x, 'exchange')) &&
+              _schemesOf(s)
+                  .any((x) => _RAWKINDS.contains(vs.getprop(x, 'kind'))))
+          .toList();
+      if (sets.isEmpty) {
+        t.skip('no set of this SDK sends a key beside a scheme that buys its '
+            'token');
+        return;
+      }
+      for (final set in sets) {
+        final buyer = _schemesOf(set)
+            .firstWhere((x) => _BUYING.contains(vs.getprop(x, 'kind')));
+        final key = _schemesOf(set)
+            .firstWhere((x) => _RAWKINDS.contains(vs.getprop(x, 'kind')));
+        final slot = vs.getprop(buyer, 'slot');
+        // The key is missing from the chain at first, and held after.
+        final store = NamedProvider(<String, String>{});
+        final wire =
+            Wire(tokenPath: tokenPathOf(vs.getpath(buyer, 'exchange.url')));
+        final sdk = setSdk(
+            wire,
+            set,
+            holding('client' == vs.getprop(buyer, 'kind')
+                ? [
+                    [slot['id'], 'CLIENT01'],
+                    [slot['secret'], 'SECRET01'],
+                  ]
+                : [
+                    [slot['refresh'], 'REFRESH01'],
+                  ]),
+            <String, dynamic>{
+              'providers': [store],
+              'exchange': <String, dynamic>{'active': true},
+            });
+
+        final first = await sdk.direct(<String, dynamic>{'path': '/one'});
+        store.values[slotIds(key)[0]] = 'LATEKEY01';
+        final second = await sdk.direct(<String, dynamic>{'path': '/two'});
+
+        equal(true, first['ok'], '${set['name']}: ${first['err'] ?? first}');
+        equal(
+            true, second['ok'], '${set['name']}: ${second['err'] ?? second}');
+        final api = wire.api();
+        equal(2, api.length, '${set['name']}: expected two requests');
+        equal(null, carried(api[0], key), '${set['name']}');
+        equal(formed(key, 'LATEKEY01'), carried(api[1], key),
+            '${set['name']}: the second request');
+        equal(formed(buyer, 'ACCESS01'), carried(api[1], buyer),
+            '${set['name']}');
+        seen['again'] = seen['again']! + 1;
+      }
+    });
+
+
+    test('reports what the sets asked the chain', (t) {
+      print('secrets: sets asked the chain for ${seen['records']} record(s) of '
+          '${seen['several']} set(s) of several schemes, ${seen['basic']} Basic '
+          'set(s) and ${seen['signing']} signing set(s), and spent the '
+          "caller's token first in ${seen['first']} client set(s)");
+      print('secrets: refresh sets asked the chain for the refresh token by its '
+          'own id in ${seen['refresh']} set(s), and by the credential\'s name '
+          'where that held none in ${seen['credname']}');
+      print('secrets: ${seen['given']} value(s) given in code reached their '
+          "own scheme, ${seen['scope']} token request(s) carried their "
+          "scheme's scope, and ${seen['again']} set(s) resolved in part were "
+          'asked again');
+    });
+  });
 }
 
 
@@ -1891,6 +2462,7 @@ void _authoff() {
     const SECRETS = ['OFFKEY01', 'OFFKEY02', 'OFFREFRESH01', 'ACCESS01'];
     final sent = <Map<String, dynamic>>[];
     var bought = 0;
+    var unnamed = 0;
 
     // The credential prepareAuth places, or a header or URL holding one of
     // the secrets.
@@ -1928,7 +2500,7 @@ void _authoff() {
 
       equal(1, wire.api().length);
       ok(!carries(wire.api()[0]), 'a credential was sent with auth off');
-      equal('', secretsOf(sdk).credential,
+      equal('', secretsOf(sdk).credential(),
           'the resolved key was held for the transport to place');
     });
 
@@ -1958,10 +2530,40 @@ void _authoff() {
     });
 
 
+    // The secret is named as with auth on, by the scheme's credential option,
+    // or not at all where the API declares no scheme: either way the client
+    // is built.
+    test('an unnamed exchange builds a client that sends no credential',
+        (t) async {
+      for (final given in [
+        [
+          <String, dynamic>{'refresh': 'OFFREFRESH01'},
+          <String, dynamic>{'active': true},
+        ],
+        [
+          <String, dynamic>{
+            'client': <String, dynamic>{'id': 'OFFKEY01', 'secret': 'OFFKEY02'},
+          },
+          <String, dynamic>{'active': true, 'grant': 'client_credentials'},
+        ],
+      ]) {
+        final wire = Wire(apiStatus: [401]);
+        await offsdk(wire, given[0], <String, dynamic>{'exchange': given[1]});
+        unnamed++;
+
+        equal(0, wire.token().length, 'a token was bought with auth off');
+        equal(1, wire.api().length, 'a refusal was retried with auth off');
+        ok(!carries(wire.api()[0]), 'a credential was sent with auth off');
+      }
+    });
+
+
     test('reports what auth off sent', (t) async {
       print('secrets: auth off by ${null == _noauth ? 'option' : 'config'}: '
           '${sent.length} request(s), '
           '${sent.where(carries).length} credential(s), $bought token(s)');
+      print('secrets: auth off with an unnamed exchange: $unnamed client(s) '
+          'built');
       ok(0 < sent.length && 0 == sent.where(carries).length && 0 == bought);
     });
   });
@@ -2034,7 +2636,10 @@ class LateProvider extends Provider {
   int asked = 0;
 
   @override
-  FutureOr<String?> lookup(String _name) {
+  FutureOr<String?> lookup(String name) {
+    if (CREDID != name) {
+      return null;
+    }
     asked++;
     return present ? 'LATEKEY01' : null;
   }
@@ -2047,7 +2652,8 @@ class RetractingProvider extends Provider {
   bool revoked = false;
 
   @override
-  FutureOr<String?> lookup(String _name) => revoked ? null : 'LIVEKEY01';
+  FutureOr<String?> lookup(String name) =>
+      revoked || CREDID != name ? null : 'LIVEKEY01';
 
   @override
   String describe() => 'retracting:test';

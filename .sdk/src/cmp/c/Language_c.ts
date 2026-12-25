@@ -33,11 +33,12 @@ const C_SDK_TYPES = new Set<string>([
   'BinarySinkFn', 'BinarySlotDef', 'BinarySource', 'BinaryTransfer', 'BodyItem',
   'BodyPlan', 'BodyPlanPart', 'BoundaryFn', 'CodecEncodeFn', 'CodecReadFn',
   'CodecTable', 'Context', 'Control', 'CtxSpec', 'Entity', 'EntityVT',
-  'Feature', 'FeatureVT', 'FetchFn', 'Fetcher', 'OpKeys', 'Operation',
-  'OptionDerived', 'OptionDerivedEntries', 'OptionEarlier', 'OptionEntry',
-  'OptionRefusal', 'PNError', 'ParamDef', 'Point', 'Response', 'SdkResult',
-  'Sha2', 'Spec', 'StreamFn', 'TransferFaults', 'TransferInt', 'TransferRange',
-  'TransferSend', 'TransferView', 'Utility', 'ValidateReportFn',
+  'Feature', 'FeatureVT', 'FetchFn', 'Fetcher', 'Named', 'OpKeys',
+  'Operation', 'OptionDerived', 'OptionDerivedEntries', 'OptionEarlier',
+  'OptionEntry', 'OptionRefusal', 'PNError', 'ParamDef', 'Placement', 'Point',
+  'Response', 'SdkResult', 'Sha2', 'Spec', 'StreamFn', 'TransferFaults',
+  'TransferInt', 'TransferRange', 'TransferSend', 'TransferView', 'Utility',
+  'ValidateReportFn',
 ])
 
 
@@ -97,6 +98,7 @@ const LANG: Language = {
       ARRAY: 'voxgig_value*',
       OBJECT: 'voxgig_value*',
       ANY: 'voxgig_value*',
+      BINARY: 'BinarySource',
     },
     any: 'voxgig_value*',
   },

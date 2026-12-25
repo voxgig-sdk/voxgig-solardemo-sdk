@@ -49,15 +49,18 @@ local function read(node, id)
 end
 
 
--- Sets a value at a path, making the maps on the way.
+-- Sets a value at a path, making the maps absent on the way. A value on the
+-- way that is not a map is left for validation to refuse.
 local function place(node, path, value)
   local keys = {}
   for key in string.gmatch(path, "[^.]+") do
     keys[#keys + 1] = key
   end
   for i = 1, #keys - 1 do
-    if type(node[keys[i]]) ~= "table" then
+    if node[keys[i]] == nil then
       node[keys[i]] = {}
+    elseif type(node[keys[i]]) ~= "table" or vs.islist(node[keys[i]]) then
+      return
     end
     node = node[keys[i]]
   end
@@ -335,17 +338,133 @@ local function text(v, key)
   return type(found) == "string" and found or ""
 end
 
-local function where(scheme)
-  local at = text(type(scheme) == "table" and scheme.auth or nil, "in")
-  return at == "" and "header" or at
+-- Where a caller sets an option, by its id.
+local function option_path(id)
+  return OPTION[id] ~= nil and OPTION[id].path or id
 end
 
--- The caller's scheme, else the named server's, else the default server's
--- where the caller gave no base, else the primary.
-local function auth_scheme(config, given, refuse)
-  local schemes = type(config.schemes) == "table" and config.schemes or {}
-  if read(given, "auth.active") == false or #schemes == 0 then
-    return nil
+
+local function schemes_of(set)
+  local out = {}
+  local list = type(set) == "table" and set.scheme or nil
+  for _, scheme in ipairs(type(list) == "table" and list or {}) do
+    if type(scheme) == "table" then
+      out[#out + 1] = scheme
+    end
+  end
+  return out
+end
+
+
+-- A scheme has what it sends with: every slot's credential, or for a kind
+-- that buys its token, the token or what buys one.
+local function scheme_met(scheme, value)
+  local slot = type(scheme.slot) == "table" and scheme.slot or {}
+  if scheme.kind == "client" then
+    return value(slot.token) or (value(slot.id) and value(slot.secret))
+  end
+  if scheme.kind == "refresh" then
+    return value(slot.token) or value(slot.refresh)
+  end
+  for _, id in pairs(slot) do
+    if not value(id) then
+      return false
+    end
+  end
+  return true
+end
+
+
+-- A set by its name, its schemes' names joined by + in any order, else the
+-- set a declared scheme, or a kind only one scheme has, is sent alone in.
+local function named_set(sets, name, refuse)
+  local function key(n)
+    local parts = {}
+    for part in string.gmatch(n .. "+", "([^+]*)%+") do
+      parts[#parts + 1] = part
+    end
+    table.sort(parts)
+    return table.concat(parts, "+")
+  end
+  for _, set in ipairs(sets) do
+    if key(name) == key(text(set, "name")) then
+      return set
+    end
+  end
+
+  local declared, kinded, seen = false, {}, {}
+  for _, set in ipairs(sets) do
+    for _, s in ipairs(schemes_of(set)) do
+      if text(s, "name") == name then
+        declared = true
+      end
+      if text(s, "kind") == name and not seen[text(s, "name")] then
+        seen[text(s, "name")] = true
+        kinded[#kinded + 1] = text(s, "name")
+      end
+    end
+  end
+  local scheme = declared and name or (#kinded == 1 and kinded[1] or nil)
+  local function holding(names)
+    local wanted, out = {}, {}
+    for _, n in ipairs(names) do
+      wanted[n] = true
+    end
+    for _, set in ipairs(sets) do
+      for _, s in ipairs(schemes_of(set)) do
+        if wanted[text(s, "name")] then
+          out[#out + 1] = text(set, "name")
+          break
+        end
+      end
+    end
+    return out
+  end
+
+  if scheme ~= nil then
+    for _, set in ipairs(sets) do
+      local list = schemes_of(set)
+      if #list == 1 and text(list[1], "name") == scheme then
+        return set
+      end
+    end
+    local sending = holding({ scheme })
+    local quoted = {}
+    for i, n in ipairs(sending) do
+      quoted[i] = "'" .. n .. "'"
+    end
+    refuse("scheme_unknown", "no set sends the auth scheme '" .. scheme .. "' alone: name " ..
+      (#sending == 1 and "the set " or "one of the sets ") .. table.concat(quoted, ", "))
+  end
+
+  if #kinded > 1 then
+    refuse("scheme_ambiguous", "the API declares " .. #kinded .. " '" .. name ..
+      "' schemes: name one of " .. table.concat(holding(kinded), ", "))
+  end
+
+  local names = {}
+  for _, set in ipairs(sets) do
+    if text(set, "name") ~= "" then
+      names[#names + 1] = text(set, "name")
+    end
+  end
+  refuse("scheme_unknown", "no auth scheme is named '" .. name .. "': the API declares " ..
+    (#names == 0 and "none" or table.concat(names, ", ")))
+end
+
+
+-- The set the caller names, else the named server's, else the default
+-- server's where the caller gave no base; else the first set whose every
+-- credential has a value, else the first. With it, how it was chosen.
+local function auth_set(config, given, opts, cfgopts, refuse)
+  local sets = {}
+  for _, set in ipairs(type(config.sets) == "table" and config.sets or {}) do
+    if type(set) == "table" then
+      sets[#sets + 1] = set
+    end
+  end
+  if read(given, "auth.active") == false or #sets == 0 then
+    return nil, nil
   end
 
   local servers = type(config.servers) == "table" and config.servers or {}
@@ -361,40 +480,37 @@ local function auth_scheme(config, given, refuse)
   end
   local name = read(given, "auth.scheme")
   name = type(name) == "string" and name or ""
-  if name == "" and server ~= nil then name = text(server, "scheme") end
-  if name == "" then
-    return schemes[1]
+  if name == "" and server ~= nil then
+    name = text(server, "set") ~= "" and text(server, "set") or text(server, "scheme")
+  end
+  if name ~= "" then
+    return named_set(sets, name, refuse), "name"
   end
 
-  -- A declared name, else a kind exactly one scheme has.
-  local found, kinded, names = nil, {}, {}
-  for _, s in ipairs(schemes) do
-    if found == nil and text(s, "name") == name then found = s end
-    if text(s, "kind") == name then table.insert(kinded, s) end
-    if text(s, "name") ~= "" then table.insert(names, text(s, "name")) end
-  end
-  if found == nil and #kinded == 1 then found = kinded[1] end
-  if found == nil and #kinded > 1 then
-    local kindnames = {}
-    for _, s in ipairs(kinded) do
-      table.insert(kindnames, text(s, "name"))
+  local function value(id)
+    if type(id) ~= "string" then
+      return false
     end
-    refuse("scheme_ambiguous", "the API declares " .. #kinded .. " '" .. name ..
-      "' schemes: name one of " .. table.concat(kindnames, ", "))
+    local val = walk(opts, option_path(id))
+    if val == nil then
+      val = walk(cfgopts, option_path(id))
+    end
+    return type(val) == "string" and val ~= ""
   end
-  if found == nil then
-    refuse("scheme_unknown", "no auth scheme is named '" .. name .. "': the API declares " ..
-      (#names == 0 and "none" or table.concat(names, ", ")))
+  for _, set in ipairs(sets) do
+    local met = true
+    for _, s in ipairs(schemes_of(set)) do
+      if not scheme_met(s, value) then
+        met = false
+      end
+    end
+    if met then
+      return set, "met"
+    end
   end
-
-  -- prepare_auth places a credential where the primary scheme does, and nowhere else.
-  local primary = where(schemes[1])
-  if text(found, "kind") ~= "hmac" and where(found) ~= primary then
-    refuse("scheme_placement", "the auth scheme '" .. name .. "' sends its credential in the " ..
-      where(found) .. ", and this client places one in the " .. primary)
-  end
-  return found
+  return sets[1], "first"
 end
+
 
 -- A copy of the config's options with the primary's auth options replaced by
 -- the scheme's, each at its option's path.
@@ -409,6 +525,61 @@ local function scheme_auth(cfgopts, auth)
     end
   end
   return out
+end
+
+
+-- The chosen set's exchange in the feature's options, where the model's hold
+-- the primary's. A key bound to an option of its own goes to that option.
+local function set_exchange(config, cfgopts, set)
+  local scheme = nil
+  for _, s in ipairs(schemes_of(set)) do
+    if scheme == nil and is_map(s.exchange) then
+      scheme = s
+    end
+  end
+  local exchange = scheme ~= nil and scheme.exchange or nil
+  local secrets = type(config.feature) == "table" and config.feature.secrets or nil
+  local fopts = type(secrets) == "table" and secrets.options or nil
+  if exchange == nil or not is_map(fopts) then
+    return config, cfgopts
+  end
+  local block = option.feature_path("secrets", "exchange")
+  local own = {}
+  local placed = cfgopts
+  for key, val in pairs(exchange) do
+    local bound = key == "scope" and is_map(scheme.slot) and scheme.slot.scope or nil
+    local at = type(bound) == "string" and option_path(bound)
+      or option.feature_path("secrets", "exchange." .. key)
+    if block .. "." .. key == at then
+      own[key] = vs.clone(val)
+    else
+      if placed == cfgopts then
+        placed = vs.clone(cfgopts)
+      end
+      place(placed, at, vs.clone(val))
+    end
+  end
+  local options = {}
+  for k, v in pairs(fopts) do
+    options[k] = v
+  end
+  options.exchange = overlay(vs.clone(is_map(fopts.exchange) and fopts.exchange or {}), own)
+  local copy = {}
+  for k, v in pairs(secrets) do
+    copy[k] = v
+  end
+  copy.options = options
+  local feature = {}
+  for k, v in pairs(config.feature) do
+    feature[k] = v
+  end
+  feature.secrets = copy
+  local out = {}
+  for k, v in pairs(config) do
+    out[k] = v
+  end
+  out.feature = feature
+  return out, placed
 end
 
 -- A key naming a real utility member REPLACES it; anything else is attached
@@ -533,15 +704,39 @@ local function make_options_util(ctx)
     place(opts, testpath, true)
   end
 
+  -- The chosen set's auth options and exchange sit beneath the caller's, as
+  -- the primary's do. A set of several schemes places each where the API
+  -- declares it.
+  local set, by = auth_set(config, given, opts, cfgopts, refuse)
+  if set ~= nil then
+    local schemes = schemes_of(set)
+    local lone = #schemes == 1 and schemes[1] or nil
+    if lone == nil then
+      for _, key in ipairs(SCHEME_AUTH) do
+        local val = read(given, "auth." .. key)
+        if val ~= nil and val ~= false and val ~= "" then
+          refuse("set_placement", "the auth set '" .. text(set, "name") ..
+            "' places each of its schemes where the API declares it, so it takes no " ..
+            OPTION["auth." .. key].path .. " option")
+        end
+      end
+      local secretname = walk(opts, option.feature_path("secrets", "name"))
+      if type(config.feature) == "table" and config.feature.secrets ~= nil
+        and type(secretname) == "string" and secretname ~= "" then
+        refuse("secrets_name", "the auth set '" .. text(set, "name") ..
+          "' asks the secrets feature for each of its credentials by its option's id, so it takes no " ..
+          option.feature_path("secrets", "name") .. " option")
+      end
+    end
+    if lone == nil or type(lone.auth) == "table" then
+      cfgopts = scheme_auth(cfgopts, lone ~= nil and lone.auth or {})
+    end
+    config, cfgopts = set_exchange(config, cfgopts, set)
+  end
+
   local fdefaults = feature_defaults(config["feature"], walk(opts, fpath))
   if fdefaults ~= nil then
     place(opts, fpath, fdefaults)
-  end
-
-  -- The chosen scheme's auth options sit beneath the caller's, as the primary's do.
-  local scheme = auth_scheme(config, given, refuse)
-  if scheme ~= nil and type(scheme.auth) == "table" then
-    cfgopts = scheme_auth(cfgopts, scheme.auth)
   end
 
   custom_utility(ctx.utility, read(opts, "utility"))
@@ -720,36 +915,67 @@ local function make_options_util(ctx)
     end
   end
 
-  -- Refused without the credential the scheme needs, unless auth is off, the
-  -- client is in test mode, or the secrets feature supplies it later.
-  local missing = {}
-  local credential = config["credential"]
-  if scheme ~= nil and type(scheme.credential) == "table" then
-    credential = scheme.credential
+  -- Where the project requires its credential, a client is refused without
+  -- the chosen set's, unless auth is off, the client is in test mode, or the
+  -- secrets or station feature supplies it later. With none chosen, every set
+  -- is named.
+  local required = {}
+  for _, s in ipairs(type(config.sets) == "table" and config.sets or {}) do
+    if type(s) == "table" and type(s.credential) == "table" and #s.credential > 0 then
+      required[#required + 1] = s
+    end
   end
-  if type(credential) == "table" then
-    for _, path in ipairs(credential) do
-      local val = walk(opts, path)
-      if type(val) ~= "string" or val == "" then
-        table.insert(missing, path)
-      end
+  local credential = {}
+  if set ~= nil then
+    for _, id in ipairs(type(set.credential) == "table" and set.credential or {}) do
+      credential[#credential + 1] = option_path(id)
+    end
+  elseif type(config["credential"]) == "table" then
+    credential = config["credential"]
+  end
+  local missing = {}
+  for _, path in ipairs(credential) do
+    local val = walk(opts, path)
+    if type(val) ~= "string" or val == "" then
+      table.insert(missing, path)
     end
   end
   if #missing > 0 and not authoff and not testmode
     and not option.secrets_active({ options = opts }) then
-    refuse("auth_required", "the API requires a credential: set the " ..
-      table.concat(missing, " and ") .. " option" .. (#missing > 1 and "s" or "") ..
+    local what
+    if by == "first" and #required > 1 then
+      local each = {}
+      for i, s in ipairs(required) do
+        local ids = {}
+        for j, id in ipairs(s.credential) do
+          ids[j] = "`" .. option_path(id) .. "`"
+        end
+        each[i] = table.concat(ids, " and ")
+      end
+      what = "set " .. table.concat(each, ", or ")
+    else
+      what = "set the " .. table.concat(missing, " and ") .. " option" .. (#missing > 1 and "s" or "")
+    end
+    refuse("auth_required", "the API requires a credential: " .. what ..
       ", or, for a client that calls only endpoints needing no credential, set " ..
       OPTION["auth.active"].path .. " to false")
   end
 
-  -- A signing scheme is refused outside test mode without the feature that
-  -- signs, and where it needs a digest the signer does not carry.
-  if scheme ~= nil and not authoff then
-    local name = text(scheme, "name")
-    place(opts, OPTION["auth.scheme"].path, name)
-    if text(scheme, "kind") == "hmac" and not testmode then
-      if read(opts, "feature.hmac.active") ~= true then
+  -- Where the project requires its credential, a set that signs is refused
+  -- outside test mode without the feature that signs. A signer that would
+  -- run is refused where it needs a digest it does not carry.
+  if set ~= nil and not authoff then
+    place(opts, OPTION["auth.scheme"].path, text(set, "name"))
+    local signs = nil
+    for _, s in ipairs(schemes_of(set)) do
+      if signs == nil and text(s, "kind") == "hmac" then
+        signs = s
+      end
+    end
+    if signs ~= nil and not testmode then
+      local name = text(signs, "name")
+      local on = read(opts, "feature.hmac.active") == true
+      if type(set.credential) == "table" and #set.credential > 0 and not on then
         refuse("hmac_inactive", "the auth scheme '" .. name .. "' signs every request, and " ..
           "the hmac feature that signs " ..
           (type(walk(config, "feature.hmac")) == "table"
@@ -757,7 +983,7 @@ local function make_options_util(ctx)
             or "is not in this SDK:") ..
           " choose another scheme with " .. OPTION["auth.scheme"].path)
       end
-      local digest = sign_digest.uncarried(scheme)
+      local digest = on and sign_digest.uncarried(signs) or nil
       if digest ~= nil then
         refuse("hmac_digest", sign_digest.refusal(sdkname, name, digest):sub(#sdkname + 3))
       end
@@ -825,7 +1051,7 @@ local function make_options_util(ctx)
   ctx.optable = option.make_option_table(opts, {
     featureorder = featureorder,
     testmode = testmode,
-    scheme = (scheme ~= nil and not authoff) and vs.clone(scheme) or nil,
+    set = (set ~= nil and not authoff) and vs.clone(set) or nil,
     allowmethod = option.allow_set(read(opts, "allow.method")),
     allowop = option.allow_set(read(opts, "allow.op")),
   })

@@ -12,9 +12,11 @@ local sdk = require("project-name-_sdk")
 local vs = require("utility.struct.struct")
 local runner = require("test.runner")
 local schema = require("schema")
+local OPTION_EXTEND_RETIRED = schema.OPTION.extend.retired
 local optionmod = require("utility.option")
 local sha = require("utility.sha")
 local config = require("config_shared")()
+local BaseFeature = require("feature.base_feature")
 
 local SCHEMES = type(config.schemes) == "table" and config.schemes or {}
 
@@ -36,8 +38,54 @@ end
 
 local AUTHOFF = "set " .. runner.path_of("auth.active") .. " to false"
 
--- A base of its own, so the client takes the first scheme, not a server's.
+-- A base of its own, so the client takes the first set, not a server's.
 local KEYLESS_BASE = "https://keyless.example.test"
+
+local function listed(node, key)
+  return type(node) == "table" and type(node[key]) == "table" and node[key] or nil
+end
+
+-- The sets of schemes a client of this SDK chooses between, and the first.
+local SETS = {}
+for _, set in ipairs(listed(config, "sets") or {}) do
+  if type(set) == "table" then SETS[#SETS + 1] = set end
+end
+local FIRST = SETS[1]
+
+local function id_path(id)
+  local entry = optionmod.OPTION[id]
+  return type(entry) == "table" and entry.path or id
+end
+
+local function paths(ids)
+  local out = {}
+  for i, id in ipairs(ids or {}) do out[i] = id_path(id) end
+  return out
+end
+
+local function schemes_of(set)
+  local out = {}
+  for _, scheme in ipairs(listed(set, "scheme") or {}) do
+    if type(scheme) == "table" then out[#out + 1] = scheme end
+  end
+  return out
+end
+
+local function signing(schemes)
+  for _, scheme in ipairs(schemes) do
+    if scheme.kind == "hmac" then return true end
+  end
+  return false
+end
+
+-- What the first set is refused without, the options that set it, and whether
+-- it signs, by path.
+local PRIMARY = type(SCHEMES[1]) == "table" and SCHEMES[1] or nil
+local FIRST_REQUIRED = FIRST ~= nil and paths(listed(FIRST, "credential"))
+  or listed(PRIMARY, "credential") or listed(config, "credential") or {}
+local FIRST_NEEDS = FIRST ~= nil and paths(listed(FIRST, "option"))
+  or listed(PRIMARY, "needs") or listed(config, "needs") or {}
+local FIRST_SIGNS = signing(FIRST ~= nil and schemes_of(FIRST) or { PRIMARY })
 
 
 -- The options of each map, a later one's winning.
@@ -80,15 +128,30 @@ local CONFIG = {
   credential = BOUNDPATHS,
 }
 
--- Set where the test writes them, as the generator places them, unless given as they stand.
-local function construct(options, cfg, given)
+-- The same with station generated beside secrets.
+local STATIONED = with(CONFIG, { feature = { secrets = {}, station = {}, test = {} } })
+
+-- What station's adopt path passes where the SDK does not generate station.
+local function station()
+  local f = BaseFeature.new()
+  f.name = "station"
+  return f
+end
+
+-- The options make_options makes of these under a config, each at its path.
+local function made(options, cfg)
   local client = sdk.test(nil, nil)
   local utility = client:get_utility()
-  local placed = given and options or runner.at_path(options)
-  local ctx = utility.make_context({ options = placed, config = cfg or CONFIG }, nil)
+  local ctx = utility.make_context({ options = options, config = cfg or CONFIG }, nil)
   ctx.client = client
   ctx.utility = utility
-  return runner.at_home(utility.make_options(ctx)), ctx
+  return utility.make_options(ctx), ctx
+end
+
+-- Set where the test writes them, as the generator places them, unless given as they stand.
+local function construct(options, cfg, given)
+  local opts, ctx = made(given and options or runner.at_path(options), cfg)
+  return runner.at_home(opts), ctx
 end
 
 -- The error construction fails with, and its message.
@@ -125,6 +188,7 @@ describe("construction", function()
       refused(empty, "auth_required", "an empty second", { "set the " .. BOUNDPATHS[2] .. " option," })
     end
     refused({ feature = { secrets = { active = false } } }, "auth_required", "secrets off")
+    refused({ feature = { station = { active = false } } }, "auth_required", "station off")
 
     for _, case in ipairs({
       { holding(BOUND, "k1"), "the credential" },
@@ -138,6 +202,26 @@ describe("construction", function()
     end
     refused({ clean = { values = { "credential" } } }, "auth_required", "a refusal, cleaned",
       { "requires a [redacted]" })
+  end)
+
+
+  -- Station places the credential at the transport, as secrets does: generated,
+  -- or carried by an extend instance, which is how station adopts a client.
+  it("an active station exempts it", function()
+    if #BOUND == 0 then
+      pending("station: skipped, this SDK binds no credential")
+      return
+    end
+    local ok, err = pcall(construct, { feature = { station = { active = true } } }, STATIONED)
+    assert.is_true(ok, "exempt: a generated station: " .. (ok and "" or message(err)))
+    refused({ feature = { station = { active = false } } }, "auth_required", "a generated station off", nil,
+      STATIONED)
+    refused({ feature = { station = { active = true } } }, "feature_unknown", "station neither generated nor carried",
+      { "no feature is named 'station'" })
+    if OPTION_EXTEND_RETIRED == nil then
+      ok, err = pcall(construct, { feature = { station = { active = true } }, extend = { station() } })
+      assert.is_true(ok, "exempt: a carried station: " .. (ok and "" or message(err)))
+    end
   end)
 
 
@@ -293,13 +377,67 @@ describe("construction", function()
   end)
 
 
-  -- Each scheme the client can choose sends its credential through the
-  -- options its slots bind, and none with auth switched off.
-  it("binding", function()
-    local function where(s)
-      return (type(s.auth) == "table" and s.auth["in"]) or "header"
+  -- Each map an option with a default sits in: an empty one is filled, and a
+  -- value of another kind is refused, never replaced by the defaults. So is one
+  -- in place of the feature map that test mode switches the mock on in.
+  it("refuses a value given where an option takes a map", function()
+    local typed, seen, maps = {}, {}, {}
+    for _, entry in ipairs(optionmod.ENTRIES) do
+      if entry.active == true and entry.default ~= nil then
+        typed[#typed + 1] = entry
+        local keys = {}
+        for key in string.gmatch(entry.path, "[^.]+") do keys[#keys + 1] = key end
+        for i = 1, #keys - 1 do
+          local path = table.concat(keys, ".", 1, i)
+          if not seen[path] then
+            seen[path] = true
+            maps[#maps + 1] = path
+          end
+        end
+      end
     end
-    local primary = #SCHEMES > 0 and where(SCHEMES[1]) or "header"
+    table.sort(maps)
+    assert.is_true(#maps > 0, "this SDK's table has no option with a default inside a map")
+
+    for _, path in ipairs(maps) do
+      local given = {}
+      runner.place(given, path, {})
+      runner.place(given, runner.path_of("auth.active"), false)
+      local out = made(given)
+      for _, entry in ipairs(typed) do
+        if string.sub(entry.path, 1, #path + 1) == path .. "." then
+          assert.are.same(entry.default, runner.walk(out, entry.path), entry.path)
+        end
+      end
+    end
+
+    local cases = {}
+    for _, path in ipairs(maps) do
+      for _, value in ipairs({ 123, "x" }) do
+        local opts = {}
+        runner.place(opts, path, value)
+        cases[#cases + 1] = { path .. " as " .. tostring(value), opts }
+      end
+    end
+    for _, path in ipairs({ optionmod.OPTION.feature.path, runner.path_of("feature.test") }) do
+      local opts = {}
+      runner.place(opts, path, 5)
+      runner.place(opts, optionmod.OPTION["test.active"].path, true)
+      cases[#cases + 1] = { path .. " as 5 in test mode", opts }
+    end
+    for _, case in ipairs(cases) do
+      local ok, err = pcall(made, case[2])
+      assert.is_false(ok, case[1] .. ": construction succeeded")
+      assert.are.equal("options_invalid", type(err) == "table" and err.code or nil,
+        case[1] .. ": " .. message(err))
+    end
+    print("construction: refused " .. #cases .. " value(s) given where a map is expected")
+  end)
+
+
+  -- Each scheme a set sends alone, placing a credential, sends it through the
+  -- options its slots bind, wherever this SDK sets them, and none with auth off.
+  it("binding", function()
     local function seen(options)
       local req = nil
       local opts = with({
@@ -329,18 +467,20 @@ describe("construction", function()
     end
 
     local kinds = {}
-    for _, scheme in ipairs(SCHEMES) do
+    for _, set in ipairs(SETS) do
+      local alone = schemes_of(set)
+      local scheme = #alone == 1 and alone[1] or {}
       local slot = type(scheme.slot) == "table" and scheme.slot or {}
       local user = slot.key or slot.token or slot.user
-      if scheme.kind ~= "hmac" and where(scheme) == primary and user ~= nil then
-        local options = { auth = { scheme = scheme.name } }
+      if (scheme.kind == "apikey" or scheme.kind == "bearer" or scheme.kind == "basic") and user ~= nil then
+        local options = (scheme.name or "") == "" and {} or { auth = { scheme = scheme.name } }
         runner.place(options, user, "BIND01")
         if slot.pass ~= nil then runner.place(options, slot.pass, "PASS01") end
         local value = scheme.kind == "basic" and sha.base64("BIND01:PASS01") or "BIND01"
         local text = seen(options)
         assert.is_truthy(string.find(text, value, 1, true),
           "the " .. scheme.name .. " scheme sends no credential: " .. text)
-        local offopts = with(options, { auth = { scheme = scheme.name, active = false } })
+        local offopts = with(options, { auth = with(options.auth or {}, { active = false }) })
         local offtext = seen(offopts)
         assert.is_falsy(string.find(offtext, "BIND01", 1, true) or string.find(offtext, value, 1, true),
           "the " .. scheme.name .. " scheme sends a credential with auth off: " .. offtext)
@@ -348,7 +488,7 @@ describe("construction", function()
       end
     end
     if #kinds == 0 then
-      pending("binding: skipped, no scheme of this SDK places a credential where its primary does")
+      pending("binding: skipped, this SDK declares no scheme placing a credential that a set sends alone")
       return
     end
     print("binding: sent through " .. table.concat(kinds, ", "))
@@ -356,13 +496,13 @@ describe("construction", function()
 
 
   it("keyless", function()
-    local options = CONFIGURED
-    local scheme = type(SCHEMES[1]) == "table" and SCHEMES[1] or {}
-    local credential = type(scheme.credential) == "table" and scheme.credential
-      or (type(config.credential) == "table" and config.credential or {})
-    local auth = type(scheme.auth) == "table" and scheme.auth
-      or (type(options.auth) == "table" and options.auth or {})
-    if scheme.kind == "hmac" then
+    local credential = FIRST_REQUIRED
+    local placing = {}
+    for _, scheme in ipairs(FIRST ~= nil and schemes_of(FIRST)
+      or { { auth = type(CONFIGURED.auth) == "table" and CONFIGURED.auth or {} } }) do
+      if scheme.kind ~= "hmac" then placing[#placing + 1] = scheme end
+    end
+    if FIRST_SIGNS then
       pending("keyless: skipped, the first scheme signs, which the hmac feature does")
       return
     end
@@ -411,26 +551,29 @@ describe("construction", function()
       table.insert(parts, k .. "=" .. v)
     end
     local seen = table.concat(parts, " ")
-    local name = type(auth.name) == "string" and auth.name or ""
-    local where = type(auth["in"]) == "string" and auth["in"] ~= "" and auth["in"] or "header"
-    for _, header in ipairs({ "authorization", "cookie", where == "header" and string.lower(name) or "" }) do
-      if header ~= "" then
-        assert.is_nil(req.headers[header], header .. " was sent: " .. seen)
+    for _, scheme in ipairs(placing) do
+      local auth = type(scheme.auth) == "table" and scheme.auth or {}
+      local name = type(auth.name) == "string" and auth.name or ""
+      local where = type(auth["in"]) == "string" and auth["in"] ~= "" and auth["in"] or "header"
+      for _, header in ipairs({ "authorization", "cookie", where == "header" and string.lower(name) or "" }) do
+        if header ~= "" then
+          assert.is_nil(req.headers[header], header .. " was sent: " .. seen)
+        end
+      end
+      if where == "query" and name ~= "" then
+        local query = string.match(req.url, "%?([^#]*)") or ""
+        for pair in string.gmatch(query, "[^&]+") do
+          local key = string.match(pair, "^([^=]*)"):gsub("%%(%x%x)", function(hex)
+            return string.char(tonumber(hex, 16))
+          end)
+          assert.are_not.equal(name, key, "the credential parameter was sent: " .. seen)
+        end
       end
     end
     for _, value in pairs(req.headers) do
       local lower = string.lower(value)
       assert.is_falsy(lower:find("^basic%f[^%w_]") or lower:find("^bearer%f[^%w_]"),
         "a credential header was sent: " .. seen)
-    end
-    if where == "query" and name ~= "" then
-      local query = string.match(req.url, "%?([^#]*)") or ""
-      for pair in string.gmatch(query, "[^&]+") do
-        local key = string.match(pair, "^([^=]*)"):gsub("%%(%x%x)", function(hex)
-          return string.char(tonumber(hex, 16))
-        end)
-        assert.are_not.equal(name, key, "the credential parameter was sent: " .. seen)
-      end
     end
     print("keyless: sent 1 request, no credential")
   end)
@@ -441,13 +584,9 @@ describe("construction", function()
   -- scheme takes that the client has not set, and only those. With auth
   -- switched off it says that, and with a credential it reads as it always has.
   it("keyless 401", function()
-    local options = CONFIGURED
-    local scheme = type(SCHEMES[1]) == "table" and SCHEMES[1] or {}
-    local credential = type(scheme.credential) == "table" and scheme.credential
-      or (type(config.credential) == "table" and config.credential or {})
-    local needs = type(scheme.needs) == "table" and scheme.needs
-      or (type(config.needs) == "table" and config.needs or {})
-    if scheme.kind == "hmac" then
+    local credential = FIRST_REQUIRED
+    local needs = FIRST_NEEDS
+    if FIRST_SIGNS then
       pending("keyless: skipped, the first scheme signs, which the hmac feature does")
       return
     end
@@ -507,18 +646,26 @@ describe("construction", function()
     local keyed = answer(#needs > 0 and holding(needs, "k1") or runner.credential("k1"))
     assert.are.equal(bare, keyed)
     print("keyless: 401 with a credential reads " .. keyed)
+    -- Station places the credential after the auth step, which leaves no mark.
+    if OPTION_EXTEND_RETIRED == nil and (type(config.feature) ~= "table" or config.feature.station == nil) then
+      assert.are.equal(bare, answer({ feature = { station = { active = true } }, extend = { station() } }))
+      print("keyless: 401 with station active reads bare")
+    end
     if #credential > 0 then
       return
     end
 
     -- The caller's own header under the scheme's name, its first letter upper
-    -- case: where it went out, the refusal names no option.
-    local auth = type(scheme.auth) == "table" and scheme.auth
-      or (type(options.auth) == "table" and options.auth or {})
+    -- case: where it went out, the refusal names no option. A set of several
+    -- schemes has no one name.
+    local first = FIRST ~= nil and schemes_of(FIRST) or {}
+    local lone = FIRST == nil or #first == 1
+    local auth = (first[1] ~= nil and type(first[1].auth) == "table" and first[1].auth)
+      or (type(CONFIGURED.auth) == "table" and CONFIGURED.auth or {})
     -- The config omits the name where it is the default.
     local lower = type(auth.name) == "string" and string.lower(auth.name) or (#needs > 0 and "authorization" or "")
     local where = type(auth["in"]) == "string" and auth["in"] ~= "" and auth["in"] or "header"
-    if where ~= "header" or lower == "" then
+    if not lone or where ~= "header" or lower == "" then
       print("keyless: 401 with the caller's own header: none, the scheme places no header")
       return
     end
@@ -644,5 +791,405 @@ describe("construction", function()
     end
     assert.are.same({ "x-probe-a" }, probes)
     assert.are.equal(KEYLESS_BASE, vs.getpath(client:options(), runner.path_of("base")))
+  end)
+
+
+  -- The options a client of this SDK's own config makes, where the generator
+  -- sets each. A base of its own leaves the set to the caller and the values.
+  local function chose(options)
+    return (construct(with({ base = KEYLESS_BASE }, options), config))
+  end
+
+  local function chosen_set(options)
+    local opts = chose(options)
+    return type(opts.auth) == "table" and opts.auth.scheme or nil
+  end
+
+  local function refused_by(options, code, label, words)
+    refused(with({ base = KEYLESS_BASE }, options), code, label, words, config)
+  end
+
+  local function has_feature(name)
+    return type(config.feature) == "table" and config.feature[name] ~= nil
+  end
+
+  -- A value for each option a set's schemes read, and the signer on where the
+  -- set signs and this SDK carries it.
+  local function keys_of(set)
+    local keys = holding(paths(runner.set_ids(set)), "v1")
+    if signing(schemes_of(set)) and has_feature("hmac") then
+      runner.place(keys, runner.path_of("feature.hmac.active"), true)
+    end
+    return keys
+  end
+
+  -- The options with the secrets feature off, where this SDK carries it: a model
+  -- that switches it on exempts every client from the refusal.
+  local function quietly(options)
+    if has_feature("secrets") then
+      runner.place(options, runner.path_of("feature.secrets.active"), false)
+    end
+    return options
+  end
+
+  -- Whether a client of a set can be built outside test mode.
+  local function buildable(set)
+    return not signing(schemes_of(set)) or has_feature("hmac") or #(listed(set, "credential") or {}) == 0
+  end
+
+  -- The message a request answered 401 fails with, for a client of these options.
+  local function answer_401(options)
+    local fetcher = function()
+      return { status = 401, statusText = "Unauthorized", headers = { ["content-type"] = "application/json" },
+        json = function() return {} end, body = "{}" }, nil
+    end
+    local client = sdk.new(runner.at_path(with({ base = KEYLESS_BASE, utility = { fetcher = fetcher } }, options)))
+    local utility = client:get_utility()
+    local point = { parts = {}, args = { params = {} }, params = {}, alias = {}, transform = {} }
+    local ctx = utility.make_context({ opname = "list", point = point }, client:get_root_ctx())
+    for _, step in ipairs({ utility.make_spec, utility.make_request, utility.make_response }) do
+      local _, err = step(ctx)
+      if err ~= nil then
+        error(err)
+      end
+    end
+    assert.are.equal(401, ctx.result ~= nil and ctx.result.status or nil)
+    return message(ctx.result.err)
+  end
+
+
+  -- A set is named by its schemes' declared names joined by +, in any order; a
+  -- set of one scheme by that name, or by a kind no other scheme has. A name no
+  -- set sends alone, an unknown name and a shared kind are refused, listing the sets.
+  it("auth.scheme names a set", function()
+    local named = {}
+    for _, set in ipairs(SETS) do
+      if (set.name or "") ~= "" and buildable(set) then named[#named + 1] = set end
+    end
+    if #named == 0 then
+      pending("sets: this SDK declares no named set")
+      return
+    end
+    local schemes, seen = {}, {}
+    for _, set in ipairs(SETS) do
+      for _, scheme in ipairs(schemes_of(set)) do
+        if not seen[scheme.name or ""] then
+          seen[scheme.name or ""] = true
+          schemes[#schemes + 1] = scheme
+        end
+      end
+    end
+    local function count(kind)
+      local n = 0
+      for _, scheme in ipairs(schemes) do
+        if scheme.kind == kind then n = n + 1 end
+      end
+      return n
+    end
+    local function declared(name)
+      for _, scheme in ipairs(schemes) do
+        if scheme.name == name then return true end
+      end
+      return false
+    end
+    local bykind = 0
+    for _, set in ipairs(named) do
+      local names = {}
+      for _, scheme in ipairs(schemes_of(set)) do names[#names + 1] = scheme.name end
+      local reversed = {}
+      for i = #names, 1, -1 do reversed[#reversed + 1] = names[i] end
+      for _, name in ipairs({ set.name, table.concat(reversed, "+") }) do
+        assert.are.equal(set.name, chosen_set(with(keys_of(set), { auth = { scheme = name } })),
+          "sets: '" .. name .. "' names the set")
+      end
+      local kind = schemes_of(set)[1].kind
+      if #names == 1 and count(kind) == 1 and not declared(kind) then
+        assert.are.equal(set.name, chosen_set(with(keys_of(set), { auth = { scheme = kind } })),
+          "sets: the kind '" .. kind .. "' names the set")
+        bykind = bykind + 1
+      end
+    end
+    local setnames = {}
+    for _, set in ipairs(SETS) do setnames[#setnames + 1] = set.name end
+    refused_by({ auth = { scheme = "zznoset" } }, "scheme_unknown", "sets: an unknown name",
+      { "'zznoset'", table.concat(setnames, ", ") })
+    local alone = {}
+    for _, set in ipairs(SETS) do
+      local list = schemes_of(set)
+      if #list == 1 then alone[list[1].name] = true end
+    end
+    local inner = nil
+    for _, scheme in ipairs(schemes) do
+      if inner == nil and not alone[scheme.name] then inner = scheme end
+    end
+    if inner ~= nil then
+      local holder = nil
+      for _, set in ipairs(SETS) do
+        for _, scheme in ipairs(schemes_of(set)) do
+          if holder == nil and scheme.name == inner.name then holder = set end
+        end
+      end
+      refused_by({ auth = { scheme = inner.name } }, "scheme_unknown", "sets: a scheme no set sends alone",
+        { "'" .. inner.name .. "'", holder.name })
+    end
+    local shared = nil
+    for _, scheme in ipairs(schemes) do
+      if shared == nil and count(scheme.kind) > 1 and not declared(scheme.kind) then shared = scheme.kind end
+    end
+    if shared ~= nil then
+      refused_by({ auth = { scheme = shared } }, "scheme_ambiguous", "sets: a shared kind", { "'" .. shared .. "'" })
+    end
+    print("sets: named " .. #named .. " set(s), " .. bykind .. " by kind, refused " ..
+      (1 + (inner ~= nil and 1 or 0) + (shared ~= nil and 1 or 0)) .. " name(s)")
+  end)
+
+
+  -- With none named, the server in use names the set; else the first set whose
+  -- every option has a value; else the first, sent with what it has.
+  it("with no set named, the first whose every option has a value", function()
+    local usable = {}
+    for _, set in ipairs(SETS) do
+      if buildable(set) then usable[#usable + 1] = set end
+    end
+    if #SETS < 2 or #usable < 2 then
+      pending("sets: this SDK declares one set")
+      return
+    end
+    local met = 0
+    for _, set in ipairs(usable) do
+      local given = {}
+      for _, id in ipairs(runner.set_ids(set)) do given[id] = true end
+      local expected = nil
+      for _, other in ipairs(SETS) do
+        local all = true
+        for _, id in ipairs(runner.set_ids(other)) do
+          if not given[id] then all = false end
+        end
+        if expected == nil and all then expected = other end
+      end
+      assert.are.equal(expected.name, chosen_set(keys_of(set)), "sets: the options of '" .. set.name .. "' choose a set")
+      if expected == set then met = met + 1 end
+    end
+    assert.are.equal(FIRST.name, chosen_set({ test = { active = true } }), "sets: with no values, the first")
+    local byserver = 0
+    for _, server in ipairs(listed(config, "servers") or {}) do
+      if type(server) == "table" and server.set ~= nil then
+        local set = nil
+        for _, other in ipairs(SETS) do
+          if set == nil and other.name == server.set then set = other end
+        end
+        if set ~= nil and buildable(set) then
+          assert.are.equal(set.name, chosen_set(with(keys_of(set), { server = { name = server.name } })),
+            "sets: the server '" .. tostring(server.name) .. "' names its set")
+          byserver = byserver + 1
+        end
+      end
+    end
+    print("sets: chose " .. met .. " of " .. #usable .. " set(s) by their values, " .. byserver .. " by the server")
+  end)
+
+
+  -- Where the project requires its credential, a client no set of which it can
+  -- send is refused, naming every set that needs one, sets by or and options by
+  -- and; a set the caller names is refused without its own options, by path.
+  it("refuses a client that can send no set, naming each", function()
+    local required = {}
+    for _, set in ipairs(SETS) do
+      if #(listed(set, "credential") or {}) > 0 then required[#required + 1] = set end
+    end
+    if #required == 0 or FIRST == nil or #(listed(FIRST, "credential") or {}) == 0 then
+      pending("sets: this SDK's project requires no credential of its first set")
+      return
+    end
+    local words
+    if #required > 1 then
+      local each = {}
+      for i, set in ipairs(required) do
+        local ids = {}
+        for j, path in ipairs(paths(set.credential)) do ids[j] = "`" .. path .. "`" end
+        each[i] = table.concat(ids, " and ")
+      end
+      words = "set " .. table.concat(each, ", or ")
+    else
+      words = "set the " .. table.concat(paths(FIRST.credential), " and ") .. " option"
+    end
+    refused_by(quietly({}), "auth_required", "sets: no set can be sent", { words, AUTHOFF })
+    local named = 0
+    for _, set in ipairs(required) do
+      if (set.name or "") ~= "" and buildable(set) then
+        refused_by(with(quietly({}), { auth = { scheme = set.name } }), "auth_required",
+          "sets: '" .. set.name .. "' named without its options",
+          { "set the " .. table.concat(paths(set.credential), " and ") .. " option" })
+        local ok, err = pcall(chose, with(quietly(keys_of(set)), { auth = { scheme = set.name } }))
+        assert.is_true(ok, "sets: '" .. set.name .. "' named with its options: " .. (ok and "" or message(err)))
+        named = named + 1
+      end
+    end
+    print("sets: refused naming " .. #required .. " set(s), and " .. named .. " named set(s) without their own options")
+  end)
+
+
+  -- auth.name and auth.prefix place the credential of a set of one scheme; a
+  -- set of several places each where the API declares it, and refuses either.
+  it("a set of several schemes takes no auth.name or auth.prefix", function()
+    local several = {}
+    for _, set in ipairs(SETS) do
+      if #schemes_of(set) > 1 and buildable(set) then several[#several + 1] = set end
+    end
+    if #several == 0 then
+      pending("sets: every set of this SDK holds one scheme")
+      return
+    end
+    for _, set in ipairs(several) do
+      for _, key in ipairs({ "name", "prefix" }) do
+        refused_by(with(keys_of(set), { auth = { scheme = set.name, [key] = "zz" } }), "set_placement",
+          "sets: auth." .. key .. " for '" .. set.name .. "'", { "'" .. set.name .. "'", runner.path_of("auth." .. key) })
+      end
+    end
+    print("sets: refused auth.name and auth.prefix for " .. #several .. " set(s) of several schemes")
+  end)
+
+
+  -- What one request of a client of these options carried.
+  local function sent_with(options)
+    local seen = {}
+    local fetcher = function(_ctx, fullurl, fetchdef)
+      local headers = {}
+      for k, v in pairs((fetchdef or {}).headers or {}) do
+        headers[string.lower(tostring(k))] = tostring(v)
+      end
+      seen[#seen + 1] = { url = tostring(fullurl), headers = headers }
+      return { status = 200, statusText = "OK", headers = {},
+        json = function() return {} end, body = "{}" }, nil
+    end
+    local client = sdk.new(runner.at_path(with(options, { base = KEYLESS_BASE, utility = { fetcher = fetcher } })))
+    local res = client:direct({ path = "/probe", method = "GET" })
+    assert.is_true(type(res) == "table" and res.ok == true,
+      "the request failed: " .. (type(res) == "table" and message(res.err) or tostring(res)))
+    return seen[1] or { url = "", headers = {} }
+  end
+
+  -- What one request carries under a scheme, where that scheme places it.
+  local function carried(wire, scheme)
+    local auth = type(scheme.auth) == "table" and scheme.auth or {}
+    local where = auth["in"] or "header"
+    local name = tostring(auth.name or "Authorization")
+    local function decoded(text)
+      return (string.gsub(text, "%%(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end))
+    end
+    local found = {}
+    if where == "query" then
+      for pair in string.gmatch(string.match(wire.url, "%?(.*)$") or "", "[^&]+") do
+        local key, val = string.match(pair, "^([^=]*)=?(.*)$")
+        if name == decoded(key) then found[#found + 1] = decoded(val) end
+      end
+    elseif where == "cookie" then
+      for piece in string.gmatch(wire.headers.cookie or "", "[^;]+") do
+        local key, val = string.match(string.match(piece, "^%s*(.-)%s*$"), "^([^=]*)=?(.*)$")
+        if name == key then found[#found + 1] = val end
+      end
+    elseif wire.headers[string.lower(name)] ~= nil then
+      found[#found + 1] = wire.headers[string.lower(name)]
+    end
+    if #found == 0 then return nil end
+    return table.concat(found, ", ")
+  end
+
+  local function formed(scheme, value)
+    local auth = type(scheme.auth) == "table" and scheme.auth or {}
+    local prefix = ""
+    if (auth["in"] or "header") == "header" and type(auth.prefix) == "string" then prefix = auth.prefix end
+    if prefix == "" then return value end
+    return prefix .. " " .. value
+  end
+
+  -- With no feature placing it, each scheme of a set of several sends its own
+  -- options where the API declares it, whether the set is named or chosen by
+  -- its values.
+  it("a set of several schemes places each credential where its scheme declares it", function()
+    local placing = { apikey = true, bearer = true, basic = true }
+    local several = {}
+    for _, set in ipairs(SETS) do
+      local schemes = schemes_of(set)
+      local each = #schemes > 1
+      for _, scheme in ipairs(schemes) do
+        if not placing[scheme.kind or ""] then each = false end
+      end
+      if each then several[#several + 1] = set end
+    end
+    if #several == 0 then
+      pending("sets: this SDK declares no set of several schemes that each place a credential")
+      return
+    end
+    local count = 0
+    for _, set in ipairs(several) do
+      local schemes = schemes_of(set)
+      local own = {}
+      local keys = {}
+      for i, scheme in ipairs(schemes) do
+        own[i] = { "ZZSET" .. i .. "A", "ZZSET" .. i .. "B" }
+        keys = with(keys, runner.credential(own[i][1], scheme.kind == "basic" and own[i][2] or nil, scheme))
+      end
+      local ways = { with(keys, { auth = { scheme = set.name } }) }
+      if set.name == chosen_set(keys) then ways[#ways + 1] = keys end
+      for _, options in ipairs(ways) do
+        local wire = sent_with(quietly(options))
+        for i, scheme in ipairs(schemes) do
+          local value = scheme.kind == "basic" and sha.base64(own[i][1] .. ":" .. own[i][2]) or own[i][1]
+          assert.are.equal(formed(scheme, value), carried(wire, scheme),
+            set.name .. ": " .. tostring(scheme.name) .. ": " .. vs.jsonify(wire))
+          count = count + 1
+        end
+      end
+    end
+    print("sets: placed " .. count .. " credential(s) of " .. #several ..
+      " set(s) of several schemes, each where its scheme declares it")
+  end)
+
+
+  -- A set whose scheme needs a feature that is off, the signer or the secrets
+  -- feature that buys a token the caller does not hold, constructs where the
+  -- project does not require its credential, and a 401 to it names the feature.
+  it("a 401 names the feature a set needs that is off", function()
+    local needing = {}
+    for _, set in ipairs(SETS) do
+      local needs = false
+      for _, scheme in ipairs(schemes_of(set)) do
+        if scheme.feature ~= nil then needs = true end
+      end
+      if needs and (set.name or "") ~= "" then needing[#needing + 1] = set end
+    end
+    if #needing == 0 then
+      pending("features: no set of this SDK needs a feature")
+      return
+    end
+    local named, refusals = 0, 0
+    for _, set in ipairs(needing) do
+      local signs = signing(schemes_of(set))
+      local keys = signs and holding(paths(runner.set_ids(set)), "v1") or {}
+      local off = {}
+      for _, scheme in ipairs(schemes_of(set)) do
+        if scheme.feature ~= nil and has_feature(scheme.feature) then
+          runner.place(off, runner.path_of("feature." .. scheme.feature .. ".active"), false)
+        end
+      end
+      local options = with(keys, off, { auth = { scheme = set.name } })
+      if #(listed(set, "credential") or {}) > 0 then
+        refused_by(options, signs and "hmac_inactive" or "auth_required",
+          "features: '" .. set.name .. "' with its feature off")
+        refusals = refusals + 1
+      else
+        local said = answer_401(options)
+        for _, scheme in ipairs(schemes_of(set)) do
+          if scheme.feature ~= nil then
+            assert.is_truthy(string.find(said, "the " .. scheme.feature .. " feature is not active", 1, true),
+              "features: a 401 to '" .. set.name .. "' names the " .. scheme.feature .. " feature: " .. said)
+          end
+        end
+        named = named + 1
+      end
+    end
+    print("features: " .. named .. " set(s) constructed with a feature off and a 401 named it, " ..
+      refusals .. " refused")
   end)
 end)

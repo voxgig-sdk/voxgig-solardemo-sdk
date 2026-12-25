@@ -25,8 +25,30 @@ class ConstructionTest < Minitest::Test
     RUNNER.walk(VoxgigSolardemoSchema::OPTSPEC, VoxgigSolardemoUtilities::OPTION["clean.mask"]["path"])
 
   # The options the first scheme of this SDK reads its credential from.
-  FIRST = (VoxgigSolardemoConfig.shared_config["schemes"] || [])[0]
-  BOUND = RUNNER.slot_ids(FIRST).first(2)
+  BOUND = RUNNER.slot_ids((VoxgigSolardemoConfig.shared_config["schemes"] || [])[0]).first(2)
+
+  # The sets of schemes a client chooses between, and the first.
+  SETS = VoxgigSolardemoConfig.shared_config["sets"] || []
+  FIRST = SETS[0]
+
+  def self.id_path(id)
+    entry = VoxgigSolardemoUtilities::OPTION[id]
+    entry.nil? ? id : entry["path"]
+  end
+
+  def self.listed(*found)
+    found.find { |each| each.is_a?(Array) } || []
+  end
+
+  # What the first set is refused without, the options that set it, and
+  # whether a scheme of it signs, by path.
+  SCHEME0 = (VoxgigSolardemoConfig.shared_config["schemes"] || [])[0] || {}
+  FIRST_REQUIRED = FIRST.nil? ? listed(SCHEME0["credential"], VoxgigSolardemoConfig.shared_config["credential"]) :
+    (FIRST["credential"] || []).map { |id| id_path(id) }
+  FIRST_NEEDS = FIRST.nil? ? listed(SCHEME0["needs"], VoxgigSolardemoConfig.shared_config["needs"]) :
+    (FIRST["option"] || []).map { |id| id_path(id) }
+  FIRST_SIGNS = (FIRST.nil? ? (VoxgigSolardemoConfig.shared_config["schemes"] || []).first(1) : (FIRST["scheme"] || []))
+    .any? { |s| "hmac" == s["kind"] }
 
   CONFIG = {
     "main" => { "name" => "Probe" },
@@ -43,11 +65,14 @@ class ConstructionTest < Minitest::Test
     "credential" => BOUND.map { |id| VoxgigSolardemoUtilities::OPTION[id]["path"] },
   }.freeze
 
+  # The same with station generated beside secrets.
+  STATIONED = CONFIG.merge("feature" => CONFIG["feature"].merge("station" => {})).freeze
+
   # The config's options where the generator sets them.
   CONFIGURED = RUNNER.at_home(VoxgigSolardemoConfig.shared_config["options"] || {})
 
-  # Whether the config itself sets a credential the first scheme reads.
-  KEYED = RUNNER.slot_ids(FIRST).first(1).any? do |id|
+  # Whether the config itself sets a credential the first set reads.
+  KEYED = (FIRST.nil? ? BOUND : RUNNER.set_ids(FIRST)).first(1).any? do |id|
     val = RUNNER.walk(CONFIGURED, id)
     val.is_a?(String) && !val.empty?
   end
@@ -95,6 +120,7 @@ class ConstructionTest < Minitest::Test
       refused(some, "auth_required", last)
     end
     refused({ "feature" => { "secrets" => { "active" => false } } }, "auth_required")
+    refused({ "feature" => { "station" => { "active" => false } } }, "auth_required")
   end
 
   def test_construction_exemptions
@@ -106,6 +132,27 @@ class ConstructionTest < Minitest::Test
       { "feature" => { "test" => { "active" => true } } },
       { "feature" => { "secrets" => { "active" => true } } },
     ].each { |options| assert_kind_of Hash, construct(options) }
+  end
+
+  class Station < VoxgigSolardemoBaseFeature
+    def initialize
+      super
+      @name = "station"
+    end
+  end
+
+  # Station places the credential at the transport, as secrets does: generated,
+  # or carried by an extend instance, which is how station adopts a client.
+  def test_construction_an_active_station_exempts_it
+    skip("this SDK declares no scheme, so no credential is required") if BOUND.empty?
+    on = { "active" => true }
+    assert_kind_of Hash, made(RUNNER.at_path({ "feature" => { "station" => on } }), STATIONED)
+    err = assert_raises(VoxgigSolardemoError) { made(RUNNER.at_path({ "feature" => { "station" => OFF } }), STATIONED) }
+    assert_equal "auth_required", err.code, err.message
+    refused({ "feature" => { "station" => on } }, "feature_unknown", "no feature is named 'station'")
+    if VoxgigSolardemoUtilities::OPTION["extend"]["retired"].nil?
+      assert_kind_of Hash, construct({ "feature" => { "station" => on }, "extend" => [Station.new] })
+    end
   end
 
   def test_construction_names_a_server
@@ -170,12 +217,10 @@ class ConstructionTest < Minitest::Test
   # describes it: created, with its one request carrying none, unless the
   # project requires the credential, when construction is refused.
   def test_construction_keyless
-    config = VoxgigSolardemoConfig.shared_config
-    options = CONFIGURED
-    scheme = (config["schemes"] || [])[0] || {}
-    credential = scheme["credential"].is_a?(Array) ? scheme["credential"] : (config["credential"] || [])
-    auth = scheme["auth"].is_a?(Hash) ? scheme["auth"] : (options["auth"] || {})
-    skip("keyless: skipped, the first scheme signs, which the hmac feature does") if "hmac" == scheme["kind"]
+    credential = FIRST_REQUIRED
+    placing = (FIRST.nil? ? [{ "auth" => CONFIGURED["auth"] || {} }] : (FIRST["scheme"] || []))
+      .reject { |s| "hmac" == s["kind"] }
+    skip("keyless: skipped, the first scheme signs, which the hmac feature does") if FIRST_SIGNS
     skip("keyless: skipped, this SDK's config sets a credential") if KEYED
 
     sent = []
@@ -200,16 +245,19 @@ class ConstructionTest < Minitest::Test
     assert_equal 1, sent.length, "one request"
 
     seen = sent[0].inspect
-    name = auth["name"].is_a?(String) ? auth["name"] : ""
-    where = auth["in"].is_a?(String) && !auth["in"].empty? ? auth["in"] : "header"
-    ["authorization", "cookie", "header" == where ? name.downcase : ""].each do |header|
-      refute sent[0][:headers].key?(header), "#{header} was sent: #{seen}"
+    placing.each do |scheme|
+      auth = scheme["auth"].is_a?(Hash) ? scheme["auth"] : {}
+      name = auth["name"].is_a?(String) ? auth["name"] : ""
+      where = auth["in"].is_a?(String) && !auth["in"].empty? ? auth["in"] : "header"
+      ["authorization", "cookie", "header" == where ? name.downcase : ""].each do |header|
+        refute sent[0][:headers].key?(header), "#{header} was sent: #{seen}"
+      end
+      if "query" == where && !name.empty?
+        query = URI.decode_www_form(URI.parse(sent[0][:url]).query || "").map(&:first)
+        refute_includes query, name, "the credential parameter was sent: #{seen}"
+      end
     end
     refute(sent[0][:headers].values.any? { |v| v =~ /\A(basic|bearer)\b/i }, "a credential header was sent: #{seen}")
-    if "query" == where && !name.empty?
-      query = URI.decode_www_form(URI.parse(sent[0][:url]).query || "").map(&:first)
-      refute_includes query, name, "the credential parameter was sent: #{seen}"
-    end
     puts "keyless: sent 1 request, no credential"
   end
 
@@ -220,10 +268,9 @@ class ConstructionTest < Minitest::Test
   def test_construction_keyless_401
     config = VoxgigSolardemoConfig.shared_config
     options = CONFIGURED
-    scheme = (config["schemes"] || [])[0] || {}
-    credential = scheme["credential"].is_a?(Array) ? scheme["credential"] : (config["credential"] || [])
-    needs = scheme["needs"].is_a?(Array) ? scheme["needs"] : (config["needs"] || [])
-    skip("keyless: skipped, the first scheme signs, which the hmac feature does") if "hmac" == scheme["kind"]
+    credential = FIRST_REQUIRED
+    needs = FIRST_NEEDS
+    skip("keyless: skipped, the first scheme signs, which the hmac feature does") if FIRST_SIGNS
     skip("keyless: skipped, this SDK's config sets a credential") if KEYED
 
     # What the transport was given last, by lower-cased name.
@@ -267,15 +314,23 @@ class ConstructionTest < Minitest::Test
     keyed = answer.call(needs.empty? ? RUNNER.credential("k1") : holding(needs, "k1"))
     assert_equal bare, keyed
     puts "keyless: 401 with a credential reads #{keyed}"
+    # Station places the credential after the auth step, which leaves no mark.
+    if VoxgigSolardemoUtilities::OPTION["extend"]["retired"].nil? && !(config["feature"] || {}).key?("station")
+      assert_equal bare, answer.call({ "feature" => { "station" => { "active" => true } }, "extend" => [Station.new] })
+      puts "keyless: 401 with station active reads bare"
+    end
     return unless credential.empty?
 
     # The caller's own header under the scheme's name, its first letter upper
-    # case: where it went out, the refusal names no option.
-    auth = scheme["auth"].is_a?(Hash) ? scheme["auth"] : (options["auth"] || {})
+    # case: where it went out, the refusal names no option. A set of several
+    # schemes has no one name.
+    lone = FIRST.nil? || (FIRST["scheme"] || []).length == 1
+    auth = FIRST.nil? ? nil : ((FIRST["scheme"] || [])[0] || {})["auth"]
+    auth = options["auth"] || {} unless auth.is_a?(Hash)
     # The config omits the name where it is the default.
     lower = auth["name"].is_a?(String) ? auth["name"].downcase : (needs.empty? ? "" : "authorization")
     where = auth["in"].is_a?(String) && !auth["in"].empty? ? auth["in"] : "header"
-    if "header" != where || lower.empty?
+    if !lone || "header" != where || lower.empty?
       puts "keyless: 401 with the caller's own header: none, the scheme places no header"
       return
     end
@@ -559,6 +614,40 @@ class ConstructionTest < Minitest::Test
     puts "lists: #{lists.map { |e| e["path"] }.join(", ")} replaced whole"
   end
 
+  # Each map an option with a default sits in: an empty one is filled, and a
+  # value of another kind is refused, never replaced by the defaults. So is one
+  # in place of the feature map that test mode switches the mock on in.
+  def test_construction_refuses_a_value_given_where_an_option_takes_a_map
+    typed = ENTRIES.select { |e| e["active"] == true && e.key?("default") }
+    maps = typed.flat_map do |e|
+      keys = e["path"].split(".")
+      (1...keys.length).map { |i| keys[0, i].join(".") }
+    end.uniq.sort
+    refute_empty maps, "this SDK's table has no option with a default inside a map"
+
+    maps.each do |path|
+      given = placed(path, {})
+      RUNNER.place(given, RUNNER.path_of("auth.active"), false)
+      out = made(given)
+      typed.select { |e| e["path"].start_with?(path + ".") }.each do |e|
+        assert_equal e["default"], RUNNER.walk(out, e["path"]), e["path"]
+      end
+    end
+
+    testmode = lambda do |opts|
+      RUNNER.place(opts, VoxgigSolardemoUtilities::OPTION["test.active"]["path"], true)
+      opts
+    end
+    cases = maps.flat_map { |path| [123, "x"].map { |value| placed(path, value) } } +
+      [VoxgigSolardemoUtilities::OPTION["feature"]["path"], RUNNER.path_of("feature.test")]
+        .map { |path| testmode.call(placed(path, 5)) }
+    cases.each do |opts|
+      err = assert_raises(VoxgigSolardemoError) { made(opts) }
+      assert_equal "options_invalid", err.code, "#{JSON.generate(opts)}: #{err.message}"
+    end
+    puts "construction: refused #{cases.length} value(s) given where a map is expected"
+  end
+
   # What one request of a client of these options carried.
   def sent(options)
     seen = []
@@ -573,16 +662,12 @@ class ConstructionTest < Minitest::Test
     JSON.generate(seen[0])
   end
 
-  # Each scheme placing a credential where the primary does reads it from the
+  # Each scheme a set sends alone, placing a credential, reads it from the
   # options its kind binds, wherever this SDK sets them; auth off sends none.
   def test_construction_a_credential_goes_through_its_scheme
-    schemes = VoxgigSolardemoConfig.shared_config["schemes"] || []
-    where = lambda do |scheme|
-      auth = (scheme || {})["auth"]
-      auth.is_a?(Hash) && auth["in"].is_a?(String) && !auth["in"].empty? ? auth["in"] : "header"
-    end
-    placing = schemes.select { |s| %w[apikey bearer basic].include?(s["kind"]) && where.(s) == where.(schemes[0]) }
-    skip("this SDK declares no scheme placing a credential where its primary does") if placing.empty?
+    placing = SETS.select { |s| (s["scheme"] || []).length == 1 }.map { |s| s["scheme"][0] }
+      .select { |s| %w[apikey bearer basic].include?(s["kind"]) }
+    skip("this SDK declares no scheme placing a credential that a set sends alone") if placing.empty?
     pair = ["ZZKEY01:ZZPASS01"].pack("m0")
     placing.each do |scheme|
       keys = RUNNER.credential("ZZKEY01", "ZZPASS01", scheme)
@@ -594,5 +679,242 @@ class ConstructionTest < Minitest::Test
       refute_includes off, "ZZPASS01"
       puts "credential: #{scheme["kind"]} through #{RUNNER.slot_ids(scheme).join(", ")}, none with auth off"
     end
+  end
+
+  # The options a client of this SDK's own config makes, where the generator
+  # sets each. A base of its own leaves the set to the caller and the values.
+  def chose(options)
+    RUNNER.at_home(made(RUNNER.at_path({ "base" => KEYLESS_BASE }.merge(options)), VoxgigSolardemoConfig.shared_config))
+  end
+
+  def chosen(options)
+    (chose(options)["auth"] || {})["scheme"]
+  end
+
+  def refused_by(options, code, *words)
+    err = assert_raises(VoxgigSolardemoError) { chose(options) }
+    assert_equal code, err.code, err.message
+    words.each { |word| assert_includes err.message, word }
+  end
+
+  def carries?(name)
+    !((VoxgigSolardemoConfig.shared_config["feature"] || {})[name]).nil?
+  end
+
+  # A value for each option a set's schemes read, and the signer on where the
+  # set signs and this SDK carries it.
+  def keys_of(set)
+    keys = holding(RUNNER.set_ids(set).map { |id| self.class.id_path(id) }, "v1")
+    if set["scheme"].any? { |s| "hmac" == s["kind"] } && carries?("hmac")
+      RUNNER.place(keys, RUNNER.path_of("feature.hmac.active"), true)
+    end
+    keys
+  end
+
+  # The options with the secrets feature off, where this SDK carries it: a
+  # model that switches it on exempts every client from the refusal.
+  def quietly(options)
+    RUNNER.place(options, RUNNER.path_of("feature.secrets.active"), false) if carries?("secrets")
+    options
+  end
+
+  # Whether a client of a set can be built outside test mode.
+  def buildable?(set)
+    set["scheme"].none? { |s| "hmac" == s["kind"] } || carries?("hmac") || (set["credential"] || []).empty?
+  end
+
+  # The message of a request the server refused as unauthorized, for a client
+  # of these options.
+  def answer401(options)
+    fetcher = lambda do |_ctx, _fullurl, _fetchdef|
+      [{ "status" => 401, "statusText" => "Unauthorized", "headers" => { "content-type" => "application/json" },
+         "json" => -> { {} }, "body" => "{}" }, nil]
+    end
+    client = VoxgigSolardemoSDK.new(RUNNER.at_path({ "base" => KEYLESS_BASE, "utility" => { "fetcher" => fetcher } }.merge(options)))
+    utility = client.get_utility
+    point = { "parts" => [], "args" => { "params" => [] }, "params" => [], "alias" => {}, "transform" => {} }
+    ctx = utility.make_context.call({ "opname" => "list", "point" => point }, client.get_root_ctx)
+    [utility.make_spec, utility.make_request, utility.make_response].each do |step|
+      _, err = step.call(ctx)
+      raise err unless err.nil?
+    end
+    assert_equal 401, ctx.result&.status, ctx.result&.err.to_s
+    ctx.result.err.to_s
+  end
+
+  # A set is named by its schemes' declared names joined by +, in any order; a
+  # set of one scheme by that name, or by a kind no other scheme has. A name no
+  # set sends alone, an unknown name and a shared kind are refused, listing the sets.
+  def test_construction_auth_scheme_names_a_set
+    named = SETS.select { |s| "" != s["name"] && buildable?(s) }
+    skip("this SDK declares no named set") if named.empty?
+    schemes = SETS.flat_map { |s| s["scheme"] }.each_with_object({}) { |s, all| all[s["name"]] = s }.values
+    kinds = schemes.map { |s| s["kind"] }
+    bykind = 0
+    named.each do |set|
+      names = set["scheme"].map { |s| s["name"] }
+      [set["name"], names.reverse.join("+")].each do |name|
+        assert_equal set["name"], chosen(keys_of(set).merge("auth" => { "scheme" => name })), name
+      end
+      kind = set["scheme"][0]["kind"]
+      next unless names.length == 1 && kinds.count(kind) == 1 && schemes.none? { |s| kind == s["name"] }
+      assert_equal set["name"], chosen(keys_of(set).merge("auth" => { "scheme" => kind })), kind
+      bykind += 1
+    end
+    refused_by({ "auth" => { "scheme" => "zznoset" } }, "scheme_unknown", "'zznoset'",
+      SETS.map { |s| s["name"] }.join(", "))
+    alone = SETS.select { |s| s["scheme"].length == 1 }.map { |s| s["scheme"][0]["name"] }
+    inner = schemes.find { |s| !alone.include?(s["name"]) }
+    unless inner.nil?
+      refused_by({ "auth" => { "scheme" => inner["name"] } }, "scheme_unknown", "'#{inner["name"]}'",
+        SETS.find { |s| s["scheme"].any? { |x| inner["name"] == x["name"] } }["name"])
+    end
+    shared = kinds.find { |k| kinds.count(k) > 1 && schemes.none? { |s| k == s["name"] } }
+    refused_by({ "auth" => { "scheme" => shared } }, "scheme_ambiguous", "'#{shared}'") unless shared.nil?
+    puts "sets: named #{named.length} set(s), #{bykind} by kind, refused " \
+      "#{1 + (inner.nil? ? 0 : 1) + (shared.nil? ? 0 : 1)} name(s)"
+  end
+
+  # With none named, the server in use names the set; else the first set whose
+  # every option has a value; else the first, sent with what it has.
+  def test_construction_with_no_set_named_the_first_whose_every_option_has_a_value
+    usable = SETS.select { |s| buildable?(s) }
+    skip("this SDK declares one set") if SETS.length < 2 || usable.length < 2
+    met = 0
+    usable.each do |set|
+      given = RUNNER.set_ids(set)
+      expected = SETS.find { |s| RUNNER.set_ids(s).all? { |id| given.include?(id) } }
+      assert_equal expected["name"], chosen(keys_of(set)), set["name"]
+      met += 1 if expected.equal?(set)
+    end
+    assert_equal FIRST["name"], chosen({ "test" => { "active" => true } })
+    byserver = 0
+    (VoxgigSolardemoConfig.shared_config["servers"] || []).reject { |s| s["set"].nil? }.each do |server|
+      set = SETS.find { |s| server["set"] == s["name"] }
+      next if set.nil? || !buildable?(set)
+      assert_equal set["name"], chosen(keys_of(set).merge("server" => { "name" => server["name"] }))
+      byserver += 1
+    end
+    puts "sets: chose #{met} of #{usable.length} set(s) by their values, #{byserver} by the server"
+  end
+
+  # Where the project requires its credential, a client no set of which it can
+  # send is refused, naming every set that needs one, sets by or and options by
+  # and; a set the caller names is refused without its own options, by path.
+  def test_construction_refuses_a_client_that_can_send_no_set_naming_each
+    required = SETS.reject { |s| (s["credential"] || []).empty? }
+    skip("this SDK's project requires no credential of its first set") if required.empty? || (FIRST["credential"] || []).empty?
+    words = if required.length > 1
+      "set " + required.map { |s| s["credential"].map { |id| "`#{self.class.id_path(id)}`" }.join(" and ") }.join(", or ")
+    else
+      "set the #{FIRST["credential"].map { |id| self.class.id_path(id) }.join(" and ")} option"
+    end
+    refused_by(quietly({}), "auth_required", words, "set #{RUNNER.path_of("auth.active")} to false")
+    named = 0
+    required.select { |s| "" != s["name"] && buildable?(s) }.each do |set|
+      refused_by(quietly({}).merge("auth" => { "scheme" => set["name"] }), "auth_required",
+        "set the #{set["credential"].map { |id| self.class.id_path(id) }.join(" and ")} option")
+      chose(quietly(keys_of(set)).merge("auth" => { "scheme" => set["name"] }))
+      named += 1
+    end
+    puts "sets: refused naming #{required.length} set(s), and #{named} named set(s) without their own options"
+  end
+
+  # auth.name and auth.prefix place the credential of a set of one scheme; a
+  # set of several places each where the API declares it, and refuses either.
+  def test_construction_a_set_of_several_schemes_takes_no_auth_name_or_auth_prefix
+    several = SETS.select { |s| s["scheme"].length > 1 && buildable?(s) }
+    skip("every set of this SDK holds one scheme") if several.empty?
+    several.each do |set|
+      %w[name prefix].each do |key|
+        refused_by(keys_of(set).merge("auth" => { "scheme" => set["name"], key => "zz" }), "set_placement",
+          "'#{set["name"]}'", RUNNER.path_of("auth.#{key}"))
+      end
+    end
+    puts "sets: refused auth.name and auth.prefix for #{several.length} set(s) of several schemes"
+  end
+
+  # What one request carries under a scheme, where that scheme places it.
+  def carried(wire, scheme)
+    auth = scheme["auth"] || {}
+    where = auth["in"] || "header"
+    name = (auth["name"] || "Authorization").to_s
+    headers = wire["headers"] || {}
+    found = []
+    if "query" == where
+      found = URI.decode_www_form(URI.parse(wire["url"].to_s).query || "").select { |key, _| name == key }.map(&:last)
+    elsif "cookie" == where
+      headers["cookie"].to_s.split(";").each do |piece|
+        key, val = piece.strip.split("=", 2)
+        found << val.to_s if name == key
+      end
+    elsif headers.key?(name.downcase)
+      found << headers[name.downcase]
+    end
+    found.empty? ? nil : found.join(", ")
+  end
+
+  def formed(scheme, value)
+    auth = scheme["auth"] || {}
+    prefix = "header" == (auth["in"] || "header") && auth["prefix"].is_a?(String) ? auth["prefix"] : ""
+    prefix.empty? ? value : "#{prefix} #{value}"
+  end
+
+  # With no feature placing it, each scheme of a set of several sends its own
+  # options where the API declares it, whether the set is named or chosen by
+  # its values.
+  def test_construction_a_set_of_several_schemes_places_each_credential_where_its_scheme_declares_it
+    several = SETS.select do |s|
+      s["scheme"].length > 1 && s["scheme"].all? { |x| %w[apikey bearer basic].include?(x["kind"]) }
+    end
+    skip("this SDK declares no set of several schemes that each place a credential") if several.empty?
+    count = 0
+    several.each do |set|
+      own = set["scheme"].each_index.map { |i| ["ZZSET#{i}A", "ZZSET#{i}B"] }
+      keys = set["scheme"].each_with_index.map do |scheme, i|
+        RUNNER.credential(own[i][0], "basic" == scheme["kind"] ? own[i][1] : nil, scheme)
+      end.reduce({}, :merge)
+      ways = [keys.merge("auth" => { "scheme" => set["name"] })]
+      ways << keys if set["name"] == chosen(keys)
+      ways.each do |options|
+        wire = JSON.parse(sent(quietly(options)))
+        set["scheme"].each_with_index do |scheme, i|
+          value = "basic" == scheme["kind"] ? ["#{own[i][0]}:#{own[i][1]}"].pack("m0") : own[i][0]
+          assert_equal formed(scheme, value), carried(wire, scheme),
+            "#{set["name"]}: #{scheme["name"]}: #{JSON.generate(wire)}"
+          count += 1
+        end
+      end
+    end
+    puts "sets: placed #{count} credential(s) of #{several.length} set(s) of several schemes, " \
+      "each where its scheme declares it"
+  end
+
+  # A set whose scheme needs a feature that is off, the signer or the secrets
+  # feature that buys a token the caller does not hold, constructs where the
+  # project does not require its credential, and an unauthorized answer names it.
+  def test_construction_a_401_names_the_feature_a_set_needs_that_is_off
+    needing = SETS.select { |s| s["scheme"].any? { |x| !x["feature"].nil? } && "" != s["name"] }
+    skip("no set of this SDK needs a feature") if needing.empty?
+    named = refused = 0
+    needing.each do |set|
+      signs = set["scheme"].any? { |x| "hmac" == x["kind"] }
+      options = signs ? holding(RUNNER.set_ids(set).map { |id| self.class.id_path(id) }, "v1") : {}
+      set["scheme"].select { |x| carries?(x["feature"]) }.each do |scheme|
+        RUNNER.place(options, RUNNER.path_of("feature.#{scheme["feature"]}.active"), false)
+      end
+      options["auth"] = { "scheme" => set["name"] }
+      unless (set["credential"] || []).empty?
+        refused_by(options, signs ? "hmac_inactive" : "auth_required")
+        refused += 1
+        next
+      end
+      said = answer401(options)
+      set["scheme"].reject { |x| x["feature"].nil? }.each do |scheme|
+        assert_includes said, "the #{scheme["feature"]} feature is not active"
+      end
+      named += 1
+    end
+    puts "features: #{named} set(s) constructed with a feature off and a 401 named it, #{refused} refused"
   end
 end
